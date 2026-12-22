@@ -121,11 +121,21 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         .visible_rows
                         .len()
                         .saturating_sub(sheet.filter.header_row + 1);
+                    let sel_rows = state.selected_visual_rows().len();
+                    let sel_hint = if sel_rows > 1 {
+                        format!(
+                            "  |  Seçili: {} satır (Sil: Sağ Tık veya Ctrl+-)",
+                            format_tr_int(sel_rows)
+                        )
+                    } else {
+                        String::new()
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Filtre: {} kayıttan {} tanesi bulundu  |  {}",
+                            "Filtre: {} kayıttan {} tanesi bulundu{}  |  {}",
                             format_tr_int(total),
                             format_tr_int(found),
+                            sel_hint,
                             state.status_message
                         ))
                         .font(regular_font(11.0))

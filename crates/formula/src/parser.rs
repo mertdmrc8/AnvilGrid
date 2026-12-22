@@ -1,0 +1,333 @@
+//! Excel formül sözdizimi çözümleyicisi (Recursive-Descent / Pratt Parser) ve AST.
+//! Excel'in tam işleç önceliğini (`:` > tekli +/- > `%` > `^` > `* /` > `+ -` > `&` > karşılaştırma) uygular.
+
+use rustexcel_core::{letters_to_col_index, parse_a1_ref};
+
+use crate::lexer::{tokenize, Token};
+use crate::locale::resolve_canonical_func_name;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellRef {
+    pub sheet: Option<String>,
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeRef {
+    pub sheet: Option<String>,
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    Percent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Number(f64),
+    String(String),
+    Bool(bool),
+    Error(String),
+    Cell(CellRef),
+    Range(RangeRef),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Call { name: String, args: Vec<Expr> },
+}
+
+/// Bir formülün bağımlı olduğu tekil hücreler ve aralıklar.
+#[derive(Clone, Debug, Default)]
+pub struct FormulaDeps {
+    pub cells: Vec<CellRef>,
+    pub ranges: Vec<RangeRef>,
+    pub is_volatile: bool,
+    pub uses_subtotal: bool,
+}
+
+pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
+    match expr {
+        Expr::Cell(c) => out.cells.push(c.clone()),
+        Expr::Range(r) => out.ranges.push(r.clone()),
+        Expr::Unary(_, e) => collect_dependencies(e, out),
+        Expr::Binary(_, l, r) => {
+            collect_dependencies(l, out);
+            collect_dependencies(r, out);
+        }
+        Expr::Call { name, args } => {
+            if matches!(name.as_str(), "TODAY" | "NOW") {
+                out.is_volatile = true;
+            }
+            if name == "SUBTOTAL" {
+                out.uses_subtotal = true;
+            }
+            for a in args {
+                collect_dependencies(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_formula(canonical_en: &str) -> Result<Expr, String> {
+    let tokens = tokenize(canonical_en)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let expr = parser.parse_comparison()?;
+    if parser.peek() != &Token::Eof {
+        return Err(format!("Beklenmeyen ifade sonu: {:?}", parser.peek()));
+    }
+    Ok(expr)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_concat()?;
+        loop {
+            let op = match self.peek() {
+                Token::Eq => BinaryOp::Eq,
+                Token::Neq => BinaryOp::Neq,
+                Token::Lt => BinaryOp::Lt,
+                Token::Le => BinaryOp::Le,
+                Token::Gt => BinaryOp::Gt,
+                Token::Ge => BinaryOp::Ge,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_concat()?;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_add_sub()?;
+        while self.peek() == &Token::Ampersand {
+            self.advance();
+            let right = self.parse_add_sub()?;
+            left = Expr::Binary(BinaryOp::Concat, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_add_sub(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_mul_div()?;
+        loop {
+            let op = match self.peek() {
+                Token::Plus => BinaryOp::Add,
+                Token::Minus => BinaryOp::Sub,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_mul_div()?;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_mul_div(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_power()?;
+        loop {
+            let op = match self.peek() {
+                Token::Star => BinaryOp::Mul,
+                Token::Slash => BinaryOp::Div,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_power()?;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        while self.peek() == &Token::Caret {
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::Binary(BinaryOp::Pow, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Token::Minus => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                Ok(Expr::Unary(UnaryOp::Neg, Box::new(inner)))
+            }
+            Token::Plus => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                Ok(Expr::Unary(UnaryOp::Pos, Box::new(inner)))
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        while self.peek() == &Token::Percent {
+            self.advance();
+            expr = Expr::Unary(UnaryOp::Percent, Box::new(expr));
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.advance() {
+            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::String(s) => Ok(Expr::String(s)),
+            Token::Bool(b) => Ok(Expr::Bool(b)),
+            Token::Error(e) => Ok(Expr::Error(e)),
+            Token::LParen => {
+                let inner = self.parse_comparison()?;
+                if self.advance() != Token::RParen {
+                    return Err("Kapanmamış parantez ')'".to_string());
+                }
+                Ok(inner)
+            }
+            Token::Ident(ident) => {
+                // Fonksiyon çağrısı mı?
+                if self.peek() == &Token::LParen {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if self.peek() != &Token::RParen {
+                        loop {
+                            if self.peek() == &Token::Comma {
+                                // Boş argüman (ör. IF(A1>0, , 0))
+                                args.push(Expr::String(String::new()));
+                            } else {
+                                args.push(self.parse_comparison()?);
+                            }
+                            if self.peek() == &Token::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if self.advance() != Token::RParen {
+                        return Err(format!("'{}' çağrısında ')' eksik", ident));
+                    }
+                    let canonical = resolve_canonical_func_name(&ident);
+                    return Ok(Expr::Call {
+                        name: canonical,
+                        args,
+                    });
+                }
+
+                // Aralık başvurusu mu? (`A1:B10`, `A:A`, `Sayfa2!A1:B20`)
+                if self.peek() == &Token::Colon {
+                    self.advance();
+                    let rhs_tok = self.advance();
+                    if let Token::Ident(rhs_ident) = rhs_tok {
+                        if let Some(range) = parse_range_tokens(&ident, &rhs_ident) {
+                            return Ok(Expr::Range(range));
+                        }
+                    }
+                    return Err(format!("Geçersiz aralık: {}", ident));
+                }
+
+                // Tekil hücre başvurusu (`$A$1`, `Sayfa2!B5`)
+                if let Some(cell_ref) = parse_cell_token(&ident) {
+                    return Ok(Expr::Cell(cell_ref));
+                }
+
+                Ok(Expr::Error("#NAME?".to_string()))
+            }
+            other => Err(format!("Beklenmeyen ifade: {:?}", other)),
+        }
+    }
+}
+
+fn split_sheet_prefix(raw: &str) -> (Option<String>, &str) {
+    if let Some(bang) = raw.rfind('!') {
+        let sheet_part = &raw[..bang];
+        let clean = if sheet_part.starts_with('\'') && sheet_part.ends_with('\'') && sheet_part.len() >= 2
+        {
+            sheet_part[1..sheet_part.len() - 1].replace("''", "'")
+        } else {
+            sheet_part.to_string()
+        };
+        (Some(clean), &raw[bang + 1..])
+    } else {
+        (None, raw)
+    }
+}
+
+pub fn parse_cell_token(raw: &str) -> Option<CellRef> {
+    let (sheet, coord) = split_sheet_prefix(raw);
+    let clean = coord.replace('$', "");
+    let (row, col) = parse_a1_ref(&clean)?;
+    Some(CellRef { sheet, row, col })
+}
+
+fn parse_range_tokens(lhs: &str, rhs: &str) -> Option<RangeRef> {
+    let (sheet_l, a) = split_sheet_prefix(lhs);
+    let (sheet_r, b) = split_sheet_prefix(rhs);
+    let sheet = sheet_l.or(sheet_r);
+
+    let clean_a = a.replace('$', "");
+    let clean_b = b.replace('$', "");
+
+    // Tam sütun aralığı: A:A veya B:D
+    if let (Some(c0), Some(c1)) = (letters_to_col_index(&clean_a), letters_to_col_index(&clean_b)) {
+        return Some(RangeRef {
+            sheet,
+            r0: 0,
+            c0: c0.min(c1),
+            r1: usize::MAX, // değerlendirici sayfanın gerçek row_count'ına kırpar!
+            c1: c0.max(c1),
+        });
+    }
+
+    let (r0, c0) = parse_a1_ref(&clean_a)?;
+    let (r1, c1) = parse_a1_ref(&clean_b)?;
+    Some(RangeRef {
+        sheet,
+        r0: r0.min(r1),
+        c0: c0.min(c1),
+        r1: r0.max(r1),
+        c1: c0.max(c1),
+    })
+}

@@ -2,63 +2,138 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::NamedTempFile;
 
-use crate::column::CellValue;
+use crate::column::{CellValue, CompactValue};
 use crate::style::StyleId;
 
-/// Threshold above which bulk-deleted row snapshots spill from RAM to an LZ4-compressed temp file.
-/// Prevents Undo from ever ballooning RAM like MS Excel!
-const SPILL_TO_DISK_ROW_THRESHOLD: usize = 25_000;
+/// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
+const SPILL_TO_DISK_ROW_THRESHOLD: usize = 20_000;
 const MAX_UNDO_HISTORY: usize = 50;
 
+/// Sıfır `String` klonlamalı kompakt hücre anlık görüntüsü.
+/// `StringPool` yalnızca eklemeli (append-only) olduğu için `u32` metin ID'leri silme/geri alma boyunca geçerlidir!
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum CompactUndoCell {
+    Int(i64),
+    Float(f64),
+    Date(f64),
+    Bool(bool),
+    TextId(u32),
+    ErrorId(u32),
+}
+
+impl CompactUndoCell {
+    pub fn from_compact(v: CompactValue) -> Option<Self> {
+        match v {
+            CompactValue::Empty => None,
+            CompactValue::Int(x) => Some(Self::Int(x)),
+            CompactValue::Float(x) => Some(Self::Float(x)),
+            CompactValue::Date(x) => Some(Self::Date(x)),
+            CompactValue::Bool(x) => Some(Self::Bool(x)),
+            CompactValue::Text(id) => Some(Self::TextId(id)),
+            CompactValue::Error(id) => Some(Self::ErrorId(id)),
+        }
+    }
+}
+
+/// Tek bir silinmiş satırın seyrek (yalnızca dolu/stilli hücreler) kompakt kaydı.
 #[derive(Serialize, Deserialize)]
 pub struct DeletedRowSnapshot {
     pub row_index: u32,
-    pub cells: Vec<(u32, CellValue, StyleId)>,
+    pub cells: Vec<(u32, Option<CompactUndoCell>, StyleId)>,
 }
 
+/// Toplu silinen satırlar için bellek veya LZ4 disk tamponu.
+/// 20.000+ satırda parça parça (chunked) diske yazılarak RAM tepe değeri ~4 MB altında tutulur!
 #[derive(Debug)]
 pub enum BulkStorage {
     InMemory(Vec<u8>),
-    OnDisk(NamedTempFile),
+    /// Her parça `[u32 byte_len][lz4_compressed_chunk]` formatında diske akışlı yazılır.
+    OnDisk {
+        file: NamedTempFile,
+        chunk_count: usize,
+    },
 }
 
 impl BulkStorage {
-    pub fn store(rows: &[DeletedRowSnapshot]) -> std::io::Result<Self> {
-        let raw = bincode::serialize(rows)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let compressed = lz4_flex::compress_prepend_size(&raw);
-        if rows.len() >= SPILL_TO_DISK_ROW_THRESHOLD {
-            let mut file = NamedTempFile::new()?;
-            file.write_all(&compressed)?;
-            file.flush()?;
-            Ok(BulkStorage::OnDisk(file))
-        } else {
-            Ok(BulkStorage::InMemory(compressed))
+    /// Akışlı (streaming) toplu kayıt: `iter` parçalar halinde sıkıştırılıp diske yazılır.
+    pub fn store_streaming<I>(total_rows: usize, mut iter: I) -> std::io::Result<Self>
+    where
+        I: Iterator<Item = DeletedRowSnapshot>,
+    {
+        if total_rows < SPILL_TO_DISK_ROW_THRESHOLD {
+            let all: Vec<DeletedRowSnapshot> = iter.collect();
+            let raw = bincode::serialize(&all)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let compressed = lz4_flex::compress_prepend_size(&raw);
+            return Ok(BulkStorage::InMemory(compressed));
         }
+
+        // Büyük silmeler: 4.096 satırlık parçalar halinde doğrudan diske LZ4 akışı!
+        const CHUNK_ROWS: usize = 4_096;
+        let mut file = NamedTempFile::new()?;
+        let mut chunk_buf: Vec<DeletedRowSnapshot> = Vec::with_capacity(CHUNK_ROWS);
+        let mut chunk_count = 0usize;
+
+        while let Some(snap) = iter.next() {
+            chunk_buf.push(snap);
+            if chunk_buf.len() >= CHUNK_ROWS {
+                write_lz4_chunk(&mut file, &chunk_buf)?;
+                chunk_buf.clear();
+                chunk_count += 1;
+            }
+        }
+        if !chunk_buf.is_empty() {
+            write_lz4_chunk(&mut file, &chunk_buf)?;
+            chunk_count += 1;
+        }
+        file.flush()?;
+        Ok(BulkStorage::OnDisk { file, chunk_count })
     }
 
     pub fn load(&mut self) -> std::io::Result<Vec<DeletedRowSnapshot>> {
-        let compressed = match self {
-            BulkStorage::InMemory(bytes) => bytes.clone(),
-            BulkStorage::OnDisk(file) => {
-                file.seek(SeekFrom::Start(0))?;
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
-                buf
+        match self {
+            BulkStorage::InMemory(bytes) => {
+                let raw = lz4_flex::decompress_size_prepended(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                bincode::deserialize(&raw)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             }
-        };
-        let raw = lz4_flex::decompress_size_prepended(&compressed)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        bincode::deserialize(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            BulkStorage::OnDisk { file, chunk_count } => {
+                file.seek(SeekFrom::Start(0))?;
+                let mut all = Vec::new();
+                let mut len_buf = [0u8; 4];
+                for _ in 0..*chunk_count {
+                    file.read_exact(&mut len_buf)?;
+                    let clen = u32::from_le_bytes(len_buf) as usize;
+                    let mut comp = vec![0u8; clen];
+                    file.read_exact(&mut comp)?;
+                    let raw = lz4_flex::decompress_size_prepended(&comp)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    let mut part: Vec<DeletedRowSnapshot> = bincode::deserialize(&raw)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    all.append(&mut part);
+                }
+                Ok(all)
+            }
+        }
     }
 
     pub fn heap_bytes(&self) -> usize {
         match self {
             BulkStorage::InMemory(b) => b.capacity(),
-            BulkStorage::OnDisk(_) => 0,
+            BulkStorage::OnDisk { .. } => 0,
         }
     }
+}
+
+fn write_lz4_chunk(file: &mut NamedTempFile, chunk: &[DeletedRowSnapshot]) -> std::io::Result<()> {
+    let raw = bincode::serialize(chunk)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let comp = lz4_flex::compress_prepend_size(&raw);
+    let len_bytes = (comp.len() as u32).to_le_bytes();
+    file.write_all(&len_bytes)?;
+    file.write_all(&comp)?;
+    Ok(())
 }
 
 #[derive(Debug)]

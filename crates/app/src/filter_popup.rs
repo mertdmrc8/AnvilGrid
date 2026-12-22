@@ -80,6 +80,8 @@ pub fn open_filter_popup(state: &mut AppState, col: usize, anchor_pos: egui::Pos
                     cond_val1 = a.to_string();
                     cond_val2 = b.to_string();
                 }
+                FilterCondition::AboveAverage => cond_kind = ConditionKind::AboveAverage,
+                FilterCondition::BelowAverage => cond_kind = ConditionKind::BelowAverage,
                 FilterCondition::IsBlank => cond_kind = ConditionKind::IsBlank,
                 FilterCondition::IsNotBlank => cond_kind = ConditionKind::IsNotBlank,
             }
@@ -95,6 +97,7 @@ pub fn open_filter_popup(state: &mut AppState, col: usize, anchor_pos: egui::Pos
         anchor_pos,
         unique,
         search_query: String::new(),
+        add_to_existing: false,
         selected_values,
         include_blanks,
         all_selected,
@@ -201,7 +204,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
                     if !matches!(
                         popup.cond_kind,
-                        ConditionKind::None | ConditionKind::IsBlank | ConditionKind::IsNotBlank
+                        ConditionKind::None
+                            | ConditionKind::IsBlank
+                            | ConditionKind::IsNotBlank
+                            | ConditionKind::AboveAverage
+                            | ConditionKind::BelowAverage
                     ) {
                         ui.horizontal(|ui| {
                             ui.add(
@@ -231,6 +238,12 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                             .hint_text("Değerlerde ara...")
                             .desired_width(ui.available_width()),
                     );
+                    if !popup.search_query.is_empty() {
+                        ui.checkbox(
+                            &mut popup.add_to_existing,
+                            "Geçerli seçimi mevcut filtreye ekle",
+                        );
+                    }
 
                     let query_low = popup.search_query.to_lowercase();
                     let filtered_indices: Vec<usize> = popup
@@ -378,15 +391,23 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
         let allowed_values = if all_vals_checked && popup.search_query.is_empty() {
             None
-        } else if !popup.search_query.is_empty() && all_vals_checked {
+        } else if !popup.search_query.is_empty() {
             let q = popup.search_query.to_lowercase();
-            let set: AHashSet<String> = popup
-                .unique
-                .items
-                .iter()
-                .filter(|(v, _)| v.to_lowercase().contains(&q))
-                .map(|(v, _)| v.clone())
-                .collect();
+            let mut set: AHashSet<String> = if popup.add_to_existing {
+                state.wb.sheets[s_idx]
+                    .filter
+                    .rules
+                    .get(&col)
+                    .and_then(|r| r.allowed_values.clone())
+                    .unwrap_or_default()
+            } else {
+                AHashSet::new()
+            };
+            for (v, _) in &popup.unique.items {
+                if v.to_lowercase().contains(&q) && popup.selected_values.contains(v) {
+                    set.insert(v.clone());
+                }
+            }
             Some(set)
         } else {
             Some(popup.selected_values.clone())
@@ -433,7 +454,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-const ALL_CONDS: [ConditionKind; 14] = [
+const ALL_CONDS: [ConditionKind; 16] = [
     ConditionKind::None,
     ConditionKind::Equals,
     ConditionKind::NotEquals,
@@ -446,6 +467,8 @@ const ALL_CONDS: [ConditionKind; 14] = [
     ConditionKind::LessThan,
     ConditionKind::LessOrEqual,
     ConditionKind::Between,
+    ConditionKind::AboveAverage,
+    ConditionKind::BelowAverage,
     ConditionKind::IsBlank,
     ConditionKind::IsNotBlank,
 ];
@@ -464,6 +487,8 @@ fn cond_label(k: ConditionKind) -> &'static str {
         ConditionKind::LessThan => "Küçüktür (<)",
         ConditionKind::LessOrEqual => "Küçük veya Eşittir (<=)",
         ConditionKind::Between => "Arasında",
+        ConditionKind::AboveAverage => "Ortalamanın Üstünde",
+        ConditionKind::BelowAverage => "Ortalamanın Altında",
         ConditionKind::IsBlank => "Boş Olanlar",
         ConditionKind::IsNotBlank => "Boş Olmayanlar",
     }
@@ -490,6 +515,8 @@ fn build_condition(kind: ConditionKind, v1: &str, v2: &str) -> Option<FilterCond
         ConditionKind::LessThan => parse_num(v1).map(FilterCondition::LessThan),
         ConditionKind::LessOrEqual => parse_num(v1).map(FilterCondition::LessOrEqual),
         ConditionKind::Between => Some(FilterCondition::Between(parse_num(v1)?, parse_num(v2)?)),
+        ConditionKind::AboveAverage => Some(FilterCondition::AboveAverage),
+        ConditionKind::BelowAverage => Some(FilterCondition::BelowAverage),
         ConditionKind::IsBlank => Some(FilterCondition::IsBlank),
         ConditionKind::IsNotBlank => Some(FilterCondition::IsNotBlank),
     }

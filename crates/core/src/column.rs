@@ -193,6 +193,94 @@ impl ColumnData {
         }
     }
 
+    /// Sıfır bellek tahsisli (`String` klonlamasız) kompakt hücre okuması — hızlı Undo için.
+    #[inline]
+    pub fn get_compact(&self, row: usize) -> CompactValue {
+        if row >= self.len() {
+            return CompactValue::Empty;
+        }
+        match self {
+            ColumnData::Empty { .. } => CompactValue::Empty,
+            ColumnData::Int { values, valid } => {
+                if valid.get(row) {
+                    CompactValue::Int(values[row])
+                } else {
+                    CompactValue::Empty
+                }
+            }
+            ColumnData::Float { values, valid } => {
+                if valid.get(row) {
+                    CompactValue::Float(values[row])
+                } else {
+                    CompactValue::Empty
+                }
+            }
+            ColumnData::Date { values, valid } => {
+                if valid.get(row) {
+                    CompactValue::Date(values[row])
+                } else {
+                    CompactValue::Empty
+                }
+            }
+            ColumnData::Bool { values, valid } => {
+                if valid.get(row) {
+                    CompactValue::Bool(values.get(row))
+                } else {
+                    CompactValue::Empty
+                }
+            }
+            ColumnData::Text { ids, valid } => {
+                if valid.get(row) {
+                    CompactValue::Text(ids[row])
+                } else {
+                    CompactValue::Empty
+                }
+            }
+            ColumnData::Mixed { values } => values[row],
+        }
+    }
+
+    /// Kompakt değeri `StringPool` araması yapmadan doğrudan yazar (hızlı Undo geri yükleme).
+    pub fn set_compact(&mut self, row: usize, val: CompactValue) {
+        if row >= self.len() {
+            self.resize_empty(row + 1);
+        }
+        match val {
+            CompactValue::Empty => match self {
+                ColumnData::Empty { .. } => {}
+                ColumnData::Int { valid, .. }
+                | ColumnData::Float { valid, .. }
+                | ColumnData::Date { valid, .. }
+                | ColumnData::Bool { valid, .. }
+                | ColumnData::Text { valid, .. } => valid.set(row, false),
+                ColumnData::Mixed { values } => values[row] = CompactValue::Empty,
+            },
+            CompactValue::Text(id) => self.set_text_id(row, id),
+            CompactValue::Error(id) => {
+                self.promote_to_mixed();
+                if let ColumnData::Mixed { values } = self {
+                    values[row] = CompactValue::Error(id);
+                }
+            }
+            CompactValue::Int(v) => {
+                let mut dummy = StringPool::with_capacity(1, 0);
+                self.set_cell(row, CellValue::Int(v), &mut dummy);
+            }
+            CompactValue::Float(v) => {
+                let mut dummy = StringPool::with_capacity(1, 0);
+                self.set_cell(row, CellValue::Float(v), &mut dummy);
+            }
+            CompactValue::Date(v) => {
+                let mut dummy = StringPool::with_capacity(1, 0);
+                self.set_cell(row, CellValue::Date(v), &mut dummy);
+            }
+            CompactValue::Bool(v) => {
+                let mut dummy = StringPool::with_capacity(1, 0);
+                self.set_cell(row, CellValue::Bool(v), &mut dummy);
+            }
+        }
+    }
+
     pub fn get_owned(&self, row: usize, pool: &StringPool) -> CellValue {
         if row >= self.len() {
             return CellValue::Empty;

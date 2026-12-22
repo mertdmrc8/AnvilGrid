@@ -351,3 +351,89 @@ fn test_multisheet_styled_xlsx_verified_by_calamine() {
     let r2 = cal.worksheet_range("Detaylar").unwrap();
     assert_eq!(r2.get((1, 0)).unwrap().to_string(), "true");
 }
+
+#[test]
+fn test_excel_workflow_filter_sort_mouse_select_delete_preserves_hidden_rows() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Satis");
+    let n = 40_000usize;
+    wb.sheets[0].ensure_dimensions(n + 1, 3);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Sehir".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Durum".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+
+    let cities: Vec<u32> = ["İstanbul", "Ankara", "İzmir", "Bursa"]
+        .iter()
+        .map(|s| wb.string_pool.intern(s))
+        .collect();
+    let ist_status = wb.string_pool.intern("IST_OZEL");
+    let other_status = wb.string_pool.intern("DIGER");
+
+    for r in 1..=n {
+        let city_idx = r % 4;
+        wb.sheets[0].set_text_id_raw(r, 0, cities[city_idx]);
+        // Yalnızca İstanbul satırlarında "IST_OZEL" olsun (kademeli filtre testi için!)
+        wb.sheets[0].set_text_id_raw(r, 1, if city_idx == 0 { ist_status } else { other_status });
+        wb.sheets[0].set_cell_raw(r, 2, CellValue::Int((r % 1000) as i64), &mut wb.string_pool);
+    }
+
+    // 1. Sehir == "İstanbul" filtrele -> 10.000 görünür veri satırı
+    let mut allowed = AHashSet::new();
+    allowed.insert("İstanbul".to_string());
+    wb.set_column_filter(
+        0,
+        0,
+        Some(ColumnFilterRule {
+            allowed_values: Some(allowed),
+            include_blanks: false,
+            condition: None,
+        }),
+    );
+    assert_eq!(wb.sheets[0].filter.visible_rows.len(), 10_001);
+
+    // 2. Kademeli (cascading) AutoFilter doğrulaması:
+    // Durum sütunu açıldığında yalnızca İstanbul satırlarındaki "IST_OZEL" gelmeli, "DIGER" gelmemeli!
+    let uniq_durum = wb.unique_values_for_column(0, 1, 100);
+    assert_eq!(uniq_durum.items.len(), 1);
+    assert_eq!(uniq_durum.items[0].0, "IST_OZEL");
+    assert_eq!(uniq_durum.items[0].1, 10_000);
+
+    // 3. Filtreliyken Tutar sütununa göre BÜYÜKTEN KÜÇÜĞE sırala
+    wb.sort_sheet(0, 2, false);
+    assert_eq!(wb.sheets[0].filter.sort_state, Some((2, false)));
+    assert_eq!(wb.sheets[0].filter.visible_rows.len(), 10_001);
+
+    // Görünür satırların azalan sırada olduğunu doğrula
+    let mut prev = i64::MAX;
+    for vr in 1..=50 {
+        let pr = wb.sheets[0].filter.physical_row(vr).unwrap();
+        let val = wb.sheets[0].columns[2].get_numeric(pr).unwrap() as i64;
+        assert!(val <= prev, "Sıralama bozuldu: {} > {}", val, prev);
+        prev = val;
+    }
+
+    // 4. Fareyle en üstteki 2.500 görünür satırı (visual row 1..=2500) seçip sil!
+    let phys_to_del: Vec<u32> = (1..=2_500)
+        .filter_map(|vr| wb.sheets[0].filter.physical_row(vr).map(|p| p as u32))
+        .collect();
+    let deleted = wb.delete_rows_by_indices(0, &phys_to_del, true);
+    assert_eq!(deleted, 2_500);
+
+    // Toplam satır: 40.001 - 2.500 = 37.501 (30.000 GİZLİ satırın TAMAMI korunmuş olmalı!)
+    assert_eq!(wb.sheets[0].row_count, 37_501);
+    // Aktif filtre korunur ve kalan 7.500 İstanbul satırını gösterir!
+    assert_eq!(wb.sheets[0].filter.visible_rows.len(), 7_501);
+
+    // Filtreyi temizle -> 30.000 Ankara/İzmir/Bursa gizli satırının hala orada olduğunu doğrula!
+    wb.clear_all_filters(0);
+    let uniq_city = wb.unique_values_for_column(0, 0, 100);
+    let map: std::collections::HashMap<String, usize> = uniq_city.items.into_iter().collect();
+    assert_eq!(map.get("İstanbul"), Some(&7_500));
+    assert_eq!(map.get("Ankara"), Some(&10_000));
+    assert_eq!(map.get("İzmir"), Some(&10_000));
+    assert_eq!(map.get("Bursa"), Some(&10_000));
+
+    // 5. Ctrl+Z (Undo) -> tüm 2.500 satırı geri yükle -> 40.001 satır!
+    assert!(wb.undo());
+    assert_eq!(wb.sheets[0].row_count, 40_001);
+}

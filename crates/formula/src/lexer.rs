@@ -1,0 +1,221 @@
+//! Excel formül sözcük çözümleyici (Lexer).
+//! Sayılar, metinler, hücre/sayfa başvuruları (`Sayfa2!$A$1`), işleçler ve hata sabitlerini ayrıştırır.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Token {
+    Number(f64),
+    String(String),
+    Bool(bool),
+    Error(String),
+    /// Tanımlayıcı veya hücre başvurusu (`SUM`, `A1`, `$B$12`, `Sheet2!A1`, `'Sayfa 2'!A1`).
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    Ampersand,
+    Percent,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LParen,
+    RParen,
+    Comma,
+    Colon,
+    Eof,
+}
+
+/// Kanonik (İngilizce/normalize) Excel formülünü token listesine ayırır.
+pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+    let s = input.trim().strip_prefix('=').unwrap_or(input.trim());
+    let chars: Vec<char> = s.chars().collect();
+    let mut tokens = Vec::with_capacity(16);
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Metin sabiti "..."
+        if ch == '"' {
+            i += 1;
+            let mut buf = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        buf.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("Kapanmamış metin tırnağı".to_string());
+            }
+            tokens.push(Token::String(buf));
+            continue;
+        }
+
+        // Tırnaklı sayfa adı başvurusu: 'Sayfa 2'!$A$1
+        if ch == '\'' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    i += 1;
+                    if i < chars.len() && chars[i] == '\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if i < chars.len() && chars[i] == '!' {
+                i += 1;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '$' || chars[i] == '_')
+                {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                tokens.push(Token::Ident(raw));
+                continue;
+            }
+            return Err("Geçersiz sayfa başvurusu".to_string());
+        }
+
+        // Excel hata sabitleri (#DIV/0!, #VALUE!, #REF!, #NAME?, #N/A, #NUM!)
+        if ch == '#' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || matches!(chars[i], '/' | '!' | '?' | '_'))
+            {
+                i += 1;
+            }
+            let err: String = chars[start..i].iter().collect();
+            tokens.push(Token::Error(err));
+            continue;
+        }
+
+        // Sayılar (tam, ondalık, bilimsel 1.5e-3)
+        if ch.is_ascii_digit() || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            let mut has_dot = ch == '.';
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_ascii_digit() {
+                    i += 1;
+                } else if c == '.' && !has_dot {
+                    has_dot = true;
+                    i += 1;
+                } else if (c == 'e' || c == 'E') && i + 1 < chars.len() {
+                    i += 1;
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let num_str: String = chars[start..i].iter().collect();
+            let v = num_str
+                .parse::<f64>()
+                .map_err(|_| format!("Geçersiz sayı: {}", num_str))?;
+            tokens.push(Token::Number(v));
+            continue;
+        }
+
+        // Tanımlayıcılar, hücre başvuruları ($A$1), sayfa!hücre (Sayfa2!A1)
+        if ch.is_alphabetic() || ch == '$' || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || matches!(chars[i], '$' | '_' | '.'))
+            {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '!' {
+                i += 1;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '$' || chars[i] == '_')
+                {
+                    i += 1;
+                }
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if ident.eq_ignore_ascii_case("TRUE") {
+                tokens.push(Token::Bool(true));
+            } else if ident.eq_ignore_ascii_case("FALSE") {
+                tokens.push(Token::Bool(false));
+            } else {
+                tokens.push(Token::Ident(ident));
+            }
+            continue;
+        }
+
+        // İki karakterli karşılaştırma işleçleri
+        if i + 1 < chars.len() {
+            match (ch, chars[i + 1]) {
+                ('<', '>') => {
+                    tokens.push(Token::Neq);
+                    i += 2;
+                    continue;
+                }
+                ('<', '=') => {
+                    tokens.push(Token::Le);
+                    i += 2;
+                    continue;
+                }
+                ('>', '=') => {
+                    tokens.push(Token::Ge);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        match ch {
+            '+' => tokens.push(Token::Plus),
+            '-' => tokens.push(Token::Minus),
+            '*' => tokens.push(Token::Star),
+            '/' => tokens.push(Token::Slash),
+            '^' => tokens.push(Token::Caret),
+            '&' => tokens.push(Token::Ampersand),
+            '%' => tokens.push(Token::Percent),
+            '=' => tokens.push(Token::Eq),
+            '<' => tokens.push(Token::Lt),
+            '>' => tokens.push(Token::Gt),
+            '(' => tokens.push(Token::LParen),
+            ')' => tokens.push(Token::RParen),
+            ',' | ';' => tokens.push(Token::Comma),
+            ':' => tokens.push(Token::Colon),
+            other => return Err(format!("Beklenmeyen karakter: '{}'", other)),
+        }
+        i += 1;
+    }
+
+    tokens.push(Token::Eof);
+    Ok(tokens)
+}

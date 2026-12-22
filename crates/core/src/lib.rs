@@ -22,7 +22,8 @@ pub use column::{
     ColumnData,
 };
 pub use filter::{
-    extract_unique_values, ColumnFilterRule, FilterCondition, SheetFilter, UniqueColumnValues,
+    extract_unique_values_cascading, ColumnFilterRule, FilterCondition, SheetFilter,
+    UniqueColumnValues,
 };
 pub use sheet::{FindMatch, SelectionStats, Sheet, Workbook, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT};
 pub use string_pool::StringPool;

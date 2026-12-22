@@ -504,6 +504,12 @@ fn parse_worksheet<R: Read>(
                 }
                 b"autoFilter" => {
                     sheet.filter.enabled = true;
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
+                        if let Some((r, _)) = parse_a1_ref(first_part) {
+                            sheet.filter.header_row = r;
+                        }
+                    }
                 }
                 b"c" => {
                     // Empty styled cell
@@ -522,6 +528,12 @@ fn parse_worksheet<R: Read>(
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
                 b"autoFilter" => {
                     sheet.filter.enabled = true;
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
+                        if let Some((r, _)) = parse_a1_ref(first_part) {
+                            sheet.filter.header_row = r;
+                        }
+                    }
                 }
                 b"row" => {
                     if let Some(r_1based) = attr_usize(e, b"r") {

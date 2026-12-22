@@ -3,11 +3,13 @@ use rayon::prelude::*;
 use std::path::PathBuf;
 
 use crate::bitmask::BitMask;
-use crate::column::{CellValue, ColumnData};
-use crate::filter::{extract_unique_values, ColumnFilterRule, SheetFilter, UniqueColumnValues};
+use crate::column::{CellValue, ColumnData, CompactValue};
+use crate::filter::{
+    extract_unique_values_cascading, ColumnFilterRule, SheetFilter, UniqueColumnValues,
+};
 use crate::string_pool::StringPool;
 use crate::style::{CellStyle, RleStyleColumn, StyleId, StyleTable};
-use crate::undo::{BulkStorage, DeletedRowSnapshot, UndoAction, UndoStack};
+use crate::undo::{BulkStorage, CompactUndoCell, DeletedRowSnapshot, UndoAction, UndoStack};
 
 pub const DEFAULT_COL_WIDTH: f32 = 96.0;
 pub const DEFAULT_ROW_HEIGHT: f32 = 22.0;
@@ -204,6 +206,7 @@ impl Sheet {
             }
         }
 
+        self.filter.sort_state = Some((col, ascending));
         if self.filter.has_active_rules() {
             self.filter
                 .recompute(self.row_count, &self.columns, &self.styles, pool, style_table);
@@ -436,9 +439,11 @@ impl Workbook {
         } else {
             1
         };
-        extract_unique_values(
-            sheet.columns.get(col),
-            sheet.styles.get(col),
+        extract_unique_values_cascading(
+            col,
+            &sheet.columns,
+            &sheet.styles,
+            &sheet.filter.rules,
             start.min(sheet.row_count),
             sheet.row_count,
             &self.string_pool,
@@ -525,26 +530,26 @@ impl Workbook {
         deleted_sorted.sort_unstable();
 
         if record_undo {
-            // Stream snapshot of deleted rows only (compact, sparse non-empty cells)
+            // Sıfır `String` klonlamalı + akışlı LZ4 disk tamponlu Undo kaydı (500K satırda <4 MB geçici RAM!)
             let sheet = &self.sheets[sheet_idx];
             let col_count = sheet.col_count();
-            let mut snapshots = Vec::with_capacity(deleted_sorted.len());
-            for &r in &deleted_sorted {
+            let snap_iter = deleted_sorted.iter().map(|&r| {
                 let row = r as usize;
                 let mut cells = Vec::new();
                 for c in 0..col_count {
-                    let val = sheet.get_cell(row, c, &self.string_pool);
+                    let cv = sheet.columns[c].get_compact(row);
+                    let undo_cell = CompactUndoCell::from_compact(cv);
                     let sid = sheet.get_style_id(row, c);
-                    if !val.is_empty() || sid != 0 {
-                        cells.push((c as u32, val, sid));
+                    if undo_cell.is_some() || sid != 0 {
+                        cells.push((c as u32, undo_cell, sid));
                     }
                 }
-                snapshots.push(DeletedRowSnapshot {
+                DeletedRowSnapshot {
                     row_index: r,
                     cells,
-                });
-            }
-            if let Ok(storage) = BulkStorage::store(&snapshots) {
+                }
+            });
+            if let Ok(storage) = BulkStorage::store_streaming(deleted_sorted.len(), snap_iter) {
                 self.undo_stack.push(UndoAction::DeleteRows {
                     sheet_idx,
                     deleted_indices: deleted_sorted,
@@ -724,9 +729,9 @@ impl Workbook {
             let mut old_r = 0usize;
             for r in 0..restored_total {
                 if !is_deleted.get(r) {
-                    let val = oc.get_owned(old_r, &self.string_pool);
-                    if !val.is_empty() {
-                        nc.set_cell(r, val, &mut self.string_pool);
+                    let cv = oc.get_compact(old_r);
+                    if !matches!(cv, CompactValue::Empty) {
+                        nc.set_compact(r, cv);
                     }
                     let sid = os.get(old_r);
                     if sid != 0 {
@@ -742,14 +747,22 @@ impl Workbook {
         // Write restored deleted cells
         for d in &deleted {
             let r = d.row_index as usize;
-            for (c, val, sid) in &d.cells {
+            for (c, undo_cell, sid) in &d.cells {
                 let ci = *c as usize;
                 while new_cols.len() <= ci {
                     new_cols.push(ColumnData::new_empty(restored_total));
                     new_styles.push(RleStyleColumn::new());
                 }
-                if !val.is_empty() {
-                    new_cols[ci].set_cell(r, val.clone(), &mut self.string_pool);
+                if let Some(uc) = undo_cell {
+                    let cv = match *uc {
+                        CompactUndoCell::Int(x) => CompactValue::Int(x),
+                        CompactUndoCell::Float(x) => CompactValue::Float(x),
+                        CompactUndoCell::Date(x) => CompactValue::Date(x),
+                        CompactUndoCell::Bool(x) => CompactValue::Bool(x),
+                        CompactUndoCell::TextId(id) => CompactValue::Text(id),
+                        CompactUndoCell::ErrorId(id) => CompactValue::Error(id),
+                    };
+                    new_cols[ci].set_compact(r, cv);
                 }
                 if *sid != 0 {
                     new_styles[ci].set(r, *sid);

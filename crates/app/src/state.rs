@@ -79,6 +79,8 @@ pub enum ConditionKind {
     LessThan,
     LessOrEqual,
     Between,
+    AboveAverage,
+    BelowAverage,
     IsBlank,
     IsNotBlank,
 }
@@ -88,6 +90,7 @@ pub struct FilterPopupState {
     pub anchor_pos: egui::Pos2,
     pub unique: UniqueColumnValues,
     pub search_query: String,
+    pub add_to_existing: bool,
     pub selected_values: AHashSet<String>,
     pub include_blanks: bool,
     pub all_selected: bool,
@@ -134,6 +137,10 @@ pub struct AppState {
     pub active_tab: RibbonTab,
     pub selection: Selection,
     pub is_dragging_selection: bool,
+    pub is_row_header_drag: bool,
+    pub is_full_row_selection: bool,
+    /// `Ctrl+Tık` ile satır başlığından seçilen ek görsel satır indeksleri.
+    pub selected_extra_rows: AHashSet<usize>,
 
     // Virtual 64-bit scroll offsets (in pixels) so 1M+ rows never suffer f32 precision loss
     pub scroll_x: f64,
@@ -194,6 +201,9 @@ impl AppState {
             active_tab: RibbonTab::Home,
             selection: Selection::default(),
             is_dragging_selection: false,
+            is_row_header_drag: false,
+            is_full_row_selection: false,
+            selected_extra_rows: AHashSet::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             zoom: 1.0,
@@ -526,23 +536,74 @@ impl AppState {
         }
     }
 
-    pub fn delete_selected_rows(&mut self) {
+    /// Seçili tüm görsel satırları (aralık + `Ctrl+Tık` ek satırlar) sıralı ve benzersiz döndürür.
+    pub fn selected_visual_rows(&self) -> Vec<usize> {
         let (r0, r1, _, _) = self.selection.normalized();
+        let sheet = self.wb.active_sheet();
+        let max_vis = sheet.filter.visible_row_count(sheet.row_count);
+        if max_vis == 0 {
+            return Vec::new();
+        }
+        let end_r = r1.min(max_vis - 1);
+        let mut set: AHashSet<usize> = AHashSet::new();
+        if r0 <= end_r {
+            for r in r0..=end_r {
+                set.insert(r);
+            }
+        }
+        for &er in &self.selected_extra_rows {
+            if er < max_vis {
+                set.insert(er);
+            }
+        }
+        let mut out: Vec<usize> = set.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub fn is_visual_row_selected(&self, vr: usize) -> bool {
+        let (r0, r1, _, _) = self.selection.normalized();
+        (vr >= r0 && vr <= r1) || self.selected_extra_rows.contains(&vr)
+    }
+
+    /// Fareyle seçilen görünür satırları siler — filtreli satırlar arasındaki GİZLİ satırlara dokunmaz!
+    pub fn delete_selected_rows(&mut self) {
+        let vis_rows = self.selected_visual_rows();
+        if vis_rows.is_empty() {
+            return;
+        }
         let s_idx = self.wb.active_sheet;
-        let mut phys_rows = Vec::new();
-        for vr in r0..=r1 {
-            if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
+        let filter_on = self.wb.sheets[s_idx].filter.enabled;
+        let header_row = self.wb.sheets[s_idx].filter.header_row;
+
+        let mut phys_rows = Vec::with_capacity(vis_rows.len());
+        for vr in &vis_rows {
+            if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(*vr) {
+                // Filtre açıkken birden fazla satır seçildiyse başlık satırını yanlışlıkla silmeyi önle
+                if filter_on && pr == header_row && vis_rows.len() > 1 {
+                    continue;
+                }
                 phys_rows.push(pr as u32);
             }
         }
+        if phys_rows.is_empty() {
+            return;
+        }
+        let first_vis = vis_rows[0];
         let t0 = Instant::now();
         let deleted = self.wb.delete_rows_by_indices(s_idx, &phys_rows, true);
         if deleted > 0 {
-            self.selection.set_single(r0.min(self.wb.sheets[s_idx].row_count.saturating_sub(1)), self.selection.anchor.col);
+            self.selected_extra_rows.clear();
+            let new_vis_count = self.wb.sheets[s_idx]
+                .filter
+                .visible_row_count(self.wb.sheets[s_idx].row_count);
+            let target_vr = first_vis.min(new_vis_count.saturating_sub(1));
+            self.selection.set_single(target_vr, self.selection.anchor.col);
+            self.is_full_row_selection = false;
             self.sync_formula_bar_from_selection();
             self.refresh_ram_usage();
             self.status_message = format!(
-                "{} satır silindi ({} ms) — RAM: {:.0} MB",
+                "Seçili {} satır silindi ({} ms) — Gizli satırlar korundu, RAM: {:.0} MB (Ctrl+Z ile geri alınabilir)",
                 deleted,
                 t0.elapsed().as_millis(),
                 self.last_ram_mb

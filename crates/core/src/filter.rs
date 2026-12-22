@@ -20,16 +20,18 @@ pub enum FilterCondition {
     LessThan(f64),
     LessOrEqual(f64),
     Between(f64, f64),
+    AboveAverage,
+    BelowAverage,
     IsBlank,
     IsNotBlank,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ColumnFilterRule {
-    /// If `Some`, only rows matching these formatted values (or blanks if `include_blanks`) pass.
+    /// `Some` ise yalnızca bu biçimlendirilmiş değerler (ve `include_blanks` ise boşlar) geçer.
     pub allowed_values: Option<AHashSet<String>>,
     pub include_blanks: bool,
-    /// Optional Excel text/number condition filter.
+    /// İsteğe bağlı Excel metin/sayı koşul filtresi.
     pub condition: Option<FilterCondition>,
 }
 
@@ -39,16 +41,18 @@ impl ColumnFilterRule {
     }
 }
 
-/// AutoFilter state for a sheet.
-/// Visibility uses a 1-bit mask (125 KB per 1M rows) plus a dense `visible_rows` index for O(1) grid rendering.
+/// Sayfa AutoFilter durumu.
+/// 1 milyon satırda görünürlük maskesi yalnızca ~125 KB RAM tutar.
 #[derive(Clone, Debug)]
 pub struct SheetFilter {
     pub enabled: bool,
     pub header_row: usize,
     pub rules: BTreeMap<usize, ColumnFilterRule>,
-    /// Sorted list of visible physical row indices (always includes `0..=header_row`).
+    /// Son sıralama bilgisi: `(col_idx, ascending)` — başlıkta `↑`/`↓` göstermek için.
+    pub sort_state: Option<(usize, bool)>,
+    /// Görünür fiziksel satır indeksleri (sıralı; `0..=header_row` her zaman dahildir).
     pub visible_rows: Vec<u32>,
-    /// Bitmask over `0..row_count` indicating visible rows.
+    /// `0..row_count` aralığında 1-bit görünürlük maskesi.
     pub visible_mask: BitMask,
 }
 
@@ -58,6 +62,7 @@ impl Default for SheetFilter {
             enabled: false,
             header_row: 0,
             rules: BTreeMap::new(),
+            sort_state: None,
             visible_rows: Vec::new(),
             visible_mask: BitMask::new(),
         }
@@ -86,7 +91,7 @@ impl SheetFilter {
         }
     }
 
-    /// Maps a visual row index (0..visible_count) to physical row index in `ColumnData`.
+    /// Görsel satır indeksini (`0..visible_count`) fiziksel `ColumnData` satır indeksine çevirir.
     #[inline]
     pub fn physical_row(&self, visual_row: usize) -> Option<usize> {
         if self.has_active_rules() {
@@ -96,7 +101,7 @@ impl SheetFilter {
         }
     }
 
-    /// Recomputes `visible_mask` and `visible_rows` in parallel across active column rules.
+    /// Aktif tüm sütun kurallarını paralel olarak yeniden hesaplar.
     pub fn recompute(
         &mut self,
         row_count: usize,
@@ -115,30 +120,8 @@ impl SheetFilter {
         let data_start = header + 1;
         let data_len = row_count.saturating_sub(data_start);
 
-        // Pre-resolve fast-path text IDs per column rule so filtering 1M rows runs in milliseconds!
-        let active_rules: Vec<(usize, &ColumnFilterRule, Option<AHashSet<u32>>)> = self
-            .rules
-            .iter()
-            .filter(|(_, r)| r.is_active())
-            .map(|(&col, rule)| {
-                let fast_ids = if let (Some(allowed), Some(ColumnData::Text { .. })) =
-                    (&rule.allowed_values, columns.get(col))
-                {
-                    let mut set = AHashSet::with_capacity(allowed.len());
-                    for s in allowed {
-                        if let Some(id) = pool.lookup(s) {
-                            set.insert(id);
-                        }
-                    }
-                    Some(set)
-                } else {
-                    None
-                };
-                (col, rule, fast_ids)
-            })
-            .collect();
+        let prepared = prepare_rules(&self.rules, None, data_start, row_count, columns, pool);
 
-        // Parallel chunk evaluation
         const CHUNK: usize = 32_768;
         let num_chunks = (data_len + CHUNK - 1) / CHUNK;
         let chunk_matches: Vec<Vec<u32>> = (0..num_chunks)
@@ -150,17 +133,14 @@ impl SheetFilter {
                 let mut scratch = String::with_capacity(64);
                 for row in start..end {
                     let mut pass = true;
-                    for &(col, rule, ref fast_ids) in &active_rules {
-                        let col_data = columns.get(col);
-                        let col_style = styles.get(col);
-                        if !eval_cell_rule(
+                    for pr in &prepared {
+                        if !eval_prepared_rule(
                             row,
-                            col_data,
-                            col_style,
+                            columns.get(pr.col),
+                            styles.get(pr.col),
                             pool,
                             style_table,
-                            rule,
-                            fast_ids.as_ref(),
+                            pr,
                             &mut scratch,
                         ) {
                             pass = false;
@@ -201,27 +181,103 @@ impl SheetFilter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_cell_rule(
+struct PreparedRule<'a> {
+    col: usize,
+    rule: &'a ColumnFilterRule,
+    fast_text_ids: Option<AHashSet<u32>>,
+    cond_avg: Option<f64>,
+    cond_needle_low: Option<String>,
+}
+
+fn prepare_rules<'a>(
+    rules: &'a BTreeMap<usize, ColumnFilterRule>,
+    exclude_col: Option<usize>,
+    data_start: usize,
+    row_count: usize,
+    columns: &[ColumnData],
+    pool: &StringPool,
+) -> Vec<PreparedRule<'a>> {
+    rules
+        .iter()
+        .filter(|(&col, r)| r.is_active() && exclude_col != Some(col))
+        .map(|(&col, rule)| {
+            let fast_text_ids = if let (Some(allowed), Some(ColumnData::Text { .. })) =
+                (&rule.allowed_values, columns.get(col))
+            {
+                let mut set = AHashSet::with_capacity(allowed.len());
+                for s in allowed {
+                    if let Some(id) = pool.lookup(s) {
+                        set.insert(id);
+                    }
+                }
+                Some(set)
+            } else {
+                None
+            };
+
+            let cond_avg = match rule.condition {
+                Some(FilterCondition::AboveAverage | FilterCondition::BelowAverage) => {
+                    columns.get(col).and_then(|c| {
+                        let mut sum = 0.0;
+                        let mut cnt = 0usize;
+                        for r in data_start..row_count {
+                            if let Some(v) = c.get_numeric(r) {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            Some(sum / cnt as f64)
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+
+            let cond_needle_low = match &rule.condition {
+                Some(
+                    FilterCondition::Equals(s)
+                    | FilterCondition::NotEquals(s)
+                    | FilterCondition::Contains(s)
+                    | FilterCondition::NotContains(s)
+                    | FilterCondition::StartsWith(s)
+                    | FilterCondition::EndsWith(s),
+                ) => Some(s.to_lowercase()),
+                _ => None,
+            };
+
+            PreparedRule {
+                col,
+                rule,
+                fast_text_ids,
+                cond_avg,
+                cond_needle_low,
+            }
+        })
+        .collect()
+}
+
+fn eval_prepared_rule(
     row: usize,
     col_data: Option<&ColumnData>,
     col_style: Option<&RleStyleColumn>,
     pool: &StringPool,
     style_table: &StyleTable,
-    rule: &ColumnFilterRule,
-    fast_text_ids: Option<&AHashSet<u32>>,
+    pr: &PreparedRule<'_>,
     scratch: &mut String,
 ) -> bool {
     let is_empty = col_data.map(|c| c.is_cell_empty(row)).unwrap_or(true);
 
-    // 1. Value-set check
-    if let Some(allowed) = &rule.allowed_values {
+    // 1. Değer kümesi kontrolü
+    if let Some(allowed) = &pr.rule.allowed_values {
         if is_empty {
-            if !rule.include_blanks {
+            if !pr.rule.include_blanks {
                 return false;
             }
         } else if let (Some(ids), Some(ColumnData::Text { ids: col_ids, .. })) =
-            (fast_text_ids, col_data)
+            (&pr.fast_text_ids, col_data)
         {
             if !ids.contains(&col_ids[row]) {
                 return false;
@@ -240,8 +296,8 @@ fn eval_cell_rule(
         }
     }
 
-    // 2. Condition check
-    if let Some(cond) = &rule.condition {
+    // 2. Koşul kontrolü
+    if let Some(cond) = &pr.rule.condition {
         match cond {
             FilterCondition::IsBlank => return is_empty,
             FilterCondition::IsNotBlank => return !is_empty,
@@ -275,6 +331,24 @@ fn eval_cell_rule(
                     .map(|x| x >= *lo && x <= *hi)
                     .unwrap_or(false);
             }
+            FilterCondition::AboveAverage => {
+                let Some(avg) = pr.cond_avg else {
+                    return false;
+                };
+                return col_data
+                    .and_then(|c| c.get_numeric(row))
+                    .map(|x| x > avg)
+                    .unwrap_or(false);
+            }
+            FilterCondition::BelowAverage => {
+                let Some(avg) = pr.cond_avg else {
+                    return false;
+                };
+                return col_data
+                    .and_then(|c| c.get_numeric(row))
+                    .map(|x| x < avg)
+                    .unwrap_or(false);
+            }
             _ => {
                 if is_empty {
                     return matches!(
@@ -290,13 +364,14 @@ fn eval_cell_rule(
                 };
                 col_data.unwrap().format_into(row, pool, style, scratch);
                 let cell_low = scratch.to_lowercase();
+                let needle = pr.cond_needle_low.as_deref().unwrap_or("");
                 return match cond {
-                    FilterCondition::Equals(t) => cell_low == t.to_lowercase(),
-                    FilterCondition::NotEquals(t) => cell_low != t.to_lowercase(),
-                    FilterCondition::Contains(t) => cell_low.contains(&t.to_lowercase()),
-                    FilterCondition::NotContains(t) => !cell_low.contains(&t.to_lowercase()),
-                    FilterCondition::StartsWith(t) => cell_low.starts_with(&t.to_lowercase()),
-                    FilterCondition::EndsWith(t) => cell_low.ends_with(&t.to_lowercase()),
+                    FilterCondition::Equals(_) => cell_low == needle,
+                    FilterCondition::NotEquals(_) => cell_low != needle,
+                    FilterCondition::Contains(_) => cell_low.contains(needle),
+                    FilterCondition::NotContains(_) => !cell_low.contains(needle),
+                    FilterCondition::StartsWith(_) => cell_low.starts_with(needle),
+                    FilterCondition::EndsWith(_) => cell_low.ends_with(needle),
                     _ => true,
                 };
             }
@@ -306,7 +381,7 @@ fn eval_cell_rule(
     true
 }
 
-/// Unique value summary for rendering Excel's AutoFilter dropdown checklist smoothly even on 1M rows.
+/// AutoFilter açılır penceresi için benzersiz değer özeti.
 #[derive(Clone, Debug)]
 pub struct UniqueColumnValues {
     pub items: Vec<(String, usize)>,
@@ -315,17 +390,21 @@ pub struct UniqueColumnValues {
     pub truncated: bool,
 }
 
-/// Extracts unique values from a column (fast path on `StringPool` IDs for text columns).
-pub fn extract_unique_values(
-    col: Option<&ColumnData>,
-    col_style: Option<&RleStyleColumn>,
+/// MS Excel uyumlu **kademeli (cascading)** benzersiz değer çıkarıcı:
+/// Diğer sütunlardaki aktif filtrelerden geçen satırlar üzerinden `target_col` değerlerini toplar!
+#[allow(clippy::too_many_arguments)]
+pub fn extract_unique_values_cascading(
+    target_col: usize,
+    columns: &[ColumnData],
+    styles: &[RleStyleColumn],
+    other_rules: &BTreeMap<usize, ColumnFilterRule>,
     row_start: usize,
     row_count: usize,
     pool: &StringPool,
     style_table: &StyleTable,
     max_items: usize,
 ) -> UniqueColumnValues {
-    let Some(col_data) = col else {
+    let Some(col_data) = columns.get(target_col) else {
         return UniqueColumnValues {
             items: Vec::new(),
             blank_count: row_count.saturating_sub(row_start),
@@ -334,12 +413,39 @@ pub fn extract_unique_values(
         };
     };
 
-    let mut blank_count = 0usize;
+    let prepared_others = prepare_rules(
+        other_rules,
+        Some(target_col),
+        row_start,
+        row_count,
+        columns,
+        pool,
+    );
+    let has_others = !prepared_others.is_empty();
+    let col_style = styles.get(target_col);
 
-    // Fast path for interned text columns: hash u32 IDs instead of cloning Strings!
+    let mut blank_count = 0usize;
+    let mut filter_scratch = String::with_capacity(64);
+
+    // Metin sütunları için hızlı yol: u32 havuz ID'si sayımı
     if let ColumnData::Text { ids, valid } = col_data {
         let mut counts: AHashMap<u32, usize> = AHashMap::new();
         for row in row_start..row_count {
+            if has_others
+                && !prepared_others.iter().all(|pr| {
+                    eval_prepared_rule(
+                        row,
+                        columns.get(pr.col),
+                        styles.get(pr.col),
+                        pool,
+                        style_table,
+                        pr,
+                        &mut filter_scratch,
+                    )
+                })
+            {
+                continue;
+            }
             if row >= ids.len() || !valid.get(row) {
                 blank_count += 1;
             } else {
@@ -361,10 +467,25 @@ pub fn extract_unique_values(
         };
     }
 
-    // General path for numeric / date / bool / mixed columns
+    // Genel yol (sayı / tarih / karışık sütunlar)
     let mut counts: AHashMap<String, usize> = AHashMap::new();
-    let mut scratch = String::with_capacity(64);
+    let mut val_scratch = String::with_capacity(64);
     for row in row_start..row_count {
+        if has_others
+            && !prepared_others.iter().all(|pr| {
+                eval_prepared_rule(
+                    row,
+                    columns.get(pr.col),
+                    styles.get(pr.col),
+                    pool,
+                    style_table,
+                    pr,
+                    &mut filter_scratch,
+                )
+            })
+        {
+            continue;
+        }
         if col_data.is_cell_empty(row) {
             blank_count += 1;
         } else {
@@ -374,11 +495,11 @@ pub fn extract_unique_values(
             } else {
                 None
             };
-            col_data.format_into(row, pool, style, &mut scratch);
-            if let Some(c) = counts.get_mut(scratch.as_str()) {
+            col_data.format_into(row, pool, style, &mut val_scratch);
+            if let Some(c) = counts.get_mut(val_scratch.as_str()) {
                 *c += 1;
             } else if counts.len() < max_items + 1 {
-                counts.insert(scratch.clone(), 1);
+                counts.insert(val_scratch.clone(), 1);
             }
         }
     }
