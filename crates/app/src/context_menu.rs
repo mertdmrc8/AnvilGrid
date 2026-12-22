@@ -322,29 +322,16 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                     match menu_snapshot.target {
                         ContextMenuTarget::Cell { phys_row, col } => {
                             let s_idx = state.wb.active_sheet;
-                            let sel_rows = state.selected_visual_rows().len();
-                            let del_lbl = if sel_rows > 1 {
-                                format!("Seçili {} Satırı Sil", sel_rows)
-                            } else {
-                                "Satırı Sil...".to_string()
-                            };
-
-                            if matches_q("Ekle satır")
-                                && ctx_row(ui, &pal, Some(Icon::InsertRow), "Ekle (Üste Satır)", "", false, menu_w).clicked()
+                            if matches_q("Ekle")
+                                && ctx_row(ui, &pal, Some(Icon::InsertRow), "Ekle...", "", false, menu_w).clicked()
                             {
-                                state.wb.sheets[s_idx].insert_empty_row(phys_row);
-                                state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                                    sheet_idx: s_idx,
-                                    at_row: phys_row,
-                                });
-                                state.wb.dirty = true;
-                                state.sync_formula_bar_from_selection();
+                                state.insert_cells_dialog.open = true;
                                 close_now = true;
                             }
-                            if matches_q(&del_lbl)
-                                && ctx_row(ui, &pal, Some(Icon::DeleteRow), &del_lbl, "Ctrl+-", true, menu_w).clicked()
+                            if matches_q("Sil")
+                                && ctx_row(ui, &pal, Some(Icon::DeleteRow), "Sil...", "Ctrl+-", true, menu_w).clicked()
                             {
-                                state.delete_selected_rows();
+                                state.delete_cells_dialog.open = true;
                                 close_now = true;
                             }
                             if matches_q("İçeriği Temizle")

@@ -601,6 +601,106 @@ mod ui_smoke_tests {
         state.open_error_audit();
         run_frame(&ctx, &mut state, vec![]);
         state.error_audit_dialog.open = false;
+
+        // 4. MS Excel "Sil" & "Ekle" (Hücreleri sola/yukarı/sağa/aşağı sürükle, Tüm satır, Tüm sütun)
+        state.wb.sheets[0].set_cell_raw(5, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(5, 1, CellValue::Int(20), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(5, 2, CellValue::Int(30), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(6, 1, CellValue::Int(99), &mut state.wb.string_pool);
+        state.wb.sheets[0].finalize_dimensions();
+
+        // B6 sil + sola sürükle -> C6 (30) B6'ya gelmeli!
+        state.selection.set_single(5, 1);
+        state.delete_cells_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.delete_cells_dialog.open = false;
+        state.execute_delete_cells_mode(state::DeleteCellsMode::ShiftLeft);
+        assert_eq!(state.wb.sheets[0].get_cell(5, 1, &state.wb.string_pool), CellValue::Int(30));
+
+        // B6 sil + yukarı sürükle -> B7 (99) B6'ya gelmeli!
+        state.execute_delete_cells_mode(state::DeleteCellsMode::ShiftUp);
+        assert_eq!(state.wb.sheets[0].get_cell(5, 1, &state.wb.string_pool), CellValue::Int(99));
+
+        // B6 ekle + sağa sürükle -> 99 C6'ya kaymalı, B6 boş olmalı!
+        state.insert_cells_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.insert_cells_dialog.open = false;
+        state.execute_insert_cells_mode(state::InsertCellsMode::ShiftRight);
+        assert_eq!(state.wb.sheets[0].get_cell(5, 1, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(5, 2, &state.wb.string_pool), CellValue::Int(99));
+
+        // C6 ekle + aşağı sürükle -> 99 C7'ye kaymalı!
+        state.selection.set_single(5, 2);
+        state.execute_insert_cells_mode(state::InsertCellsMode::ShiftDown);
+        assert_eq!(state.wb.sheets[0].get_cell(5, 2, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(6, 2, &state.wb.string_pool), CellValue::Int(99));
+    }
+
+    #[test]
+    fn test_ui_v5_1_format_painter_undo_redo_and_fluent_dialogs() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // A1 hücresine özel stil uygula (Kalın + Sarı dolgu + Kırmızı yazı)
+        state.selection.set_single(0, 0);
+        state.apply_style_to_selection(|st| {
+            st.bold = true;
+            st.bg_color = Some(ColorRgb::new(255, 242, 204));
+            st.font_color = Some(ColorRgb::new(192, 0, 0));
+        });
+        let painted_sid = state.wb.sheets[0].get_style_id(0, 0);
+        assert_ne!(painted_sid, 0);
+
+        // Biçim Boyacısı ile A1'in biçimini kopyala ve B1:C2 aralığına uygula!
+        let copied = state.active_cell_style();
+        state.format_painter_style = Some(copied.clone());
+        state.selection.anchor = state::CellCoord { row: 0, col: 1 };
+        state.selection.focus = state::CellCoord { row: 1, col: 2 };
+        let orig_b1 = state.wb.sheets[0].get_style_id(0, 1);
+        let orig_c2 = state.wb.sheets[0].get_style_id(1, 2);
+        if let Some(st_copy) = state.format_painter_style.take() {
+            state.apply_style_to_selection(move |st| *st = st_copy.clone());
+        }
+        assert_eq!(state.wb.sheets[0].get_style_id(0, 1), painted_sid);
+        assert_eq!(state.wb.sheets[0].get_style_id(1, 2), painted_sid);
+
+        // Ctrl+Z (Undo) -> Biçim Boyacısı değişikliği tek seferde tamamen geri alınmalı!
+        assert!(state.wb.undo(), "Biçim Boyacısı için Ctrl+Z çalışmadı!");
+        assert_eq!(state.wb.sheets[0].get_style_id(0, 1), orig_b1);
+        assert_eq!(state.wb.sheets[0].get_style_id(1, 2), orig_c2);
+        // A1'in kendi stili hâlâ yerinde olmalı
+        assert_eq!(state.wb.sheets[0].get_style_id(0, 0), painted_sid);
+
+        // Ctrl+Y (Redo) -> Boyanan biçim geri gelmeli!
+        assert!(state.wb.redo(), "Biçim Boyacısı için Ctrl+Y çalışmadı!");
+        assert_eq!(state.wb.sheets[0].get_style_id(0, 1), painted_sid);
+        assert_eq!(state.wb.sheets[0].get_style_id(1, 2), painted_sid);
+
+        // Dış kenarlık da Ctrl+Z ile geri alınabilmeli!
+        state.selection.anchor = state::CellCoord { row: 3, col: 0 };
+        state.selection.focus = state::CellCoord { row: 4, col: 1 };
+        state.apply_outside_border(BorderLine::Thick, Some(ColorRgb::new(0, 0, 0)));
+        assert_ne!(state.wb.sheets[0].get_style_id(3, 0), 0);
+        assert!(state.wb.undo());
+        assert_eq!(state.wb.sheets[0].get_style_id(3, 0), 0);
+
+        // Modern Fluent düğmeli tüm yeni/güncel diyalogları Açık ve Koyu temada çizdir!
+        for _ in 0..2 {
+            state.confirm_close_open = true;
+            run_frame(&ctx, &mut state, vec![]);
+            state.confirm_close_open = false;
+
+            state.delete_cells_dialog.open = true;
+            run_frame(&ctx, &mut state, vec![]);
+            state.delete_cells_dialog.open = false;
+
+            state.insert_cells_dialog.open = true;
+            run_frame(&ctx, &mut state, vec![]);
+            state.insert_cells_dialog.open = false;
+
+            state.toggle_theme();
+        }
     }
 
     #[test]

@@ -395,6 +395,162 @@ impl Sheet {
         true
     }
 
+    /// Seçili hücreleri siler ve sağındaki hücreleri sola kaydırır (MS Excel `Hücreleri sola sürükle`).
+    pub fn delete_cells_shift_left(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pool: &mut StringPool,
+    ) {
+        let col_count = self.col_count();
+        if col_count == 0 || r0 > r1 || c0 > c1 || c0 >= col_count {
+            return;
+        }
+        let end_r = r1.min(self.row_count.saturating_sub(1));
+        let end_c = c1.min(col_count - 1);
+        let shift = end_c - c0 + 1;
+
+        for r in r0..=end_r {
+            for c in c0..col_count {
+                let src_c = c + shift;
+                if src_c < col_count {
+                    let val = self.get_cell(r, src_c, pool);
+                    let sid = self.get_style_id(r, src_c);
+                    let f = self.formulas.remove(&(r as u32, src_c as u32));
+                    self.set_cell_raw(r, c, val, pool);
+                    self.set_style_id(r, c, sid);
+                    if let Some(formula) = f {
+                        self.formulas.insert((r as u32, c as u32), formula);
+                    } else {
+                        self.formulas.remove(&(r as u32, c as u32));
+                    }
+                } else {
+                    self.set_cell_raw(r, c, CellValue::Empty, pool);
+                    self.set_style_id(r, c, 0);
+                    self.formulas.remove(&(r as u32, c as u32));
+                }
+            }
+        }
+    }
+
+    /// Seçili hücreleri siler ve altındaki hücreleri yukarı kaydırır (MS Excel `Hücreleri yukarı sürükle`).
+    pub fn delete_cells_shift_up(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pool: &mut StringPool,
+    ) {
+        let col_count = self.col_count();
+        if self.row_count == 0 || col_count == 0 || r0 > r1 || c0 > c1 || r0 >= self.row_count {
+            return;
+        }
+        let end_r = r1.min(self.row_count - 1);
+        let end_c = c1.min(col_count - 1);
+        let shift = end_r - r0 + 1;
+
+        for c in c0..=end_c {
+            for r in r0..self.row_count {
+                let src_r = r + shift;
+                if src_r < self.row_count {
+                    let val = self.get_cell(src_r, c, pool);
+                    let sid = self.get_style_id(src_r, c);
+                    let f = self.formulas.remove(&(src_r as u32, c as u32));
+                    self.set_cell_raw(r, c, val, pool);
+                    self.set_style_id(r, c, sid);
+                    if let Some(formula) = f {
+                        self.formulas.insert((r as u32, c as u32), formula);
+                    } else {
+                        self.formulas.remove(&(r as u32, c as u32));
+                    }
+                } else {
+                    self.set_cell_raw(r, c, CellValue::Empty, pool);
+                    self.set_style_id(r, c, 0);
+                    self.formulas.remove(&(r as u32, c as u32));
+                }
+            }
+        }
+    }
+
+    /// Seçili alana boş hücre ekleyip mevcut hücreleri sağa kaydırır (MS Excel `Hücreleri sağa sürükle`).
+    pub fn insert_cells_shift_right(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pool: &mut StringPool,
+    ) {
+        if r0 > r1 || c0 > c1 {
+            return;
+        }
+        let shift = c1 - c0 + 1;
+        let old_cols = self.col_count();
+        let new_cols = old_cols.max(c0) + shift;
+        let end_r = r1.min(self.row_count.saturating_sub(1));
+        self.ensure_dimensions(end_r + 1, new_cols);
+
+        for r in r0..=end_r {
+            for c in (c0..old_cols).rev() {
+                let dst_c = c + shift;
+                let val = self.get_cell(r, c, pool);
+                let sid = self.get_style_id(r, c);
+                let f = self.formulas.remove(&(r as u32, c as u32));
+                self.set_cell_raw(r, dst_c, val, pool);
+                self.set_style_id(r, dst_c, sid);
+                if let Some(formula) = f {
+                    self.formulas.insert((r as u32, dst_c as u32), formula);
+                }
+            }
+            for c in c0..=(c0 + shift - 1) {
+                self.set_cell_raw(r, c, CellValue::Empty, pool);
+                self.set_style_id(r, c, 0);
+                self.formulas.remove(&(r as u32, c as u32));
+            }
+        }
+    }
+
+    /// Seçili alana boş hücre ekleyip mevcut hücreleri aşağı kaydırır (MS Excel `Hücreleri aşağı sürükle`).
+    pub fn insert_cells_shift_down(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        pool: &mut StringPool,
+    ) {
+        if r0 > r1 || c0 > c1 {
+            return;
+        }
+        let shift = r1 - r0 + 1;
+        let old_rows = self.row_count;
+        let new_rows = old_rows.max(r0) + shift;
+        let end_c = c1.min(self.col_count().saturating_sub(1));
+        self.ensure_dimensions(new_rows, end_c + 1);
+
+        for c in c0..=end_c {
+            for r in (r0..old_rows).rev() {
+                let dst_r = r + shift;
+                let val = self.get_cell(r, c, pool);
+                let sid = self.get_style_id(r, c);
+                let f = self.formulas.remove(&(r as u32, c as u32));
+                self.set_cell_raw(dst_r, c, val, pool);
+                self.set_style_id(dst_r, c, sid);
+                if let Some(formula) = f {
+                    self.formulas.insert((dst_r as u32, c as u32), formula);
+                }
+            }
+            for r in r0..=(r0 + shift - 1) {
+                self.set_cell_raw(r, c, CellValue::Empty, pool);
+                self.set_style_id(r, c, 0);
+                self.formulas.remove(&(r as u32, c as u32));
+            }
+        }
+    }
+
     /// Sütun genişliğini en uzun metne göre otomatik ayarlar (ilk 5.000 satırı tarar).
     pub fn auto_fit_col(&mut self, col: usize, pool: &StringPool, style_table: &StyleTable) {
         if col >= self.columns.len() {
@@ -585,6 +741,23 @@ impl Workbook {
         c1: usize,
         mutate: impl Fn(&mut CellStyle),
     ) {
+        let mut dummy = Vec::new();
+        self.apply_style_to_range_collecting(sheet_idx, r0, r1, c0, c1, mutate, &mut dummy, false);
+    }
+
+    /// Belirtilen aralığa stil uygular ve isteğe bağlı olarak değişen `(satır, sütun, eski_stil, yeni_stil)` kayıtlarını toplar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_style_to_range_collecting(
+        &mut self,
+        sheet_idx: usize,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        mutate: impl Fn(&mut CellStyle),
+        changes_out: &mut Vec<(usize, usize, StyleId, StyleId)>,
+        record_changes: bool,
+    ) {
         let sheet = &mut self.sheets[sheet_idx];
         let max_r = r1.min(sheet.row_count.saturating_sub(1));
         for c in c0..=c1 {
@@ -593,7 +766,12 @@ impl Workbook {
                 let mut st = self.style_table.get(sid).clone();
                 mutate(&mut st);
                 let new_sid = self.style_table.intern(st);
-                sheet.set_style_id(r, c, new_sid);
+                if new_sid != sid {
+                    sheet.set_style_id(r, c, new_sid);
+                    if record_changes && changes_out.len() < 200_000 {
+                        changes_out.push((r, c, sid, new_sid));
+                    }
+                }
             }
         }
         self.dirty = true;
@@ -1182,6 +1360,12 @@ impl Workbook {
                     self.recompute_filter(s);
                 }
             }
+            UndoAction::SetStylesBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(r, c, old_sid, _) in changes.iter().rev() {
+                    self.sheets[s].set_style_id(r, c, old_sid);
+                }
+            }
             UndoAction::DeleteRows {
                 sheet_idx, storage, ..
             } => {
@@ -1228,6 +1412,12 @@ impl Workbook {
                 }
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
+                }
+            }
+            UndoAction::SetStylesBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(r, c, _, new_sid) in changes.iter() {
+                    self.sheets[s].set_style_id(r, c, new_sid);
                 }
             }
             UndoAction::DeleteRows {

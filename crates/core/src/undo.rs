@@ -151,6 +151,11 @@ pub enum UndoAction {
         sheet_idx: usize,
         changes: Vec<(usize, usize, CellValue, CellValue)>,
     },
+    /// Toplu hücre biçimi değişikliği (Biçim Boyacısı, Kalın, Renk, Kenarlık vb. için `Ctrl+Z` / `Ctrl+Y`).
+    SetStylesBatch {
+        sheet_idx: usize,
+        changes: Vec<(usize, usize, StyleId, StyleId)>,
+    },
     DeleteRows {
         sheet_idx: usize,
         deleted_indices: Vec<u32>,
@@ -221,6 +226,7 @@ impl UndoStack {
                     ..
                 } => deleted_indices.capacity() * 4 + storage.heap_bytes(),
                 UndoAction::SetCellsBatch { changes, .. } => changes.capacity() * 64,
+                UndoAction::SetStylesBatch { changes, .. } => changes.capacity() * 24,
                 _ => 64,
             })
             .sum()

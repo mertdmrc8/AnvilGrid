@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use rustexcel_core::{col_index_to_letters, AHashSet, ColumnFilterRule, FilterCondition};
 
 use crate::state::{AppState, ConditionKind, FilterPopupState};
-use crate::theme::{bold_font, regular_font};
+use crate::theme::{bold_font, fluent_primary_btn, fluent_secondary_btn, regular_font};
 
 const MAX_CHECKLIST_ITEMS: usize = 5_000;
 
@@ -343,20 +343,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("İptal").clicked() {
+                            if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                                 keep_open = false;
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Tamam")
-                                            .font(bold_font(12.0))
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(pal.excel_green),
-                                )
-                                .clicked()
-                            {
+                            ui.add_space(4.0);
+                            if fluent_primary_btn(ui, &pal, "Tamam").clicked() {
                                 apply_now = true;
                                 keep_open = false;
                             }

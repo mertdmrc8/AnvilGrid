@@ -8,12 +8,16 @@ use rustexcel_core::{
     TablePreset, ValidationKind,
 };
 
-use crate::state::{AppState, PasteSpecialMode, PendingDirtyAction};
-use crate::theme::bold_font;
+use crate::state::{
+    AppState, DeleteCellsMode, InsertCellsMode, PasteSpecialMode, PendingDirtyAction,
+};
+use crate::theme::{bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn};
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_close_dialog(ctx, state);
+    draw_delete_cells_dialog(ctx, state);
+    draw_insert_cells_dialog(ctx, state);
     draw_command_palette(ctx, state);
     draw_pivot_dialog(ctx, state);
     draw_chart_dialog(ctx, state);
@@ -93,42 +97,22 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
                 RichText::new("Kaydetmezseniz son yaptığınız düzenlemeler kaybolacaktır.")
                     .color(pal.text_muted),
             );
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.confirm_close_open = false;
                         state.pending_dirty_action = PendingDirtyAction::None;
                     }
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Kaydetme")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.danger_red),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(6.0);
+                    if fluent_danger_btn(ui, &pal, "Kaydetme").clicked() {
                         let act = state.pending_dirty_action;
                         state.confirm_close_open = false;
                         state.pending_dirty_action = PendingDirtyAction::None;
                         execute_pending_dirty_action(ctx, state, act);
                     }
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Kaydet")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "Kaydet").clicked() {
                         if state.save_current_or_prompt(false) {
                             let act = state.pending_dirty_action;
                             state.confirm_close_open = false;
@@ -255,17 +239,7 @@ fn draw_cond_fmt_dialog(ctx: &egui::Context, state: &mut AppState) {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Kural Ekle")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Kural Ekle").clicked() {
                     let s_idx = state.wb.active_sheet;
                     let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                     let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
@@ -310,7 +284,7 @@ fn draw_cond_fmt_dialog(ctx: &egui::Context, state: &mut AppState) {
 
                 let s_idx = state.wb.active_sheet;
                 if !state.wb.sheets[s_idx].cond_formats.is_empty()
-                    && ui.button("Tüm Kuralları Temizle").clicked()
+                    && fluent_secondary_btn(ui, &pal, "Tüm Kuralları Temizle").clicked()
                 {
                     state.wb.sheets[s_idx].cond_formats.clear();
                     state.wb.dirty = true;
@@ -399,17 +373,7 @@ fn draw_validation_dialog(ctx: &egui::Context, state: &mut AppState) {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Doğrulamayı Uygula")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Doğrulamayı Uygula").clicked() {
                     let s_idx = state.wb.active_sheet;
                     let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                     let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
@@ -455,7 +419,7 @@ fn draw_validation_dialog(ctx: &egui::Context, state: &mut AppState) {
                 }
                 let s_idx = state.wb.active_sheet;
                 if !state.wb.sheets[s_idx].validations.is_empty()
-                    && ui.button("Kuralları Temizle").clicked()
+                    && fluent_secondary_btn(ui, &pal, "Kuralları Temizle").clicked()
                 {
                     state.wb.sheets[s_idx].validations.clear();
                     state.wb.dirty = true;
@@ -496,17 +460,7 @@ fn draw_comment_dialog(ctx: &egui::Context, state: &mut AppState) {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Notu Kaydet")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Notu Kaydet").clicked() {
                     let s_idx = state.wb.active_sheet;
                     let key = (
                         state.comment_dialog.phys_row as u32,
@@ -523,7 +477,7 @@ fn draw_comment_dialog(ctx: &egui::Context, state: &mut AppState) {
                     state.comment_dialog.open = false;
                     state.status_message = format!("{} hücresinin notu güncellendi", cell_ref);
                 }
-                if ui.button("İptal").clicked() {
+                if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                     state.comment_dialog.open = false;
                 }
             });
@@ -636,20 +590,11 @@ fn draw_pivot_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.pivot_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Özet Tablo Oluştur")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Özet Tablo Oluştur").clicked() {
                         run_pivot = true;
                         state.pivot_dialog.open = false;
                     }
@@ -763,20 +708,11 @@ fn draw_chart_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.chart_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Grafiği Oluştur")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Grafiği Oluştur").clicked() {
                         let r_max = state.wb.sheets[s_idx].row_count.saturating_sub(1);
                         let spec = ChartSpec {
                             title: state.chart_dialog.title.trim().to_string(),
@@ -970,17 +906,7 @@ fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                 );
             });
             ui.add_space(6.0);
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Adı Ekle / Güncelle")
-                            .font(bold_font(12.0))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.excel_green),
-                )
-                .clicked()
-            {
+            if fluent_primary_btn(ui, &pal, "Adı Ekle / Güncelle").clicked() {
                 let nm = state.name_manager_dialog.new_name.trim().to_string();
                 let rf = state.name_manager_dialog.new_ref.trim().to_string();
                 if !nm.is_empty() && !rf.is_empty() {
@@ -1048,17 +974,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Uygula")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Uygula").clicked() {
                     if let Ok(h) = state.row_height_dialog.height_str.trim().replace(',', ".").parse::<f32>() {
                         let vis_rows = state.selected_visual_rows();
                         let s_idx = state.wb.active_sheet;
@@ -1072,7 +988,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                         state.status_message = format!("Satır yüksekliği {:.0} px yapıldı", h.clamp(14.0, 320.0));
                     }
                 }
-                if ui.button("Varsayılan (22 px)").clicked() {
+                if fluent_secondary_btn(ui, &pal, "Varsayılan (22 px)").clicked() {
                     let vis_rows = state.selected_visual_rows();
                     let s_idx = state.wb.active_sheet;
                     for vr in vis_rows {
@@ -1083,7 +999,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                     state.wb.dirty = true;
                     state.row_height_dialog.open = false;
                 }
-                if ui.button("İptal").clicked() {
+                if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                     state.row_height_dialog.open = false;
                 }
             });
@@ -1117,20 +1033,11 @@ fn draw_paste_special_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.paste_special_open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Yapıştır")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Yapıştır").clicked() {
                         let m = state.paste_special_mode;
                         let tr = state.paste_special_transpose;
                         state.paste_special(m, tr);
@@ -1187,20 +1094,11 @@ fn draw_table_format_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.table_format_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Tablo Uygula")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Tablo Uygula").clicked() {
                         let s_idx = state.wb.active_sheet;
                         let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                         let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
@@ -1266,17 +1164,7 @@ fn draw_hyperlink_dialog(ctx: &egui::Context, state: &mut AppState) {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Bağlantıyı Kaydet")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Bağlantıyı Kaydet").clicked() {
                     let s_idx = state.wb.active_sheet;
                     let pr = state.hyperlink_dialog.phys_row;
                     let col = state.hyperlink_dialog.col;
@@ -1312,7 +1200,7 @@ fn draw_hyperlink_dialog(ctx: &egui::Context, state: &mut AppState) {
                     state.hyperlink_dialog.col as u32,
                 );
                 if state.wb.sheets[s_idx].hyperlinks.contains_key(&key)
-                    && ui.button("Bağlantıyı Kaldır").clicked()
+                    && fluent_danger_btn(ui, &pal, "Bağlantıyı Kaldır").clicked()
                 {
                     state.wb.sheets[s_idx].hyperlinks.remove(&key);
                     state.wb.dirty = true;
@@ -1371,17 +1259,7 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Hedefi Bul")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Hedefi Bul").clicked() {
                     let t_ref = parse_a1_ref(&state.goal_seek_dialog.target_ref);
                     let c_ref = parse_a1_ref(&state.goal_seek_dialog.change_ref);
                     let goal_v = state
@@ -1417,7 +1295,7 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                         }
                     }
                 }
-                if ui.button("Kapat").clicked() {
+                if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
                     state.goal_seek_dialog.open = false;
                 }
             });
@@ -1474,6 +1352,162 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
         state.error_audit_dialog.open = false;
     } else if !open {
         state.error_audit_dialog.open = false;
+    }
+}
+
+/// MS Excel "Sil" diyaloğu (`Hücreleri sola sürükle`, `Hücreleri yukarı sürükle`, `Tüm satır`, `Tüm sütun`).
+fn draw_delete_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.delete_cells_dialog.open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.delete_cells_dialog.open = false;
+        return;
+    }
+    let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let pal = state.palette();
+
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("delete_cells_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+        });
+
+    let mut open = true;
+    let mut confirm = enter_pressed;
+    egui::Window::new("Sil")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.add_space(4.0);
+            ui.label(RichText::new("Sil").font(bold_font(12.5)).color(pal.text_muted));
+            ui.add_space(4.0);
+            ui.radio_value(
+                &mut state.delete_cells_dialog.mode,
+                DeleteCellsMode::ShiftLeft,
+                "Hücreleri sola sürükle",
+            );
+            ui.radio_value(
+                &mut state.delete_cells_dialog.mode,
+                DeleteCellsMode::ShiftUp,
+                "Hücreleri yukarı sürükle",
+            );
+            ui.radio_value(
+                &mut state.delete_cells_dialog.mode,
+                DeleteCellsMode::EntireRow,
+                "Tüm satır",
+            );
+            ui.radio_value(
+                &mut state.delete_cells_dialog.mode,
+                DeleteCellsMode::EntireColumn,
+                "Tüm sütun",
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        state.delete_cells_dialog.open = false;
+                    }
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "Tamam").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        });
+
+    if confirm {
+        let mode = state.delete_cells_dialog.mode;
+        state.delete_cells_dialog.open = false;
+        state.execute_delete_cells_mode(mode);
+    } else if !open {
+        state.delete_cells_dialog.open = false;
+    }
+}
+
+/// MS Excel "Ekle" diyaloğu (`Hücreleri sağa sürükle`, `Hücreleri aşağı sürükle`, `Tüm satır`, `Tüm sütun`).
+fn draw_insert_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.insert_cells_dialog.open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.insert_cells_dialog.open = false;
+        return;
+    }
+    let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let pal = state.palette();
+
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("insert_cells_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+        });
+
+    let mut open = true;
+    let mut confirm = enter_pressed;
+    egui::Window::new("Ekle")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.add_space(4.0);
+            ui.label(RichText::new("Ekle").font(bold_font(12.5)).color(pal.text_muted));
+            ui.add_space(4.0);
+            ui.radio_value(
+                &mut state.insert_cells_dialog.mode,
+                InsertCellsMode::ShiftRight,
+                "Hücreleri sağa sürükle",
+            );
+            ui.radio_value(
+                &mut state.insert_cells_dialog.mode,
+                InsertCellsMode::ShiftDown,
+                "Hücreleri aşağı sürükle",
+            );
+            ui.radio_value(
+                &mut state.insert_cells_dialog.mode,
+                InsertCellsMode::EntireRow,
+                "Tüm satır",
+            );
+            ui.radio_value(
+                &mut state.insert_cells_dialog.mode,
+                InsertCellsMode::EntireColumn,
+                "Tüm sütun",
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        state.insert_cells_dialog.open = false;
+                    }
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "Tamam").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        });
+
+    if confirm {
+        let mode = state.insert_cells_dialog.mode;
+        state.insert_cells_dialog.open = false;
+        state.execute_insert_cells_mode(mode);
+    } else if !open {
+        state.insert_cells_dialog.open = false;
     }
 }
 
@@ -1641,23 +1675,15 @@ fn draw_confirm_delete_filtered(ctx: &egui::Context, state: &mut AppState) {
             ui.label("- Başlık satırı korunur.");
             ui.label("- Sütunlar yerinde sıkıştırılır, RAM artışı yaşanmaz.");
             ui.label("- Ctrl+Z ile geri alabilirsiniz.");
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.confirm_delete_filtered_open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{} Satırı Sil", count))
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.danger_red),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(6.0);
+                    let lbl = format!("{} Satırı Sil", count);
+                    if fluent_danger_btn(ui, &pal, &lbl).clicked() {
                         state.confirm_delete_filtered_open = false;
                         state.execute_delete_filtered_visible_rows();
                     }
@@ -1698,19 +1724,9 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
                 });
             }
             ui.checkbox(&mut state.find_dialog.case_sensitive, "Büyük/küçük harf duyarlı");
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Tümünü Bul")
-                                .font(bold_font(12.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green),
-                    )
-                    .clicked()
-                {
+                if fluent_primary_btn(ui, &pal, "Tümünü Bul").clicked() {
                     let s_idx = state.wb.active_sheet;
                     let matches = state.wb.find_all(
                         s_idx,
@@ -1724,13 +1740,17 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
                     jump_to_current_match(state);
                 }
 
-                if !state.find_dialog.matches.is_empty() && ui.button("Sonraki").clicked() {
+                if !state.find_dialog.matches.is_empty()
+                    && fluent_secondary_btn(ui, &pal, "Sonraki").clicked()
+                {
                     state.find_dialog.current_match =
                         (state.find_dialog.current_match + 1) % state.find_dialog.matches.len();
                     jump_to_current_match(state);
                 }
 
-                if state.find_dialog.replace_mode && ui.button("Tümünü Değiştir").clicked() {
+                if state.find_dialog.replace_mode
+                    && fluent_secondary_btn(ui, &pal, "Tümünü Değiştir").clicked()
+                {
                     let s_idx = state.wb.active_sheet;
                     let find = state.find_dialog.find_text.clone();
                     let rep = state.find_dialog.replace_text.clone();
@@ -1855,20 +1875,11 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.sort_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Sırala")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Sırala").clicked() {
                         run_sort = true;
                         state.sort_dialog.open = false;
                     }
@@ -1939,20 +1950,11 @@ fn draw_text_to_cols_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.text_to_cols_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Sütunlara Böl")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Sütunlara Böl").clicked() {
                         run_split = true;
                         state.text_to_cols_dialog.open = false;
                     }
@@ -2050,20 +2052,11 @@ fn draw_remove_dups_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("İptal").clicked() {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
                         state.remove_dups_dialog.open = false;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Yinelenenleri Kaldır")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Yinelenenleri Kaldır").clicked() {
                         run_dedup = true;
                         state.remove_dups_dialog.open = false;
                     }
@@ -2150,24 +2143,30 @@ fn draw_rename_sheet_dialog(ctx: &egui::Context, state: &mut AppState) {
     let Some((idx, mut name)) = state.rename_sheet_modal.take() else {
         return;
     };
+    let pal = state.palette();
     let mut keep = true;
     egui::Window::new("Sayfayı Yeniden Adlandır")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            ui.set_width(280.0);
             ui.text_edit_singleline(&mut name);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Kaydet").clicked() && !name.trim().is_empty() {
-                    if let Some(s) = state.wb.sheets.get_mut(idx) {
-                        s.name = name.trim().to_string();
-                        state.wb.dirty = true;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        keep = false;
                     }
-                    keep = false;
-                }
-                if ui.button("İptal").clicked() {
-                    keep = false;
-                }
+                    ui.add_space(4.0);
+                    if fluent_primary_btn(ui, &pal, "Kaydet").clicked() && !name.trim().is_empty() {
+                        if let Some(s) = state.wb.sheets.get_mut(idx) {
+                            s.name = name.trim().to_string();
+                            state.wb.dirty = true;
+                        }
+                        keep = false;
+                    }
+                });
             });
         });
     if keep {
@@ -2246,17 +2245,7 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                         ui.label("İndiriliyor ve kuruluyor...");
                     });
                 } else if let Some(ref url) = rel.download_url {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("İndir ve Otomatik Güncelle")
-                                    .font(bold_font(12.0))
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(pal.excel_green),
-                        )
-                        .clicked()
-                    {
+                    if fluent_primary_btn(ui, &pal, "İndir ve Otomatik Güncelle").clicked() {
                         state.updating_now = true;
                         updater::download_and_install_async(
                             url.clone(),
@@ -2270,8 +2259,8 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                 }
             } else {
                 ui.label(&state.update_status);
-                ui.add_space(6.0);
-                if ui.button("Tekrar Kontrol Et").clicked() {
+                ui.add_space(8.0);
+                if fluent_secondary_btn(ui, &pal, "Tekrar Kontrol Et").clicked() {
                     state.update_status = "GitHub kontrol ediliyor...".to_string();
                     updater::check_for_updates_async(state.update_tx.clone(), ctx.clone());
                 }

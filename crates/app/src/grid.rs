@@ -1044,6 +1044,8 @@ fn handle_grid_pointer(
         || state.hyperlink_dialog.open
         || state.goal_seek_dialog.open
         || state.error_audit_dialog.open
+        || state.delete_cells_dialog.open
+        || state.insert_cells_dialog.open
     {
         return;
     }
@@ -1437,6 +1439,11 @@ fn handle_grid_pointer(
                 }
             }
         } else {
+            // Sürükleyerek aralık seçimi tamamlandığında Biçim Boyacısı aktifse tüm aralığa uygula!
+            if let Some(copied_style) = state.format_painter_style.take() {
+                state.apply_style_to_selection(move |st| *st = copied_style.clone());
+                state.status_message = "Biçim seçili aralığa uygulandı (Ctrl+Z ile geri alınabilir)".to_string();
+            }
             state.is_dragging_selection = false;
             state.is_row_header_drag = false;
         }
@@ -1474,6 +1481,8 @@ fn handle_grid_keyboard(
         || state.hyperlink_dialog.open
         || state.goal_seek_dialog.open
         || state.error_audit_dialog.open
+        || state.delete_cells_dialog.open
+        || state.insert_cells_dialog.open
     {
         return;
     }
@@ -1587,7 +1596,11 @@ fn handle_grid_keyboard(
         return;
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Minus)) {
-        state.delete_selected_rows();
+        if state.is_full_row_selection {
+            state.delete_selected_rows();
+        } else {
+            state.delete_cells_dialog.open = true;
+        }
         return;
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::A)) {

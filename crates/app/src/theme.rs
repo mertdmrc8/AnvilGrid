@@ -1,6 +1,6 @@
 //! MS Excel 365 Koyu/Açık tema renk paleti ve MS Office 40'lı renk kartelası.
 
-use egui::{Color32, FontFamily, FontId, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Style, Ui, Vec2, Visuals};
 use rustexcel_core::ColorRgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,22 +225,51 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.selection.bg_fill = pal.excel_green;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+
     visuals.widgets.noninteractive.bg_fill = pal.ribbon_card_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.ribbon_border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    let (btn_idle, btn_border, btn_hover, btn_hover_border, btn_active) = if pal.dark {
+        (
+            Color32::from_rgb(52, 52, 54),
+            Color32::from_rgb(78, 78, 82),
+            Color32::from_rgb(64, 64, 68),
+            Color32::from_rgb(104, 104, 110),
+            Color32::from_rgb(44, 44, 46),
+        )
+    } else {
+        (
+            Color32::from_rgb(252, 252, 253),
+            Color32::from_rgb(206, 210, 214),
+            Color32::from_rgb(240, 245, 242),
+            Color32::from_rgb(168, 196, 180),
+            Color32::from_rgb(225, 238, 230),
+        )
+    };
 
     visuals.widgets.inactive.bg_fill = pal.input_bg;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.input_border);
+    visuals.widgets.inactive.weak_bg_fill = btn_idle;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, btn_border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.hovered.bg_fill = pal.btn_hover_bg;
-    visuals.widgets.hovered.weak_bg_fill = pal.btn_hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.ribbon_border);
+    visuals.widgets.hovered.bg_fill = btn_hover;
+    visuals.widgets.hovered.weak_bg_fill = btn_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, btn_hover_border);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.active.bg_fill = pal.btn_active_bg;
+    visuals.widgets.active.bg_fill = btn_active;
+    visuals.widgets.active.weak_bg_fill = btn_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.excel_green);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.ribbon_border);
 
     style.text_styles.insert(egui::TextStyle::Small, regular_font(11.0));
@@ -253,7 +282,161 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     );
 
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(4.0, 3.0);
-    style.spacing.button_padding = egui::vec2(6.0, 3.0);
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     ctx.set_style(style);
+}
+
+#[derive(Clone, Copy)]
+enum FluentBtnKind {
+    Primary,
+    Danger,
+    Secondary,
+}
+
+fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: FluentBtnKind) -> Response {
+    let font = match kind {
+        FluentBtnKind::Secondary => regular_font(12.5),
+        FluentBtnKind::Primary | FluentBtnKind::Danger => bold_font(12.5),
+    };
+    let text_color = match kind {
+        FluentBtnKind::Primary | FluentBtnKind::Danger => Color32::WHITE,
+        FluentBtnKind::Secondary => pal.text_primary,
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
+    let min_w = match kind {
+        FluentBtnKind::Secondary => 82.0,
+        FluentBtnKind::Primary | FluentBtnKind::Danger => 92.0,
+    };
+    let size = Vec2::new((galley.size().x + 30.0).max(min_w), 31.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let (fill, border, top_hi, bot_sh) = match kind {
+        FluentBtnKind::Primary => {
+            let idle = if pal.dark {
+                Color32::from_rgb(32, 134, 76)
+            } else {
+                Color32::from_rgb(24, 118, 66)
+            };
+            let hover = if pal.dark {
+                Color32::from_rgb(42, 154, 90)
+            } else {
+                Color32::from_rgb(30, 136, 78)
+            };
+            let active = Color32::from_rgb(18, 94, 52);
+            let f = if resp.is_pointer_button_down_on() {
+                active
+            } else if resp.hovered() {
+                hover
+            } else {
+                idle
+            };
+            (
+                f,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 44 } else { 22 }),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 58),
+            )
+        }
+        FluentBtnKind::Danger => {
+            let idle = if pal.dark {
+                Color32::from_rgb(204, 52, 44)
+            } else {
+                Color32::from_rgb(196, 43, 28)
+            };
+            let hover = Color32::from_rgb(220, 62, 48);
+            let active = Color32::from_rgb(164, 34, 22);
+            let f = if resp.is_pointer_button_down_on() {
+                active
+            } else if resp.hovered() {
+                hover
+            } else {
+                idle
+            };
+            (
+                f,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 40 } else { 20 }),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 58),
+            )
+        }
+        FluentBtnKind::Secondary => {
+            let (idle, hover, active, stroke_idle, stroke_hover) = if pal.dark {
+                (
+                    Color32::from_rgb(54, 54, 58),
+                    Color32::from_rgb(68, 68, 74),
+                    Color32::from_rgb(44, 44, 48),
+                    Color32::from_rgb(82, 82, 88),
+                    Color32::from_rgb(112, 112, 120),
+                )
+            } else {
+                (
+                    Color32::from_rgb(252, 252, 253),
+                    Color32::from_rgb(242, 245, 248),
+                    Color32::from_rgb(230, 235, 240),
+                    Color32::from_rgb(206, 211, 216),
+                    Color32::from_rgb(166, 174, 182),
+                )
+            };
+            let (f, b) = if resp.is_pointer_button_down_on() {
+                (active, stroke_hover)
+            } else if resp.hovered() {
+                (hover, stroke_hover)
+            } else {
+                (idle, stroke_idle)
+            };
+            (
+                f,
+                b,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 18 } else { 180 }),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { 40 } else { 26 }),
+            )
+        }
+    };
+
+    let p = ui.painter();
+    let rounding = CornerRadius::same(7);
+    p.rect_filled(rect, rounding, fill);
+    p.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    // Fluent Design üst parlama + alt gölge çizgisi
+    let inset_x = 7.0;
+    if rect.width() > inset_x * 2.0 {
+        p.line_segment(
+            [Pos2::new(rect.min.x + inset_x, rect.min.y + 1.0), Pos2::new(rect.max.x - inset_x, rect.min.y + 1.0)],
+            Stroke::new(1.0_f32, top_hi),
+        );
+        p.line_segment(
+            [Pos2::new(rect.min.x + inset_x, rect.max.y - 1.0), Pos2::new(rect.max.x - inset_x, rect.max.y - 1.0)],
+            Stroke::new(1.0_f32, bot_sh),
+        );
+    }
+
+    let text_pos = Pos2::new(
+        (rect.center().x - galley.size().x * 0.5).round(),
+        (rect.center().y - galley.size().y * 0.5).round(),
+    );
+    p.galley(text_pos, galley, text_color);
+
+    // Hafif odak çerçevesi (klavye / hover derinliği)
+    let _ = Rect::NOTHING;
+    resp
+}
+
+/// Modern Windows 11 / Fluent Design birincil aksiyon düğmesi (Excel yeşili, yuvarlatılmış).
+pub fn fluent_primary_btn(ui: &mut Ui, pal: &ExcelPalette, label: &str) -> Response {
+    draw_fluent_button(ui, pal, label, FluentBtnKind::Primary)
+}
+
+/// Modern Windows 11 / Fluent Design uyarı / silme düğmesi (kırmızı, yuvarlatılmış).
+pub fn fluent_danger_btn(ui: &mut Ui, pal: &ExcelPalette, label: &str) -> Response {
+    draw_fluent_button(ui, pal, label, FluentBtnKind::Danger)
+}
+
+/// Modern Windows 11 / Fluent Design ikincil düğme (`İptal`, `Kapat`, vb.).
+pub fn fluent_secondary_btn(ui: &mut Ui, pal: &ExcelPalette, label: &str) -> Response {
+    draw_fluent_button(ui, pal, label, FluentBtnKind::Secondary)
 }

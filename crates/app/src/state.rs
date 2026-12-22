@@ -396,6 +396,52 @@ impl Default for ErrorAuditDialogState {
     }
 }
 
+/// MS Excel "Sil" penceresindeki 4 seçenek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteCellsMode {
+    ShiftLeft,
+    ShiftUp,
+    EntireRow,
+    EntireColumn,
+}
+
+/// MS Excel "Ekle" penceresindeki 4 seçenek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertCellsMode {
+    ShiftRight,
+    ShiftDown,
+    EntireRow,
+    EntireColumn,
+}
+
+pub struct DeleteCellsDialogState {
+    pub open: bool,
+    pub mode: DeleteCellsMode,
+}
+
+impl Default for DeleteCellsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: DeleteCellsMode::ShiftLeft,
+        }
+    }
+}
+
+pub struct InsertCellsDialogState {
+    pub open: bool,
+    pub mode: InsertCellsMode,
+}
+
+impl Default for InsertCellsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: InsertCellsMode::ShiftDown,
+        }
+    }
+}
+
 pub struct TextToColsDialogState {
     pub open: bool,
     pub col: usize,
@@ -498,6 +544,8 @@ pub struct AppState {
     pub hyperlink_dialog: HyperlinkDialogState,
     pub goal_seek_dialog: GoalSeekDialogState,
     pub error_audit_dialog: ErrorAuditDialogState,
+    pub delete_cells_dialog: DeleteCellsDialogState,
+    pub insert_cells_dialog: InsertCellsDialogState,
     /// Formül denetleme okları: `(from_phys_r, from_c), (to_phys_r, to_c), is_dependent`
     pub audit_arrows: Vec<((usize, usize), (usize, usize), bool)>,
     pub paste_special_open: bool,
@@ -600,6 +648,8 @@ impl AppState {
             hyperlink_dialog: HyperlinkDialogState::default(),
             goal_seek_dialog: GoalSeekDialogState::default(),
             error_audit_dialog: ErrorAuditDialogState::default(),
+            delete_cells_dialog: DeleteCellsDialogState::default(),
+            insert_cells_dialog: InsertCellsDialogState::default(),
             audit_arrows: Vec::new(),
             paste_special_open: false,
             paste_special_mode: PasteSpecialMode::ValuesOnly,
@@ -666,7 +716,8 @@ impl AppState {
         self.wb.style_table.get(sid).clone()
     }
 
-    /// Seçili tüm hücre aralığına (filtreli görünümde yalnızca görünür satırlara) stil değişikliği uygular.
+    /// Seçili tüm hücre aralığına (filtreli görünümde yalnızca görünür satırlara) stil değişikliği uygular
+    /// ve tek bir `Ctrl+Z` / `Ctrl+Y` geri alma kaydı oluşturur (Biçim Boyacısı dahil!).
     pub fn apply_style_to_selection(&mut self, mutate: impl Fn(&mut CellStyle)) {
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
@@ -674,14 +725,33 @@ impl AppState {
             .filter
             .visible_row_count(self.wb.sheets[s_idx].row_count);
         let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        let mut changes = Vec::new();
         for vr in r0..=end_r {
             if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
-                self.wb.apply_style_to_range(s_idx, pr, pr, c0, c1, &mutate);
+                self.wb.apply_style_to_range_collecting(
+                    s_idx,
+                    pr,
+                    pr,
+                    c0,
+                    c1,
+                    &mutate,
+                    &mut changes,
+                    true,
+                );
             }
+        }
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(rustexcel_core::UndoAction::SetStylesBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
         }
     }
 
-    /// Seçili aralığın yalnızca dış çerçevesine (Üst/Alt/Sol/Sağ) kenarlık çizer (MS Excel Dış Kenarlık).
+    /// Seçili aralığın yalnızca dış çerçevesine (Üst/Alt/Sol/Sağ) kenarlık çizer (MS Excel Dış Kenarlık)
+    /// ve `Ctrl+Z` / `Ctrl+Y` geri alma kaydı oluşturur.
     pub fn apply_outside_border(&mut self, line: BorderLine, color: Option<ColorRgb>) {
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
@@ -689,6 +759,7 @@ impl AppState {
             .filter
             .visible_row_count(self.wb.sheets[s_idx].row_count);
         let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        let mut changes = Vec::new();
         for vr in r0..=end_r {
             let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
                 continue;
@@ -699,25 +770,42 @@ impl AppState {
                 let is_left = c == c0;
                 let is_right = c == c1;
                 if is_top || is_bot || is_left || is_right {
-                    self.wb.apply_style_to_range(s_idx, pr, pr, c, c, |st| {
-                        if is_top {
-                            st.borders.top = line;
-                        }
-                        if is_bot {
-                            st.borders.bottom = line;
-                        }
-                        if is_left {
-                            st.borders.left = line;
-                        }
-                        if is_right {
-                            st.borders.right = line;
-                        }
-                        if line.is_visible() {
-                            st.borders.color = color;
-                        }
-                    });
+                    self.wb.apply_style_to_range_collecting(
+                        s_idx,
+                        pr,
+                        pr,
+                        c,
+                        c,
+                        |st| {
+                            if is_top {
+                                st.borders.top = line;
+                            }
+                            if is_bot {
+                                st.borders.bottom = line;
+                            }
+                            if is_left {
+                                st.borders.left = line;
+                            }
+                            if is_right {
+                                st.borders.right = line;
+                            }
+                            if line.is_visible() {
+                                st.borders.color = color;
+                            }
+                        },
+                        &mut changes,
+                        true,
+                    );
                 }
             }
+        }
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(rustexcel_core::UndoAction::SetStylesBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
         }
     }
 
@@ -1659,6 +1747,125 @@ impl AppState {
             }
         }
         self.wb.dirty = true;
+    }
+
+    /// MS Excel "Sil" diyaloğundaki seçimi uygular (`Hücreleri sola/yukarı sürükle`, `Tüm satır`, `Tüm sütun`).
+    pub fn execute_delete_cells_mode(&mut self, mode: DeleteCellsMode) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        match mode {
+            DeleteCellsMode::ShiftLeft => {
+                let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                self.wb.sheets[s_idx].delete_cells_shift_left(
+                    a,
+                    b,
+                    c0,
+                    c1,
+                    &mut self.wb.string_pool,
+                );
+                self.wb.dirty = true;
+                self.status_message = "Hücreler silindi ve sağdakiler sola kaydırıldı".to_string();
+            }
+            DeleteCellsMode::ShiftUp => {
+                let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                self.wb.sheets[s_idx].delete_cells_shift_up(
+                    a,
+                    b,
+                    c0,
+                    c1,
+                    &mut self.wb.string_pool,
+                );
+                self.wb.dirty = true;
+                self.status_message = "Hücreler silindi ve alttakiler yukarı kaydırıldı".to_string();
+            }
+            DeleteCellsMode::EntireRow => {
+                self.delete_selected_rows();
+                return;
+            }
+            DeleteCellsMode::EntireColumn => {
+                let mut removed = 0usize;
+                for c in (c0..=c1).rev() {
+                    if self.wb.sheets[s_idx].delete_col(c) {
+                        removed += 1;
+                    }
+                }
+                if removed > 0 {
+                    self.wb.dirty = true;
+                    let max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
+                    self.selection.set_single(r0, c0.min(max_c));
+                    self.status_message = format!("{} sütun silindi", removed);
+                }
+            }
+        }
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        self.sync_formula_bar_from_selection();
+    }
+
+    /// MS Excel "Ekle" diyaloğundaki seçimi uygular (`Hücreleri sağa/aşağı sürükle`, `Tüm satır`, `Tüm sütun`).
+    pub fn execute_insert_cells_mode(&mut self, mode: InsertCellsMode) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        match mode {
+            InsertCellsMode::ShiftRight => {
+                let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                self.wb.sheets[s_idx].insert_cells_shift_right(
+                    a,
+                    b,
+                    c0,
+                    c1,
+                    &mut self.wb.string_pool,
+                );
+                self.wb.dirty = true;
+                self.status_message = "Hücre eklendi ve sağa kaydırıldı".to_string();
+            }
+            InsertCellsMode::ShiftDown => {
+                let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                self.wb.sheets[s_idx].insert_cells_shift_down(
+                    a,
+                    b,
+                    c0,
+                    c1,
+                    &mut self.wb.string_pool,
+                );
+                self.wb.dirty = true;
+                self.status_message = "Hücre eklendi ve aşağı kaydırıldı".to_string();
+            }
+            InsertCellsMode::EntireRow => {
+                let count = r1 - r0 + 1;
+                let pr = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                for _ in 0..count {
+                    self.wb.sheets[s_idx].insert_empty_row(pr);
+                    self.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
+                        sheet_idx: s_idx,
+                        at_row: pr,
+                    });
+                }
+                self.wb.dirty = true;
+                self.status_message = format!("{} satır eklendi", count);
+            }
+            InsertCellsMode::EntireColumn => {
+                let count = c1 - c0 + 1;
+                for _ in 0..count {
+                    self.wb.sheets[s_idx].insert_empty_col(c0);
+                }
+                self.wb.dirty = true;
+                self.status_message = format!("{} sütun eklendi", count);
+            }
+        }
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        self.sync_formula_bar_from_selection();
     }
 
     pub fn paste_from_clipboard(&mut self) {
