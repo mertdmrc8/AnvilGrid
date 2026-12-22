@@ -1,0 +1,353 @@
+use ahash::AHashSet;
+use calamine::{open_workbook_auto, Reader};
+use encoding_rs::WINDOWS_1254;
+use std::fs;
+
+use rustexcel_core::{
+    col_index_to_letters, letters_to_col_index, parse_a1_ref, BitMask, CellStyle, CellValue,
+    ColorRgb, ColumnData, ColumnFilterRule, FilterCondition, HAlign, NumberFormat, RleStyleColumn,
+    Sheet, StringPool, Workbook,
+};
+
+#[test]
+fn test_bitmask_word_boundaries_and_compaction() {
+    for &len in &[0usize, 1, 63, 64, 65, 127, 128, 129, 1000] {
+        let mut bm = BitMask::new_all_true(len);
+        assert_eq!(bm.count_ones(), len);
+        if len > 0 {
+            bm.set(0, false);
+            assert_eq!(bm.count_ones(), len - 1);
+            bm.set(len - 1, false);
+            let expected = if len == 1 { 0 } else { len - 2 };
+            assert_eq!(bm.count_ones(), expected);
+        }
+        // Shrink then grow with true -> verify exact bit counts
+        let half = len / 2;
+        bm.resize(half, false);
+        assert!(bm.count_ones() <= half);
+        bm.resize(len + 70, true);
+        for i in half..(len + 70) {
+            assert!(bm.get(i), "Bit {} should be true after grow", i);
+        }
+    }
+
+    // Compact every even index out of 200 bits
+    let mut data = BitMask::new_all_false(200);
+    let mut keep = BitMask::new_all_false(200);
+    for i in 0..200 {
+        data.set(i, i % 3 == 0);
+        keep.set(i, i % 2 == 1);
+    }
+    data.compact_keep(&keep);
+    assert_eq!(data.len(), 100);
+    for (new_i, old_i) in (1..200).step_by(2).enumerate() {
+        assert_eq!(data.get(new_i), old_i % 3 == 0);
+    }
+}
+
+#[test]
+fn test_string_pool_rehash_and_turkish_utf8() {
+    let mut pool = StringPool::new();
+    let samples = [
+        "",
+        "İstanbul",
+        "İzmir",
+        "Şanlıurfa",
+        "Çanakkale",
+        "Ağrı",
+        "ÖĞÜŞÇİıöüğşç",
+    ];
+    let mut ids = Vec::new();
+    for s in samples {
+        let id = pool.intern(s);
+        assert_eq!(pool.intern(s), id);
+        assert_eq!(pool.get(id), s);
+        ids.push(id);
+    }
+    // Force multiple rehashes with 20,000 unique strings
+    for i in 0..20_000 {
+        let s = format!("STOK-ĞÜŞİÖÇ-{:06}", i);
+        let id = pool.intern(&s);
+        assert_eq!(pool.lookup(&s), Some(id));
+    }
+    for (s, id) in samples.iter().zip(ids.iter()) {
+        assert_eq!(pool.get(*id), *s);
+        assert_eq!(pool.lookup(s), Some(*id));
+    }
+    assert_eq!(pool.lookup("OLMAYAN_DEGER"), None);
+}
+
+#[test]
+fn test_rle_style_split_coalesce_compact_and_reorder() {
+    let mut col = RleStyleColumn::new();
+    for r in 0..1000 {
+        col.push_at(r, 1);
+    }
+    // Single run of 1000 rows!
+    assert_eq!(col.get(0), 1);
+    assert_eq!(col.get(500), 1);
+    assert_eq!(col.get(999), 1);
+
+    // Split in the middle
+    col.set(500, 2);
+    assert_eq!(col.get(499), 1);
+    assert_eq!(col.get(500), 2);
+    assert_eq!(col.get(501), 1);
+
+    // Clear row 500 back to 0 then back to 1 (should coalesce!)
+    col.set(500, 0);
+    assert_eq!(col.get(500), 0);
+    col.set(500, 1);
+    assert_eq!(col.get(500), 1);
+
+    // Insert row at 10 -> shifts 10.. to 11..
+    col.set(10, 3);
+    col.insert_row(10);
+    assert_eq!(col.get(10), 0);
+    assert_eq!(col.get(11), 3);
+
+    // Compact removing first 11 rows -> old row 11 becomes row 0 with style 3
+    let mut keep = BitMask::new_all_true(1001);
+    for r in 0..11 {
+        keep.set(r, false);
+    }
+    col.compact_keep(&keep, 1001);
+    assert_eq!(col.get(0), 3);
+    assert_eq!(col.get(1), 1);
+}
+
+#[test]
+fn test_all_column_variants_promotion_compaction_and_sorting() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Tipler");
+    // Col 0: Int -> Float promotion
+    // Col 1: Text -> Mixed promotion
+    // Col 2: Bool
+    // Col 3: Date
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Sayi".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Float(2.5), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 0, CellValue::Empty, &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(4, 0, CellValue::Int(-5), &mut wb.string_pool);
+
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Ad".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("Zeynep".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("Ahmet".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 1, CellValue::Int(999), &mut wb.string_pool); // promotes to Mixed
+    wb.sheets[0].set_cell_raw(4, 1, CellValue::Text("Mehmet".into()), &mut wb.string_pool);
+
+    wb.sheets[0].set_cell_raw(1, 2, CellValue::Bool(true), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 2, CellValue::Bool(false), &mut wb.string_pool);
+
+    wb.sheets[0].set_cell_raw(1, 3, CellValue::Date(45658.0), &mut wb.string_pool); // 01.01.2025
+    wb.sheets[0].finalize_dimensions();
+
+    // Check Excel date formatting
+    let mut buf = String::new();
+    wb.sheets[0].format_cell_into(1, 3, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "01.01.2025");
+
+    // Sort ascending on Col 0 (header preserved; empty row sinks to bottom!)
+    wb.sort_sheet(0, 0, true);
+    wb.sheets[0].format_cell_into(1, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "-5");
+    wb.sheets[0].format_cell_into(2, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "2.5");
+    wb.sheets[0].format_cell_into(3, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "10");
+    wb.sheets[0].format_cell_into(4, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, ""); // Empty always last!
+
+    // Verify A1 ref helpers
+    assert_eq!(col_index_to_letters(0), "A");
+    assert_eq!(col_index_to_letters(25), "Z");
+    assert_eq!(col_index_to_letters(26), "AA");
+    assert_eq!(letters_to_col_index("AA"), Some(26));
+    assert_eq!(parse_a1_ref("AA1048576"), Some((1_048_575, 26)));
+
+    // Compact pure Int, Float, Bool, Date, Text columns directly
+    let mut keep = BitMask::new_all_true(4);
+    keep.set(1, false);
+    let mut c_bool = ColumnData::new_empty(0);
+    c_bool.set_cell(0, CellValue::Bool(true), &mut wb.string_pool);
+    c_bool.set_cell(1, CellValue::Bool(false), &mut wb.string_pool);
+    c_bool.set_cell(2, CellValue::Bool(true), &mut wb.string_pool);
+    c_bool.set_cell(3, CellValue::Empty, &mut wb.string_pool);
+    c_bool.compact_keep(&keep);
+    assert_eq!(c_bool.len(), 3);
+    assert_eq!(c_bool.get_owned(0, &wb.string_pool), CellValue::Bool(true));
+    assert_eq!(c_bool.get_owned(1, &wb.string_pool), CellValue::Bool(true));
+    assert_eq!(c_bool.get_owned(2, &wb.string_pool), CellValue::Empty);
+}
+
+#[test]
+fn test_multi_column_filter_keep_only_undo_redo_and_stats() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Stok");
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Depo".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Miktar".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("Aciklama".into()), &mut wb.string_pool);
+
+    let rows = [
+        ("İstanbul", 100, "Kumaş A"),
+        ("İstanbul", 25, "İpek B"),
+        ("Ankara", 200, "Kumaş C"),
+        ("İstanbul", 300, "Kumaş D"),
+        ("İzmir", 10, ""),
+        ("İstanbul", 100, "Kumaş A"), // duplicate!
+    ];
+    for (i, (city, qty, note)) in rows.iter().enumerate() {
+        let r = i + 1;
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*city).into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Int(*qty), &mut wb.string_pool);
+        if !note.is_empty() {
+            wb.sheets[0].set_cell_raw(r, 2, CellValue::Text((*note).into()), &mut wb.string_pool);
+        }
+    }
+    wb.sheets[0].finalize_dimensions();
+
+    // Filter 1: Depo == "İstanbul" AND Filter 2: Miktar >= 100
+    let mut allowed = AHashSet::new();
+    allowed.insert("İstanbul".to_string());
+    wb.set_column_filter(
+        0,
+        0,
+        Some(ColumnFilterRule {
+            allowed_values: Some(allowed),
+            include_blanks: false,
+            condition: None,
+        }),
+    );
+    wb.set_column_filter(
+        0,
+        1,
+        Some(ColumnFilterRule {
+            allowed_values: None,
+            include_blanks: true,
+            condition: Some(FilterCondition::GreaterOrEqual(100.0)),
+        }),
+    );
+    // Matches rows 1 (100), 4 (300), 6 (100) + header = 4 visible rows
+    assert_eq!(wb.sheets[0].filter.visible_rows.len(), 4);
+
+    // Excel status bar stats over visible rows 1..=3 col 1 -> sum must be 100+300+100 = 500!
+    let stats = wb.selection_stats(0, 1, 3, 1, 1);
+    assert_eq!(stats.numeric_count, 3);
+    assert!((stats.sum - 500.0).abs() < 1e-6);
+
+    // Keep ONLY filtered rows (delete hidden rows!)
+    let deleted_hidden = wb.delete_filtered_hidden_rows(0);
+    assert_eq!(deleted_hidden, 3);
+    assert_eq!(wb.sheets[0].row_count, 4);
+
+    // Remove duplicates across all 3 columns -> removes duplicate row ("İstanbul", 100, "Kumaş A")
+    let dups = wb.remove_duplicates(0, &[0, 1, 2], true);
+    assert_eq!(dups, 1);
+    assert_eq!(wb.sheets[0].row_count, 3);
+
+    // Undo twice -> restores all 7 rows (header + 6 data)!
+    assert!(wb.undo());
+    assert_eq!(wb.sheets[0].row_count, 4);
+    assert!(wb.undo());
+    assert_eq!(wb.sheets[0].row_count, 7);
+
+    // Redo -> back to 4
+    assert!(wb.redo());
+    assert_eq!(wb.sheets[0].row_count, 4);
+
+    // Find & Replace
+    let found = wb.find_all(0, "kumaş", false, 100);
+    assert_eq!(found.len(), 3);
+    let replaced = wb.replace_all(0, "Kumaş", "Eşarp", true);
+    assert_eq!(replaced, 3);
+}
+
+#[test]
+fn test_turkish_windows1254_csv_and_leading_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turkce_ansi.csv");
+
+    let text = "TC_Kimlik;Şehir;Mağaza;Tutar\r\n00123456789;İstanbul;Şişli Çarşı;1250.50\r\n05321112233;Ağrı;Doğubayazıt;99\r\n";
+    let (encoded, _, had_errors) = WINDOWS_1254.encode(text);
+    assert!(!had_errors);
+    fs::write(&path, encoded.as_ref()).unwrap();
+
+    let wb = rustexcel_io::open_workbook(&path).unwrap();
+    assert_eq!(wb.sheets[0].row_count, 3);
+    let mut buf = String::new();
+    // Leading zeros preserved!
+    wb.sheets[0].format_cell_into(1, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "00123456789");
+    // Turkish Windows-1254 decoded cleanly!
+    wb.sheets[0].format_cell_into(1, 1, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "İstanbul");
+    wb.sheets[0].format_cell_into(1, 2, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "Şişli Çarşı");
+    wb.sheets[0].format_cell_into(2, 1, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "Ağrı");
+}
+
+#[test]
+fn test_multisheet_styled_xlsx_verified_by_calamine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cok_sayfali_stilli.xlsx");
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0].name = "Özet & Rapor".to_string();
+    wb.sheets[0].freeze_rows = 1;
+    wb.sheets[0].filter.enabled = true;
+    wb.sheets[0].set_col_width(0, 160.0);
+
+    let hdr_style = wb.style_table.intern(CellStyle {
+        bold: true,
+        bg_color: Some(ColorRgb::new(33, 115, 70)),
+        font_color: Some(ColorRgb::new(255, 255, 255)),
+        h_align: HAlign::Center,
+        ..Default::default()
+    });
+    let money_style = wb.style_table.intern(CellStyle {
+        num_fmt: NumberFormat::CurrencyTry,
+        h_align: HAlign::Right,
+        ..Default::default()
+    });
+
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ürün <Özel> & \"Test\"".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Fiyat".into()), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(0, 0, hdr_style);
+    wb.sheets[0].set_style_id(0, 1, hdr_style);
+
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("İpek Eşarp".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(499.90), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(1, 1, money_style);
+    wb.sheets[0].finalize_dimensions();
+
+    // Add second sheet
+    let s2 = wb.add_sheet(Some("Detaylar".to_string()));
+    wb.sheets[s2].set_cell_raw(0, 0, CellValue::Text("AktifMi".into()), &mut wb.string_pool);
+    wb.sheets[s2].set_cell_raw(1, 0, CellValue::Bool(true), &mut wb.string_pool);
+    wb.sheets[s2].finalize_dimensions();
+
+    rustexcel_io::save_workbook(&wb, &path).unwrap();
+
+    // 1. Verify our own streaming XLSX reader reads styles, freeze panes, filter, & XML escapes back
+    let re = rustexcel_io::open_workbook(&path).unwrap();
+    assert_eq!(re.sheets.len(), 2);
+    assert_eq!(re.sheets[0].name, "Özet & Rapor");
+    assert_eq!(re.sheets[0].freeze_rows, 1);
+    assert!(re.sheets[0].filter.enabled);
+    let mut buf = String::new();
+    re.sheets[0].format_cell_into(0, 0, &re.string_pool, &re.style_table, &mut buf);
+    assert_eq!(buf, "Ürün <Özel> & \"Test\"");
+    let st0 = re.style_table.get(re.sheets[0].get_style_id(0, 0));
+    assert!(st0.bold);
+    assert_eq!(st0.bg_color, Some(ColorRgb::new(33, 115, 70)));
+
+    // 2. Independent verification via third-party `calamine` (proves real MS Excel OOXML compliance!)
+    let mut cal = open_workbook_auto(&path).expect("calamine must open our generated XLSX cleanly");
+    assert_eq!(cal.sheet_names(), &["Özet & Rapor", "Detaylar"]);
+    let r1 = cal.worksheet_range("Özet & Rapor").unwrap();
+    assert_eq!(r1.get((0, 0)).unwrap().to_string(), "Ürün <Özel> & \"Test\"");
+    assert_eq!(r1.get((1, 0)).unwrap().to_string(), "İpek Eşarp");
+    let r2 = cal.worksheet_range("Detaylar").unwrap();
+    assert_eq!(r2.get((1, 0)).unwrap().to_string(), "true");
+}

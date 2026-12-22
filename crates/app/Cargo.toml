@@ -1,0 +1,24 @@
+[package]
+name = "rustexcel-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "RustExcel"
+path = "src/main.rs"
+
+[dependencies]
+arboard = "3"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+egui = "0.31"
+memory-stats = "1.2"
+rfd = "0.15"
+rustexcel-core = { path = "../core" }
+rustexcel-io = { path = "../io" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }

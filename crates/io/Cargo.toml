@@ -1,0 +1,22 @@
+[package]
+name = "rustexcel-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+calamine = "0.40"
+csv = "1.3"
+encoding_rs = "0.8"
+memmap2 = "0.9"
+quick-xml = "0.37"
+rayon = "1.10"
+rustexcel-core = { path = "../core" }
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+ahash = "0.8"
+tempfile = "3"

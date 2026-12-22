@@ -1,0 +1,383 @@
+use ahash::AHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::bitmask::BitMask;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ColorRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl ColorRgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let clean = hex.trim().trim_start_matches('#');
+        let slice = if clean.len() == 8 {
+            &clean[2..8] // ARGB -> RGB
+        } else if clean.len() == 6 {
+            clean
+        } else {
+            return None;
+        };
+        let r = u8::from_str_radix(&slice[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&slice[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&slice[4..6], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+
+    pub fn to_argb_hex(self) -> String {
+        format!("FF{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HAlign {
+    #[default]
+    General,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum NumberFormat {
+    #[default]
+    General,
+    Integer,
+    Decimal2,
+    Percent,
+    CurrencyTry,
+    CurrencyUsd,
+    DateIso,
+    DateTr,
+    Custom(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CellStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub font_size: u8,
+    pub font_color: Option<ColorRgb>,
+    pub bg_color: Option<ColorRgb>,
+    pub h_align: HAlign,
+    pub num_fmt: NumberFormat,
+    pub wrap_text: bool,
+    pub border_thin: bool,
+}
+
+impl Default for CellStyle {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            underline: false,
+            font_size: 11,
+            font_color: None,
+            bg_color: None,
+            h_align: HAlign::General,
+            num_fmt: NumberFormat::General,
+            wrap_text: false,
+            border_thin: false,
+        }
+    }
+}
+
+pub type StyleId = u32;
+
+/// Interned workbook-wide style table. `StyleId(0)` is always the default style.
+#[derive(Clone, Debug)]
+pub struct StyleTable {
+    styles: Vec<CellStyle>,
+    index: AHashMap<CellStyle, StyleId>,
+}
+
+impl Default for StyleTable {
+    fn default() -> Self {
+        let mut table = Self {
+            styles: Vec::new(),
+            index: AHashMap::new(),
+        };
+        table.intern(CellStyle::default());
+        table
+    }
+}
+
+impl StyleTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn intern(&mut self, style: CellStyle) -> StyleId {
+        if let Some(&id) = self.index.get(&style) {
+            return id;
+        }
+        let id = self.styles.len() as StyleId;
+        self.index.insert(style.clone(), id);
+        self.styles.push(style);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: StyleId) -> &CellStyle {
+        self.styles
+            .get(id as usize)
+            .unwrap_or(&self.styles[0])
+    }
+
+    pub fn all(&self) -> &[CellStyle] {
+        &self.styles
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleRun {
+    pub start_row: u32,
+    pub len: u32,
+    pub style_id: StyleId,
+}
+
+/// Run-Length Encoded style storage per column.
+/// Only non-zero (non-default) StyleIds are stored in sorted, non-overlapping runs.
+/// A 1,000,000-row uniformly styled column occupies just 12 bytes!
+#[derive(Clone, Debug, Default)]
+pub struct RleStyleColumn {
+    runs: Vec<StyleRun>,
+}
+
+impl RleStyleColumn {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, row: usize) -> StyleId {
+        if self.runs.is_empty() {
+            return 0;
+        }
+        let r = row as u32;
+        let idx = self.runs.partition_point(|run| run.start_row + run.len <= r);
+        if let Some(run) = self.runs.get(idx) {
+            if r >= run.start_row && r < run.start_row + run.len {
+                return run.style_id;
+            }
+        }
+        0
+    }
+
+    /// Fast append used when loading sheets sequentially row by row.
+    pub fn push_at(&mut self, row: usize, style_id: StyleId) {
+        if style_id == 0 {
+            return;
+        }
+        let r = row as u32;
+        if let Some(last) = self.runs.last_mut() {
+            if last.style_id == style_id && last.start_row + last.len == r {
+                last.len += 1;
+                return;
+            }
+            if r >= last.start_row + last.len {
+                self.runs.push(StyleRun {
+                    start_row: r,
+                    len: 1,
+                    style_id,
+                });
+                return;
+            }
+        } else {
+            self.runs.push(StyleRun {
+                start_row: r,
+                len: 1,
+                style_id,
+            });
+            return;
+        }
+        self.set(row, style_id);
+    }
+
+    /// Sets the style for a single row while maintaining sorted, coalesced runs.
+    pub fn set(&mut self, row: usize, style_id: StyleId) {
+        let r = row as u32;
+        let idx = self.runs.partition_point(|run| run.start_row + run.len <= r);
+
+        if let Some(&existing) = self.runs.get(idx) {
+            if r >= existing.start_row && r < existing.start_row + existing.len {
+                if existing.style_id == style_id {
+                    return;
+                }
+                // Split existing run around `r`
+                let left_len = r - existing.start_row;
+                let right_start = r + 1;
+                let right_len = (existing.start_row + existing.len) - right_start;
+
+                self.runs.remove(idx);
+                let mut insert_pos = idx;
+                if left_len > 0 {
+                    self.runs.insert(
+                        insert_pos,
+                        StyleRun {
+                            start_row: existing.start_row,
+                            len: left_len,
+                            style_id: existing.style_id,
+                        },
+                    );
+                    insert_pos += 1;
+                }
+                if style_id != 0 {
+                    self.runs.insert(
+                        insert_pos,
+                        StyleRun {
+                            start_row: r,
+                            len: 1,
+                            style_id,
+                        },
+                    );
+                    insert_pos += 1;
+                }
+                if right_len > 0 {
+                    self.runs.insert(
+                        insert_pos,
+                        StyleRun {
+                            start_row: right_start,
+                            len: right_len,
+                            style_id: existing.style_id,
+                        },
+                    );
+                }
+                self.coalesce_around(idx);
+                return;
+            }
+        }
+
+        if style_id != 0 {
+            self.runs.insert(
+                idx,
+                StyleRun {
+                    start_row: r,
+                    len: 1,
+                    style_id,
+                },
+            );
+            self.coalesce_around(idx);
+        }
+    }
+
+    fn coalesce_around(&mut self, idx: usize) {
+        let start = idx.saturating_sub(1);
+        let mut i = start;
+        while i + 1 < self.runs.len() && i <= idx + 2 {
+            let a = self.runs[i];
+            let b = self.runs[i + 1];
+            if a.style_id == b.style_id && a.start_row + a.len == b.start_row {
+                self.runs[i].len += b.len;
+                self.runs.remove(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Compacts style runs in sync with deleted rows (`keep.get(old_row) == true`).
+    pub fn compact_keep(&mut self, keep: &BitMask, row_count: usize) {
+        if self.runs.is_empty() {
+            return;
+        }
+        // Build new runs by walking existing runs and prefix-counting kept rows.
+        let mut new_runs: Vec<StyleRun> = Vec::with_capacity(self.runs.len().min(4096));
+        let mut run_idx = 0usize;
+        let mut new_row = 0u32;
+        let n = row_count.min(keep.len());
+
+        for old_row in 0..n {
+            while run_idx < self.runs.len()
+                && (self.runs[run_idx].start_row + self.runs[run_idx].len) <= old_row as u32
+            {
+                run_idx += 1;
+            }
+            if keep.get(old_row) {
+                if let Some(run) = self.runs.get(run_idx) {
+                    let r = old_row as u32;
+                    if r >= run.start_row && r < run.start_row + run.len {
+                        if let Some(last) = new_runs.last_mut() {
+                            if last.style_id == run.style_id
+                                && last.start_row + last.len == new_row
+                            {
+                                last.len += 1;
+                            } else {
+                                new_runs.push(StyleRun {
+                                    start_row: new_row,
+                                    len: 1,
+                                    style_id: run.style_id,
+                                });
+                            }
+                        } else {
+                            new_runs.push(StyleRun {
+                                start_row: new_row,
+                                len: 1,
+                                style_id: run.style_id,
+                            });
+                        }
+                    }
+                }
+                new_row += 1;
+            }
+        }
+        self.runs = new_runs;
+    }
+
+    /// Reorders style runs according to `perm` (`new[i] = old[perm[i]]`).
+    pub fn reorder(&mut self, perm: &[u32]) {
+        if self.runs.is_empty() {
+            return;
+        }
+        let mut new_col = RleStyleColumn::new();
+        for (new_row, &old_row) in perm.iter().enumerate() {
+            let sid = self.get(old_row as usize);
+            if sid != 0 {
+                new_col.push_at(new_row, sid);
+            }
+        }
+        *self = new_col;
+    }
+
+    pub fn insert_row(&mut self, at_row: usize) {
+        let r = at_row as u32;
+        let mut i = 0;
+        while i < self.runs.len() {
+            let run = self.runs[i];
+            if run.start_row >= r {
+                self.runs[i].start_row += 1;
+            } else if run.start_row + run.len > r {
+                // Split at `r`, leaving inserted row with default style 0
+                let left_len = r - run.start_row;
+                let right_len = run.len - left_len;
+                self.runs[i].len = left_len;
+                self.runs.insert(
+                    i + 1,
+                    StyleRun {
+                        start_row: r + 1,
+                        len: right_len,
+                        style_id: run.style_id,
+                    },
+                );
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.runs.capacity() * std::mem::size_of::<StyleRun>()
+    }
+}

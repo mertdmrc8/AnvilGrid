@@ -1,0 +1,962 @@
+use ahash::{AHashMap, AHashSet};
+use rayon::prelude::*;
+use std::path::PathBuf;
+
+use crate::bitmask::BitMask;
+use crate::column::{CellValue, ColumnData};
+use crate::filter::{extract_unique_values, ColumnFilterRule, SheetFilter, UniqueColumnValues};
+use crate::string_pool::StringPool;
+use crate::style::{CellStyle, RleStyleColumn, StyleId, StyleTable};
+use crate::undo::{BulkStorage, DeletedRowSnapshot, UndoAction, UndoStack};
+
+pub const DEFAULT_COL_WIDTH: f32 = 96.0;
+pub const DEFAULT_ROW_HEIGHT: f32 = 22.0;
+
+#[derive(Clone, Debug, Default)]
+pub struct SelectionStats {
+    pub count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub average: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FindMatch {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub name: String,
+    pub columns: Vec<ColumnData>,
+    pub styles: Vec<RleStyleColumn>,
+    /// Sparse formula map (`(row, col) -> "=SUM(A1:A10)"`) for Phase 1 preservation & Phase 2 engine.
+    pub formulas: AHashMap<(u32, u32), String>,
+    pub col_widths: Vec<f32>,
+    pub row_count: usize,
+    pub filter: SheetFilter,
+    pub freeze_rows: usize,
+    pub freeze_cols: usize,
+    pub merged_ranges: Vec<(u32, u32, u32, u32)>,
+}
+
+impl Sheet {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            columns: Vec::new(),
+            styles: Vec::new(),
+            formulas: AHashMap::new(),
+            col_widths: Vec::new(),
+            row_count: 0,
+            filter: SheetFilter::default(),
+            freeze_rows: 0,
+            freeze_cols: 0,
+            merged_ranges: Vec::new(),
+        }
+    }
+
+    pub fn col_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn ensure_dimensions(&mut self, min_rows: usize, min_cols: usize) {
+        if min_rows > self.row_count {
+            self.row_count = min_rows;
+        }
+        while self.columns.len() < min_cols {
+            self.columns.push(ColumnData::new_empty(self.row_count));
+            self.styles.push(RleStyleColumn::new());
+            self.col_widths.push(DEFAULT_COL_WIDTH);
+        }
+    }
+
+    #[inline]
+    pub fn col_width(&self, col: usize) -> f32 {
+        self.col_widths
+            .get(col)
+            .copied()
+            .unwrap_or(DEFAULT_COL_WIDTH)
+    }
+
+    pub fn set_col_width(&mut self, col: usize, width: f32) {
+        let clamped = width.clamp(24.0, 600.0);
+        if col >= self.col_widths.len() {
+            self.col_widths.resize(col + 1, DEFAULT_COL_WIDTH);
+        }
+        self.col_widths[col] = clamped;
+    }
+
+    #[inline]
+    pub fn get_style_id(&self, row: usize, col: usize) -> StyleId {
+        self.styles.get(col).map(|s| s.get(row)).unwrap_or(0)
+    }
+
+    pub fn set_style_id(&mut self, row: usize, col: usize, style_id: StyleId) {
+        self.ensure_dimensions(row + 1, col + 1);
+        self.styles[col].set(row, style_id);
+    }
+
+    pub fn get_cell(&self, row: usize, col: usize, pool: &StringPool) -> CellValue {
+        self.columns
+            .get(col)
+            .map(|c| c.get_owned(row, pool))
+            .unwrap_or(CellValue::Empty)
+    }
+
+    pub fn format_cell_into(
+        &self,
+        row: usize,
+        col: usize,
+        pool: &StringPool,
+        style_table: &StyleTable,
+        out: &mut String,
+    ) {
+        out.clear();
+        if let Some(col_data) = self.columns.get(col) {
+            let sid = self.get_style_id(row, col);
+            let style = if sid != 0 {
+                Some(style_table.get(sid))
+            } else {
+                None
+            };
+            col_data.format_into(row, pool, style, out);
+        }
+    }
+
+    pub fn set_cell_raw(&mut self, row: usize, col: usize, val: CellValue, pool: &mut StringPool) {
+        self.ensure_dimensions(row + 1, col + 1);
+        self.columns[col].set_cell(row, val, pool);
+    }
+
+    pub fn set_text_id_raw(&mut self, row: usize, col: usize, text_id: u32) {
+        self.ensure_dimensions(row + 1, col + 1);
+        self.columns[col].set_text_id(row, text_id);
+    }
+
+    /// Synchronizes all columns to `self.row_count` after streaming load.
+    pub fn finalize_dimensions(&mut self) {
+        for col in &mut self.columns {
+            if col.len() < self.row_count {
+                col.resize_empty(self.row_count);
+            }
+        }
+        while self.styles.len() < self.columns.len() {
+            self.styles.push(RleStyleColumn::new());
+        }
+        while self.col_widths.len() < self.columns.len() {
+            self.col_widths.push(DEFAULT_COL_WIDTH);
+        }
+    }
+
+    /// Sorts data rows by `col` in parallel, then permutes columns one-by-one for minimal RAM overhead.
+    pub fn sort_by_column(
+        &mut self,
+        col: usize,
+        ascending: bool,
+        has_header: bool,
+        pool: &StringPool,
+        style_table: &StyleTable,
+    ) {
+        if self.row_count <= 1 || col >= self.columns.len() {
+            return;
+        }
+        let start_row = if has_header {
+            (self.filter.header_row + 1).min(self.row_count)
+        } else {
+            0
+        };
+        if start_row >= self.row_count {
+            return;
+        }
+
+        let mut perm: Vec<u32> = (0..self.row_count as u32).collect();
+        let target_col = &self.columns[col];
+
+        perm[start_row..].par_sort_unstable_by(|&a, &b| {
+            target_col.compare_rows(a as usize, b as usize, pool, ascending)
+        });
+
+        // Permute columns sequentially to keep peak RAM to 1 column (~8 MB per 1M rows)
+        for c in &mut self.columns {
+            if c.len() < self.row_count {
+                c.resize_empty(self.row_count);
+            }
+            c.reorder(&perm);
+        }
+        for s in &mut self.styles {
+            s.reorder(&perm);
+        }
+
+        if !self.formulas.is_empty() {
+            let mut inv = vec![0u32; self.row_count];
+            for (new_r, &old_r) in perm.iter().enumerate() {
+                inv[old_r as usize] = new_r as u32;
+            }
+            let old_formulas = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old_formulas {
+                if (r as usize) < inv.len() {
+                    self.formulas.insert((inv[r as usize], c), f);
+                }
+            }
+        }
+
+        if self.filter.has_active_rules() {
+            self.filter
+                .recompute(self.row_count, &self.columns, &self.styles, pool, style_table);
+        }
+    }
+
+    /// Core in-place deletion by `keep` mask (`keep.get(r) == false` rows are deleted).
+    /// Returns number of deleted rows.
+    pub fn compact_by_keep_mask(&mut self, keep: &BitMask) -> usize {
+        let old_count = self.row_count;
+        let new_count = keep.count_ones();
+        let deleted = old_count.saturating_sub(new_count);
+        if deleted == 0 {
+            return 0;
+        }
+
+        // Compact columns one-by-one IN PLACE (0 extra heap allocation!)
+        for col in &mut self.columns {
+            if col.len() < old_count {
+                col.resize_empty(old_count);
+            }
+            col.compact_keep(keep);
+        }
+        for style_col in &mut self.styles {
+            style_col.compact_keep(keep, old_count);
+        }
+
+        if !self.formulas.is_empty() {
+            let mut old_to_new = vec![u32::MAX; old_count];
+            let mut nr = 0u32;
+            for r in 0..old_count {
+                if keep.get(r) {
+                    old_to_new[r] = nr;
+                    nr += 1;
+                }
+            }
+            let old_formulas = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old_formulas {
+                if let Some(&mapped) = old_to_new.get(r as usize) {
+                    if mapped != u32::MAX {
+                        self.formulas.insert((mapped, c), f);
+                    }
+                }
+            }
+        }
+
+        self.row_count = new_count;
+        deleted
+    }
+
+    pub fn insert_empty_row(&mut self, at_row: usize) {
+        let pos = at_row.min(self.row_count);
+        for col in &mut self.columns {
+            col.insert_empty_row(pos);
+        }
+        for s in &mut self.styles {
+            s.insert_row(pos);
+        }
+        if !self.formulas.is_empty() {
+            let old = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old {
+                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                self.formulas.insert((nr, c), f);
+            }
+        }
+        self.row_count += 1;
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        let cols: usize = self.columns.iter().map(|c| c.heap_bytes()).sum();
+        let styles: usize = self.styles.iter().map(|s| s.heap_bytes()).sum();
+        let filter = self.filter.visible_rows.capacity() * 4 + self.filter.visible_mask.heap_bytes();
+        cols + styles + filter
+    }
+}
+
+/// Top-level Workbook holding all sheets, global `StringPool`, `StyleTable`, and `UndoStack`.
+#[derive(Debug)]
+pub struct Workbook {
+    pub sheets: Vec<Sheet>,
+    pub active_sheet: usize,
+    pub string_pool: StringPool,
+    pub style_table: StyleTable,
+    pub file_path: Option<PathBuf>,
+    pub dirty: bool,
+    pub undo_stack: UndoStack,
+}
+
+impl Default for Workbook {
+    fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
+impl Workbook {
+    pub fn new_empty() -> Self {
+        let mut sheet = Sheet::new("Sayfa1");
+        sheet.ensure_dimensions(100, 26);
+        Self {
+            sheets: vec![sheet],
+            active_sheet: 0,
+            string_pool: StringPool::new(),
+            style_table: StyleTable::new(),
+            file_path: None,
+            dirty: false,
+            undo_stack: UndoStack::new(),
+        }
+    }
+
+    pub fn active_sheet(&self) -> &Sheet {
+        &self.sheets[self.active_sheet.min(self.sheets.len().saturating_sub(1))]
+    }
+
+    pub fn active_sheet_mut(&mut self) -> &mut Sheet {
+        let idx = self.active_sheet.min(self.sheets.len().saturating_sub(1));
+        &mut self.sheets[idx]
+    }
+
+    pub fn add_sheet(&mut self, name: Option<String>) -> usize {
+        let idx = self.sheets.len() + 1;
+        let final_name = name.unwrap_or_else(|| format!("Sayfa{}", idx));
+        let mut sheet = Sheet::new(final_name);
+        sheet.ensure_dimensions(100, 26);
+        self.sheets.push(sheet);
+        self.active_sheet = self.sheets.len() - 1;
+        self.dirty = true;
+        self.active_sheet
+    }
+
+    pub fn set_cell_with_undo(
+        &mut self,
+        sheet_idx: usize,
+        row: usize,
+        col: usize,
+        new_val: CellValue,
+    ) {
+        let old_val = self.sheets[sheet_idx].get_cell(row, col, &self.string_pool);
+        let old_style = self.sheets[sheet_idx].get_style_id(row, col);
+        if old_val == new_val {
+            return;
+        }
+        self.sheets[sheet_idx].set_cell_raw(row, col, new_val.clone(), &mut self.string_pool);
+        self.undo_stack.push(UndoAction::SetCell {
+            sheet_idx,
+            row,
+            col,
+            old_val,
+            new_val,
+            old_style,
+            new_style: old_style,
+        });
+        self.dirty = true;
+        if self.sheets[sheet_idx].filter.has_active_rules() {
+            self.recompute_filter(sheet_idx);
+        }
+    }
+
+    pub fn apply_style_to_range(
+        &mut self,
+        sheet_idx: usize,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        mutate: impl Fn(&mut CellStyle),
+    ) {
+        let sheet = &mut self.sheets[sheet_idx];
+        let max_r = r1.min(sheet.row_count.saturating_sub(1));
+        for c in c0..=c1 {
+            for r in r0..=max_r {
+                let sid = sheet.get_style_id(r, c);
+                let mut st = self.style_table.get(sid).clone();
+                mutate(&mut st);
+                let new_sid = self.style_table.intern(st);
+                sheet.set_style_id(r, c, new_sid);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn toggle_autofilter(&mut self, sheet_idx: usize) {
+        let sheet = &mut self.sheets[sheet_idx];
+        if sheet.filter.enabled {
+            sheet.filter.enabled = false;
+            sheet.filter.clear_all_rules();
+        } else {
+            sheet.filter.enabled = true;
+            sheet.filter.header_row = 0;
+        }
+    }
+
+    pub fn set_column_filter(&mut self, sheet_idx: usize, col: usize, rule: Option<ColumnFilterRule>) {
+        let sheet = &mut self.sheets[sheet_idx];
+        sheet.filter.enabled = true;
+        match rule {
+            Some(r) if r.is_active() => {
+                sheet.filter.rules.insert(col, r);
+            }
+            _ => {
+                sheet.filter.rules.remove(&col);
+            }
+        }
+        self.recompute_filter(sheet_idx);
+    }
+
+    pub fn clear_all_filters(&mut self, sheet_idx: usize) {
+        self.sheets[sheet_idx].filter.clear_all_rules();
+    }
+
+    pub fn recompute_filter(&mut self, sheet_idx: usize) {
+        let sheet = &mut self.sheets[sheet_idx];
+        sheet.filter.recompute(
+            sheet.row_count,
+            &sheet.columns,
+            &sheet.styles,
+            &self.string_pool,
+            &self.style_table,
+        );
+    }
+
+    pub fn unique_values_for_column(
+        &self,
+        sheet_idx: usize,
+        col: usize,
+        max_items: usize,
+    ) -> UniqueColumnValues {
+        let sheet = &self.sheets[sheet_idx];
+        let start = if sheet.filter.enabled {
+            sheet.filter.header_row + 1
+        } else {
+            1
+        };
+        extract_unique_values(
+            sheet.columns.get(col),
+            sheet.styles.get(col),
+            start.min(sheet.row_count),
+            sheet.row_count,
+            &self.string_pool,
+            &self.style_table,
+            max_items,
+        )
+    }
+
+    pub fn sort_sheet(&mut self, sheet_idx: usize, col: usize, ascending: bool) {
+        let has_header = self.sheets[sheet_idx].filter.enabled || self.sheets[sheet_idx].row_count > 1;
+        self.sheets[sheet_idx].sort_by_column(
+            col,
+            ascending,
+            has_header,
+            &self.string_pool,
+            &self.style_table,
+        );
+        self.dirty = true;
+    }
+
+    /// **Signature Feature**: Deletes all currently filtered (visible) data rows with near-zero RAM spike.
+    /// Header rows (`0..=header_row`) are preserved. Filter rules are cleared afterward so remaining rows show immediately.
+    pub fn delete_filtered_visible_rows(&mut self, sheet_idx: usize) -> usize {
+        let sheet = &self.sheets[sheet_idx];
+        if !sheet.filter.has_active_rules() {
+            return 0;
+        }
+        let header = sheet.filter.header_row;
+        let to_delete: Vec<u32> = sheet
+            .filter
+            .visible_rows
+            .iter()
+            .copied()
+            .filter(|&r| (r as usize) > header)
+            .collect();
+        let count = self.delete_rows_by_indices(sheet_idx, &to_delete, true);
+        self.sheets[sheet_idx].filter.clear_all_rules();
+        count
+    }
+
+    /// Deletes all **hidden** (non-matching) data rows, keeping ONLY the currently filtered visible rows!
+    pub fn delete_filtered_hidden_rows(&mut self, sheet_idx: usize) -> usize {
+        let sheet = &self.sheets[sheet_idx];
+        if !sheet.filter.has_active_rules() {
+            return 0;
+        }
+        let header = sheet.filter.header_row;
+        let mut to_delete = Vec::new();
+        for r in (header + 1)..sheet.row_count {
+            if !sheet.filter.visible_mask.get(r) {
+                to_delete.push(r as u32);
+            }
+        }
+        let count = self.delete_rows_by_indices(sheet_idx, &to_delete, true);
+        self.sheets[sheet_idx].filter.clear_all_rules();
+        count
+    }
+
+    /// Deletes arbitrary physical rows (supports contiguous or discontiguous filtered selections).
+    /// When `record_undo` is true, snapshots are LZ4-compressed (and spilled to temp disk if >=25k rows).
+    pub fn delete_rows_by_indices(
+        &mut self,
+        sheet_idx: usize,
+        rows_to_delete: &[u32],
+        record_undo: bool,
+    ) -> usize {
+        if rows_to_delete.is_empty() {
+            return 0;
+        }
+        let row_count = self.sheets[sheet_idx].row_count;
+        let mut keep = BitMask::new_all_true(row_count);
+        let mut deleted_sorted = Vec::with_capacity(rows_to_delete.len());
+
+        for &r in rows_to_delete {
+            let idx = r as usize;
+            if idx < row_count && keep.get(idx) {
+                keep.set(idx, false);
+                deleted_sorted.push(r);
+            }
+        }
+        if deleted_sorted.is_empty() {
+            return 0;
+        }
+        deleted_sorted.sort_unstable();
+
+        if record_undo {
+            // Stream snapshot of deleted rows only (compact, sparse non-empty cells)
+            let sheet = &self.sheets[sheet_idx];
+            let col_count = sheet.col_count();
+            let mut snapshots = Vec::with_capacity(deleted_sorted.len());
+            for &r in &deleted_sorted {
+                let row = r as usize;
+                let mut cells = Vec::new();
+                for c in 0..col_count {
+                    let val = sheet.get_cell(row, c, &self.string_pool);
+                    let sid = sheet.get_style_id(row, c);
+                    if !val.is_empty() || sid != 0 {
+                        cells.push((c as u32, val, sid));
+                    }
+                }
+                snapshots.push(DeletedRowSnapshot {
+                    row_index: r,
+                    cells,
+                });
+            }
+            if let Ok(storage) = BulkStorage::store(&snapshots) {
+                self.undo_stack.push(UndoAction::DeleteRows {
+                    sheet_idx,
+                    deleted_indices: deleted_sorted,
+                    storage,
+                });
+            }
+        }
+
+        let deleted = self.sheets[sheet_idx].compact_by_keep_mask(&keep);
+        if deleted > 0 {
+            self.dirty = true;
+            if self.sheets[sheet_idx].filter.has_active_rules() {
+                self.recompute_filter(sheet_idx);
+            }
+        }
+        deleted
+    }
+
+    /// Excel "Yinelenenleri Kaldır" (Remove Duplicates) across specified columns.
+    pub fn remove_duplicates(&mut self, sheet_idx: usize, cols: &[usize], has_header: bool) -> usize {
+        let sheet = &self.sheets[sheet_idx];
+        if sheet.row_count <= 1 || cols.is_empty() {
+            return 0;
+        }
+        let start = if has_header { 1 } else { 0 };
+        let mut seen: AHashSet<String> = AHashSet::new();
+        let mut dup_rows = Vec::new();
+        let mut key = String::with_capacity(128);
+        let mut cell_buf = String::with_capacity(64);
+
+        for r in start..sheet.row_count {
+            key.clear();
+            for (i, &c) in cols.iter().enumerate() {
+                if i > 0 {
+                    key.push('\x1f');
+                }
+                sheet.format_cell_into(r, c, &self.string_pool, &self.style_table, &mut cell_buf);
+                key.push_str(&cell_buf);
+            }
+            if !seen.insert(key.clone()) {
+                dup_rows.push(r as u32);
+            }
+        }
+        self.delete_rows_by_indices(sheet_idx, &dup_rows, true)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(mut action) = self.undo_stack.pop_undo() else {
+            return false;
+        };
+        match &mut action {
+            UndoAction::SetCell {
+                sheet_idx,
+                row,
+                col,
+                old_val,
+                old_style,
+                ..
+            } => {
+                let s = *sheet_idx;
+                let r = *row;
+                let c = *col;
+                self.sheets[s].set_cell_raw(r, c, old_val.clone(), &mut self.string_pool);
+                self.sheets[s].set_style_id(r, c, *old_style);
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::SetCellsBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for (r, c, old_val, _) in changes.iter() {
+                    self.sheets[s].set_cell_raw(*r, *c, old_val.clone(), &mut self.string_pool);
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::DeleteRows {
+                sheet_idx, storage, ..
+            } => {
+                let s = *sheet_idx;
+                if let Ok(rows) = storage.load() {
+                    self.restore_deleted_rows(s, rows);
+                }
+            }
+            UndoAction::InsertRow { sheet_idx, at_row } => {
+                let s = *sheet_idx;
+                let r = *at_row as u32;
+                self.delete_rows_by_indices(s, &[r], false);
+            }
+        }
+        self.undo_stack.push_redo(action);
+        self.dirty = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(action) = self.undo_stack.pop_redo() else {
+            return false;
+        };
+        match &action {
+            UndoAction::SetCell {
+                sheet_idx,
+                row,
+                col,
+                new_val,
+                new_style,
+                ..
+            } => {
+                let s = *sheet_idx;
+                self.sheets[s].set_cell_raw(*row, *col, new_val.clone(), &mut self.string_pool);
+                self.sheets[s].set_style_id(*row, *col, *new_style);
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::SetCellsBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for (r, c, _, new_val) in changes.iter() {
+                    self.sheets[s].set_cell_raw(*r, *c, new_val.clone(), &mut self.string_pool);
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::DeleteRows {
+                sheet_idx,
+                deleted_indices,
+                ..
+            } => {
+                let s = *sheet_idx;
+                let idxs = deleted_indices.clone();
+                self.delete_rows_by_indices(s, &idxs, false);
+            }
+            UndoAction::InsertRow { sheet_idx, at_row } => {
+                self.sheets[*sheet_idx].insert_empty_row(*at_row);
+            }
+        }
+        self.undo_stack.push_undo_direct(action);
+        self.dirty = true;
+        true
+    }
+
+    /// Rebuilds the sheet rows in O(N) when undoing a bulk deletion.
+    fn restore_deleted_rows(&mut self, sheet_idx: usize, deleted: Vec<DeletedRowSnapshot>) {
+        if deleted.is_empty() {
+            return;
+        }
+        let sheet = &mut self.sheets[sheet_idx];
+        let restored_total = sheet.row_count + deleted.len();
+        let col_count = sheet.col_count();
+
+        let mut is_deleted = BitMask::new_all_false(restored_total);
+        for d in &deleted {
+            if (d.row_index as usize) < restored_total {
+                is_deleted.set(d.row_index as usize, true);
+            }
+        }
+
+        // Rebuild each column by interleaving surviving rows and deleted snapshots
+        let mut del_map: AHashMap<usize, &DeletedRowSnapshot> =
+            AHashMap::with_capacity(deleted.len());
+        for d in &deleted {
+            del_map.insert(d.row_index as usize, d);
+        }
+
+        let old_cols = std::mem::take(&mut sheet.columns);
+        let old_styles = std::mem::take(&mut sheet.styles);
+        let mut new_cols = Vec::with_capacity(col_count);
+        let mut new_styles = Vec::with_capacity(col_count);
+
+        for c in 0..col_count {
+            let mut nc = ColumnData::new_empty(restored_total);
+            let mut ns = RleStyleColumn::new();
+            let oc = &old_cols[c];
+            let os = &old_styles[c];
+            let mut old_r = 0usize;
+            for r in 0..restored_total {
+                if !is_deleted.get(r) {
+                    let val = oc.get_owned(old_r, &self.string_pool);
+                    if !val.is_empty() {
+                        nc.set_cell(r, val, &mut self.string_pool);
+                    }
+                    let sid = os.get(old_r);
+                    if sid != 0 {
+                        ns.push_at(r, sid);
+                    }
+                    old_r += 1;
+                }
+            }
+            new_cols.push(nc);
+            new_styles.push(ns);
+        }
+
+        // Write restored deleted cells
+        for d in &deleted {
+            let r = d.row_index as usize;
+            for (c, val, sid) in &d.cells {
+                let ci = *c as usize;
+                while new_cols.len() <= ci {
+                    new_cols.push(ColumnData::new_empty(restored_total));
+                    new_styles.push(RleStyleColumn::new());
+                }
+                if !val.is_empty() {
+                    new_cols[ci].set_cell(r, val.clone(), &mut self.string_pool);
+                }
+                if *sid != 0 {
+                    new_styles[ci].set(r, *sid);
+                }
+            }
+        }
+
+        sheet.columns = new_cols;
+        sheet.styles = new_styles;
+        sheet.row_count = restored_total;
+        sheet.finalize_dimensions();
+        if sheet.filter.has_active_rules() {
+            self.recompute_filter(sheet_idx);
+        }
+    }
+
+    /// Computes Excel Status Bar statistics (Count, Sum, Average) over visible cells in visual range.
+    pub fn selection_stats(
+        &self,
+        sheet_idx: usize,
+        vis_r0: usize,
+        vis_r1: usize,
+        c0: usize,
+        c1: usize,
+    ) -> SelectionStats {
+        let sheet = &self.sheets[sheet_idx];
+        let mut stats = SelectionStats {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            ..Default::default()
+        };
+        let max_vis = sheet.filter.visible_row_count(sheet.row_count);
+        let end_r = vis_r1.min(max_vis.saturating_sub(1));
+        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+        if vis_r0 > end_r || c0 > end_c {
+            return stats;
+        }
+        // Cap live UI scan to 200k cells so dragging Ctrl+Shift+Down on 1M rows stays 60 FPS
+        let mut scanned = 0usize;
+        for vr in vis_r0..=end_r {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            for c in c0..=end_c {
+                scanned += 1;
+                if scanned > 200_000 {
+                    break;
+                }
+                let col = &sheet.columns[c];
+                if !col.is_cell_empty(pr) {
+                    stats.count += 1;
+                    if let Some(num) = col.get_numeric(pr) {
+                        stats.numeric_count += 1;
+                        stats.sum += num;
+                        if num < stats.min {
+                            stats.min = num;
+                        }
+                        if num > stats.max {
+                            stats.max = num;
+                        }
+                    }
+                }
+            }
+            if scanned > 200_000 {
+                break;
+            }
+        }
+        if stats.numeric_count > 0 {
+            stats.average = stats.sum / stats.numeric_count as f64;
+        } else {
+            stats.min = 0.0;
+            stats.max = 0.0;
+        }
+        stats
+    }
+
+    pub fn find_all(
+        &self,
+        sheet_idx: usize,
+        query: &str,
+        case_sensitive: bool,
+        max_results: usize,
+    ) -> Vec<FindMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let sheet = &self.sheets[sheet_idx];
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let mut results = Vec::new();
+        let mut buf = String::with_capacity(64);
+        let vis_count = sheet.filter.visible_row_count(sheet.row_count);
+
+        for vr in 0..vis_count {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            for c in 0..sheet.col_count() {
+                if sheet.columns[c].is_cell_empty(pr) {
+                    continue;
+                }
+                sheet.format_cell_into(pr, c, &self.string_pool, &self.style_table, &mut buf);
+                let matched = if case_sensitive {
+                    buf.contains(&needle)
+                } else {
+                    buf.to_lowercase().contains(&needle)
+                };
+                if matched {
+                    results.push(FindMatch { row: vr, col: c });
+                    if results.len() >= max_results {
+                        return results;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    pub fn replace_all(
+        &mut self,
+        sheet_idx: usize,
+        find: &str,
+        replace: &str,
+        case_sensitive: bool,
+    ) -> usize {
+        if find.is_empty() {
+            return 0;
+        }
+        let mut changes = Vec::new();
+        let mut buf = String::with_capacity(64);
+        let find_low = find.to_lowercase();
+
+        {
+            let sheet = &self.sheets[sheet_idx];
+            let vis_count = sheet.filter.visible_row_count(sheet.row_count);
+            for vr in 0..vis_count {
+                let Some(pr) = sheet.filter.physical_row(vr) else {
+                    continue;
+                };
+                for c in 0..sheet.col_count() {
+                    if sheet.columns[c].is_cell_empty(pr) {
+                        continue;
+                    }
+                    sheet.format_cell_into(pr, c, &self.string_pool, &self.style_table, &mut buf);
+                    let updated = if case_sensitive {
+                        if buf.contains(find) {
+                            Some(buf.replace(find, replace))
+                        } else {
+                            None
+                        }
+                    } else if buf.to_lowercase().contains(&find_low) {
+                        Some(replace_case_insensitive(&buf, find, replace))
+                    } else {
+                        None
+                    };
+                    if let Some(new_str) = updated {
+                        let old_val = sheet.get_cell(pr, c, &self.string_pool);
+                        let new_val = CellValue::parse_user_input(&new_str);
+                        changes.push((pr, c, old_val, new_val));
+                    }
+                }
+            }
+        }
+
+        let count = changes.len();
+        if count > 0 {
+            for (pr, c, _, new_val) in &changes {
+                self.sheets[sheet_idx].set_cell_raw(
+                    *pr,
+                    *c,
+                    new_val.clone(),
+                    &mut self.string_pool,
+                );
+            }
+            self.undo_stack
+                .push(UndoAction::SetCellsBatch { sheet_idx, changes });
+            self.dirty = true;
+            if self.sheets[sheet_idx].filter.has_active_rules() {
+                self.recompute_filter(sheet_idx);
+            }
+        }
+        count
+    }
+
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let sheets: usize = self.sheets.iter().map(|s| s.heap_bytes()).sum();
+        sheets + self.string_pool.heap_bytes() + self.undo_stack.heap_bytes()
+    }
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let low_h = haystack.to_lowercase();
+    let low_n = needle.to_lowercase();
+    if low_n.is_empty() || low_h.len() != haystack.len() {
+        // Fallback for Turkish İ/ı byte-length mismatch: case-insensitive char scan
+        return low_h.replace(&low_n, replacement);
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (idx, _) in low_h.match_indices(&low_n) {
+        out.push_str(&haystack[last..idx]);
+        out.push_str(replacement);
+        last = idx + low_n.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}

@@ -1,0 +1,463 @@
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use rustexcel_core::{
+    col_index_to_letters, CellStyle, ColumnData, HAlign, NumberFormat, Sheet, Workbook,
+};
+
+use crate::IoError;
+
+/// Streams a `Workbook` directly into an MS Excel-compatible `.xlsx` archive with minimal RAM overhead.
+/// Uses `wb.string_pool` directly as `xl/sharedStrings.xml` (1-pass, zero string duplication!).
+pub fn write_xlsx(wb: &Workbook, path: &Path) -> Result<(), IoError> {
+    write_xlsx_internal(wb, path, None)
+}
+
+/// Exports ONLY the currently visible (filtered) rows of `sheet_idx` to a new `.xlsx` file.
+pub fn export_visible_xlsx(wb: &Workbook, sheet_idx: usize, path: &Path) -> Result<(), IoError> {
+    write_xlsx_internal(wb, path, Some(sheet_idx))
+}
+
+fn write_xlsx_internal(
+    wb: &Workbook,
+    path: &Path,
+    only_visible_sheet: Option<usize>,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    let mut zip = ZipWriter::new(BufWriter::with_capacity(512 * 1024, file));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let sheet_indices: Vec<usize> = match only_visible_sheet {
+        Some(idx) => vec![idx],
+        None => (0..wb.sheets.len()).collect(),
+    };
+
+    // 1. [Content_Types].xml
+    zip.start_file("[Content_Types].xml", opts)?;
+    write!(
+        zip,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#
+    )?;
+    for i in 1..=sheet_indices.len() {
+        write!(
+            zip,
+            r#"
+  <Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+        )?;
+    }
+    write!(zip, "\n</Types>")?;
+
+    // 2. _rels/.rels
+    zip.start_file("_rels/.rels", opts)?;
+    write!(
+        zip,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#
+    )?;
+
+    // 3. xl/workbook.xml
+    zip.start_file("xl/workbook.xml", opts)?;
+    write!(
+        zip,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>"#
+    )?;
+    for (pos, &s_idx) in sheet_indices.iter().enumerate() {
+        let id = pos + 1;
+        let name = escape_xml(&wb.sheets[s_idx].name);
+        write!(
+            zip,
+            "\n    <sheet name=\"{name}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>"
+        )?;
+    }
+    write!(zip, "\n  </sheets>\n</workbook>")?;
+
+    // 4. xl/_rels/workbook.xml.rels
+    zip.start_file("xl/_rels/workbook.xml.rels", opts)?;
+    write!(
+        zip,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#
+    )?;
+    for i in 1..=sheet_indices.len() {
+        write!(
+            zip,
+            "\n  <Relationship Id=\"rId{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>"
+        )?;
+    }
+    let styles_rid = sheet_indices.len() + 1;
+    let sst_rid = sheet_indices.len() + 2;
+    write!(
+        zip,
+        "\n  <Relationship Id=\"rId{styles_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+    )?;
+    write!(
+        zip,
+        "\n  <Relationship Id=\"rId{sst_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>"
+    )?;
+    write!(zip, "\n</Relationships>")?;
+
+    // 5. xl/styles.xml
+    zip.start_file("xl/styles.xml", opts)?;
+    write_styles_xml(&mut zip, wb.style_table.all())?;
+
+    // 6. xl/sharedStrings.xml (streamed directly from StringPool!)
+    zip.start_file("xl/sharedStrings.xml", opts)?;
+    let pool_len = wb.string_pool.len();
+    write!(
+        zip,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{pool_len}\" uniqueCount=\"{pool_len}\">"
+    )?;
+    for id in 0..pool_len as u32 {
+        let s = wb.string_pool.get(id);
+        write!(zip, "<si><t xml:space=\"preserve\">")?;
+        write_escaped_xml(&mut zip, s)?;
+        write!(zip, "</t></si>")?;
+    }
+    write!(zip, "</sst>")?;
+
+    // 7. xl/worksheets/sheet{i}.xml
+    for (pos, &s_idx) in sheet_indices.iter().enumerate() {
+        let entry_name = format!("xl/worksheets/sheet{}.xml", pos + 1);
+        zip.start_file(&entry_name, opts)?;
+        let visible_only = only_visible_sheet.is_some();
+        write_sheet_xml(&mut zip, &wb.sheets[s_idx], visible_only)?;
+    }
+
+    zip.finish()?;
+    Ok(())
+}
+
+fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoError> {
+    write!(
+        w,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
+    )?;
+
+    // Fonts (1 per style for exact mapping)
+    write!(w, "\n  <fonts count=\"{}\">", styles.len())?;
+    for st in styles {
+        write!(w, "\n    <font>")?;
+        if st.bold {
+            write!(w, "<b/>")?;
+        }
+        if st.italic {
+            write!(w, "<i/>")?;
+        }
+        if st.underline {
+            write!(w, "<u/>")?;
+        }
+        write!(w, "<sz val=\"{}\"/>", st.font_size)?;
+        if let Some(c) = st.font_color {
+            write!(w, "<color rgb=\"{}\"/>", c.to_argb_hex())?;
+        }
+        write!(w, "<name val=\"Calibri\"/></font>")?;
+    }
+    write!(w, "\n  </fonts>")?;
+
+    // Fills (0=none, 1=gray125 required by Excel, 2..=solid fills)
+    let mut fill_indices = Vec::with_capacity(styles.len());
+    let mut custom_fills = Vec::new();
+    for st in styles {
+        if let Some(bg) = st.bg_color {
+            let idx = 2 + custom_fills.len();
+            custom_fills.push(bg);
+            fill_indices.push(idx);
+        } else {
+            fill_indices.push(0);
+        }
+    }
+    write!(w, "\n  <fills count=\"{}\">", 2 + custom_fills.len())?;
+    write!(
+        w,
+        "\n    <fill><patternFill patternType=\"none\"/></fill>\n    <fill><patternFill patternType=\"gray125\"/></fill>"
+    )?;
+    for bg in custom_fills {
+        write!(
+            w,
+            "\n    <fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
+            bg.to_argb_hex()
+        )?;
+    }
+    write!(w, "\n  </fills>")?;
+
+    // Borders (0=none, 1=thin)
+    write!(
+        w,
+        r#"
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal/></border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#
+    )?;
+
+    // cellXfs
+    write!(w, "\n  <cellXfs count=\"{}\">", styles.len())?;
+    for (idx, st) in styles.iter().enumerate() {
+        let nf = match st.num_fmt {
+            NumberFormat::General => 0,
+            NumberFormat::Integer => 1,
+            NumberFormat::Decimal2 => 2,
+            NumberFormat::Percent => 10,
+            NumberFormat::CurrencyTry | NumberFormat::CurrencyUsd => 4,
+            NumberFormat::DateIso | NumberFormat::DateTr => 14,
+            NumberFormat::Custom(_) => 0,
+        };
+        let border_id = if st.border_thin { 1 } else { 0 };
+        let fill_id = fill_indices[idx];
+        let has_align = st.h_align != HAlign::General || st.wrap_text;
+        write!(
+            w,
+            "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
+            if fill_id > 0 { 1 } else { 0 },
+            border_id,
+            if has_align { 1 } else { 0 }
+        )?;
+        if has_align {
+            let h = match st.h_align {
+                HAlign::General => "general",
+                HAlign::Left => "left",
+                HAlign::Center => "center",
+                HAlign::Right => "right",
+            };
+            write!(
+                w,
+                "<alignment horizontal=\"{h}\" wrapText=\"{}\"/>",
+                if st.wrap_text { 1 } else { 0 }
+            )?;
+        }
+        write!(w, "</xf>")?;
+    }
+    write!(w, "\n  </cellXfs>\n</styleSheet>")?;
+    Ok(())
+}
+
+fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Result<(), IoError> {
+    write!(
+        w,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
+    )?;
+
+    if sheet.freeze_rows > 0 || sheet.freeze_cols > 0 {
+        write!(
+            w,
+            "\n  <sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane xSplit=\"{}\" ySplit=\"{}\" state=\"frozen\"/></sheetView></sheetViews>",
+            sheet.freeze_cols, sheet.freeze_rows
+        )?;
+    }
+
+    // Column widths
+    if !sheet.col_widths.is_empty() {
+        write!(w, "\n  <cols>")?;
+        for (i, &px) in sheet.col_widths.iter().enumerate() {
+            let excel_w = ((px - 8.0) / 7.5).max(4.0);
+            let idx1 = i + 1;
+            write!(
+                w,
+                "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"/>"
+            )?;
+        }
+        write!(w, "</cols>")?;
+    }
+
+    // Precompute column letters once (`A`, `B`, ..., `AA`) to avoid per-cell allocations
+    let col_count = sheet.col_count();
+    let col_letters: Vec<String> = (0..col_count).map(col_index_to_letters).collect();
+
+    write!(w, "\n  <sheetData>")?;
+
+    let row_iter_len = if visible_only && sheet.filter.has_active_rules() {
+        sheet.filter.visible_rows.len()
+    } else {
+        sheet.row_count
+    };
+
+    for out_idx in 0..row_iter_len {
+        let phys_row = if visible_only && sheet.filter.has_active_rules() {
+            sheet.filter.visible_rows[out_idx] as usize
+        } else {
+            out_idx
+        };
+        let out_row_1based = out_idx + 1;
+
+        // Quick scan to skip completely empty rows
+        let mut has_any = false;
+        for c in 0..col_count {
+            if !sheet.columns[c].is_cell_empty(phys_row) || sheet.get_style_id(phys_row, c) != 0 {
+                has_any = true;
+                break;
+            }
+        }
+        if !has_any {
+            continue;
+        }
+
+        write!(w, "<row r=\"{out_row_1based}\">")?;
+        for c in 0..col_count {
+            let col = &sheet.columns[c];
+            let sid = sheet.get_style_id(phys_row, c);
+            let empty = col.is_cell_empty(phys_row);
+            if empty && sid == 0 {
+                continue;
+            }
+
+            let col_ref = &col_letters[c];
+            let style_attr = if sid != 0 {
+                format!(" s=\"{sid}\"")
+            } else {
+                String::new()
+            };
+
+            if empty {
+                write!(w, "<c r=\"{col_ref}{out_row_1based}\"{style_attr}/>")?;
+                continue;
+            }
+
+            match col {
+                ColumnData::Int { values, .. } => {
+                    write!(
+                        w,
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{}</v></c>",
+                        values[phys_row]
+                    )?;
+                }
+                ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
+                    write!(
+                        w,
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{}</v></c>",
+                        values[phys_row]
+                    )?;
+                }
+                ColumnData::Bool { values, .. } => {
+                    write!(
+                        w,
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\"><v>{}</v></c>",
+                        if values.get(phys_row) { 1 } else { 0 }
+                    )?;
+                }
+                ColumnData::Text { ids, .. } => {
+                    write!(
+                        w,
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{}</v></c>",
+                        ids[phys_row]
+                    )?;
+                }
+                ColumnData::Mixed { values } => {
+                    use rustexcel_core::column::CompactValue;
+                    match values[phys_row] {
+                        CompactValue::Empty => {}
+                        CompactValue::Int(v) => {
+                            write!(
+                                w,
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{v}</v></c>"
+                            )?;
+                        }
+                        CompactValue::Float(v) | CompactValue::Date(v) => {
+                            write!(
+                                w,
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{v}</v></c>"
+                            )?;
+                        }
+                        CompactValue::Bool(b) => {
+                            write!(
+                                w,
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\"><v>{}</v></c>",
+                                if b { 1 } else { 0 }
+                            )?;
+                        }
+                        CompactValue::Text(id) => {
+                            write!(
+                                w,
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
+                            )?;
+                        }
+                        CompactValue::Error(id) => {
+                            write!(
+                                w,
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
+                            )?;
+                        }
+                    }
+                }
+                ColumnData::Empty { .. } => {}
+            }
+        }
+        write!(w, "</row>")?;
+    }
+
+    write!(w, "</sheetData>")?;
+
+    if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 {
+        let last_col = &col_letters[col_count - 1];
+        write!(
+            w,
+            "\n  <autoFilter ref=\"A1:{last_col}{row_iter_len}\"/>"
+        )?;
+    }
+
+    write!(w, "\n</worksheet>")?;
+    Ok(())
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn write_escaped_xml<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+    let mut last = 0;
+    for (i, ch) in s.char_indices() {
+        let esc = match ch {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&apos;"),
+            c if !is_valid_xml_char(c) => Some(""),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if i > last {
+                w.write_all(&s.as_bytes()[last..i])?;
+            }
+            w.write_all(rep.as_bytes())?;
+            last = i + ch.len_utf8();
+        }
+    }
+    if last < s.len() {
+        w.write_all(&s.as_bytes()[last..])?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_valid_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}

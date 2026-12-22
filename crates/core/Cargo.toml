@@ -1,0 +1,16 @@
+[package]
+name = "rustexcel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ahash = "0.8"
+bincode = "1.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+lz4_flex = "0.11"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"

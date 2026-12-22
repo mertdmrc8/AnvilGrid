@@ -1,0 +1,627 @@
+//! Uygulama durumu (`AppState`), seçim modeli, pano (Excel TSV) kopyala/yapıştır ve
+//! arka plan dosya/güncelleme iletişim kanalları.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use rustexcel_core::{
+    col_index_to_letters, AHashSet, CellValue, FindMatch, SelectionStats, UniqueColumnValues,
+    Workbook,
+};
+
+use crate::updater::{ReleaseInfo, UpdateEvent};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RibbonTab {
+    File,
+    Home,
+    Data,
+    Formulas,
+    View,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellCoord {
+    /// Visual row index (0..visible_row_count).
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Selection {
+    pub anchor: CellCoord,
+    pub focus: CellCoord,
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        let origin = CellCoord { row: 0, col: 0 };
+        Self {
+            anchor: origin,
+            focus: origin,
+        }
+    }
+}
+
+impl Selection {
+    pub fn normalized(&self) -> (usize, usize, usize, usize) {
+        (
+            self.anchor.row.min(self.focus.row),
+            self.anchor.row.max(self.focus.row),
+            self.anchor.col.min(self.focus.col),
+            self.anchor.col.max(self.focus.col),
+        )
+    }
+
+    pub fn set_single(&mut self, row: usize, col: usize) {
+        let c = CellCoord { row, col };
+        self.anchor = c;
+        self.focus = c;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConditionKind {
+    None,
+    Equals,
+    NotEquals,
+    Contains,
+    NotContains,
+    StartsWith,
+    EndsWith,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
+    Between,
+    IsBlank,
+    IsNotBlank,
+}
+
+pub struct FilterPopupState {
+    pub col: usize,
+    pub anchor_pos: egui::Pos2,
+    pub unique: UniqueColumnValues,
+    pub search_query: String,
+    pub selected_values: AHashSet<String>,
+    pub include_blanks: bool,
+    pub all_selected: bool,
+    pub cond_kind: ConditionKind,
+    pub cond_val1: String,
+    pub cond_val2: String,
+}
+
+pub struct FindDialogState {
+    pub open: bool,
+    pub replace_mode: bool,
+    pub find_text: String,
+    pub replace_text: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<FindMatch>,
+    pub current_match: usize,
+    pub status: String,
+}
+
+impl Default for FindDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            replace_mode: false,
+            find_text: String::new(),
+            replace_text: String::new(),
+            case_sensitive: false,
+            matches: Vec::new(),
+            current_match: 0,
+            status: String::new(),
+        }
+    }
+}
+
+pub enum BgTaskResult {
+    OpenedWorkbook {
+        result: Result<Workbook, String>,
+        elapsed_ms: u128,
+    },
+}
+
+pub struct AppState {
+    pub wb: Workbook,
+    pub active_tab: RibbonTab,
+    pub selection: Selection,
+    pub is_dragging_selection: bool,
+
+    // Virtual 64-bit scroll offsets (in pixels) so 1M+ rows never suffer f32 precision loss
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub zoom: f32,
+    pub show_gridlines: bool,
+
+    // Inline / Formula bar editing
+    pub editing: bool,
+    pub edit_buffer: String,
+    pub name_box_buffer: String,
+    pub formula_bar_focused: bool,
+
+    // Column resizing
+    pub resizing_col: Option<(usize, f32, f32)>,
+
+    // Popups & Dialogs
+    pub filter_popup: Option<FilterPopupState>,
+    pub find_dialog: FindDialogState,
+    pub confirm_delete_filtered_open: bool,
+    pub rename_sheet_modal: Option<(usize, String)>,
+
+    // Cached Status Bar stats
+    pub cached_stats: SelectionStats,
+    pub stats_dirty: bool,
+    pub status_message: String,
+    pub last_ram_mb: f64,
+    pub last_ram_check: Instant,
+
+    // Background I/O channel
+    pub busy_label: Option<String>,
+    pub bg_tx: Sender<BgTaskResult>,
+    pub bg_rx: Receiver<BgTaskResult>,
+
+    // Auto-updater state
+    pub update_tx: Sender<UpdateEvent>,
+    pub update_rx: Receiver<UpdateEvent>,
+    pub available_update: Option<ReleaseInfo>,
+    pub update_modal_open: bool,
+    pub update_status: String,
+    pub updating_now: bool,
+
+    // Formula language preference (for Phase 2 preview / Ribbon toggle)
+    pub turkish_formulas: bool,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let mut s = Self {
+            wb: Workbook::new_empty(),
+            active_tab: RibbonTab::Home,
+            selection: Selection::default(),
+            is_dragging_selection: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            zoom: 1.0,
+            show_gridlines: true,
+            editing: false,
+            edit_buffer: String::new(),
+            name_box_buffer: "A1".to_string(),
+            formula_bar_focused: false,
+            resizing_col: None,
+            filter_popup: None,
+            find_dialog: FindDialogState::default(),
+            confirm_delete_filtered_open: false,
+            rename_sheet_modal: None,
+            cached_stats: SelectionStats::default(),
+            stats_dirty: true,
+            status_message: "Hazır — Dosya açmak için Ctrl+O veya sürükleyip bırakın".to_string(),
+            last_ram_mb: 0.0,
+            last_ram_check: Instant::now(),
+            busy_label: None,
+            bg_tx,
+            bg_rx,
+            update_tx,
+            update_rx,
+            available_update: None,
+            update_modal_open: false,
+            update_status: String::new(),
+            updating_now: false,
+            turkish_formulas: true,
+        };
+        s.refresh_ram_usage();
+        s
+    }
+
+    pub fn refresh_ram_usage(&mut self) {
+        if let Some(usage) = memory_stats::memory_stats() {
+            self.last_ram_mb = usage.physical_mem as f64 / (1024.0 * 1024.0);
+        }
+        self.last_ram_check = Instant::now();
+    }
+
+    pub fn sync_formula_bar_from_selection(&mut self) {
+        let c = self.selection.anchor;
+        let sheet = self.wb.active_sheet();
+        let phys_row = sheet.filter.physical_row(c.row).unwrap_or(c.row);
+        self.name_box_buffer = format!("{}{}", col_index_to_letters(c.col), phys_row + 1);
+
+        if let Some(formula) = sheet.formulas.get(&(phys_row as u32, c.col as u32)) {
+            self.edit_buffer = formula.clone();
+        } else {
+            let mut buf = String::new();
+            sheet.format_cell_into(
+                phys_row,
+                c.col,
+                &self.wb.string_pool,
+                &self.wb.style_table,
+                &mut buf,
+            );
+            self.edit_buffer = buf;
+        }
+        self.stats_dirty = true;
+    }
+
+    pub fn commit_edit(&mut self) {
+        if !self.editing && !self.formula_bar_focused {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        let c = self.selection.anchor;
+        let phys_row = self.wb.sheets[s_idx]
+            .filter
+            .physical_row(c.row)
+            .unwrap_or(c.row);
+        let text = self.edit_buffer.clone();
+        if text.starts_with('=') {
+            self.wb.sheets[s_idx]
+                .formulas
+                .insert((phys_row as u32, c.col as u32), text.clone());
+            self.wb
+                .set_cell_with_undo(s_idx, phys_row, c.col, CellValue::Text(text));
+        } else {
+            self.wb.sheets[s_idx]
+                .formulas
+                .remove(&(phys_row as u32, c.col as u32));
+            let val = CellValue::parse_user_input(&text);
+            self.wb.set_cell_with_undo(s_idx, phys_row, c.col, val);
+        }
+        self.editing = false;
+        self.formula_bar_focused = false;
+        self.stats_dirty = true;
+    }
+
+    pub fn start_open_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Excel & Tablo Dosyaları",
+                &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
+            )
+            .add_filter("Tüm Dosyalar", &["*"])
+            .pick_file()
+        {
+            self.open_path_async(path);
+        }
+    }
+
+    pub fn open_path_async(&mut self, path: PathBuf) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dosya")
+            .to_string();
+        self.busy_label = Some(format!("Açılıyor: {} ...", fname));
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = rustexcel_io::open_workbook(&path).map_err(|e| e.to_string());
+            let _ = tx.send(BgTaskResult::OpenedWorkbook {
+                result: res,
+                elapsed_ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    pub fn save_current_or_prompt(&mut self, save_as: bool) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let target = if !save_as {
+            self.wb.file_path.clone()
+        } else {
+            None
+        };
+
+        let path = match target {
+            Some(p)
+                if matches!(
+                    p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase()).as_deref(),
+                    Some("xlsx" | "csv" | "tsv")
+                ) =>
+            {
+                p
+            }
+            _ => match rfd::FileDialog::new()
+                .set_file_name("kitap.xlsx")
+                .add_filter("Excel Çalışma Kitabı (*.xlsx)", &["xlsx"])
+                .add_filter("CSV (Noktalı Virgül - Türkçe Excel) (*.csv)", &["csv"])
+                .add_filter("TSV (Sekme Ayırmalı) (*.tsv)", &["tsv"])
+                .save_file()
+            {
+                Some(p) => p,
+                None => return,
+            },
+        };
+
+        let t0 = Instant::now();
+        match rustexcel_io::save_workbook(&self.wb, &path) {
+            Ok(()) => {
+                self.wb.file_path = Some(path.clone());
+                self.wb.dirty = false;
+                self.status_message = format!(
+                    "Kaydedildi: {} ({} ms)",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    t0.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("Kaydetme hatası: {}", e);
+            }
+        }
+    }
+
+    pub fn export_visible_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("filtrelenmis_veri.xlsx")
+            .add_filter("Excel Çalışma Kitabı (*.xlsx)", &["xlsx"])
+            .add_filter("CSV (*.csv)", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let t0 = Instant::now();
+        let s_idx = self.wb.active_sheet;
+        match rustexcel_io::export_visible_rows(&self.wb, s_idx, &path) {
+            Ok(()) => {
+                self.status_message = format!(
+                    "Yalnızca görünür satırlar dışa aktarıldı: {} ({} ms)",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    t0.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("Dışa aktarma hatası: {}", e);
+            }
+        }
+    }
+
+    pub fn copy_selection_to_clipboard(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let sheet = self.wb.active_sheet();
+        let vis_total = sheet.filter.visible_row_count(sheet.row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 50_000);
+        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+
+        let mut out = String::new();
+        let mut cell_buf = String::with_capacity(64);
+        for vr in r0..=end_r {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            for c in c0..=end_c {
+                if c > c0 {
+                    out.push('\t');
+                }
+                sheet.format_cell_into(
+                    pr,
+                    c,
+                    &self.wb.string_pool,
+                    &self.wb.style_table,
+                    &mut cell_buf,
+                );
+                out.push_str(&cell_buf);
+            }
+            if vr < end_r {
+                out.push('\n');
+            }
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(out);
+            self.status_message = format!(
+                "{} satır × {} sütun panoya kopyalandı",
+                end_r - r0 + 1,
+                end_c.saturating_sub(c0) + 1
+            );
+        }
+    }
+
+    pub fn paste_from_clipboard(&mut self) {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return;
+        };
+        let Ok(text) = cb.get_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        let start_vr = self.selection.anchor.row;
+        let start_c = self.selection.anchor.col;
+        let mut pasted = 0usize;
+
+        for (dr, line) in text.lines().enumerate() {
+            let vr = start_vr + dr;
+            let phys = self.wb.sheets[s_idx]
+                .filter
+                .physical_row(vr)
+                .unwrap_or(vr);
+            for (dc, field) in line.split('\t').enumerate() {
+                let val = CellValue::parse_user_input(field);
+                self.wb.sheets[s_idx].set_cell_raw(
+                    phys,
+                    start_c + dc,
+                    val,
+                    &mut self.wb.string_pool,
+                );
+                pasted += 1;
+            }
+        }
+        self.wb.dirty = true;
+        if self.wb.sheets[s_idx].filter.has_active_rules() {
+            self.wb.recompute_filter(s_idx);
+        }
+        self.sync_formula_bar_from_selection();
+        self.status_message = format!("{} hücre yapıştırıldı", pasted);
+    }
+
+    pub fn clear_selected_cells(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let vis_total = self.wb.sheets[s_idx]
+            .filter
+            .visible_row_count(self.wb.sheets[s_idx].row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1));
+        let end_c = c1.min(self.wb.sheets[s_idx].col_count().saturating_sub(1));
+        let mut changes = Vec::new();
+
+        for vr in r0..=end_r {
+            let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
+                continue;
+            };
+            for c in c0..=end_c {
+                let old = self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool);
+                if !old.is_empty() {
+                    self.wb.sheets[s_idx].set_cell_raw(
+                        pr,
+                        c,
+                        CellValue::Empty,
+                        &mut self.wb.string_pool,
+                    );
+                    changes.push((pr, c, old, CellValue::Empty));
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsBatch {
+                sheet_idx: s_idx,
+                changes,
+            });
+            self.wb.dirty = true;
+            self.sync_formula_bar_from_selection();
+        }
+    }
+
+    pub fn delete_selected_rows(&mut self) {
+        let (r0, r1, _, _) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let mut phys_rows = Vec::new();
+        for vr in r0..=r1 {
+            if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
+                phys_rows.push(pr as u32);
+            }
+        }
+        let t0 = Instant::now();
+        let deleted = self.wb.delete_rows_by_indices(s_idx, &phys_rows, true);
+        if deleted > 0 {
+            self.selection.set_single(r0.min(self.wb.sheets[s_idx].row_count.saturating_sub(1)), self.selection.anchor.col);
+            self.sync_formula_bar_from_selection();
+            self.refresh_ram_usage();
+            self.status_message = format!(
+                "{} satır silindi ({} ms) — RAM: {:.0} MB",
+                deleted,
+                t0.elapsed().as_millis(),
+                self.last_ram_mb
+            );
+        }
+    }
+
+    pub fn execute_delete_filtered_visible_rows(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let t0 = Instant::now();
+        let deleted = self.wb.delete_filtered_visible_rows(s_idx);
+        self.scroll_y = 0.0;
+        self.selection.set_single(0, 0);
+        self.sync_formula_bar_from_selection();
+        self.refresh_ram_usage();
+        self.status_message = format!(
+            "Filtrelenen {} satır anında silindi ({} ms) — RAM: {:.0} MB (Ctrl+Z ile geri alınabilir)",
+            deleted,
+            t0.elapsed().as_millis(),
+            self.last_ram_mb
+        );
+    }
+
+    pub fn execute_keep_only_filtered_rows(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let t0 = Instant::now();
+        let deleted = self.wb.delete_filtered_hidden_rows(s_idx);
+        self.scroll_y = 0.0;
+        self.selection.set_single(0, 0);
+        self.sync_formula_bar_from_selection();
+        self.refresh_ram_usage();
+        self.status_message = format!(
+            "Gizli {} satır silindi, yalnızca filtrelenenler tutuldu ({} ms) — RAM: {:.0} MB",
+            deleted,
+            t0.elapsed().as_millis(),
+            self.last_ram_mb
+        );
+    }
+
+    pub fn poll_background_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            self.busy_label = None;
+            match ev {
+                BgTaskResult::OpenedWorkbook { result, elapsed_ms } => match result {
+                    Ok(wb) => {
+                        let rows = wb.active_sheet().row_count;
+                        let cols = wb.active_sheet().col_count();
+                        let sheets = wb.sheets.len();
+                        self.wb = wb;
+                        self.scroll_x = 0.0;
+                        self.scroll_y = 0.0;
+                        self.selection = Selection::default();
+                        self.filter_popup = None;
+                        self.sync_formula_bar_from_selection();
+                        self.refresh_ram_usage();
+                        self.status_message = format!(
+                            "Açıldı: {} sayfa, {} satır × {} sütun ({} ms) — RAM: {:.0} MB",
+                            sheets, rows, cols, elapsed_ms, self.last_ram_mb
+                        );
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Dosya açılamadı: {}", e);
+                    }
+                },
+            }
+            ctx.request_repaint();
+        }
+
+        while let Ok(uev) = self.update_rx.try_recv() {
+            match uev {
+                UpdateEvent::UpToDate => {
+                    self.update_status =
+                        format!("Güncel sürüm kullanıyorsunuz (v{})", crate::updater::CURRENT_VERSION);
+                }
+                UpdateEvent::Available(info) => {
+                    self.update_status = format!("Yeni sürüm mevcut: v{}", info.version);
+                    self.available_update = Some(info);
+                }
+                UpdateEvent::Error(e) => {
+                    self.update_status = e;
+                }
+                UpdateEvent::DownloadFinished(new_exe) => {
+                    self.updating_now = false;
+                    // Relaunch new binary and exit cleanly
+                    let mut cmd = std::process::Command::new(&new_exe);
+                    if let Some(ref p) = self.wb.file_path {
+                        cmd.arg(p);
+                    }
+                    if cmd.spawn().is_ok() {
+                        std::process::exit(0);
+                    } else {
+                        self.update_status =
+                            "Güncelleme indirildi — lütfen uygulamayı yeniden başlatın.".to_string();
+                    }
+                }
+                UpdateEvent::DownloadError(e) => {
+                    self.updating_now = false;
+                    self.update_status = e;
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if self.last_ram_check.elapsed().as_secs() >= 2 {
+            self.refresh_ram_usage();
+        }
+    }
+}
