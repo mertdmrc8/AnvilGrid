@@ -5,6 +5,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod charts;
+mod context_menu;
 mod dialogs;
 mod filter_popup;
 mod fonts;
@@ -95,9 +97,11 @@ impl eframe::App for RustExcelApp {
                 grid::draw_spreadsheet_grid(ui, &mut self.state);
             });
 
-        // AutoFilter Açılır Penceresi, Şerit Seçicileri (Font/Renk/Kenarlık) ve Diyaloglar
+        // AutoFilter Açılır Penceresi, Şerit Seçicileri, Sağ Tık Menüleri, Canlı Grafikler ve Diyaloglar
         ribbon::draw_ribbon_popups(ctx, &mut self.state);
         filter_popup::draw_filter_popup(ctx, &mut self.state);
+        context_menu::draw_context_menu(ctx, &mut self.state);
+        charts::draw_charts_panel(ctx, &mut self.state);
         dialogs::draw_dialogs(ctx, &mut self.state);
 
         // Yeni lazy-load font yüklendiyse GPU font atlasını güncelle
@@ -162,6 +166,8 @@ mod ui_smoke_tests {
                 });
             ribbon::draw_ribbon_popups(ctx, state);
             filter_popup::draw_filter_popup(ctx, state);
+            context_menu::draw_context_menu(ctx, state);
+            charts::draw_charts_panel(ctx, state);
             dialogs::draw_dialogs(ctx, state);
             state.fonts.flush_if_dirty(ctx);
         });
@@ -390,6 +396,109 @@ mod ui_smoke_tests {
         state.sort_dialog.use_col3 = true;
         run_frame(&ctx, &mut state, vec![]);
         state.sort_dialog.open = false;
+    }
+
+    #[test]
+    fn test_ui_v3_pivot_charts_and_command_palette() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // Örnek satış tablosu
+        let data = [
+            ("Kategori", "Bölge", "Tutar"),
+            ("Elektronik", "Marmara", "1500"),
+            ("Gıda", "Ege", "800"),
+            ("Elektronik", "Ege", "1200"),
+            ("Tekstil", "Marmara", "950"),
+        ];
+        for (r, (k, b, t)) in data.iter().enumerate() {
+            state.wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*k).into()), &mut state.wb.string_pool);
+            state.wb.sheets[0].set_cell_raw(r, 1, CellValue::Text((*b).into()), &mut state.wb.string_pool);
+            if r == 0 {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Text((*t).into()), &mut state.wb.string_pool);
+            } else {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Int(t.parse().unwrap()), &mut state.wb.string_pool);
+            }
+        }
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 1. Özet Tablo (Pivot) diyaloğu + oluşturma
+        state.open_pivot_dialog();
+        run_frame(&ctx, &mut state, vec![]);
+        state.pivot_dialog.open = false;
+        let pidx = rustexcel_core::create_pivot_sheet(
+            &mut state.wb,
+            &rustexcel_core::PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: Some(1),
+                val_col: 2,
+                agg: rustexcel_core::PivotAgg::Sum,
+                has_header: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.wb.active_sheet, pidx);
+        run_frame(&ctx, &mut state, vec![]);
+
+        // 2. Canlı Grafik Penceresi: Sütun, Çizgi ve Pasta grafiklerini tek tek çiz!
+        state.wb.active_sheet = 0;
+        for kind in [
+            rustexcel_core::ChartKind::Bar,
+            rustexcel_core::ChartKind::Line,
+            rustexcel_core::ChartKind::Pie,
+        ] {
+            state.wb.sheets[0].charts.clear();
+            state.wb.sheets[0].charts.push(rustexcel_core::ChartSpec {
+                title: kind.label().to_string(),
+                kind,
+                label_col: 0,
+                value_col: 2,
+                r0: 1,
+                r1: 4,
+            });
+            state.charts_window_open = true;
+            state.active_chart_idx = 0;
+            run_frame(&ctx, &mut state, vec![]);
+        }
+
+        // 3. Komut Paleti (Ctrl+K) arama + çizim
+        state.command_palette_open = true;
+        state.command_palette_query = "pivot".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.command_palette_open = false;
+
+        // 4. MS Excel 365 Sağ Tık Menüleri (Hücre, Satır Başlığı, Sütun Başlığı) + Mini Toolbar!
+        for target in [
+            context_menu::ContextMenuTarget::Cell { phys_row: 1, col: 0 },
+            context_menu::ContextMenuTarget::RowHeader { phys_row: 1 },
+            context_menu::ContextMenuTarget::ColHeader { col: 0 },
+        ] {
+            state.context_menu = Some(context_menu::ContextMenuState {
+                target,
+                pos: Pos2::new(260.0, 260.0),
+                search_query: String::new(),
+                just_opened: true,
+                pick_from_list_open: true,
+                col_unique_preview: vec!["Elektronik".into(), "Gıda".into()],
+            });
+            run_frame(&ctx, &mut state, vec![]);
+            assert!(state.context_menu.is_some());
+            // Escape ile temizce kapanmalı
+            run_frame(
+                &ctx,
+                &mut state,
+                vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(state.context_menu.is_none());
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use rustexcel_core::{
     ValidationKind, DEFAULT_ROW_HEIGHT,
 };
 
+use crate::context_menu::{collect_column_pick_list, ContextMenuState, ContextMenuTarget};
 use crate::filter_popup::open_filter_popup;
 use crate::state::{AppState, CellCoord};
 use crate::theme::{bold_font, regular_font, ExcelPalette};
@@ -905,70 +906,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // 5. Sağ Tık Bağlam Menüsü (Seçimi korur; seçili olmayan satıra sağ tıklandıysa o satırı seçer)
-    let sel_row_count = state.selected_visual_rows().len();
-    response.context_menu(|ui| {
-        if ui.button("Kopyala (Ctrl+C)").clicked() {
-            state.copy_selection_to_clipboard();
-            ui.close_menu();
-        }
-        if ui.button("Yapıştır (Ctrl+V)").clicked() {
-            state.paste_from_clipboard();
-            ui.close_menu();
-        }
-        if ui.button("İçeriği Temizle (Del)").clicked() {
-            state.clear_selected_cells();
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button("Üste Satır Ekle").clicked() {
-            let s_idx = state.wb.active_sheet;
-            let vr = state.selection.anchor.row;
-            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-            state.wb.sheets[s_idx].insert_empty_row(pr);
-            state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                sheet_idx: s_idx,
-                at_row: pr,
-            });
-            state.wb.dirty = true;
-            state.sync_formula_bar_from_selection();
-            ui.close_menu();
-        }
-        let del_label = if sel_row_count > 1 {
-            format!("Seçili {} Satırı Sil (Ctrl+-)", sel_row_count)
-        } else {
-            "Seçili Satırı Sil (Ctrl+-)".to_string()
-        };
-        if ui
-            .button(
-                egui::RichText::new(del_label)
-                    .font(bold_font(12.0))
-                    .color(pal.danger_red),
-            )
-            .clicked()
-        {
-            state.delete_selected_rows();
-            ui.close_menu();
-        }
-        if state.wb.active_sheet().filter.has_active_rules() {
-            ui.separator();
-            if ui
-                .button(
-                    egui::RichText::new("Filtrelenen TÜM Görünür Satırları Sil")
-                        .font(bold_font(12.0))
-                        .color(pal.danger_red),
-                )
-                .clicked()
-            {
-                state.confirm_delete_filtered_open = true;
-                ui.close_menu();
-            }
-            if ui.button("Sadece Filtrelenen Satırları Tut").clicked() {
-                state.execute_keep_only_filtered_rows();
-                ui.close_menu();
-            }
-        }
-    });
+    // 5. Sağ tık menüsü `context_menu::draw_context_menu` ile (Hücre / Satır Başlığı / Sütun Başlığı + Mini Toolbar) çizilir.
 
     // 6. 64-bit Kaydırma Çubukları
     draw_vertical_scrollbar(
@@ -1019,10 +957,14 @@ fn handle_grid_pointer(
 ) {
     if state.active_ribbon_popup.is_some()
         || state.filter_popup.is_some()
+        || state.context_menu.is_some()
         || state.confirm_close_open
         || state.cond_fmt_dialog.open
         || state.validation_dialog.open
         || state.comment_dialog.open
+        || state.pivot_dialog.open
+        || state.chart_dialog.open
+        || state.command_palette_open
     {
         return;
     }
@@ -1119,30 +1061,90 @@ fn handle_grid_pointer(
         }
     }
 
-    // Sağ tık: seçili olmayan bir satıra/hücreye sağ tıklandıysa önce onu seç, seçiliyse çoklu seçimi KORU!
+    // Sağ tık: MS Excel 365 Hücre / Satır Başlığı / Sütun Başlığı menüsünü + Mini Toolbar'ı aç!
+    // Seçili satıra/hücreye sağ tıklandıysa çoklu seçimi KORUR; dışına tıklandıysa önce onu seçer.
     if response.secondary_clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
+            // 1. Sütun başlığı sağ tıkı
+            if pos.y < cells_rect.min.y && pos.x >= cells_rect.min.x {
+                if let Some(&(c, _, _)) = visible_cols
+                    .iter()
+                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
+                {
+                    let (_, _, sc0, sc1) = state.selection.normalized();
+                    if !(c >= sc0 && c <= sc1) {
+                        state.selected_extra_rows.clear();
+                        state.selection.anchor = CellCoord { row: 0, col: c };
+                        state.selection.focus = CellCoord {
+                            row: vis_rows_total.saturating_sub(1),
+                            col: c,
+                        };
+                        state.is_full_row_selection = false;
+                        state.sync_formula_bar_from_selection();
+                    }
+                    state.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::ColHeader { col: c },
+                        pos,
+                        search_query: String::new(),
+                        just_opened: true,
+                        pick_from_list_open: false,
+                        col_unique_preview: Vec::new(),
+                    });
+                    return;
+                }
+            }
+            // 2. Satır başlığı veya hücre sağ tıkı
             if let Some(&(vr, _)) = visible_rows_layout
                 .iter()
                 .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
             {
-                if !state.is_visual_row_selected(vr) {
-                    state.selected_extra_rows.clear();
-                    if pos.x < cells_rect.min.x {
+                let pr = state.wb.active_sheet().filter.physical_row(vr).unwrap_or(vr);
+                if pos.x < cells_rect.min.x {
+                    if !state.is_visual_row_selected(vr) {
+                        state.selected_extra_rows.clear();
                         state.selection.anchor = CellCoord { row: vr, col: 0 };
                         state.selection.focus = CellCoord {
                             row: vr,
                             col: col_count.saturating_sub(1),
                         };
                         state.is_full_row_selection = true;
-                    } else if let Some(&(c, _, _)) = visible_cols
-                        .iter()
-                        .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
-                    {
+                        state.sync_formula_bar_from_selection();
+                    }
+                    state.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::RowHeader { phys_row: pr },
+                        pos,
+                        search_query: String::new(),
+                        just_opened: true,
+                        pick_from_list_open: false,
+                        col_unique_preview: Vec::new(),
+                    });
+                    return;
+                } else if let Some(&(c, _, _)) = visible_cols
+                    .iter()
+                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
+                {
+                    let (sr0, sr1, sc0, sc1) = state.selection.normalized();
+                    let in_sel = (vr >= sr0 && vr <= sr1 && c >= sc0 && c <= sc1)
+                        || state.selected_extra_rows.contains(&vr);
+                    if !in_sel {
+                        state.selected_extra_rows.clear();
                         state.selection.set_single(vr, c);
                         state.is_full_row_selection = false;
+                        state.sync_formula_bar_from_selection();
                     }
-                    state.sync_formula_bar_from_selection();
+                    let unique_list = collect_column_pick_list(state, c);
+                    state.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::Cell {
+                            phys_row: pr,
+                            col: c,
+                        },
+                        pos,
+                        search_query: String::new(),
+                        just_opened: true,
+                        pick_from_list_open: false,
+                        col_unique_preview: unique_list,
+                    });
+                    return;
                 }
             }
         }
@@ -1366,6 +1368,7 @@ fn handle_grid_keyboard(
         || state.formula_bar_focused
         || state.filter_popup.is_some()
         || state.active_ribbon_popup.is_some()
+        || state.context_menu.is_some()
         || state.confirm_close_open
         || state.fx_dialog_open
         || state.find_dialog.open
@@ -1373,6 +1376,9 @@ fn handle_grid_keyboard(
         || state.validation_dialog.open
         || state.comment_dialog.open
         || state.sort_dialog.open
+        || state.pivot_dialog.open
+        || state.chart_dialog.open
+        || state.command_palette_open
     {
         return;
     }
@@ -1407,6 +1413,13 @@ fn handle_grid_keyboard(
     if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
         let target = !state.active_cell_style().underline;
         state.apply_style_to_selection(|st| st.underline = target);
+        return;
+    }
+
+    // Ctrl+K : Hızlı Komut Paleti
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
+        state.command_palette_open = true;
+        state.command_palette_query.clear();
         return;
     }
 

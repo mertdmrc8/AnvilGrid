@@ -6,10 +6,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use rustexcel_core::{
-    col_index_to_letters, infer_fill_value, AHashSet, BorderLine, CellStyle, CellValue, ColorRgb,
-    ColumnSummary, FindMatch, SelectionStats, UniqueColumnValues, Workbook,
+    col_index_to_letters, infer_fill_value, AHashSet, BorderLine, CellStyle, CellValue, ChartKind,
+    ColorRgb, ColumnSummary, FindMatch, PivotAgg, SelectionStats, UniqueColumnValues, Workbook,
 };
 
+use crate::context_menu::ContextMenuState;
 use crate::fonts::SystemFontManager;
 use crate::theme::{ExcelPalette, ThemeMode};
 use crate::updater::{ReleaseInfo, UpdateEvent};
@@ -234,6 +235,50 @@ impl Default for CommentDialogState {
     }
 }
 
+pub struct PivotDialogState {
+    pub open: bool,
+    pub row_col: usize,
+    pub use_col_group: bool,
+    pub col_col: usize,
+    pub val_col: usize,
+    pub agg: PivotAgg,
+    pub has_header: bool,
+}
+
+impl Default for PivotDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            row_col: 0,
+            use_col_group: false,
+            col_col: 1,
+            val_col: 1,
+            agg: PivotAgg::Sum,
+            has_header: true,
+        }
+    }
+}
+
+pub struct ChartDialogState {
+    pub open: bool,
+    pub title: String,
+    pub kind: ChartKind,
+    pub label_col: usize,
+    pub value_col: usize,
+}
+
+impl Default for ChartDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            title: "Veri Grafiği".to_string(),
+            kind: ChartKind::Bar,
+            label_col: 0,
+            value_col: 1,
+        }
+    }
+}
+
 pub struct TextToColsDialogState {
     pub open: bool,
     pub col: usize,
@@ -328,6 +373,12 @@ pub struct AppState {
     pub cond_fmt_dialog: CondFmtDialogState,
     pub validation_dialog: ValidationDialogState,
     pub comment_dialog: CommentDialogState,
+    pub pivot_dialog: PivotDialogState,
+    pub chart_dialog: ChartDialogState,
+    pub charts_window_open: bool,
+    pub active_chart_idx: usize,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
     pub confirm_delete_filtered_open: bool,
     pub confirm_close_open: bool,
     pub pending_dirty_action: PendingDirtyAction,
@@ -338,6 +389,7 @@ pub struct AppState {
     /// `(src_r0, src_r1, src_c0, src_c1, target_r, target_c)`
     pub fill_handle_drag: Option<(usize, usize, usize, usize, usize, usize)>,
     pub validation_dropdown_cell: Option<(usize, usize, egui::Pos2)>,
+    pub context_menu: Option<ContextMenuState>,
 
     // Cached Status Bar stats
     pub cached_stats: SelectionStats,
@@ -411,6 +463,12 @@ impl AppState {
             cond_fmt_dialog: CondFmtDialogState::default(),
             validation_dialog: ValidationDialogState::default(),
             comment_dialog: CommentDialogState::default(),
+            pivot_dialog: PivotDialogState::default(),
+            chart_dialog: ChartDialogState::default(),
+            charts_window_open: false,
+            active_chart_idx: 0,
+            command_palette_open: false,
+            command_palette_query: String::new(),
             confirm_delete_filtered_open: false,
             confirm_close_open: false,
             pending_dirty_action: PendingDirtyAction::None,
@@ -418,6 +476,7 @@ impl AppState {
             rename_sheet_modal: None,
             fill_handle_drag: None,
             validation_dropdown_cell: None,
+            context_menu: None,
             cached_stats: SelectionStats::default(),
             stats_dirty: true,
             status_message: "Hazır — Dosya açmak için Ctrl+O veya sürükleyip bırakın".to_string(),
@@ -1022,6 +1081,92 @@ impl AppState {
                 self.status_message = format!("Dışa aktarma hatası: {}", e);
             }
         }
+    }
+
+    /// Aktif sayfayı yazdırılabilir / PDF'e dönüştürülebilir HTML5 raporu olarak dışa aktarır.
+    pub fn export_html_report_dialog(&mut self) {
+        let default_name = format!("{}_rapor.html", self.wb.active_sheet().name);
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Yazdırılabilir HTML Raporu (*.html)", &["html"])
+            .save_file()
+        else {
+            return;
+        };
+        let t0 = Instant::now();
+        let s_idx = self.wb.active_sheet;
+        match rustexcel_io::export_html_report(&self.wb, s_idx, &path, true) {
+            Ok(rows) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &path.to_string_lossy()])
+                        .spawn();
+                }
+                self.status_message = format!(
+                    "HTML Rapor oluşturuldu: {} ({} satır, {} ms) — tarayıcıdan Yazdır / PDF Kaydet yapabilirsiniz",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    rows,
+                    t0.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("HTML rapor hatası: {}", e);
+            }
+        }
+    }
+
+    /// Grafik ekleme penceresini aktif sütunlara akıllı varsayılanlarla açar.
+    pub fn open_chart_dialog_preset(&mut self, kind: ChartKind) {
+        let sheet = self.wb.active_sheet();
+        let cc = sheet.col_count().max(1);
+        let (_, _, c0, c1) = self.selection.normalized();
+        let mut lbl_c = c0.min(cc - 1);
+        let mut val_c = if c1 > c0 { c1.min(cc - 1) } else { (c0 + 1).min(cc - 1) };
+
+        // Eğer tek sütun seçiliyse ilk metin sütununu etiket, ilk sayısal sütunu değer olarak tahmin et
+        if c0 == c1 && sheet.row_count > 1 {
+            let probe_r = 1.min(sheet.row_count - 1);
+            if let Some(tc) = (0..cc).find(|&c| {
+                !sheet.columns[c].is_cell_empty(probe_r) && sheet.columns[c].get_numeric(probe_r).is_none()
+            }) {
+                lbl_c = tc;
+            }
+            if let Some(nc) = (0..cc).rev().find(|&c| sheet.columns[c].get_numeric(probe_r).is_some()) {
+                val_c = nc;
+            }
+        }
+        let mut val_hdr = String::new();
+        if sheet.row_count > 0 && val_c < sheet.col_count() {
+            sheet.format_cell_into(0, val_c, &self.wb.string_pool, &self.wb.style_table, &mut val_hdr);
+        }
+        self.chart_dialog.kind = kind;
+        self.chart_dialog.label_col = lbl_c;
+        self.chart_dialog.value_col = val_c;
+        self.chart_dialog.title = if val_hdr.trim().is_empty() {
+            kind.label().to_string()
+        } else {
+            format!("{} — {}", val_hdr.trim(), kind.label())
+        };
+        self.chart_dialog.open = true;
+    }
+
+    /// Özet Tablo (Pivot) penceresini akıllı varsayılan sütunlarla açar.
+    pub fn open_pivot_dialog(&mut self) {
+        let sheet = self.wb.active_sheet();
+        let cc = sheet.col_count().max(1);
+        let probe_r = 1.min(sheet.row_count.saturating_sub(1));
+        let first_text = (0..cc)
+            .find(|&c| sheet.row_count > 1 && sheet.columns[c].get_numeric(probe_r).is_none())
+            .unwrap_or(0);
+        let last_num = (0..cc)
+            .rev()
+            .find(|&c| sheet.row_count > 1 && sheet.columns[c].get_numeric(probe_r).is_some())
+            .unwrap_or((first_text + 1).min(cc - 1));
+        self.pivot_dialog.row_col = first_text;
+        self.pivot_dialog.col_col = (first_text + 1).min(cc - 1);
+        self.pivot_dialog.val_col = last_num;
+        self.pivot_dialog.open = true;
     }
 
     pub fn copy_selection_to_clipboard(&mut self) {

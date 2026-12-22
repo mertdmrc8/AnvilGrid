@@ -6,6 +6,7 @@
 //! - `.xls` / `.xlsb` / `.ods`: `calamine` adaptörü üzerinden geriye dönük Excel & LibreOffice uyumluluğu
 
 pub mod csv_io;
+pub mod html_export;
 pub mod legacy_reader;
 pub mod xlsx_reader;
 pub mod xlsx_writer;
@@ -75,4 +76,14 @@ pub fn export_visible_rows(wb: &Workbook, sheet_idx: usize, path: &Path) -> Resu
         "tsv" => csv_io::write_csv(wb, sheet_idx, path, b'\t', true),
         _ => xlsx_writer::export_visible_xlsx(wb, sheet_idx, path),
     }
+}
+
+/// Aktif sayfayı yazdırılabilir / PDF'e dönüştürülebilir tek dosya HTML5 raporu olarak dışa aktarır.
+pub fn export_html_report(
+    wb: &Workbook,
+    sheet_idx: usize,
+    path: &Path,
+    visible_only: bool,
+) -> Result<usize, IoError> {
+    html_export::export_sheet_html(wb, sheet_idx, path, visible_only)
 }

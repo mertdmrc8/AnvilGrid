@@ -69,10 +69,16 @@ fn write_xlsx_internal(
 
     // 3. xl/workbook.xml
     zip.start_file("xl/workbook.xml", opts)?;
+    let active_tab = if only_visible_sheet.is_some() {
+        0
+    } else {
+        wb.active_sheet.min(sheet_indices.len().saturating_sub(1))
+    };
     write!(
         zip,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <bookViews><workbookView activeTab="{active_tab}"/></bookViews>
   <sheets>"#
     )?;
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
@@ -134,7 +140,14 @@ fn write_xlsx_internal(
         let entry_name = format!("xl/worksheets/sheet{}.xml", pos + 1);
         zip.start_file(&entry_name, opts)?;
         let visible_only = only_visible_sheet.is_some();
-        write_sheet_xml(&mut zip, &wb.sheets[s_idx], &wb.string_pool, visible_only)?;
+        let is_active = pos == active_tab;
+        write_sheet_xml(
+            &mut zip,
+            &wb.sheets[s_idx],
+            &wb.string_pool,
+            visible_only,
+            is_active,
+        )?;
     }
 
     zip.finish()?;
@@ -279,7 +292,10 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
         }
         write!(w, "</xf>")?;
     }
-    write!(w, "\n  </cellXfs>\n</styleSheet>")?;
+    write!(
+        w,
+        "\n  </cellXfs>\n  <cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\n</styleSheet>"
+    )?;
     Ok(())
 }
 
@@ -288,6 +304,7 @@ fn write_sheet_xml<W: Write>(
     sheet: &Sheet,
     pool: &rustexcel_core::StringPool,
     visible_only: bool,
+    is_active: bool,
 ) -> Result<(), IoError> {
     write!(
         w,
@@ -295,11 +312,37 @@ fn write_sheet_xml<W: Write>(
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
     )?;
 
+    let tab_sel = if is_active { " tabSelected=\"1\"" } else { "" };
     if sheet.freeze_rows > 0 || sheet.freeze_cols > 0 {
+        let top_left = format!(
+            "{}{}",
+            col_index_to_letters(sheet.freeze_cols),
+            sheet.freeze_rows + 1
+        );
+        let active_pane = match (sheet.freeze_cols > 0, sheet.freeze_rows > 0) {
+            (true, true) => "bottomRight",
+            (true, false) => "topRight",
+            (false, true) => "bottomLeft",
+            _ => "topLeft",
+        };
+        let x_attr = if sheet.freeze_cols > 0 {
+            format!(" xSplit=\"{}\"", sheet.freeze_cols)
+        } else {
+            String::new()
+        };
+        let y_attr = if sheet.freeze_rows > 0 {
+            format!(" ySplit=\"{}\"", sheet.freeze_rows)
+        } else {
+            String::new()
+        };
         write!(
             w,
-            "\n  <sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane xSplit=\"{}\" ySplit=\"{}\" state=\"frozen\"/></sheetView></sheetViews>",
-            sheet.freeze_cols, sheet.freeze_rows
+            "\n  <sheetViews><sheetView{tab_sel} workbookViewId=\"0\"><pane{x_attr}{y_attr} topLeftCell=\"{top_left}\" activePane=\"{active_pane}\" state=\"frozen\"/><selection pane=\"{active_pane}\" activeCell=\"{top_left}\" sqref=\"{top_left}\"/></sheetView></sheetViews>"
+        )?;
+    } else if is_active {
+        write!(
+            w,
+            "\n  <sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews>"
         )?;
     }
 

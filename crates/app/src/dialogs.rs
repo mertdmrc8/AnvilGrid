@@ -3,7 +3,8 @@
 
 use egui::{Color32, RichText};
 use rustexcel_core::{
-    col_index_to_letters, ColorRgb, CondFormatKind, CondFormatRule, DataValidation, ValidationKind,
+    col_index_to_letters, create_pivot_sheet, ChartKind, ChartSpec, ColorRgb, CondFormatKind,
+    CondFormatRule, DataValidation, PivotAgg, PivotSpec, ValidationKind,
 };
 
 use crate::state::{AppState, PendingDirtyAction};
@@ -12,6 +13,9 @@ use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_close_dialog(ctx, state);
+    draw_command_palette(ctx, state);
+    draw_pivot_dialog(ctx, state);
+    draw_chart_dialog(ctx, state);
     draw_fx_dialog(ctx, state);
     draw_cond_fmt_dialog(ctx, state);
     draw_validation_dialog(ctx, state);
@@ -518,6 +522,395 @@ fn draw_comment_dialog(ctx: &egui::Context, state: &mut AppState) {
         });
     if !open {
         state.comment_dialog.open = false;
+    }
+}
+
+/// Özet Tablo (Pivot Table) oluşturucu penceresi (`Ekle → Özet Tablo`).
+fn draw_pivot_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.pivot_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let s_idx = state.wb.active_sheet;
+    let col_count = state.wb.sheets[s_idx].col_count().max(1);
+    let mut col_labels = Vec::with_capacity(col_count);
+    let mut buf = String::new();
+    for c in 0..col_count {
+        state.wb.sheets[s_idx].format_cell_into(
+            0,
+            c,
+            &state.wb.string_pool,
+            &state.wb.style_table,
+            &mut buf,
+        );
+        col_labels.push(if buf.trim().is_empty() {
+            format!("Sütun {}", col_index_to_letters(c))
+        } else {
+            format!("{} ({})", col_index_to_letters(c), buf.trim())
+        });
+    }
+
+    let mut open = true;
+    let mut run_pivot = false;
+    egui::Window::new("Özet Tablo (Pivot Table) Oluştur")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(410.0);
+            ui.label(
+                RichText::new("Aktif filtredeki görünür satırlar milisaniyede özetlenir ve yeni sayfada açılır.")
+                    .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+
+            let rc = state.pivot_dialog.row_col.min(col_count - 1);
+            ui.horizontal(|ui| {
+                ui.label("Satır Grubu:   ");
+                egui::ComboBox::from_id_salt("pivot_row_col")
+                    .selected_text(&col_labels[rc])
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (i, lbl) in col_labels.iter().enumerate() {
+                            ui.selectable_value(&mut state.pivot_dialog.row_col, i, lbl);
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut state.pivot_dialog.use_col_group, "Sütun Grubu:");
+                if state.pivot_dialog.use_col_group {
+                    let cc = state.pivot_dialog.col_col.min(col_count - 1);
+                    egui::ComboBox::from_id_salt("pivot_col_col")
+                        .selected_text(&col_labels[cc])
+                        .width(245.0)
+                        .show_ui(ui, |ui| {
+                            for (i, lbl) in col_labels.iter().enumerate() {
+                                ui.selectable_value(&mut state.pivot_dialog.col_col, i, lbl);
+                            }
+                        });
+                }
+            });
+
+            let vc = state.pivot_dialog.val_col.min(col_count - 1);
+            ui.horizontal(|ui| {
+                ui.label("Değer Sütunu:");
+                egui::ComboBox::from_id_salt("pivot_val_col")
+                    .selected_text(&col_labels[vc])
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (i, lbl) in col_labels.iter().enumerate() {
+                            ui.selectable_value(&mut state.pivot_dialog.val_col, i, lbl);
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Hesaplama:    ");
+                egui::ComboBox::from_id_salt("pivot_agg")
+                    .selected_text(state.pivot_dialog.agg.label())
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for agg in [
+                            PivotAgg::Sum,
+                            PivotAgg::Count,
+                            PivotAgg::Average,
+                            PivotAgg::Min,
+                            PivotAgg::Max,
+                        ] {
+                            ui.selectable_value(&mut state.pivot_dialog.agg, agg, agg.label());
+                        }
+                    });
+            });
+
+            ui.checkbox(&mut state.pivot_dialog.has_header, "1. satır başlık satırı");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("İptal").clicked() {
+                        state.pivot_dialog.open = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Özet Tablo Oluştur")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green),
+                        )
+                        .clicked()
+                    {
+                        run_pivot = true;
+                        state.pivot_dialog.open = false;
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.pivot_dialog.open = false;
+    }
+    if run_pivot {
+        let t0 = std::time::Instant::now();
+        let spec = PivotSpec {
+            source_sheet: s_idx,
+            row_col: state.pivot_dialog.row_col,
+            col_col: if state.pivot_dialog.use_col_group {
+                Some(state.pivot_dialog.col_col)
+            } else {
+                None
+            },
+            val_col: state.pivot_dialog.val_col,
+            agg: state.pivot_dialog.agg,
+            has_header: state.pivot_dialog.has_header,
+        };
+        match create_pivot_sheet(&mut state.wb, &spec) {
+            Ok(new_idx) => {
+                state.scroll_x = 0.0;
+                state.scroll_y = 0.0;
+                state.selection = Default::default();
+                state.sync_formula_bar_from_selection();
+                state.status_message = format!(
+                    "Özet Tablo oluşturuldu: '{}' ({} ms)",
+                    state.wb.sheets[new_idx].name,
+                    t0.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                state.status_message = format!("Özet Tablo hatası: {}", e);
+            }
+        }
+    }
+}
+
+/// Canlı Grafik Ekleme penceresi (`Ekle → Grafik`).
+fn draw_chart_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.chart_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let s_idx = state.wb.active_sheet;
+    let col_count = state.wb.sheets[s_idx].col_count().max(1);
+    let mut col_labels = Vec::with_capacity(col_count);
+    let mut buf = String::new();
+    for c in 0..col_count {
+        state.wb.sheets[s_idx].format_cell_into(
+            0,
+            c,
+            &state.wb.string_pool,
+            &state.wb.style_table,
+            &mut buf,
+        );
+        col_labels.push(if buf.trim().is_empty() {
+            format!("Sütun {}", col_index_to_letters(c))
+        } else {
+            format!("{} ({})", col_index_to_letters(c), buf.trim())
+        });
+    }
+
+    let mut open = true;
+    egui::Window::new("Canlı Grafik Ekle")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.horizontal(|ui| {
+                ui.label("Grafik Başlığı:");
+                ui.add(egui::TextEdit::singleline(&mut state.chart_dialog.title).desired_width(250.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Grafik Türü:   ");
+                ui.radio_value(&mut state.chart_dialog.kind, ChartKind::Bar, "Sütun");
+                ui.radio_value(&mut state.chart_dialog.kind, ChartKind::Line, "Çizgi");
+                ui.radio_value(&mut state.chart_dialog.kind, ChartKind::Pie, "Pasta");
+            });
+            let lc = state.chart_dialog.label_col.min(col_count - 1);
+            ui.horizontal(|ui| {
+                ui.label("Etiket Sütunu:");
+                egui::ComboBox::from_id_salt("chart_lbl_col")
+                    .selected_text(&col_labels[lc])
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        for (i, lbl) in col_labels.iter().enumerate() {
+                            ui.selectable_value(&mut state.chart_dialog.label_col, i, lbl);
+                        }
+                    });
+            });
+            let vc = state.chart_dialog.value_col.min(col_count - 1);
+            ui.horizontal(|ui| {
+                ui.label("Değer Sütunu:");
+                egui::ComboBox::from_id_salt("chart_val_col")
+                    .selected_text(&col_labels[vc])
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        for (i, lbl) in col_labels.iter().enumerate() {
+                            ui.selectable_value(&mut state.chart_dialog.value_col, i, lbl);
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("İptal").clicked() {
+                        state.chart_dialog.open = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Grafiği Oluştur")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green),
+                        )
+                        .clicked()
+                    {
+                        let r_max = state.wb.sheets[s_idx].row_count.saturating_sub(1);
+                        let spec = ChartSpec {
+                            title: state.chart_dialog.title.trim().to_string(),
+                            kind: state.chart_dialog.kind,
+                            label_col: state.chart_dialog.label_col,
+                            value_col: state.chart_dialog.value_col,
+                            r0: 1.min(r_max),
+                            r1: r_max,
+                        };
+                        state.wb.sheets[s_idx].charts.push(spec);
+                        state.active_chart_idx = state.wb.sheets[s_idx].charts.len() - 1;
+                        state.charts_window_open = true;
+                        state.chart_dialog.open = false;
+                        state.wb.dirty = true;
+                        state.status_message = "Canlı grafik oluşturuldu (filtre değiştikçe otomatik güncellenir)".to_string();
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.chart_dialog.open = false;
+    }
+}
+
+/// Hızlı Komut Paleti (`Ctrl+K`): tüm RustExcel komutlarına anında erişim.
+fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
+    if !state.command_palette_open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.command_palette_open = false;
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let commands: &[(&str, &str, u8)] = &[
+        ("Dosya Aç (XLSX / CSV / XLSB / ODS)", "Ctrl+O", 0),
+        ("Kaydet", "Ctrl+S", 1),
+        ("Yeni Çalışma Kitabı", "", 2),
+        ("Otomatik Filtreyi Aç / Kapat", "Ctrl+Shift+L", 3),
+        ("Filtrelenen Satırları Sil", "", 4),
+        ("Özet Tablo (Pivot Table) Oluştur", "v3.0", 5),
+        ("Canlı Grafik Ekle (Sütun / Çizgi / Pasta)", "v3.0", 6),
+        ("Koşullu Biçimlendirme Kuralı Ekle", "v2.0", 7),
+        ("Veri Doğrulama (Liste / Sayı Aralığı)", "v2.0", 8),
+        ("Hücreleri Birleştir ve Ortala", "v2.0", 9),
+        ("İşlev Ekle Kataloğu (71 TR/EN İşlev)", "fx", 10),
+        ("Formülleri Göster / Gizle", "", 11),
+        ("Özel Çoklu Sırala (3 Düzey)", "", 12),
+        ("HTML / Yazdırılabilir PDF Raporu Dışa Aktar", "v3.0", 13),
+        ("Koyu / Açık Tema Değiştir", "", 14),
+        ("Güncellemeleri Denetle (GitHub)", "", 15),
+    ];
+
+    let mut chosen: Option<u8> = None;
+    egui::Window::new("Hızlı Komut Paleti (Ctrl+K)")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+        .show(ctx, |ui| {
+            ui.set_width(450.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.command_palette_query)
+                    .hint_text("Komut ara: pivot, grafik, filtre, koşullu, html, tema...")
+                    .desired_width(440.0),
+            );
+            resp.request_focus();
+            ui.add_space(6.0);
+
+            let q = state.command_palette_query.trim().to_lowercase();
+            let filtered: Vec<_> = commands
+                .iter()
+                .filter(|(lbl, _, _)| q.is_empty() || lbl.to_lowercase().contains(&q))
+                .copied()
+                .collect();
+
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(&(_, _, id)) = filtered.first() {
+                    chosen = Some(id);
+                }
+            }
+
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for (lbl, shortcut, id) in filtered {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(false, lbl).clicked() {
+                            chosen = Some(id);
+                        }
+                        if !shortcut.is_empty() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(shortcut).size(10.5).color(pal.text_muted));
+                            });
+                        }
+                    });
+                }
+            });
+        });
+
+    if !open {
+        state.command_palette_open = false;
+    }
+    if let Some(id) = chosen {
+        state.command_palette_open = false;
+        state.command_palette_query.clear();
+        let s_idx = state.wb.active_sheet;
+        match id {
+            0 => state.request_open_file_dialog(),
+            1 => {
+                state.save_current_or_prompt(false);
+            }
+            2 => state.request_new_workbook(),
+            3 => state.wb.toggle_autofilter(s_idx),
+            4 => {
+                if state.wb.active_sheet().filter.has_active_rules() {
+                    state.confirm_delete_filtered_open = true;
+                } else {
+                    state.status_message = "Önce bir sütuna filtre uygulayın".to_string();
+                }
+            }
+            5 => state.open_pivot_dialog(),
+            6 => state.open_chart_dialog_preset(ChartKind::Bar),
+            7 => state.cond_fmt_dialog.open = true,
+            8 => state.validation_dialog.open = true,
+            9 => state.toggle_merge_selection(),
+            10 => state.fx_dialog_open = true,
+            11 => state.show_formulas = !state.show_formulas,
+            12 => {
+                state.sort_dialog.col = state.selection.anchor.col;
+                state.sort_dialog.open = true;
+            }
+            13 => state.export_html_report_dialog(),
+            14 => state.toggle_theme(),
+            15 => {
+                state.update_status = "GitHub kontrol ediliyor...".to_string();
+                state.update_modal_open = true;
+                updater::check_for_updates_async(state.update_tx.clone(), ctx.clone());
+            }
+            _ => {}
+        }
     }
 }
 

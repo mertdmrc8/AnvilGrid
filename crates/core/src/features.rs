@@ -529,7 +529,8 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
         ..Default::default()
     });
 
-    let new_idx = wb.add_sheet(Some(final_name));
+    let new_idx = wb.sheets.len();
+    wb.sheets.push(Sheet::new(final_name));
     let has_col_group = spec.col_col.is_some();
     let col_list: Vec<String> = col_keys.into_iter().collect();
     let row_list: Vec<String> = row_keys.into_iter().collect();

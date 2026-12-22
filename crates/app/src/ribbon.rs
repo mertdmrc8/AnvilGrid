@@ -10,7 +10,8 @@ use egui::{
 };
 
 use rustexcel_core::{
-    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat,
+    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ChartKind, ColorRgb, HAlign,
+    NumberFormat,
 };
 
 use crate::icons::{paint_icon, Icon};
@@ -100,6 +101,17 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     .clicked()
                     {
                         state.toggle_theme();
+                    }
+                    if top_icon_btn(
+                        ui,
+                        Icon::CommandPalette,
+                        top_icon_col,
+                        top_acc,
+                        "Hızlı Komut Paleti (Ctrl+K)",
+                    )
+                    .clicked()
+                    {
+                        state.command_palette_open = !state.command_palette_open;
                     }
 
                     if let Some(ref rel) = state.available_update {
@@ -1371,6 +1383,21 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.export_visible_dialog();
         }
+        if big_btn(
+            ui,
+            pal,
+            Icon::PrintHtml,
+            "HTML Rapor",
+            "Yazdır / PDF",
+            false,
+            false,
+            true,
+            "Aktif sayfayı stilleri ve birleşik hücreleriyle yazdırılabilir HTML/PDF raporu olarak dışa aktarır",
+        )
+        .clicked()
+        {
+            state.export_html_report_dialog();
+        }
     });
 
     ribbon_group(ui, pal, "Uygulama", |ui| {
@@ -1665,7 +1692,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 3. Hizalama
+    // 3. Hizalama (MS Excel 365 düzeni: solda hizalama simgeleri, sağda Metni Kaydır + Birleştir)
     ribbon_group(ui, pal, "Hizalama", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
@@ -1705,6 +1732,9 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 {
                     state.apply_style_to_selection(|st| st.h_align = HAlign::Right);
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                 if mini_icon_btn(
                     ui,
                     pal,
@@ -1718,6 +1748,11 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     state.status_message = "Hücre biçimleri sıfırlandı".to_string();
                 }
             });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 5.0);
+            ui.add_space(6.0);
             if small_row_btn(
                 ui,
                 pal,
@@ -1725,7 +1760,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "Metni Kaydır",
                 active_st.wrap_text,
                 true,
-                108.0,
+                104.0,
                 "Hücre içi metni kaydır",
             )
             .clicked()
@@ -1751,7 +1786,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "Birleştir",
                 is_merged,
                 true,
-                108.0,
+                104.0,
                 "Seçili hücreleri birleştir ve ortala (veya birleştirmeyi çöz)",
             )
             .clicked()
@@ -2140,6 +2175,89 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 }
 
 fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
+    ribbon_group(ui, pal, "Özet Tablo (Pivot)", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::PivotTable,
+            "Özet Tablo",
+            "(Pivot)",
+            state.pivot_dialog.open,
+            false,
+            true,
+            "Seçili sayfadaki verileri satır/sütun gruplarına göre milisaniyede özetle",
+        )
+        .clicked()
+        {
+            state.open_pivot_dialog();
+        }
+    });
+
+    ribbon_group(ui, pal, "Grafikler (Canlı)", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::ChartBar,
+            "Sütun",
+            "Grafiği",
+            false,
+            false,
+            true,
+            "Canlı etkileşimli Sütun Grafiği oluştur",
+        )
+        .clicked()
+        {
+            state.open_chart_dialog_preset(ChartKind::Bar);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ChartLine,
+            "Çizgi",
+            "Grafiği",
+            false,
+            false,
+            true,
+            "Canlı etkileşimli Çizgi Grafiği oluştur",
+        )
+        .clicked()
+        {
+            state.open_chart_dialog_preset(ChartKind::Line);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ChartPie,
+            "Pasta",
+            "Grafiği",
+            false,
+            false,
+            true,
+            "Canlı etkileşimli Pasta Grafiği oluştur",
+        )
+        .clicked()
+        {
+            state.open_chart_dialog_preset(ChartKind::Pie);
+        }
+        let has_charts = !state.wb.active_sheet().charts.is_empty();
+        if has_charts
+            && big_btn(
+                ui,
+                pal,
+                Icon::InfoStats,
+                "Grafikleri",
+                if state.charts_window_open { "Gizle" } else { "Göster" },
+                state.charts_window_open,
+                false,
+                true,
+                "Bu sayfadaki canlı grafik penceresini aç / kapat",
+            )
+            .clicked()
+        {
+            state.charts_window_open = !state.charts_window_open;
+        }
+    });
+
     ribbon_group(ui, pal, "Sayfa & Yapı", |ui| {
         if big_btn(
             ui,
