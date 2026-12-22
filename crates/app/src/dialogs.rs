@@ -639,6 +639,7 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                             url.clone(),
                             rel.is_setup_installer,
                             state.update_tx.clone(),
+                            ctx.clone(),
                         );
                     }
                 } else {
@@ -646,6 +647,11 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                 }
             } else {
                 ui.label(&state.update_status);
+                ui.add_space(6.0);
+                if ui.button("Tekrar Kontrol Et").clicked() {
+                    state.update_status = "GitHub kontrol ediliyor...".to_string();
+                    updater::check_for_updates_async(state.update_tx.clone(), ctx.clone());
+                }
             }
         });
     if !open {

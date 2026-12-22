@@ -33,7 +33,7 @@ impl RustExcelApp {
         let mut state = AppState::new();
         theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
         state.theme_dirty = false;
-        updater::check_for_updates_async(state.update_tx.clone());
+        updater::check_for_updates_async(state.update_tx.clone(), cc.egui_ctx.clone());
 
         if let Some(path) = initial_file {
             if path.exists() {

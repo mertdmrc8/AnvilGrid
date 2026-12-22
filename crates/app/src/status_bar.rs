@@ -15,87 +15,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         state.stats_dirty = false;
     }
 
-    // 1. Sayfa Sekmeleri Çubuğu
-    egui::TopBottomPanel::bottom("excel_sheet_tabs")
-        .exact_height(28.0)
-        .frame(
-            Frame::new()
-                .fill(pal.tab_bar_bg)
-                .inner_margin(Margin::symmetric(8, 2))
-                .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                let mut switch_to: Option<usize> = None;
-                let mut rename_req: Option<(usize, String)> = None;
-
-                for (idx, sheet) in state.wb.sheets.iter().enumerate() {
-                    let active = idx == state.wb.active_sheet;
-                    let fill = if active {
-                        pal.tab_active_bg
-                    } else {
-                        pal.tab_inactive_bg
-                    };
-                    let text_col = if active {
-                        pal.excel_green_bright
-                    } else {
-                        pal.text_muted
-                    };
-                    let font = if active {
-                        bold_font(12.0)
-                    } else {
-                        regular_font(12.0)
-                    };
-                    let resp = ui.add(
-                        egui::Button::new(RichText::new(&sheet.name).font(font).color(text_col))
-                            .fill(fill)
-                            .stroke(if active {
-                                Stroke::new(1.5_f32, pal.excel_green_bright)
-                            } else {
-                                Stroke::new(1.0_f32, pal.ribbon_border)
-                            })
-                            .corner_radius(CornerRadius::same(3)),
-                    );
-                    if resp.clicked() && !active {
-                        switch_to = Some(idx);
-                    }
-                    if resp.double_clicked() {
-                        rename_req = Some((idx, sheet.name.clone()));
-                    }
-                }
-
-                if let Some(idx) = switch_to {
-                    state.commit_edit();
-                    state.wb.active_sheet = idx;
-                    state.scroll_x = 0.0;
-                    state.scroll_y = 0.0;
-                    state.selection = Default::default();
-                    state.filter_popup = None;
-                    state.sync_formula_bar_from_selection();
-                }
-                if let Some(req) = rename_req {
-                    state.rename_sheet_modal = Some(req);
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").font(bold_font(14.0)).color(pal.text_primary))
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                    )
-                    .on_hover_text("Yeni sayfa ekle")
-                    .clicked()
-                {
-                    state.wb.add_sheet(None);
-                    state.scroll_x = 0.0;
-                    state.scroll_y = 0.0;
-                    state.selection = Default::default();
-                    state.sync_formula_bar_from_selection();
-                }
-            });
-        });
-
-    // 2. Durum Çubuğu
+    // 1. En Altta: MS Excel Durum Çubuğu (egui'de ilk bottom panel en alta yerleşir)
     egui::TopBottomPanel::bottom("excel_status_bar")
         .exact_height(24.0)
         .frame(
@@ -194,6 +114,86 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         }
                     }
                 });
+            });
+        });
+
+    // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri
+    egui::TopBottomPanel::bottom("excel_sheet_tabs")
+        .exact_height(26.0)
+        .frame(
+            Frame::new()
+                .fill(pal.tab_bar_bg)
+                .inner_margin(Margin::symmetric(8, 2))
+                .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                let mut switch_to: Option<usize> = None;
+                let mut rename_req: Option<(usize, String)> = None;
+
+                for (idx, sheet) in state.wb.sheets.iter().enumerate() {
+                    let active = idx == state.wb.active_sheet;
+                    let fill = if active {
+                        pal.tab_active_bg
+                    } else {
+                        pal.tab_inactive_bg
+                    };
+                    let text_col = if active {
+                        pal.excel_green_bright
+                    } else {
+                        pal.text_muted
+                    };
+                    let font = if active {
+                        bold_font(12.0)
+                    } else {
+                        regular_font(12.0)
+                    };
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new(&sheet.name).font(font).color(text_col))
+                            .fill(fill)
+                            .stroke(if active {
+                                Stroke::new(1.5_f32, pal.excel_green_bright)
+                            } else {
+                                Stroke::new(1.0_f32, pal.ribbon_border)
+                            })
+                            .corner_radius(CornerRadius::same(3)),
+                    );
+                    if resp.clicked() && !active {
+                        switch_to = Some(idx);
+                    }
+                    if resp.double_clicked() {
+                        rename_req = Some((idx, sheet.name.clone()));
+                    }
+                }
+
+                if let Some(idx) = switch_to {
+                    state.commit_edit();
+                    state.wb.active_sheet = idx;
+                    state.scroll_x = 0.0;
+                    state.scroll_y = 0.0;
+                    state.selection = Default::default();
+                    state.filter_popup = None;
+                    state.sync_formula_bar_from_selection();
+                }
+                if let Some(req) = rename_req {
+                    state.rename_sheet_modal = Some(req);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("+").font(bold_font(14.0)).color(pal.text_primary))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .on_hover_text("Yeni sayfa ekle")
+                    .clicked()
+                {
+                    state.wb.add_sheet(None);
+                    state.scroll_x = 0.0;
+                    state.scroll_y = 0.0;
+                    state.selection = Default::default();
+                    state.sync_formula_bar_from_selection();
+                }
             });
         });
 }

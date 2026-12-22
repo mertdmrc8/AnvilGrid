@@ -11,8 +11,8 @@ use crate::state::{AppState, RibbonTab};
 use crate::theme::{bold_font, regular_font, ExcelPalette, ThemeMode};
 use crate::updater;
 
-const RIBBON_CARD_HEIGHT: f32 = 88.0;
-const RIBBON_CONTENT_HEIGHT: f32 = 60.0;
+const RIBBON_CARD_HEIGHT: f32 = 86.0;
+const RIBBON_CONTENT_HEIGHT: f32 = 58.0;
 
 pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     let pal = state.palette();
@@ -95,7 +95,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if let Some(ref rel) = state.available_update {
                         ui.add_space(4.0);
                         let btn = egui::Button::new(
-                            egui::RichText::new(format!("v{} Güncelle", rel.version))
+                            egui::RichText::new(format!("v{} Güncelle!", rel.version))
                                 .font(bold_font(11.0))
                                 .color(Color32::WHITE),
                         )
@@ -104,6 +104,42 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         .corner_radius(CornerRadius::same(4));
                         if ui.add(btn).clicked() {
                             state.update_modal_open = true;
+                        }
+                    } else {
+                        // Her sekmeden 1 tıkla erişilebilen "Güncellemeleri Denetle" tuşu!
+                        ui.add_space(4.0);
+                        let lbl_col = if pal.dark {
+                            pal.text_primary
+                        } else {
+                            Color32::WHITE
+                        };
+                        let bg_col = if pal.dark {
+                            Color32::from_rgb(48, 48, 48)
+                        } else {
+                            Color32::from_rgb(24, 92, 55)
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Güncellemeleri Denetle")
+                                .font(regular_font(11.0))
+                                .color(lbl_col),
+                        )
+                        .fill(bg_col)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!(
+                                "Mevcut sürüm v{} — GitHub'dan yeni sürüm kontrol et",
+                                updater::CURRENT_VERSION
+                            ))
+                            .clicked()
+                        {
+                            state.update_status = "GitHub kontrol ediliyor...".to_string();
+                            state.update_modal_open = true;
+                            updater::check_for_updates_async(
+                                state.update_tx.clone(),
+                                ui.ctx().clone(),
+                            );
                         }
                     }
 
@@ -142,9 +178,10 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
             });
         });
 
-    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı — gereksiz kaydırma çubuğu olmadan!
+    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı — sıfır siyah boşluk, sıfır kaydırma çubuğu!
     egui::TopBottomPanel::top("excel_ribbon")
-        .exact_height(RIBBON_CARD_HEIGHT + 12.0)
+        .exact_height(RIBBON_CARD_HEIGHT + 8.0)
+        .resizable(false)
         .frame(
             Frame::new()
                 .fill(pal.ribbon_outer_bg)
@@ -155,19 +192,22 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 .fill(pal.ribbon_card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.set_height(RIBBON_CARD_HEIGHT - 8.0);
-                    ui.horizontal(|ui| match state.active_tab {
-                        RibbonTab::File => draw_file_ribbon(ui, &pal, state),
-                        RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
-                        RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
-                        RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
-                        RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
-                        RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
-                        RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
-                        RibbonTab::View => draw_view_ribbon(ui, &pal, state),
+                    ui.set_max_height(RIBBON_CARD_HEIGHT - 8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                        match state.active_tab {
+                            RibbonTab::File => draw_file_ribbon(ui, &pal, state),
+                            RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
+                            RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
+                            RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
+                            RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
+                            RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
+                            RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
+                            RibbonTab::View => draw_view_ribbon(ui, &pal, state),
+                        }
                     });
                 });
         });
@@ -351,33 +391,45 @@ fn formula_bar_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, tooltip: &str) -
     resp.on_hover_text(tooltip)
 }
 
-/// MS Excel şerit grubu: üstte komutlar, altta ortalanmış grup adı, sağda ince ayırıcı çizgi.
+/// MS Excel şerit grubu: yalnızca kendi içeriği kadar genişler (ekranı şişirmez!),
+/// alt grup adını grubun tam ortasına keskin şekilde çizer ve sağa ince ayırıcı ekler.
 fn ribbon_group(
     ui: &mut Ui,
     pal: &ExcelPalette,
     title: &str,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    ui.vertical(|ui| {
-        ui.set_min_height(RIBBON_CARD_HEIGHT - 12.0);
+    let min_title_w = (title.chars().count() as f32 * 6.2 + 12.0).max(48.0);
+    let inner = ui.vertical(|ui| {
+        ui.set_min_width(min_title_w);
+        ui.set_min_height(RIBBON_CONTENT_HEIGHT + 16.0);
         ui.horizontal(|ui| {
             ui.set_min_height(RIBBON_CONTENT_HEIGHT);
             add_contents(ui);
         });
-        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .font(regular_font(11.0))
-                    .color(pal.ribbon_group_label),
-            );
-        });
+        // Grup başlığı için 14px alt boşluk ayır (genişliği şişirmeden!)
+        ui.allocate_exact_size(Vec2::new(min_title_w, 14.0), Sense::hover());
     });
 
+    // Grup başlığını grubun gerçek sınırının tam altına ortala
+    let grect = inner.response.rect;
+    ui.painter().text(
+        Pos2::new(grect.center().x.round(), (grect.max.y - 7.0).round()),
+        Align2::CENTER_CENTER,
+        title,
+        regular_font(10.5),
+        pal.ribbon_group_label,
+    );
+
     // Sağ dikey ayırıcı çizgi
-    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(9.0, RIBBON_CARD_HEIGHT - 14.0), Sense::hover());
+    let (sep_rect, _) =
+        ui.allocate_exact_size(Vec2::new(10.0, RIBBON_CONTENT_HEIGHT + 14.0), Sense::hover());
     let x = sep_rect.center().x.round();
     ui.painter().line_segment(
-        [Pos2::new(x, sep_rect.min.y + 4.0), Pos2::new(x, sep_rect.max.y - 4.0)],
+        [
+            Pos2::new(x, sep_rect.min.y + 4.0),
+            Pos2::new(x, sep_rect.max.y - 4.0),
+        ],
         Stroke::new(1.0_f32, pal.ribbon_divider),
     );
 }
@@ -604,7 +656,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.update_status = "GitHub kontrol ediliyor...".to_string();
             state.update_modal_open = true;
-            updater::check_for_updates_async(state.update_tx.clone());
+            updater::check_for_updates_async(state.update_tx.clone(), ui.ctx().clone());
         }
     });
 }

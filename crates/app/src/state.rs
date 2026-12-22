@@ -768,7 +768,9 @@ impl AppState {
                 }
                 UpdateEvent::Available(info) => {
                     self.update_status = format!("Yeni sürüm mevcut: v{}", info.version);
+                    self.status_message = format!("Yeni sürüm hazır: v{} — Güncellemek için üst bardan tıklayın", info.version);
                     self.available_update = Some(info);
+                    self.update_modal_open = true;
                 }
                 UpdateEvent::Error(e) => {
                     self.update_status = e;
