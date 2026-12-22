@@ -9,6 +9,7 @@
 
 pub mod bitmask;
 pub mod column;
+pub mod features;
 pub mod filter;
 pub mod sheet;
 pub mod string_pool;
@@ -20,6 +21,10 @@ pub use bitmask::BitMask;
 pub use column::{
     col_index_to_letters, format_excel_date, letters_to_col_index, parse_a1_ref, CellValue,
     ColumnData,
+};
+pub use features::{
+    create_pivot_sheet, infer_fill_value, ChartKind, ChartSpec, CondFormatCache, CondFormatKind,
+    CondFormatRule, CondFormatVisual, DataValidation, PivotAgg, PivotSpec, ValidationKind,
 };
 pub use filter::{
     extract_unique_values_cascading, ColumnFilterRule, FilterCondition, SheetFilter,

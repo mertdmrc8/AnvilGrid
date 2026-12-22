@@ -2,15 +2,20 @@
 //! sayfa yeniden adlandırma, çalışma kitabı istatistikleri ve GitHub otomatik güncelleme diyaloğu.
 
 use egui::{Color32, RichText};
-use rustexcel_core::col_index_to_letters;
+use rustexcel_core::{
+    col_index_to_letters, ColorRgb, CondFormatKind, CondFormatRule, DataValidation, ValidationKind,
+};
 
-use crate::state::AppState;
+use crate::state::{AppState, PendingDirtyAction};
 use crate::theme::bold_font;
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_close_dialog(ctx, state);
     draw_fx_dialog(ctx, state);
+    draw_cond_fmt_dialog(ctx, state);
+    draw_validation_dialog(ctx, state);
+    draw_comment_dialog(ctx, state);
     draw_confirm_delete_filtered(ctx, state);
     draw_find_replace_dialog(ctx, state);
     draw_sort_dialog(ctx, state);
@@ -81,6 +86,7 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("İptal").clicked() {
                         state.confirm_close_open = false;
+                        state.pending_dirty_action = PendingDirtyAction::None;
                     }
                     ui.add_space(4.0);
                     if ui
@@ -94,9 +100,10 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
                         )
                         .clicked()
                     {
+                        let act = state.pending_dirty_action;
                         state.confirm_close_open = false;
-                        state.allow_close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        state.pending_dirty_action = PendingDirtyAction::None;
+                        execute_pending_dirty_action(ctx, state, act);
                     }
                     ui.add_space(4.0);
                     if ui
@@ -111,9 +118,10 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
                         .clicked()
                     {
                         if state.save_current_or_prompt(false) {
+                            let act = state.pending_dirty_action;
                             state.confirm_close_open = false;
-                            state.allow_close_confirmed = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            state.pending_dirty_action = PendingDirtyAction::None;
+                            execute_pending_dirty_action(ctx, state, act);
                         }
                     }
                 });
@@ -122,6 +130,394 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
 
     if !open {
         state.confirm_close_open = false;
+        state.pending_dirty_action = PendingDirtyAction::None;
+    }
+}
+
+fn execute_pending_dirty_action(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    action: PendingDirtyAction,
+) {
+    match action {
+        PendingDirtyAction::CloseApp | PendingDirtyAction::None => {
+            state.allow_close_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        PendingDirtyAction::NewWorkbook => {
+            state.reset_to_new_workbook();
+        }
+        PendingDirtyAction::OpenFile => {
+            state.start_open_file_dialog();
+        }
+    }
+}
+
+/// Koşullu Biçimlendirme kuralları ekleme/yönetme penceresi (8 MS Excel kural türü).
+fn draw_cond_fmt_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.cond_fmt_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let kinds = [
+        "Büyüktür (>)",
+        "Küçüktür (<)",
+        "Arasında",
+        "Metin Eşittir",
+        "Metin İçerir",
+        "Yinelenen Değerler",
+        "Veri Çubuğu (Data Bar)",
+        "3 Renkli Isı Ölçeği (Kırmızı→Sarı→Yeşil)",
+    ];
+    let presets = [
+        ("Kırmızı Vurgu", ColorRgb::new(255, 199, 206), ColorRgb::new(156, 0, 6)),
+        ("Yeşil Vurgu", ColorRgb::new(198, 239, 206), ColorRgb::new(0, 97, 0)),
+        ("Sarı Vurgu", ColorRgb::new(255, 235, 156), ColorRgb::new(156, 101, 0)),
+        ("Mavi Vurgu", ColorRgb::new(217, 225, 242), ColorRgb::new(31, 78, 120)),
+    ];
+
+    egui::Window::new("Koşullu Biçimlendirme Kuralları")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            let (r0, r1, c0, c1) = state.selection.normalized();
+            ui.label(
+                RichText::new(format!(
+                    "Seçili Aralık: {}{}:{}{}",
+                    col_index_to_letters(c0),
+                    r0 + 1,
+                    col_index_to_letters(c1),
+                    r1 + 1
+                ))
+                .font(bold_font(12.0)),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label("Kural Türü:");
+                egui::ComboBox::from_id_salt("cf_kind_combo")
+                    .selected_text(kinds[state.cond_fmt_dialog.kind_idx.min(kinds.len() - 1)])
+                    .width(290.0)
+                    .show_ui(ui, |ui| {
+                        for (i, &k) in kinds.iter().enumerate() {
+                            ui.selectable_value(&mut state.cond_fmt_dialog.kind_idx, i, k);
+                        }
+                    });
+            });
+
+            match state.cond_fmt_dialog.kind_idx {
+                0 | 1 | 3 | 4 => {
+                    ui.horizontal(|ui| {
+                        ui.label("Değer:");
+                        ui.text_edit_singleline(&mut state.cond_fmt_dialog.val1);
+                    });
+                }
+                2 => {
+                    ui.horizontal(|ui| {
+                        ui.label("En Az:");
+                        ui.add(egui::TextEdit::singleline(&mut state.cond_fmt_dialog.val1).desired_width(110.0));
+                        ui.label("En Çok:");
+                        ui.add(egui::TextEdit::singleline(&mut state.cond_fmt_dialog.val2).desired_width(110.0));
+                    });
+                }
+                _ => {}
+            }
+
+            if state.cond_fmt_dialog.kind_idx <= 5 {
+                ui.horizontal(|ui| {
+                    ui.label("Biçim Stili:");
+                    egui::ComboBox::from_id_salt("cf_preset_combo")
+                        .selected_text(presets[state.cond_fmt_dialog.preset_idx.min(presets.len() - 1)].0)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for (i, &(lbl, _, _)) in presets.iter().enumerate() {
+                                ui.selectable_value(&mut state.cond_fmt_dialog.preset_idx, i, lbl);
+                            }
+                        });
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Kural Ekle")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    let s_idx = state.wb.active_sheet;
+                    let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                    let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                    let parse_f = |s: &str| {
+                        s.trim()
+                            .parse::<f64>()
+                            .or_else(|_| s.trim().replace(',', ".").parse::<f64>())
+                            .unwrap_or(0.0)
+                    };
+                    let (_, fill_c, txt_c) = presets[state.cond_fmt_dialog.preset_idx.min(3)];
+                    let kind = match state.cond_fmt_dialog.kind_idx {
+                        0 => CondFormatKind::GreaterThan(parse_f(&state.cond_fmt_dialog.val1)),
+                        1 => CondFormatKind::LessThan(parse_f(&state.cond_fmt_dialog.val1)),
+                        2 => CondFormatKind::Between(
+                            parse_f(&state.cond_fmt_dialog.val1),
+                            parse_f(&state.cond_fmt_dialog.val2),
+                        ),
+                        3 => CondFormatKind::EqualsText(state.cond_fmt_dialog.val1.clone()),
+                        4 => CondFormatKind::ContainsText(state.cond_fmt_dialog.val1.clone()),
+                        5 => CondFormatKind::Duplicates,
+                        6 => CondFormatKind::DataBar {
+                            color: ColorRgb::new(68, 114, 196),
+                        },
+                        _ => CondFormatKind::ColorScale3 {
+                            low: ColorRgb::new(248, 105, 107),
+                            mid: ColorRgb::new(255, 235, 132),
+                            high: ColorRgb::new(99, 190, 123),
+                        },
+                    };
+                    state.wb.sheets[s_idx].cond_formats.push(CondFormatRule {
+                        r0: pr0.min(pr1),
+                        c0: c0.min(c1),
+                        r1: pr0.max(pr1),
+                        c1: c0.max(c1),
+                        kind,
+                        fill_color: Some(fill_c),
+                        text_color: Some(txt_c),
+                    });
+                    state.wb.dirty = true;
+                    state.status_message = "Koşullu biçimlendirme kuralı eklendi".to_string();
+                }
+
+                let s_idx = state.wb.active_sheet;
+                if !state.wb.sheets[s_idx].cond_formats.is_empty()
+                    && ui.button("Tüm Kuralları Temizle").clicked()
+                {
+                    state.wb.sheets[s_idx].cond_formats.clear();
+                    state.wb.dirty = true;
+                    state.status_message = "Tüm koşullu biçimlendirme kuralları temizlendi".to_string();
+                }
+            });
+
+            let s_idx = state.wb.active_sheet;
+            if !state.wb.sheets[s_idx].cond_formats.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Aktif Kurallar:").font(bold_font(11.5)));
+                let mut remove_idx: Option<usize> = None;
+                for (i, rule) in state.wb.sheets[s_idx].cond_formats.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}{}:{}{} — {}",
+                            col_index_to_letters(rule.c0),
+                            rule.r0 + 1,
+                            col_index_to_letters(rule.c1),
+                            rule.r1 + 1,
+                            rule.summary_label()
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Sil").clicked() {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    state.wb.sheets[s_idx].cond_formats.remove(idx);
+                    state.wb.dirty = true;
+                }
+            }
+        });
+
+    if !open {
+        state.cond_fmt_dialog.open = false;
+    }
+}
+
+/// Veri Doğrulama (Açılır Liste veya Sayı Aralığı) penceresi.
+fn draw_validation_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.validation_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Veri Doğrulama Kuralları")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+            let (r0, r1, c0, c1) = state.selection.normalized();
+            ui.label(
+                RichText::new(format!(
+                    "Hedef Aralık: {}{}:{}{}",
+                    col_index_to_letters(c0),
+                    r0 + 1,
+                    col_index_to_letters(c1),
+                    r1 + 1
+                ))
+                .font(bold_font(12.0)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut state.validation_dialog.is_list, true, "Açılır Liste");
+                ui.radio_value(&mut state.validation_dialog.is_list, false, "Sayı Aralığı");
+            });
+            ui.add_space(4.0);
+            if state.validation_dialog.is_list {
+                ui.label("İzin verilen değerler (virgülle ayırın):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.validation_dialog.list_text)
+                        .desired_width(360.0),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Minimum:");
+                    ui.add(egui::TextEdit::singleline(&mut state.validation_dialog.min_str).desired_width(110.0));
+                    ui.label("Maksimum:");
+                    ui.add(egui::TextEdit::singleline(&mut state.validation_dialog.max_str).desired_width(110.0));
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Doğrulamayı Uygula")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    let s_idx = state.wb.active_sheet;
+                    let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                    let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                    let kind = if state.validation_dialog.is_list {
+                        let items: Vec<String> = state
+                            .validation_dialog
+                            .list_text
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        ValidationKind::List(items)
+                    } else {
+                        let min = state
+                            .validation_dialog
+                            .min_str
+                            .trim()
+                            .replace(',', ".")
+                            .parse::<f64>()
+                            .unwrap_or(0.0);
+                        let max = state
+                            .validation_dialog
+                            .max_str
+                            .trim()
+                            .replace(',', ".")
+                            .parse::<f64>()
+                            .unwrap_or(100.0);
+                        ValidationKind::NumberRange {
+                            min: min.min(max),
+                            max: min.max(max),
+                        }
+                    };
+                    state.wb.sheets[s_idx].validations.push(DataValidation {
+                        r0: pr0.min(pr1),
+                        c0: c0.min(c1),
+                        r1: pr0.max(pr1),
+                        c1: c0.max(c1),
+                        kind,
+                    });
+                    state.wb.dirty = true;
+                    state.validation_dialog.open = false;
+                    state.status_message = "Veri doğrulama kuralı uygulandı".to_string();
+                }
+                let s_idx = state.wb.active_sheet;
+                if !state.wb.sheets[s_idx].validations.is_empty()
+                    && ui.button("Kuralları Temizle").clicked()
+                {
+                    state.wb.sheets[s_idx].validations.clear();
+                    state.wb.dirty = true;
+                    state.status_message = "Veri doğrulama kuralları temizlendi".to_string();
+                }
+            });
+        });
+
+    if !open {
+        state.validation_dialog.open = false;
+    }
+}
+
+/// Hücre Notu / Açıklama Ekleme & Düzenleme penceresi.
+fn draw_comment_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.comment_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let cell_ref = format!(
+        "{}{}",
+        col_index_to_letters(state.comment_dialog.col),
+        state.comment_dialog.phys_row + 1
+    );
+    egui::Window::new(format!("Hücre Notu — {}", cell_ref))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label("Not metni (hücrenin sağ üst köşesinde kırmızı üçgenle görünür):");
+            ui.add(
+                egui::TextEdit::multiline(&mut state.comment_dialog.text)
+                    .desired_rows(4)
+                    .desired_width(325.0),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Notu Kaydet")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    let s_idx = state.wb.active_sheet;
+                    let key = (
+                        state.comment_dialog.phys_row as u32,
+                        state.comment_dialog.col as u32,
+                    );
+                    if state.comment_dialog.text.trim().is_empty() {
+                        state.wb.sheets[s_idx].comments.remove(&key);
+                    } else {
+                        state.wb.sheets[s_idx]
+                            .comments
+                            .insert(key, state.comment_dialog.text.trim().to_string());
+                    }
+                    state.wb.dirty = true;
+                    state.comment_dialog.open = false;
+                    state.status_message = format!("{} hücresinin notu güncellendi", cell_ref);
+                }
+                if ui.button("İptal").clicked() {
+                    state.comment_dialog.open = false;
+                }
+            });
+        });
+    if !open {
+        state.comment_dialog.open = false;
     }
 }
 
@@ -439,30 +835,65 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
 
     let mut open = true;
     let mut run_sort = false;
-    egui::Window::new("Özel Sırala")
+    egui::Window::new("Özel Çoklu Sırala (3 Düzeye Kadar)")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(430.0);
             let cur_col = state.sort_dialog.col.min(col_count - 1);
             ui.horizontal(|ui| {
-                ui.label("Sıralama Ölçütü:");
+                ui.label("1. Düzey:");
                 egui::ComboBox::from_id_salt("sort_col_select")
                     .selected_text(&col_labels[cur_col])
-                    .width(200.0)
+                    .width(190.0)
                     .show_ui(ui, |ui| {
                         for (c, lbl) in col_labels.iter().enumerate() {
                             ui.selectable_value(&mut state.sort_dialog.col, c, lbl);
                         }
                     });
+                ui.radio_value(&mut state.sort_dialog.ascending, true, "A→Z");
+                ui.radio_value(&mut state.sort_dialog.ascending, false, "Z→A");
             });
+
             ui.horizontal(|ui| {
-                ui.label("Sıralama Düzeni:");
-                ui.radio_value(&mut state.sort_dialog.ascending, true, "A'dan Z'ye (Artan)");
-                ui.radio_value(&mut state.sort_dialog.ascending, false, "Z'den A'ya (Azalan)");
+                ui.checkbox(&mut state.sort_dialog.use_col2, "2. Düzey:");
+                if state.sort_dialog.use_col2 {
+                    let cur2 = state.sort_dialog.col2.min(col_count - 1);
+                    egui::ComboBox::from_id_salt("sort_col2_select")
+                        .selected_text(&col_labels[cur2])
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for (c, lbl) in col_labels.iter().enumerate() {
+                                ui.selectable_value(&mut state.sort_dialog.col2, c, lbl);
+                            }
+                        });
+                    ui.radio_value(&mut state.sort_dialog.asc2, true, "A→Z");
+                    ui.radio_value(&mut state.sort_dialog.asc2, false, "Z→A");
+                }
             });
+
+            if state.sort_dialog.use_col2 {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.sort_dialog.use_col3, "3. Düzey:");
+                    if state.sort_dialog.use_col3 {
+                        let cur3 = state.sort_dialog.col3.min(col_count - 1);
+                        egui::ComboBox::from_id_salt("sort_col3_select")
+                            .selected_text(&col_labels[cur3])
+                            .width(175.0)
+                            .show_ui(ui, |ui| {
+                                for (c, lbl) in col_labels.iter().enumerate() {
+                                    ui.selectable_value(&mut state.sort_dialog.col3, c, lbl);
+                                }
+                            });
+                        ui.radio_value(&mut state.sort_dialog.asc3, true, "A→Z");
+                        ui.radio_value(&mut state.sort_dialog.asc3, false, "Z→A");
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
             ui.checkbox(&mut state.sort_dialog.has_header, "Verilerimde üstbilgi (başlık) satırı var");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -493,21 +924,19 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
     if run_sort {
         let t0 = std::time::Instant::now();
-        let col = state.sort_dialog.col;
-        let asc = state.sort_dialog.ascending;
+        let mut keys = vec![(state.sort_dialog.col, state.sort_dialog.ascending)];
+        if state.sort_dialog.use_col2 {
+            keys.push((state.sort_dialog.col2, state.sort_dialog.asc2));
+            if state.sort_dialog.use_col3 {
+                keys.push((state.sort_dialog.col3, state.sort_dialog.asc3));
+            }
+        }
         let has_hdr = state.sort_dialog.has_header;
-        state.wb.sheets[s_idx].sort_by_column(
-            col,
-            asc,
-            has_hdr,
-            &state.wb.string_pool,
-            &state.wb.style_table,
-        );
-        state.wb.dirty = true;
+        state.wb.sort_sheet_multi(s_idx, &keys, has_hdr);
         state.sync_formula_bar_from_selection();
         state.status_message = format!(
-            "Sütun {} sıralandı ({} ms)",
-            col_index_to_letters(col),
+            "{} düzeyli sıralama tamamlandı ({} ms)",
+            keys.len(),
             t0.elapsed().as_millis()
         );
     }

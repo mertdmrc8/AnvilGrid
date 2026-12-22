@@ -54,6 +54,7 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
         }
         if state.wb.dirty {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            state.pending_dirty_action = state::PendingDirtyAction::CloseApp;
             state.confirm_close_open = true;
         }
     }
@@ -291,6 +292,104 @@ mod ui_smoke_tests {
         state.show_formulas = true;
         run_frame(&ctx, &mut state, vec![]);
         state.fx_dialog_open = false;
+    }
+
+    #[test]
+    fn test_ui_v2_merge_fill_down_validation_condfmt_comments_and_multisort() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. A1=10, A2=20, A3=30, B1="=A1*2" -> Ctrl+D ile B1:B3 aşağı doldur
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut state.wb.string_pool);
+        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2");
+        state.wb.sheets[0].finalize_dimensions();
+
+        state.selection.anchor = state::CellCoord { row: 0, col: 1 };
+        state.selection.focus = state::CellCoord { row: 2, col: 1 };
+        state.fill_down();
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(1, 1)).map(|s| s.as_str()),
+            Some("=A2*2")
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(1, 1, &state.wb.string_pool),
+            CellValue::Int(40)
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(2, 1, &state.wb.string_pool),
+            CellValue::Int(60)
+        );
+
+        // 2. Birleştir ve Ortala + tekrar çöz
+        state.selection.anchor = state::CellCoord { row: 4, col: 0 };
+        state.selection.focus = state::CellCoord { row: 4, col: 2 };
+        state.toggle_merge_selection();
+        assert_eq!(state.wb.sheets[0].find_merge(4, 1), Some((4, 0, 4, 2)));
+
+        // 3. Veri Doğrulama: C1 için [Evet, Hayır] -> "Geçersiz" reddedilmeli, "Evet" kabul edilmeli
+        state.wb.sheets[0]
+            .validations
+            .push(rustexcel_core::DataValidation {
+                r0: 0,
+                c0: 2,
+                r1: 0,
+                c1: 2,
+                kind: rustexcel_core::ValidationKind::List(vec!["Evet".into(), "Hayır".into()]),
+            });
+        state.selection.set_single(0, 2);
+        state.editing = true;
+        state.edit_buffer = "Geçersiz".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool),
+            CellValue::Empty
+        );
+        state.editing = true;
+        state.edit_buffer = "Evet".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool),
+            CellValue::Text("Evet".into())
+        );
+
+        // 4. Koşullu Biçimlendirme + Hücre Notu + Diyaloglar sorunsuz çizilmeli
+        state.wb.sheets[0]
+            .cond_formats
+            .push(rustexcel_core::CondFormatRule {
+                r0: 0,
+                c0: 0,
+                r1: 2,
+                c1: 1,
+                kind: rustexcel_core::CondFormatKind::DataBar {
+                    color: ColorRgb::new(68, 114, 196),
+                },
+                fill_color: None,
+                text_color: None,
+            });
+        state.wb.sheets[0]
+            .comments
+            .insert((0, 0), "Önemli kontrol notu".to_string());
+
+        state.cond_fmt_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.cond_fmt_dialog.open = false;
+
+        state.validation_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.validation_dialog.open = false;
+
+        state.comment_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.comment_dialog.open = false;
+
+        state.sort_dialog.open = true;
+        state.sort_dialog.use_col2 = true;
+        state.sort_dialog.use_col3 = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.sort_dialog.open = false;
     }
 
     #[test]

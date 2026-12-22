@@ -502,6 +502,21 @@ fn write_sheet_xml<W: Write>(
         )?;
     }
 
+    if !visible_only && !sheet.merged_ranges.is_empty() {
+        write!(w, "\n  <mergeCells count=\"{}\">", sheet.merged_ranges.len())?;
+        for &(r0, c0, r1, c1) in &sheet.merged_ranges {
+            let c0_l = col_index_to_letters(c0 as usize);
+            let c1_l = col_index_to_letters(c1 as usize);
+            write!(
+                w,
+                "<mergeCell ref=\"{c0_l}{}:{c1_l}{}\"/>",
+                r0 + 1,
+                r1 + 1
+            )?;
+        }
+        write!(w, "</mergeCells>")?;
+    }
+
     write!(w, "\n</worksheet>")?;
     Ok(())
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::bitmask::BitMask;
 use crate::column::{CellValue, ColumnData, CompactValue};
+use crate::features::{ChartSpec, CondFormatRule, DataValidation};
 use crate::filter::{
     extract_unique_values_cascading, ColumnFilterRule, SheetFilter, UniqueColumnValues,
 };
@@ -57,6 +58,10 @@ pub struct Sheet {
     pub freeze_rows: usize,
     pub freeze_cols: usize,
     pub merged_ranges: Vec<(u32, u32, u32, u32)>,
+    pub cond_formats: Vec<CondFormatRule>,
+    pub validations: Vec<DataValidation>,
+    pub comments: AHashMap<(u32, u32), String>,
+    pub charts: Vec<ChartSpec>,
 }
 
 impl Sheet {
@@ -72,7 +77,43 @@ impl Sheet {
             freeze_rows: 0,
             freeze_cols: 0,
             merged_ranges: Vec::new(),
+            cond_formats: Vec::new(),
+            validations: Vec::new(),
+            comments: AHashMap::new(),
+            charts: Vec::new(),
         }
+    }
+
+    /// Belirtilen hücrenin dahil olduğu birleşik aralığı `(r0, c0, r1, c1)` döndürür.
+    pub fn find_merge(&self, row: usize, col: usize) -> Option<(u32, u32, u32, u32)> {
+        let r = row as u32;
+        let c = col as u32;
+        self.merged_ranges
+            .iter()
+            .copied()
+            .find(|&(r0, c0, r1, c1)| r >= r0 && r <= r1 && c >= c0 && c <= c1)
+    }
+
+    /// Seçili aralığı birleştirir veya halihazırda birleşikse ayırır; birleştirildiyse `true` döner.
+    pub fn toggle_merge(&mut self, r0: usize, c0: usize, r1: usize, c1: usize) -> bool {
+        let (ra, rb) = (r0.min(r1) as u32, r0.max(r1) as u32);
+        let (ca, cb) = (c0.min(c1) as u32, c0.max(c1) as u32);
+        let before = self.merged_ranges.len();
+        self.merged_ranges
+            .retain(|&(mr0, mc0, mr1, mc1)| mr1 < ra || mr0 > rb || mc1 < ca || mc0 > cb);
+        if self.merged_ranges.len() < before {
+            return false; // Var olan birleştirme kaldırıldı
+        }
+        if ra == rb && ca == cb {
+            return false;
+        }
+        self.merged_ranges.push((ra, ca, rb, cb));
+        true
+    }
+
+    /// Hücreye uygulanacak veri doğrulama kuralını bulur.
+    pub fn validation_for_cell(&self, row: usize, col: usize) -> Option<&DataValidation> {
+        self.validations.iter().find(|v| v.contains(row, col))
     }
 
     pub fn col_count(&self) -> usize {
@@ -522,6 +563,106 @@ impl Workbook {
             &self.string_pool,
             &self.style_table,
         );
+        self.dirty = true;
+    }
+
+    /// Çok seviyeli MS Excel sıralaması (en fazla 3+ anahtar sütun ile eşitlik bozma).
+    pub fn sort_sheet_multi(
+        &mut self,
+        sheet_idx: usize,
+        keys: &[(usize, bool)],
+        has_header: bool,
+    ) {
+        if keys.is_empty() || sheet_idx >= self.sheets.len() {
+            return;
+        }
+        if keys.len() == 1 {
+            self.sheets[sheet_idx].sort_by_column(
+                keys[0].0,
+                keys[0].1,
+                has_header,
+                &self.string_pool,
+                &self.style_table,
+            );
+            self.dirty = true;
+            return;
+        }
+
+        let sheet = &mut self.sheets[sheet_idx];
+        let start = if has_header && sheet.row_count > 1 {
+            1
+        } else {
+            0
+        };
+        if sheet.row_count <= start + 1 {
+            return;
+        }
+
+        let mut perm: Vec<u32> = (0..sheet.row_count as u32).collect();
+        let data_slice = &mut perm[start..];
+        let pool = &self.string_pool;
+        let styles = &self.style_table;
+
+        data_slice.sort_by(|&a, &b| {
+            let ra = a as usize;
+            let rb = b as usize;
+            let mut ba = String::new();
+            let mut bb = String::new();
+            for &(col, asc) in keys {
+                if col >= sheet.columns.len() {
+                    continue;
+                }
+                let ea = sheet.columns[col].is_cell_empty(ra);
+                let eb = sheet.columns[col].is_cell_empty(rb);
+                if ea && eb {
+                    continue;
+                }
+                if ea {
+                    return std::cmp::Ordering::Greater;
+                }
+                if eb {
+                    return std::cmp::Ordering::Less;
+                }
+                let ord = match (
+                    sheet.columns[col].get_numeric(ra),
+                    sheet.columns[col].get_numeric(rb),
+                ) {
+                    (Some(na), Some(nb)) => na.total_cmp(&nb),
+                    _ => {
+                        sheet.format_cell_into(ra, col, pool, styles, &mut ba);
+                        sheet.format_cell_into(rb, col, pool, styles, &mut bb);
+                        ba.to_lowercase().cmp(&bb.to_lowercase())
+                    }
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return if asc { ord } else { ord.reverse() };
+                }
+            }
+            ra.cmp(&rb)
+        });
+
+        for c in &mut sheet.columns {
+            c.reorder(&perm);
+        }
+        for s in &mut sheet.styles {
+            s.reorder(&perm);
+        }
+        if !sheet.formulas.is_empty() {
+            let mut inv = vec![0u32; sheet.row_count];
+            for (new_r, &old_r) in perm.iter().enumerate() {
+                inv[old_r as usize] = new_r as u32;
+            }
+            let old_f = std::mem::take(&mut sheet.formulas);
+            for ((r, c), f) in old_f {
+                if let Some(&nr) = inv.get(r as usize) {
+                    sheet.formulas.insert((nr, c), f);
+                }
+            }
+        }
+        sheet.filter.sort_state = Some(keys[0]);
+        if sheet.filter.has_active_rules() {
+            self.recompute_filter(sheet_idx);
+        }
         self.dirty = true;
     }
 

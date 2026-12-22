@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use rustexcel_core::{
-    col_index_to_letters, AHashSet, BorderLine, CellStyle, CellValue, ColorRgb, ColumnSummary,
-    FindMatch, SelectionStats, UniqueColumnValues, Workbook,
+    col_index_to_letters, infer_fill_value, AHashSet, BorderLine, CellStyle, CellValue, ColorRgb,
+    ColumnSummary, FindMatch, SelectionStats, UniqueColumnValues, Workbook,
 };
 
 use crate::fonts::SystemFontManager;
@@ -138,6 +138,12 @@ pub struct SortDialogState {
     pub open: bool,
     pub col: usize,
     pub ascending: bool,
+    pub use_col2: bool,
+    pub col2: usize,
+    pub asc2: bool,
+    pub use_col3: bool,
+    pub col3: usize,
+    pub asc3: bool,
     pub has_header: bool,
 }
 
@@ -147,7 +153,83 @@ impl Default for SortDialogState {
             open: false,
             col: 0,
             ascending: true,
+            use_col2: false,
+            col2: 1,
+            asc2: true,
+            use_col3: false,
+            col3: 2,
+            asc3: true,
             has_header: true,
+        }
+    }
+}
+
+/// Kaydedilmemiş değişiklik uyarısından sonra çalıştırılacak bekleyen işlem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingDirtyAction {
+    None,
+    CloseApp,
+    NewWorkbook,
+    OpenFile,
+}
+
+pub struct CondFmtDialogState {
+    pub open: bool,
+    /// 0: >, 1: <, 2: Arasında, 3: Eşittir, 4: İçerir, 5: Yinelenenler, 6: Veri Çubuğu, 7: 3-Renkli Ölçek
+    pub kind_idx: usize,
+    pub val1: String,
+    pub val2: String,
+    /// 0: Kırmızı Vurgu, 1: Yeşil Vurgu, 2: Sarı Vurgu, 3: Mavi Vurgu
+    pub preset_idx: usize,
+}
+
+impl Default for CondFmtDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind_idx: 0,
+            val1: "1000".to_string(),
+            val2: "5000".to_string(),
+            preset_idx: 0,
+        }
+    }
+}
+
+pub struct ValidationDialogState {
+    pub open: bool,
+    /// true = Liste (virgülle ayrılmış), false = Sayı Aralığı
+    pub is_list: bool,
+    pub list_text: String,
+    pub min_str: String,
+    pub max_str: String,
+}
+
+impl Default for ValidationDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            is_list: true,
+            list_text: "Evet, Hayır, Beklemede".to_string(),
+            min_str: "0".to_string(),
+            max_str: "100000".to_string(),
+        }
+    }
+}
+
+pub struct CommentDialogState {
+    pub open: bool,
+    pub phys_row: usize,
+    pub col: usize,
+    pub text: String,
+}
+
+impl Default for CommentDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            phys_row: 0,
+            col: 0,
+            text: String::new(),
         }
     }
 }
@@ -243,10 +325,19 @@ pub struct AppState {
     pub text_to_cols_dialog: TextToColsDialogState,
     pub remove_dups_dialog: RemoveDupsDialogState,
     pub col_summary_dialog: ColSummaryDialogState,
+    pub cond_fmt_dialog: CondFmtDialogState,
+    pub validation_dialog: ValidationDialogState,
+    pub comment_dialog: CommentDialogState,
     pub confirm_delete_filtered_open: bool,
     pub confirm_close_open: bool,
+    pub pending_dirty_action: PendingDirtyAction,
     pub allow_close_confirmed: bool,
     pub rename_sheet_modal: Option<(usize, String)>,
+
+    // Doldurma Tutamacı (Fill Handle) ve Veri Doğrulama Liste Açılırı
+    /// `(src_r0, src_r1, src_c0, src_c1, target_r, target_c)`
+    pub fill_handle_drag: Option<(usize, usize, usize, usize, usize, usize)>,
+    pub validation_dropdown_cell: Option<(usize, usize, egui::Pos2)>,
 
     // Cached Status Bar stats
     pub cached_stats: SelectionStats,
@@ -317,10 +408,16 @@ impl AppState {
             text_to_cols_dialog: TextToColsDialogState::default(),
             remove_dups_dialog: RemoveDupsDialogState::default(),
             col_summary_dialog: ColSummaryDialogState::default(),
+            cond_fmt_dialog: CondFmtDialogState::default(),
+            validation_dialog: ValidationDialogState::default(),
+            comment_dialog: CommentDialogState::default(),
             confirm_delete_filtered_open: false,
             confirm_close_open: false,
+            pending_dirty_action: PendingDirtyAction::None,
             allow_close_confirmed: false,
             rename_sheet_modal: None,
+            fill_handle_drag: None,
+            validation_dropdown_cell: None,
             cached_stats: SelectionStats::default(),
             stats_dirty: true,
             status_message: "Hazır — Dosya açmak için Ctrl+O veya sürükleyip bırakın".to_string(),
@@ -556,6 +653,16 @@ impl AppState {
             .physical_row(c.row)
             .unwrap_or(c.row);
         let text = self.edit_buffer.clone();
+        // Veri Doğrulama kontrolü (Liste / Sayı Aralığı kuralı ihlal edilirse reddet!)
+        if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys_row, c.col) {
+            if let Err(msg) = dv.validate(&text) {
+                self.status_message = msg;
+                self.editing = false;
+                self.formula_bar_focused = false;
+                self.sync_formula_bar_from_selection();
+                return;
+            }
+        }
         if text.trim_start().starts_with('=') {
             let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
             let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
@@ -592,6 +699,209 @@ impl AppState {
         self.formula_bar_focused = false;
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
+    }
+
+    /// Kaydedilmemiş değişiklik varsa onay sorar, yoksa yeni boş kitap açar.
+    pub fn request_new_workbook(&mut self) {
+        if self.editing || self.formula_bar_focused {
+            self.commit_edit();
+        }
+        if self.wb.dirty {
+            self.pending_dirty_action = PendingDirtyAction::NewWorkbook;
+            self.confirm_close_open = true;
+        } else {
+            self.reset_to_new_workbook();
+        }
+    }
+
+    pub fn reset_to_new_workbook(&mut self) {
+        self.wb = Workbook::new_empty();
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.selection = Selection::default();
+        self.filter_popup = None;
+        self.validation_dropdown_cell = None;
+        self.sync_formula_bar_from_selection();
+        self.status_message = "Yeni çalışma kitabı oluşturuldu".to_string();
+    }
+
+    /// Kaydedilmemiş değişiklik varsa onay sorar, yoksa dosya açma diyaloğunu başlatır.
+    pub fn request_open_file_dialog(&mut self) {
+        if self.editing || self.formula_bar_focused {
+            self.commit_edit();
+        }
+        if self.wb.dirty {
+            self.pending_dirty_action = PendingDirtyAction::OpenFile;
+            self.confirm_close_open = true;
+        } else {
+            self.start_open_file_dialog();
+        }
+    }
+
+    /// Seçili hücreleri birleştirir ve ortalar veya mevcut birleşimi çözer (MS Excel Birleştir ve Ortala).
+    pub fn toggle_merge_selection(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+        let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+        let merged = self.wb.sheets[s_idx].toggle_merge(pr0, c0, pr1, c1);
+        if merged {
+            self.wb.apply_style_to_range(s_idx, pr0, pr0, c0, c0, |st| {
+                st.h_align = rustexcel_core::HAlign::Center;
+            });
+            self.status_message = format!(
+                "Hücreler birleştirildi ({}{}:{}{})",
+                col_index_to_letters(c0),
+                pr0 + 1,
+                col_index_to_letters(c1),
+                pr1 + 1
+            );
+        } else {
+            self.status_message = "Hücre birleştirmesi çözüldü".to_string();
+        }
+        self.wb.dirty = true;
+    }
+
+    /// `Ctrl+D` (Aşağı Doldur): seçimin en üst satırını altındaki seçili satırlara formül kaydırarak kopyalar.
+    pub fn fill_down(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        if r1 <= r0 {
+            return;
+        }
+        self.apply_fill_handle((r0, r0, c0, c1), r1, c1);
+    }
+
+    /// `Ctrl+R` (Sağa Doldur): seçimin en sol sütununu sağındaki seçili sütunlara formül kaydırarak kopyalar.
+    pub fn fill_right(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        if c1 <= c0 {
+            return;
+        }
+        self.apply_fill_handle((r0, r1, c0, c0), r1, c1);
+    }
+
+    /// Doldurma tutamacı (Fill Handle) işlemini uygular:
+    /// - Kaynakta formül varsa satır/sütun ofsetine göre `$` kilidine saygılı olarak kaydırır!
+    /// - Sayısal seri (`10, 20` -> `30, 40`) veya metin+sayı (`SHP-40001` -> `SHP-40002`) üretir.
+    /// - Kaynak hücre stillerini de hedefe kopyalar.
+    pub fn apply_fill_handle(
+        &mut self,
+        src: (usize, usize, usize, usize),
+        target_vr: usize,
+        target_col: usize,
+    ) {
+        let (sr0, sr1, sc0, sc1) = src;
+        let s_idx = self.wb.active_sheet;
+        let mut touched = 0usize;
+        let mut any_formula = false;
+
+        if target_vr > sr1 {
+            // Aşağı doldurma
+            let src_len = sr1 - sr0 + 1;
+            for c in sc0..=sc1 {
+                let mut src_vals = Vec::with_capacity(src_len);
+                let mut src_formulas: Vec<Option<String>> = Vec::with_capacity(src_len);
+                let mut src_styles = Vec::with_capacity(src_len);
+                for vr in sr0..=sr1 {
+                    let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                    src_vals.push(self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool));
+                    src_formulas.push(
+                        self.wb.sheets[s_idx]
+                            .formulas
+                            .get(&(pr as u32, c as u32))
+                            .cloned(),
+                    );
+                    src_styles.push(self.wb.sheets[s_idx].get_style_id(pr, c));
+                }
+
+                for vr in (sr1 + 1)..=target_vr {
+                    let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
+                        continue;
+                    };
+                    let step = vr - sr0;
+                    let src_idx = step % src_len;
+                    let src_pr = self.wb.sheets[s_idx]
+                        .filter
+                        .physical_row(sr0 + src_idx)
+                        .unwrap_or(sr0 + src_idx);
+                    if let Some(ref f) = src_formulas[src_idx] {
+                        let dr = pr as isize - src_pr as isize;
+                        let shifted = rustexcel_formula::shift_formula_references(f, dr, 0);
+                        self.wb.sheets[s_idx]
+                            .formulas
+                            .insert((pr as u32, c as u32), shifted);
+                        any_formula = true;
+                    } else {
+                        let v = infer_fill_value(&src_vals, step);
+                        self.wb.sheets[s_idx].formulas.remove(&(pr as u32, c as u32));
+                        self.wb.sheets[s_idx].set_cell_raw(pr, c, v, &mut self.wb.string_pool);
+                    }
+                    self.wb.sheets[s_idx].set_style_id(pr, c, src_styles[src_idx]);
+                    touched += 1;
+                }
+            }
+            self.selection.anchor = CellCoord { row: sr0, col: sc0 };
+            self.selection.focus = CellCoord {
+                row: target_vr,
+                col: sc1,
+            };
+        } else if target_col > sc1 {
+            // Sağa doldurma
+            let src_len = sc1 - sc0 + 1;
+            for vr in sr0..=sr1 {
+                let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
+                    continue;
+                };
+                let mut src_vals = Vec::with_capacity(src_len);
+                let mut src_formulas: Vec<Option<String>> = Vec::with_capacity(src_len);
+                let mut src_styles = Vec::with_capacity(src_len);
+                for c in sc0..=sc1 {
+                    src_vals.push(self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool));
+                    src_formulas.push(
+                        self.wb.sheets[s_idx]
+                            .formulas
+                            .get(&(pr as u32, c as u32))
+                            .cloned(),
+                    );
+                    src_styles.push(self.wb.sheets[s_idx].get_style_id(pr, c));
+                }
+
+                for c in (sc1 + 1)..=target_col {
+                    let step = c - sc0;
+                    let src_idx = step % src_len;
+                    let src_c = sc0 + src_idx;
+                    if let Some(ref f) = src_formulas[src_idx] {
+                        let dc = c as isize - src_c as isize;
+                        let shifted = rustexcel_formula::shift_formula_references(f, 0, dc);
+                        self.wb.sheets[s_idx]
+                            .formulas
+                            .insert((pr as u32, c as u32), shifted);
+                        any_formula = true;
+                    } else {
+                        let v = infer_fill_value(&src_vals, step);
+                        self.wb.sheets[s_idx].formulas.remove(&(pr as u32, c as u32));
+                        self.wb.sheets[s_idx].set_cell_raw(pr, c, v, &mut self.wb.string_pool);
+                    }
+                    self.wb.sheets[s_idx].set_style_id(pr, c, src_styles[src_idx]);
+                    touched += 1;
+                }
+            }
+            self.selection.anchor = CellCoord { row: sr0, col: sc0 };
+            self.selection.focus = CellCoord {
+                row: sr1,
+                col: target_col,
+            };
+        }
+
+        if touched > 0 {
+            self.wb.sheets[s_idx].finalize_dimensions();
+            self.wb.dirty = true;
+            if any_formula || self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            }
+            self.sync_formula_bar_from_selection();
+            self.status_message = format!("{} hücre otomatik dolduruldu", touched);
+        }
     }
 
     pub fn start_open_file_dialog(&mut self) {

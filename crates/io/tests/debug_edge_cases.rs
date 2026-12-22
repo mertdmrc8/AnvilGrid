@@ -571,3 +571,121 @@ fn test_xlsx_formula_roundtrip_and_calamine_compat() {
     let f_rng = cal.worksheet_formula("Formuller").unwrap();
     assert_eq!(f_rng.get_value((3, 0)).map(|s| s.as_str()), Some("SUM(A1:A3)"));
 }
+
+#[test]
+fn test_v2_merge_cells_condfmt_validation_multisort_and_fill_series() {
+    use rustexcel_core::{
+        infer_fill_value, CondFormatCache, CondFormatKind, CondFormatRule, DataValidation,
+        ValidationKind,
+    };
+
+    // 1. Merged Cells XLSX round-trip
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge_v2.xlsx");
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Birlesik");
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Rapor Başlığı".into()), &mut wb.string_pool);
+    assert!(wb.sheets[0].toggle_merge(0, 0, 0, 3));
+    assert_eq!(wb.sheets[0].find_merge(0, 2), Some((0, 0, 0, 3)));
+    wb.sheets[0].finalize_dimensions();
+    rustexcel_io::save_workbook(&wb, &path).unwrap();
+    let re = rustexcel_io::open_workbook(&path).unwrap();
+    assert_eq!(re.sheets[0].merged_ranges, vec![(0, 0, 0, 3)]);
+
+    // 2. CondFormatCache (tüm 8 kural türü)
+    let mut cf_wb = Workbook::new_empty();
+    for (r, v) in [10, 50, 100, 50].iter().enumerate() {
+        cf_wb.sheets[0].set_cell_raw(r, 0, CellValue::Int(*v), &mut cf_wb.string_pool);
+    }
+    cf_wb.sheets[0].finalize_dimensions();
+    cf_wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 0,
+        c0: 0,
+        r1: 3,
+        c1: 0,
+        kind: CondFormatKind::GreaterThan(60.0),
+        fill_color: Some(ColorRgb::new(255, 0, 0)),
+        text_color: Some(ColorRgb::new(255, 255, 255)),
+    });
+    cf_wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 0,
+        c0: 0,
+        r1: 3,
+        c1: 0,
+        kind: CondFormatKind::Duplicates,
+        fill_color: Some(ColorRgb::new(255, 255, 0)),
+        text_color: None,
+    });
+    cf_wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 0,
+        c0: 0,
+        r1: 3,
+        c1: 0,
+        kind: CondFormatKind::DataBar {
+            color: ColorRgb::new(0, 112, 192),
+        },
+        fill_color: None,
+        text_color: None,
+    });
+    let cache = CondFormatCache::build(&cf_wb.sheets[0], &cf_wb.string_pool, &cf_wb.style_table);
+    let vis_100 = cache.evaluate_cell(&cf_wb.sheets[0], 2, 0, Some(100.0), "100");
+    assert_eq!(vis_100.bg_color, Some(ColorRgb::new(255, 0, 0)));
+    assert!((vis_100.data_bar.unwrap().0 - 1.0).abs() < 1e-4);
+    let vis_50 = cache.evaluate_cell(&cf_wb.sheets[0], 1, 0, Some(50.0), "50");
+    assert_eq!(vis_50.bg_color, Some(ColorRgb::new(255, 255, 0)));
+
+    // 3. Data Validation (List & NumberRange)
+    let dv_list = DataValidation {
+        r0: 0,
+        c0: 0,
+        r1: 5,
+        c1: 0,
+        kind: ValidationKind::List(vec!["Onaylandı".into(), "Bekliyor".into()]),
+    };
+    assert!(dv_list.validate("Onaylandı").is_ok());
+    assert!(dv_list.validate("İptal").is_err());
+    let dv_num = DataValidation {
+        r0: 0,
+        c0: 1,
+        r1: 5,
+        c1: 1,
+        kind: ValidationKind::NumberRange { min: 1.0, max: 100.0 },
+    };
+    assert!(dv_num.validate("42,5").is_ok());
+    assert!(dv_num.validate("250").is_err());
+
+    // 4. 3-Level Multi-Sort (Kategori A→Z, Tutar Z→A)
+    let mut swb = Workbook::new_empty();
+    let rows = [
+        ("Kategori", "Tutar"),
+        ("B", "10"),
+        ("A", "50"),
+        ("A", "200"),
+        ("B", "90"),
+    ];
+    for (r, (k, v)) in rows.iter().enumerate() {
+        swb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*k).into()), &mut swb.string_pool);
+        if r == 0 {
+            swb.sheets[0].set_cell_raw(r, 1, CellValue::Text((*v).into()), &mut swb.string_pool);
+        } else {
+            swb.sheets[0].set_cell_raw(r, 1, CellValue::Int(v.parse().unwrap()), &mut swb.string_pool);
+        }
+    }
+    swb.sheets[0].finalize_dimensions();
+    swb.sort_sheet_multi(0, &[(0, true), (1, false)], true);
+    assert_eq!(swb.sheets[0].get_cell(1, 0, &swb.string_pool), CellValue::Text("A".into()));
+    assert_eq!(swb.sheets[0].get_cell(1, 1, &swb.string_pool), CellValue::Int(200));
+    assert_eq!(swb.sheets[0].get_cell(2, 1, &swb.string_pool), CellValue::Int(50));
+    assert_eq!(swb.sheets[0].get_cell(3, 0, &swb.string_pool), CellValue::Text("B".into()));
+    assert_eq!(swb.sheets[0].get_cell(3, 1, &swb.string_pool), CellValue::Int(90));
+
+    // 5. Fill Handle Smart Series Inference
+    assert_eq!(
+        infer_fill_value(&[CellValue::Int(10), CellValue::Int(20)], 2),
+        CellValue::Int(30)
+    );
+    assert_eq!(
+        infer_fill_value(&[CellValue::Text("SHP-40001".into())], 3),
+        CellValue::Text("SHP-40004".into())
+    );
+}

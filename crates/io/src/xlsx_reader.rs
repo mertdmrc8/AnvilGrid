@@ -584,6 +584,23 @@ fn parse_worksheet<R: Read>(
                         }
                     }
                 }
+                b"mergeCell" => {
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let mut parts = ref_str.split(':');
+                        if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                            if let (Some((r0, c0)), Some((r1, c1))) =
+                                (parse_a1_ref(a), parse_a1_ref(b))
+                            {
+                                sheet.merged_ranges.push((
+                                    r0.min(r1) as u32,
+                                    c0.min(c1) as u32,
+                                    r0.max(r1) as u32,
+                                    c0.max(c1) as u32,
+                                ));
+                            }
+                        }
+                    }
+                }
                 b"c" => {
                     // Empty styled cell
                     let (r, c) = resolve_cell_coords(e, cur_row, &mut next_col);
@@ -605,6 +622,23 @@ fn parse_worksheet<R: Read>(
                         let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
                         if let Some((r, _)) = parse_a1_ref(first_part) {
                             sheet.filter.header_row = r;
+                        }
+                    }
+                }
+                b"mergeCell" => {
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let mut parts = ref_str.split(':');
+                        if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                            if let (Some((r0, c0)), Some((r1, c1))) =
+                                (parse_a1_ref(a), parse_a1_ref(b))
+                            {
+                                sheet.merged_ranges.push((
+                                    r0.min(r1) as u32,
+                                    c0.min(c1) as u32,
+                                    r0.max(r1) as u32,
+                                    c0.max(c1) as u32,
+                                ));
+                            }
                         }
                     }
                 }

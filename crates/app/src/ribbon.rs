@@ -11,7 +11,6 @@ use egui::{
 
 use rustexcel_core::{
     parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat,
-    Workbook,
 };
 
 use crate::icons::{paint_icon, Icon};
@@ -1307,12 +1306,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            state.wb = Workbook::new_empty();
-            state.scroll_x = 0.0;
-            state.scroll_y = 0.0;
-            state.selection = Default::default();
-            state.sync_formula_bar_from_selection();
-            state.status_message = "Yeni çalışma kitabı oluşturuldu".to_string();
+            state.request_new_workbook();
         }
         if big_btn(
             ui,
@@ -1327,7 +1321,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            state.start_open_file_dialog();
+            state.request_open_file_dialog();
         }
         if big_btn(
             ui,
@@ -1731,13 +1725,38 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "Metni Kaydır",
                 active_st.wrap_text,
                 true,
-                105.0,
+                108.0,
                 "Hücre içi metni kaydır",
             )
             .clicked()
             {
                 let target = !active_st.wrap_text;
                 state.apply_style_to_selection(|st| st.wrap_text = target);
+            }
+            let anchor_pr = state
+                .wb
+                .active_sheet()
+                .filter
+                .physical_row(state.selection.anchor.row)
+                .unwrap_or(state.selection.anchor.row);
+            let is_merged = state
+                .wb
+                .active_sheet()
+                .find_merge(anchor_pr, state.selection.anchor.col)
+                .is_some();
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::MergeCells,
+                "Birleştir",
+                is_merged,
+                true,
+                108.0,
+                "Seçili hücreleri birleştir ve ortala (veya birleştirmeyi çöz)",
+            )
+            .clicked()
+            {
+                state.toggle_merge_selection();
             }
         });
     });
@@ -1825,8 +1844,23 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 5. Stiller (Hazır MS Excel Hücre Stilleri)
+    // 5. Stiller (Koşullu Biçimlendirme + Hazır MS Excel Hücre Stilleri)
     ribbon_group(ui, pal, "Stiller", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::CondFormat,
+            "Koşullu",
+            "Biçim",
+            state.cond_fmt_dialog.open || !state.wb.active_sheet().cond_formats.is_empty(),
+            false,
+            true,
+            "Koşullu Biçimlendirme: Büyüktür, Küçüktür, Arasında, Yinelenenler, Veri Çubuğu, 3-Renkli Isı Ölçeği",
+        )
+        .clicked()
+        {
+            state.cond_fmt_dialog.open = true;
+        }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
             ui.add_space(5.0);
@@ -2668,6 +2702,22 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.remove_dups_dialog.open = true;
         }
 
+        if big_btn(
+            ui,
+            pal,
+            Icon::DataValidation,
+            "Veri",
+            "Doğrulama",
+            state.validation_dialog.open || !state.wb.active_sheet().validations.is_empty(),
+            false,
+            true,
+            "Seçili aralığa Açılır Liste veya Sayı Aralığı doğrulama kuralı ekle",
+        )
+        .clicked()
+        {
+            state.validation_dialog.open = true;
+        }
+
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             if small_row_btn(
@@ -2772,6 +2822,56 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 }
 
 fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
+    let s_idx = state.wb.active_sheet;
+    let vr = state.selection.anchor.row;
+    let col = state.selection.anchor.col;
+    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    let has_note = state.wb.sheets[s_idx]
+        .comments
+        .contains_key(&(pr as u32, col as u32));
+
+    ribbon_group(ui, pal, "Notlar & Açıklamalar", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::CommentNote,
+            if has_note { "Notu" } else { "Not" },
+            if has_note { "Düzenle" } else { "Ekle" },
+            has_note,
+            false,
+            true,
+            "Aktif hücreye açıklama notu ekle veya mevcut notu düzenle (üzerine gelince görünür)",
+        )
+        .clicked()
+        {
+            state.comment_dialog.phys_row = pr;
+            state.comment_dialog.col = col;
+            state.comment_dialog.text = state.wb.sheets[s_idx]
+                .comments
+                .get(&(pr as u32, col as u32))
+                .cloned()
+                .unwrap_or_default();
+            state.comment_dialog.open = true;
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ClearEraser,
+            "Notu",
+            "Sil",
+            false,
+            false,
+            has_note,
+            "Aktif hücredeki açıklama notunu kaldır",
+        )
+        .clicked()
+        {
+            state.wb.sheets[s_idx].comments.remove(&(pr as u32, col as u32));
+            state.wb.dirty = true;
+            state.status_message = "Hücre notu silindi".to_string();
+        }
+    });
+
     ribbon_group(ui, pal, "Çalışma Kitabı", |ui| {
         if big_btn(
             ui,
