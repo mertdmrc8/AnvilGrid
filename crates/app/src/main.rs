@@ -92,7 +92,10 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RustExcel — Yüksek Performanslı Elektronik Tablo")
+            .with_title(format!(
+                "RustExcel v{} — Yüksek Performanslı Elektronik Tablo",
+                updater::CURRENT_VERSION
+            ))
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([920.0, 560.0])
             .with_drag_and_drop(true),

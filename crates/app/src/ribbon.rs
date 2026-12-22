@@ -170,9 +170,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         Color32::from_rgb(236, 246, 240)
                     };
                     ui.label(
-                        egui::RichText::new(format!("{}{}  |  RustExcel", fname, dirty_mark))
-                            .font(regular_font(12.0))
-                            .color(title_col),
+                        egui::RichText::new(format!(
+                            "{}{}  |  RustExcel v{}",
+                            fname,
+                            dirty_mark,
+                            updater::CURRENT_VERSION
+                        ))
+                        .font(regular_font(12.0))
+                        .color(title_col),
                     );
                 });
             });

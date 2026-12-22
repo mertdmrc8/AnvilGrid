@@ -76,6 +76,12 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
+                        RichText::new(format!("v{}", crate::updater::CURRENT_VERSION))
+                            .font(regular_font(11.0))
+                            .color(pal.text_muted),
+                    );
+                    ui.separator();
+                    ui.label(
                         RichText::new(format!("{:.0}%", state.zoom * 100.0))
                             .font(regular_font(11.0))
                             .color(pal.text_muted),
