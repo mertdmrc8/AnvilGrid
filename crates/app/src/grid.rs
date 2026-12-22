@@ -1551,9 +1551,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
 
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         state.commit_edit();
-                        let next_r = (anchor.row + 1).min(vis_rows_total.saturating_sub(1));
-                        state.selection.set_single(next_r, anchor.col);
-                        state.sync_formula_bar_from_selection();
+                        state.advance_selection_after_enter(vis_rows_total, col_count);
                     } else if !inline_ac_accepted && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
                         state.commit_edit();
                         let next_c = (anchor.col + 1).min(col_count.saturating_sub(1));
@@ -1645,6 +1643,7 @@ fn handle_grid_pointer(
         || state.format_cells_dialog.open
         || state.protect_sheet_dialog.open
         || state.autorecover_prompt.is_some()
+        || state.settings_open
     {
         return;
     }
@@ -2011,6 +2010,7 @@ fn handle_grid_pointer(
     // Seçim sağ alt köşesindeki yeşil doldurma tutamacı & seçim çerçevesi taşıma kenarları
     // (Yalnızca ızgara doğrudan hover ediliyorsa, basılı sürükleme yokken ve düzenleme kapalıyken çalışır — SIFIR titreme!)
     let allow_hover_handles = response.hovered()
+        && state.settings.enable_fill_handle_and_drag
         && !state.editing
         && !state.formula_bar_focused
         && (!ui.input(|i| i.pointer.any_down()) || ui.input(|i| i.pointer.primary_pressed()));
@@ -2562,6 +2562,7 @@ fn handle_grid_keyboard(
         || state.format_cells_dialog.open
         || state.protect_sheet_dialog.open
         || state.autorecover_prompt.is_some()
+        || state.settings_open
     {
         return;
     }
@@ -2609,6 +2610,20 @@ fn handle_grid_keyboard(
     if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
         state.command_palette_open = true;
         state.command_palette_query.clear();
+        return;
+    }
+
+    // Ctrl+, : AnvilGrid Seçenekleri (Ayarlar)
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::Comma)) {
+        state.settings_open = !state.settings_open;
+        return;
+    }
+
+    // F9 : Tüm formülleri şimdi yeniden hesapla (El İle hesaplama modu dahil)
+    if !ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        state.sync_formula_bar_from_selection();
+        state.status_message = format!("F9: {} formül yeniden hesaplandı", rep.evaluated_cells);
         return;
     }
 
@@ -2796,8 +2811,8 @@ fn handle_grid_keyboard(
         next.row = cur.row.saturating_sub(page_rows);
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        next.row = (cur.row + 1).min(vis_rows_total.saturating_sub(1));
-        moved = true;
+        state.advance_selection_after_enter(vis_rows_total, col_count);
+        return;
     }
 
     if moved {

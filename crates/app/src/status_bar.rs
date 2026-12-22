@@ -15,7 +15,8 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         state.stats_dirty = false;
     }
 
-    // 1. En Altta: MS Excel Durum Çubuğu (egui'de ilk bottom panel en alta yerleşir)
+    // 1. En Altta: MS Excel Durum Çubuğu (Ayarlar → Gelişmiş'ten gizlenebilir)
+    if state.settings.show_status_bar {
     egui::TopBottomPanel::bottom("excel_status_bar")
         .exact_height(24.0)
         .frame(
@@ -197,6 +198,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 state.last_status_bar_bounds = (left_end_x, right_min_x);
             });
         });
+    }
 
     // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri
     egui::TopBottomPanel::bottom("excel_sheet_tabs")

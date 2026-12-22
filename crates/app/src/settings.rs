@@ -1,0 +1,659 @@
+//! MS Excel 365 "Seçenekler / Ayarlar" (`Ctrl+,`) penceresi.
+//!
+//! Sol kategori kenar çubuğu (Genel & Tema, Formüller, Kaydet, Gelişmiş, Hakkında) ve
+//! sağ içerik panelinden oluşur. Tüm değişiklikler anında canlı olarak uygulanır ve
+//! `%LOCALAPPDATA%\AnvilGrid\settings.json` dosyasına kalıcı olarak kaydedilir.
+
+use egui::{Align2, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+
+use crate::persistence::{AppSettings, CalcMode, DefaultSaveFormat, EnterMoveDirection};
+use crate::state::AppState;
+use crate::theme::{
+    bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn, regular_font,
+    ExcelPalette, ThemeMode,
+};
+use crate::updater;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SettingsCategory {
+    #[default]
+    General,
+    Formulas,
+    Save,
+    Advanced,
+    About,
+}
+
+impl SettingsCategory {
+    const ALL: &'static [SettingsCategory] = &[
+        SettingsCategory::General,
+        SettingsCategory::Formulas,
+        SettingsCategory::Save,
+        SettingsCategory::Advanced,
+        SettingsCategory::About,
+    ];
+
+    fn label_tr(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "Genel ve Tema",
+            SettingsCategory::Formulas => "Formüller",
+            SettingsCategory::Save => "Kaydet ve Kurtar",
+            SettingsCategory::Advanced => "Gelişmiş",
+            SettingsCategory::About => "Hakkında ve Güncelleme",
+        }
+    }
+}
+
+/// Ayarlar / Seçenekler modal penceresini çizer.
+pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.settings_open {
+        return;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.settings_open = false;
+        return;
+    }
+
+    let pal = state.palette();
+    let mut open = state.settings_open;
+    let mut close_clicked = false;
+    let mut changed = false;
+
+    egui::Window::new("AnvilGrid Seçenekleri (Ayarlar)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(Vec2::new(720.0, 510.0))
+        .min_size(Vec2::new(580.0, 420.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            Frame::window(&ctx.style())
+                .fill(pal.ribbon_card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // SOL KATEGORİ KENAR ÇUBUĞU (MS Excel Seçenekleri stili)
+                ui.vertical(|ui| {
+                    ui.set_width(174.0);
+                    ui.set_min_height(410.0);
+                    Frame::new()
+                        .fill(pal.ribbon_outer_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(160.0);
+                            ui.set_min_height(398.0);
+                            ui.label(
+                                egui::RichText::new("Kategoriler")
+                                    .font(bold_font(11.0))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            for &cat in SettingsCategory::ALL {
+                                let selected = state.settings_category == cat;
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(158.0, 30.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(6),
+                                        pal.btn_active_bg,
+                                    );
+                                    let bar = Rect::from_min_size(
+                                        Pos2::new(r.min.x + 2.0, r.min.y + 5.0),
+                                        Vec2::new(3.0, r.height() - 10.0),
+                                    );
+                                    ui.painter().rect_filled(bar, 1.5, pal.excel_green_bright);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(6),
+                                        pal.btn_hover_bg,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(r.min.x + 12.0, r.center().y.round()),
+                                    Align2::LEFT_CENTER,
+                                    cat.label_tr(),
+                                    if selected {
+                                        bold_font(12.0)
+                                    } else {
+                                        regular_font(12.0)
+                                    },
+                                    if selected {
+                                        pal.excel_green_bright
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+                                if resp.clicked() {
+                                    state.settings_category = cat;
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                });
+
+                ui.add_space(10.0);
+
+                // SAĞ İÇERİK PANELİ
+                ui.vertical(|ui| {
+                    let content_w = ui.available_width().max(360.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("anvilgrid_settings_body")
+                        .max_height(406.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(content_w - 8.0);
+                            match state.settings_category {
+                                SettingsCategory::General => {
+                                    changed |= draw_general_tab(ui, &pal, state);
+                                }
+                                SettingsCategory::Formulas => {
+                                    changed |= draw_formulas_tab(ui, &pal, state);
+                                }
+                                SettingsCategory::Save => {
+                                    changed |= draw_save_tab(ui, &pal, state);
+                                }
+                                SettingsCategory::Advanced => {
+                                    changed |= draw_advanced_tab(ui, &pal, state);
+                                }
+                                SettingsCategory::About => {
+                                    changed |= draw_about_tab(ui, &pal, state);
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if fluent_danger_btn(ui, &pal, "Varsayılanlara Sıfırla").clicked() {
+                    state.reset_settings_to_default();
+                    changed = false; // reset_settings_to_default zaten kaydetti
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_primary_btn(ui, &pal, "Tamam").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("Değişiklikler otomatik kaydedilir")
+                            .font(regular_font(11.0))
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+        });
+
+    if changed {
+        state.apply_and_save_settings();
+    }
+    state.settings_open = open && !close_clicked;
+}
+
+fn section_heading(ui: &mut Ui, pal: &ExcelPalette, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .font(bold_font(13.0))
+            .color(pal.excel_green_bright),
+    );
+    ui.add_space(4.0);
+}
+
+fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut changed = false;
+
+    section_heading(ui, pal, "Ofis Teması (Görünüm)");
+    ui.label(
+        egui::RichText::new("AnvilGrid arayüzü için tercih ettiğiniz MS Excel 365 temasını seçin:")
+            .font(regular_font(11.5))
+            .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+
+    // 5 Canlı Önizlemeli Tema Kartı
+    for &mode in ThemeMode::ALL {
+        let selected = state.settings.theme == mode;
+        let preview = ExcelPalette::for_mode(mode);
+        let card_w = (ui.available_width() - 4.0).max(320.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 46.0), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let bg = if selected {
+            pal.btn_active_bg
+        } else if resp.hovered() {
+            pal.btn_hover_bg
+        } else {
+            pal.ribbon_outer_bg
+        };
+        let stroke_col = if selected {
+            pal.excel_green_bright
+        } else {
+            pal.ribbon_border
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(if selected { 1.6_f32 } else { 1.0_f32 }, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+
+        // Mini canlı tema pencere önizlemesi (48×30 px)
+        let sw = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, rect.min.y + 8.0), Vec2::new(48.0, 30.0));
+        ui.painter().rect_filled(sw, CornerRadius::same(4), preview.grid_bg);
+        let sw_top = Rect::from_min_max(sw.min, Pos2::new(sw.max.x, sw.min.y + 8.0));
+        ui.painter().rect_filled(sw_top, CornerRadius::same(2), preview.title_bg);
+        let sw_rib = Rect::from_min_max(
+            Pos2::new(sw.min.x + 2.0, sw.min.y + 9.0),
+            Pos2::new(sw.max.x - 2.0, sw.min.y + 15.0),
+        );
+        ui.painter().rect_filled(sw_rib, CornerRadius::same(2), preview.ribbon_card_bg);
+        let sw_sel = Rect::from_min_size(Pos2::new(sw.min.x + 6.0, sw.min.y + 18.0), Vec2::new(16.0, 8.0));
+        ui.painter().rect_filled(sw_sel, 1.0, preview.selection_fill);
+        ui.painter().rect_stroke(
+            sw_sel,
+            1.0,
+            Stroke::new(1.0_f32, preview.excel_green_bright),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().rect_stroke(
+            sw,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, preview.ribbon_border),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.painter().text(
+            Pos2::new(sw.max.x + 12.0, rect.min.y + 15.0),
+            Align2::LEFT_CENTER,
+            mode.label_tr(),
+            bold_font(12.0),
+            if selected {
+                pal.excel_green_bright
+            } else {
+                pal.text_primary
+            },
+        );
+        ui.painter().text(
+            Pos2::new(sw.max.x + 12.0, rect.min.y + 32.0),
+            Align2::LEFT_CENTER,
+            mode.desc_tr(),
+            regular_font(10.5),
+            pal.text_muted,
+        );
+
+        if selected {
+            ui.painter().text(
+                Pos2::new(rect.max.x - 14.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                "Aktif",
+                bold_font(11.0),
+                pal.excel_green_bright,
+            );
+        }
+
+        if resp.clicked() && !selected {
+            state.settings.theme = mode;
+            changed = true;
+        }
+        ui.add_space(4.0);
+    }
+
+    ui.add_space(10.0);
+    section_heading(ui, pal, "Yeni Çalışma Kitabı Oluşturulurken");
+
+    // Varsayılan yazı tipi
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Varsayılan yazı tipi:").font(regular_font(12.0)));
+        let common_fonts = [
+            "Segoe UI",
+            "Calibri",
+            "Aptos Narrow",
+            "Arial",
+            "Consolas",
+            "Times New Roman",
+            "Verdana",
+            "Tahoma",
+        ];
+        egui::ComboBox::from_id_salt("settings_default_font")
+            .selected_text(&state.settings.default_font_name)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for f in common_fonts {
+                    if ui
+                        .selectable_value(&mut state.settings.default_font_name, f.to_string(), f)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Varsayılan yazı boyutu:").font(regular_font(12.0)));
+        egui::ComboBox::from_id_salt("settings_default_font_size")
+            .selected_text(format!("{} pt", state.settings.default_font_size))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for sz in [8u8, 9, 10, 11, 12, 14, 16, 18, 20] {
+                    if ui
+                        .selectable_value(&mut state.settings.default_font_size, sz, format!("{} pt", sz))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Yeni kitaba eklenecek sayfa sayısı:").font(regular_font(12.0)));
+        if ui
+            .add(egui::DragValue::new(&mut state.settings.default_sheet_count).range(1..=5))
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Varsayılan yakınlaştırma:").font(regular_font(12.0)));
+        if ui
+            .add(
+                egui::Slider::new(&mut state.settings.default_zoom_pct, 70..=150)
+                    .step_by(10.0)
+                    .suffix("%"),
+            )
+            .changed()
+        {
+            state.zoom = (state.settings.default_zoom_pct as f32 / 100.0).clamp(0.7, 1.5);
+            changed = true;
+        }
+    });
+
+    changed
+}
+
+fn draw_formulas_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut changed = false;
+
+    section_heading(ui, pal, "Hesaplama Seçenekleri");
+    ui.label(
+        egui::RichText::new("Çalışma kitabı hesaplama modu:")
+            .font(regular_font(12.0))
+            .color(pal.text_muted),
+    );
+    for mode in [CalcMode::Automatic, CalcMode::Manual] {
+        if ui
+            .radio_value(&mut state.settings.calc_mode, mode, mode.label_tr())
+            .changed()
+        {
+            changed = true;
+        }
+    }
+    ui.add_space(4.0);
+    if fluent_secondary_btn(ui, pal, "Şimdi Tüm Formülleri Hesapla (F9)").clicked() {
+        let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        state.status_message = format!("{} formül yeniden hesaplandı", rep.evaluated_cells);
+    }
+
+    ui.add_space(12.0);
+    section_heading(ui, pal, "Formüllerle Çalışma");
+    if ui
+        .checkbox(
+            &mut state.settings.turkish_formulas,
+            "Türkçe Excel formül adlarını ve ';' ayırıcısını kullan (TOPLA, EĞER, DÜŞEYARA)",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut state.settings.formula_autocomplete,
+            "Formül Otomatik Tamamlama ve canlı parametre ipucu çubuğunu göster",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut state.settings.show_formulas,
+            "Hücrelerde hesaplanan sonuçlar yerine formülleri göster (Ctrl+~)",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+
+    ui.add_space(12.0);
+    section_heading(ui, pal, "Formül Bellek Yönetimi");
+    ui.label(
+        egui::RichText::new(
+            "AnvilGrid 50.000+ formülde anlık (~2 ms) tepki için ayrıştırılmış AST/DAG önbelleği tutar. \
+             0 formüllü dosyalarda önbellek hiç bellek kullanmaz.",
+        )
+        .font(regular_font(11.0))
+        .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+    if fluent_secondary_btn(ui, pal, "Formül AST/DAG Önbelleğini Temizle").clicked() {
+        anvilgrid_formula::FormulaEngine::invalidate_cache();
+        state.refresh_ram_usage();
+        state.status_message = "Formül önbelleği temizlendi".to_string();
+    }
+
+    changed
+}
+
+fn draw_save_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut changed = false;
+
+    section_heading(ui, pal, "Çalışma Kitaplarını Kaydet");
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Dosyaları şu biçimde kaydet:").font(regular_font(12.0)));
+        egui::ComboBox::from_id_salt("settings_default_save_fmt")
+            .selected_text(state.settings.default_save_format.label_tr())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for fmt in [DefaultSaveFormat::Xlsx, DefaultSaveFormat::Csv] {
+                    if ui
+                        .selectable_value(&mut state.settings.default_save_format, fmt, fmt.label_tr())
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    ui.add_space(10.0);
+    section_heading(ui, pal, "Otomatik Kurtarma (AutoRecover)");
+    if ui
+        .checkbox(
+            &mut state.settings.autorecover_enabled,
+            "Otomatik Kurtarma bilgilerini periyodik olarak kaydet",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.add_enabled_ui(state.settings.autorecover_enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Kayıt sıklığı (dakika):").font(regular_font(12.0)));
+            if ui
+                .add(egui::DragValue::new(&mut state.settings.autorecover_minutes).range(1..=30))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+    });
+    ui.label(
+        egui::RichText::new(format!(
+            "Kurtarma klasörü: {}",
+            crate::persistence::app_data_dir().display()
+        ))
+        .font(regular_font(10.5))
+        .color(pal.text_muted),
+    );
+
+    ui.add_space(10.0);
+    section_heading(ui, pal, "Çıkış Koruması");
+    if ui
+        .checkbox(
+            &mut state.settings.prompt_save_on_close,
+            "Kaydedilmemiş değişiklik varsa kapatırken 'Kaydedilsin mi?' uyarısı göster",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+
+    changed
+}
+
+fn draw_advanced_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut changed = false;
+
+    section_heading(ui, pal, "Düzenleme Seçenekleri");
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Enter tuşuna bastıktan sonra seçimi taşı:")
+                .font(regular_font(12.0)),
+        );
+        egui::ComboBox::from_id_salt("settings_enter_dir")
+            .selected_text(state.settings.enter_move_dir.label_tr())
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                for &dir in EnterMoveDirection::ALL {
+                    if ui
+                        .selectable_value(&mut state.settings.enter_move_dir, dir, dir.label_tr())
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    ui.add_space(6.0);
+    if ui
+        .checkbox(
+            &mut state.settings.enable_fill_handle_and_drag,
+            "Doldurma tutamacını (Fill Handle) ve hücre kenarından sürükleyip bırakmayı etkinleştir",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+
+    ui.add_space(12.0);
+    section_heading(ui, pal, "Görüntüleme Seçenekleri");
+    if ui
+        .checkbox(&mut state.settings.show_formula_bar, "Formül çubuğunu göster")
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(&mut state.settings.show_gridlines, "Kılavuz çizgilerini göster")
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(&mut state.settings.show_headers, "Satır ve sütun başlıklarını göster")
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(&mut state.settings.show_status_bar, "Alt durum çubuğunu göster")
+        .changed()
+    {
+        changed = true;
+    }
+
+    changed
+}
+
+fn draw_about_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut changed = false;
+
+    section_heading(ui, pal, "AnvilGrid — Anvil Office Suite");
+    ui.label(
+        egui::RichText::new(format!("Sürüm: v{}", updater::CURRENT_VERSION))
+            .font(bold_font(12.5))
+            .color(pal.text_primary),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Anvil Launcher ekosisteminin saf Rust (egui / glow) tabanlı, ultra düşük RAM tüketimli, \
+             MS Excel 365 uyumlu elektronik tablo uygulaması.",
+        )
+        .font(regular_font(11.5))
+        .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+    let est_mb = state.wb.estimated_heap_bytes() as f64 / (1024.0 * 1024.0);
+    ui.label(
+        egui::RichText::new(format!(
+            "Anlık Bellek: {:.1} MB (Veri motoru: {:.2} MB)  |  Kurulu Fontlar: {}",
+            state.last_ram_mb,
+            est_mb,
+            state.fonts.family_names.len()
+        ))
+        .font(regular_font(11.5))
+        .color(pal.excel_green_bright),
+    );
+    ui.label(
+        egui::RichText::new("GitHub Deposu: https://github.com/mertdmrc8/AnvilGrid")
+            .font(regular_font(11.5))
+            .color(pal.text_muted),
+    );
+
+    ui.add_space(12.0);
+    section_heading(ui, pal, "Otomatik Güncelleme");
+    if ui
+        .checkbox(
+            &mut state.settings.auto_check_updates,
+            "Uygulama açılışında GitHub Releases üzerinden yeni sürümü otomatik denetle",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.add_space(4.0);
+    if fluent_primary_btn(ui, pal, "Şimdi Güncellemeleri Denetle").clicked() {
+        state.update_status = "GitHub kontrol ediliyor...".to_string();
+        state.update_modal_open = true;
+        updater::check_for_updates_async(state.update_tx.clone(), ui.ctx().clone());
+    }
+
+    changed
+}
+
+/// Varsayılan ayarları geri döndürür (dış testler ve reset için yardımcı).
+pub fn default_settings() -> AppSettings {
+    AppSettings::default()
+}

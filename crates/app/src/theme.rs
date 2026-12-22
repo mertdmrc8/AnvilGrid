@@ -2,11 +2,56 @@
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Style, Ui, Vec2, Visuals};
 use anvilgrid_core::ColorRgb;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// MS Excel 365 + Modern Tema Seçenekleri (5 tam kalibreli renk paleti).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
+    #[default]
     Dark,
+    DarkGray,
     Light,
+    White,
+    Midnight,
+}
+
+impl ThemeMode {
+    pub const ALL: &'static [ThemeMode] = &[
+        ThemeMode::Dark,
+        ThemeMode::DarkGray,
+        ThemeMode::Light,
+        ThemeMode::White,
+        ThemeMode::Midnight,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "Koyu (Siyah)",
+            ThemeMode::DarkGray => "Koyu Gri",
+            ThemeMode::Light => "Renkli (Klasik Excel)",
+            ThemeMode::White => "Beyaz (Minimal)",
+            ThemeMode::Midnight => "Gece Mavisi",
+        }
+    }
+
+    pub fn desc_tr(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "Yüksek kontrastlı modern siyah Excel 365 görünümü",
+            ThemeMode::DarkGray => "MS Excel 365 Koyu Gri — göz yormayan nötr grafit tonlar",
+            ThemeMode::Light => "İmza Excel yeşili üst bar ve aydınlık beyaz çalışma alanı",
+            ThemeMode::White => "MS Excel 365 Beyaz — ultra sade ve minimalist açık tema",
+            ThemeMode::Midnight => "Derin lacivert-slate arka plan ve zümrüt yeşili vurgular",
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, ThemeMode::Dark | ThemeMode::DarkGray | ThemeMode::Midnight)
+    }
+
+    /// Üst sekme çubuğu açık renkli mi? (`White` temada üst çubuk metin/simgeleri koyu çizilir.)
+    pub fn has_light_title_bar(self) -> bool {
+        matches!(self, ThemeMode::White)
+    }
 }
 
 /// MS Office tarzı 40'lı küratörlü renk paleti (Dolgu, Yazı Tipi ve Kenarlık seçicileri için).
@@ -109,7 +154,10 @@ impl ExcelPalette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self::dark(),
+            ThemeMode::DarkGray => Self::dark_gray(),
             ThemeMode::Light => Self::light(),
+            ThemeMode::White => Self::white(),
+            ThemeMode::Midnight => Self::midnight(),
         }
     }
 
@@ -196,6 +244,138 @@ impl ExcelPalette {
             scrollbar_track: Color32::from_rgb(240, 243, 246),
             scrollbar_thumb: Color32::from_rgb(184, 192, 202),
             scrollbar_thumb_hover: Color32::from_rgb(138, 148, 160),
+        }
+    }
+
+    /// MS Excel 365 Koyu Gri (Dark Gray) teması.
+    pub fn dark_gray() -> Self {
+        Self {
+            dark: true,
+            excel_green: Color32::from_rgb(33, 138, 82),
+            excel_green_bright: Color32::from_rgb(76, 208, 136),
+            danger_red: Color32::from_rgb(226, 74, 78),
+
+            title_bg: Color32::from_rgb(48, 52, 58),
+            ribbon_outer_bg: Color32::from_rgb(56, 60, 67),
+            ribbon_card_bg: Color32::from_rgb(68, 73, 81),
+            ribbon_border: Color32::from_rgb(88, 94, 104),
+            ribbon_divider: Color32::from_rgb(92, 99, 110),
+            ribbon_group_label: Color32::from_rgb(184, 191, 202),
+            btn_hover_bg: Color32::from_rgb(82, 88, 98),
+            btn_active_bg: Color32::from_rgb(42, 92, 65),
+
+            formula_bar_bg: Color32::from_rgb(60, 64, 72),
+            input_bg: Color32::from_rgb(46, 50, 56),
+            input_border: Color32::from_rgb(92, 99, 110),
+            text_primary: Color32::from_rgb(242, 244, 248),
+            text_muted: Color32::from_rgb(184, 191, 202),
+            icon_stroke: Color32::from_rgb(228, 232, 238),
+
+            grid_bg: Color32::from_rgb(42, 46, 52),
+            grid_line: Color32::from_rgb(66, 72, 80),
+            header_bg: Color32::from_rgb(54, 58, 66),
+            header_active_bg: Color32::from_rgb(40, 86, 62),
+            header_border: Color32::from_rgb(78, 84, 94),
+            header_text: Color32::from_rgb(212, 218, 226),
+            header_active_text: Color32::from_rgb(112, 234, 166),
+            selection_fill: Color32::from_rgba_unmultiplied(76, 208, 136, 38),
+            filter_row_blue: Color32::from_rgb(122, 194, 255),
+
+            tab_bar_bg: Color32::from_rgb(50, 54, 60),
+            tab_inactive_bg: Color32::from_rgb(62, 67, 75),
+            tab_active_bg: Color32::from_rgb(42, 46, 52),
+            status_bg: Color32::from_rgb(46, 50, 56),
+            scrollbar_track: Color32::from_rgb(50, 54, 60),
+            scrollbar_thumb: Color32::from_rgb(104, 112, 124),
+            scrollbar_thumb_hover: Color32::from_rgb(138, 148, 162),
+        }
+    }
+
+    /// MS Excel 365 Beyaz (Minimal White) teması.
+    pub fn white() -> Self {
+        Self {
+            dark: false,
+            excel_green: Color32::from_rgb(16, 124, 65),
+            excel_green_bright: Color32::from_rgb(16, 124, 65),
+            danger_red: Color32::from_rgb(196, 43, 28),
+
+            title_bg: Color32::from_rgb(246, 247, 249),
+            ribbon_outer_bg: Color32::from_rgb(250, 251, 252),
+            ribbon_card_bg: Color32::WHITE,
+            ribbon_border: Color32::from_rgb(225, 229, 235),
+            ribbon_divider: Color32::from_rgb(232, 236, 240),
+            ribbon_group_label: Color32::from_rgb(110, 118, 129),
+            btn_hover_bg: Color32::from_rgb(238, 246, 241),
+            btn_active_bg: Color32::from_rgb(214, 239, 225),
+
+            formula_bar_bg: Color32::WHITE,
+            input_bg: Color32::WHITE,
+            input_border: Color32::from_rgb(214, 220, 226),
+            text_primary: Color32::from_rgb(24, 28, 34),
+            text_muted: Color32::from_rgb(102, 110, 122),
+            icon_stroke: Color32::from_rgb(48, 56, 66),
+
+            grid_bg: Color32::WHITE,
+            grid_line: Color32::from_rgb(228, 232, 238),
+            header_bg: Color32::from_rgb(248, 249, 251),
+            header_active_bg: Color32::from_rgb(222, 244, 231),
+            header_border: Color32::from_rgb(214, 220, 226),
+            header_text: Color32::from_rgb(72, 80, 90),
+            header_active_text: Color32::from_rgb(16, 110, 58),
+            selection_fill: Color32::from_rgba_unmultiplied(16, 124, 65, 22),
+            filter_row_blue: Color32::from_rgb(0, 102, 204),
+
+            tab_bar_bg: Color32::from_rgb(246, 247, 249),
+            tab_inactive_bg: Color32::from_rgb(236, 239, 243),
+            tab_active_bg: Color32::WHITE,
+            status_bg: Color32::from_rgb(248, 249, 251),
+            scrollbar_track: Color32::from_rgb(244, 246, 248),
+            scrollbar_thumb: Color32::from_rgb(194, 200, 208),
+            scrollbar_thumb_hover: Color32::from_rgb(148, 156, 168),
+        }
+    }
+
+    /// Modern Gece Mavisi (Midnight Slate) teması.
+    pub fn midnight() -> Self {
+        Self {
+            dark: true,
+            excel_green: Color32::from_rgb(16, 148, 96),
+            excel_green_bright: Color32::from_rgb(52, 211, 153),
+            danger_red: Color32::from_rgb(244, 63, 94),
+
+            title_bg: Color32::from_rgb(15, 23, 42),
+            ribbon_outer_bg: Color32::from_rgb(15, 23, 42),
+            ribbon_card_bg: Color32::from_rgb(24, 35, 58),
+            ribbon_border: Color32::from_rgb(45, 62, 92),
+            ribbon_divider: Color32::from_rgb(51, 69, 102),
+            ribbon_group_label: Color32::from_rgb(148, 163, 184),
+            btn_hover_bg: Color32::from_rgb(36, 51, 82),
+            btn_active_bg: Color32::from_rgb(17, 74, 62),
+
+            formula_bar_bg: Color32::from_rgb(19, 29, 50),
+            input_bg: Color32::from_rgb(12, 19, 36),
+            input_border: Color32::from_rgb(51, 69, 102),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_muted: Color32::from_rgb(148, 163, 184),
+            icon_stroke: Color32::from_rgb(203, 213, 225),
+
+            grid_bg: Color32::from_rgb(13, 20, 36),
+            grid_line: Color32::from_rgb(30, 43, 68),
+            header_bg: Color32::from_rgb(20, 30, 52),
+            header_active_bg: Color32::from_rgb(18, 68, 58),
+            header_border: Color32::from_rgb(42, 58, 88),
+            header_text: Color32::from_rgb(186, 200, 220),
+            header_active_text: Color32::from_rgb(74, 222, 170),
+            selection_fill: Color32::from_rgba_unmultiplied(52, 211, 153, 34),
+            filter_row_blue: Color32::from_rgb(96, 165, 250),
+
+            tab_bar_bg: Color32::from_rgb(16, 25, 44),
+            tab_inactive_bg: Color32::from_rgb(26, 38, 64),
+            tab_active_bg: Color32::from_rgb(13, 20, 36),
+            status_bg: Color32::from_rgb(14, 21, 38),
+            scrollbar_track: Color32::from_rgb(16, 25, 44),
+            scrollbar_thumb: Color32::from_rgb(64, 84, 120),
+            scrollbar_thumb_hover: Color32::from_rgb(94, 118, 160),
         }
     }
 }

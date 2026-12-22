@@ -693,6 +693,11 @@ pub struct AppState {
     pub update_status: String,
     pub updating_now: bool,
 
+    // Kalıcı Uygulama Ayarları (`settings.json`) & Ayarlar Penceresi
+    pub settings: crate::persistence::AppSettings,
+    pub settings_open: bool,
+    pub settings_category: crate::settings::SettingsCategory,
+
     // Görünüm, font ve biçimlendirme tercihleri
     pub fonts: SystemFontManager,
     pub theme_mode: ThemeMode,
@@ -814,6 +819,9 @@ impl AppState {
             update_modal_open: false,
             update_status: String::new(),
             updating_now: false,
+            settings: crate::persistence::AppSettings::default(),
+            settings_open: false,
+            settings_category: crate::settings::SettingsCategory::General,
             fonts,
             theme_mode: ThemeMode::Dark,
             theme_dirty: true,
@@ -1024,12 +1032,74 @@ impl AppState {
         ExcelPalette::for_mode(self.theme_mode)
     }
 
-    pub fn toggle_theme(&mut self) {
-        self.theme_mode = match self.theme_mode {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
+    /// Belirtilen temayı anında uygular ve `settings.json`'a kalıcı olarak yazar.
+    pub fn set_theme(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.settings.theme = mode;
         self.theme_dirty = true;
+        crate::persistence::save_settings(&self.settings);
+    }
+
+    pub fn toggle_theme(&mut self) {
+        let next = if self.theme_mode.is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.set_theme(next);
+    }
+
+    /// Diskten okunan kalıcı ayarları başlangıçta tüm çalışma alanına uygular.
+    pub fn apply_settings_from_disk(&mut self, s: crate::persistence::AppSettings) {
+        self.settings = s;
+        self.theme_mode = self.settings.theme;
+        self.theme_dirty = true;
+        self.zoom = (self.settings.default_zoom_pct as f32 / 100.0).clamp(0.7, 1.5);
+        self.turkish_formulas = self.settings.turkish_formulas;
+        self.show_formulas = self.settings.show_formulas;
+        self.show_gridlines = self.settings.show_gridlines;
+        self.show_headers = self.settings.show_headers;
+        self.show_formula_bar = self.settings.show_formula_bar;
+        self.sync_formula_bar_from_selection();
+    }
+
+    /// Ayarlar penceresindeki değişiklikleri canlı duruma yansıtır ve diske kaydeder.
+    pub fn apply_and_save_settings(&mut self) {
+        if self.theme_mode != self.settings.theme {
+            self.theme_mode = self.settings.theme;
+            self.theme_dirty = true;
+        }
+        self.turkish_formulas = self.settings.turkish_formulas;
+        self.show_formulas = self.settings.show_formulas;
+        self.show_gridlines = self.settings.show_gridlines;
+        self.show_headers = self.settings.show_headers;
+        self.show_formula_bar = self.settings.show_formula_bar;
+        self.sync_formula_bar_from_selection();
+        crate::persistence::save_settings(&self.settings);
+    }
+
+    /// Tüm ayarları MS Excel varsayılanlarına döndürür ve kaydeder.
+    pub fn reset_settings_to_default(&mut self) {
+        self.settings = crate::settings::default_settings();
+        self.zoom = 1.0;
+        self.apply_and_save_settings();
+        self.status_message = "Tüm ayarlar varsayılana sıfırlandı".to_string();
+    }
+
+    /// MS Excel "Enter tuşuna bastıktan sonra seçimi taşı" ayarına göre imleci hareket ettirir.
+    pub fn advance_selection_after_enter(&mut self, vis_rows_total: usize, col_count: usize) {
+        let cur = self.selection.anchor;
+        let max_r = vis_rows_total.max(1).saturating_sub(1);
+        let max_c = col_count.max(1).saturating_sub(1);
+        let (nr, nc) = match self.settings.enter_move_dir {
+            crate::persistence::EnterMoveDirection::Down => ((cur.row + 1).min(max_r), cur.col),
+            crate::persistence::EnterMoveDirection::Right => (cur.row, (cur.col + 1).min(max_c)),
+            crate::persistence::EnterMoveDirection::Up => (cur.row.saturating_sub(1), cur.col),
+            crate::persistence::EnterMoveDirection::Left => (cur.row, cur.col.saturating_sub(1)),
+            crate::persistence::EnterMoveDirection::None => (cur.row, cur.col),
+        };
+        self.selection.set_single(nr, nc);
+        self.sync_formula_bar_from_selection();
     }
 
     pub fn refresh_ram_usage(&mut self) {
@@ -1125,12 +1195,14 @@ impl AppState {
                 .remove(&(phys_row as u32, c.col as u32));
             let val = CellValue::parse_user_input(&text);
             self.wb.set_cell_with_undo(s_idx, phys_row, c.col, val);
-            let _ = anvilgrid_formula::FormulaEngine::recalculate_from(
-                &mut self.wb,
-                s_idx,
-                phys_row,
-                c.col,
-            );
+            if self.settings.calc_mode == crate::persistence::CalcMode::Automatic {
+                let _ = anvilgrid_formula::FormulaEngine::recalculate_from(
+                    &mut self.wb,
+                    s_idx,
+                    phys_row,
+                    c.col,
+                );
+            }
         }
         self.editing = false;
         self.formula_bar_focused = false;
@@ -1158,6 +1230,14 @@ impl AppState {
 
     pub fn reset_to_new_workbook(&mut self) {
         self.wb = Workbook::new_empty();
+        let target_sheets = self.settings.default_sheet_count.clamp(1, 5);
+        for i in 2..=target_sheets {
+            let mut sh = anvilgrid_core::Sheet::new(format!("Sayfa{i}"));
+            sh.ensure_dimensions(100, 26);
+            self.wb.sheets.push(sh);
+        }
+        self.wb.mark_clean();
+        self.zoom = (self.settings.default_zoom_pct as f32 / 100.0).clamp(0.7, 1.5);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.selection = Selection::default();
@@ -2785,9 +2865,11 @@ impl AppState {
         if self.last_ram_check.elapsed().as_secs() >= 2 {
             self.refresh_ram_usage();
         }
-        // 45 saniyede bir kaydedilmemiş küçük/orta dosyalar için Otomatik Kurtarma yedeği al
-        if self.wb.has_unsaved_changes()
-            && self.last_autorecover_save.elapsed().as_secs() >= 45
+        // Kullanıcı ayarındaki dakikaya göre kaydedilmemiş küçük/orta dosyalar için Otomatik Kurtarma yedeği al
+        let ar_secs = (self.settings.autorecover_minutes.max(1) as u64) * 60;
+        if self.settings.autorecover_enabled
+            && self.wb.has_unsaved_changes()
+            && self.last_autorecover_save.elapsed().as_secs() >= ar_secs
             && self.wb.active_sheet().row_count <= 200_000
         {
             self.last_autorecover_save = Instant::now();

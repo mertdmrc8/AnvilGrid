@@ -89,6 +89,7 @@ pub enum Icon {
     ChartPie,
     PrintHtml,
     CommandPalette,
+    SettingsGear,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, accent: Color32) {
@@ -713,6 +714,19 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, acc
             painter.line_segment([p(-4.5, -2.5), p(-1.5, 0.0)], st_acc);
             painter.line_segment([p(-1.5, 0.0), p(-4.5, 2.5)], st_acc);
             painter.line_segment([p(0.5, 2.5), p(4.8, 2.5)], st);
+        }
+        Icon::SettingsGear => {
+            // Keskin 8-dişli Fluent Ayarlar çarkı
+            painter.circle_stroke(c, 4.4 * u, st);
+            painter.circle_stroke(c, 1.8 * u, st_acc);
+            for k in 0..8 {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (sa, ca) = ang.sin_cos();
+                painter.line_segment(
+                    [p(ca * 4.5, sa * 4.5), p(ca * 6.8, sa * 6.8)],
+                    Stroke::new(1.8 * u.max(0.8), color),
+                );
+            }
         }
     }
 }

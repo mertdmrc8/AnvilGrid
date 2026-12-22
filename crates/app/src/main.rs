@@ -15,6 +15,7 @@ mod grid;
 mod icons;
 mod persistence;
 mod ribbon;
+mod settings;
 mod state;
 mod status_bar;
 mod theme;
@@ -36,13 +37,17 @@ impl AnvilGridApp {
         updater::cleanup_old_binary();
 
         let mut state = AppState::new(font_mgr);
+        let loaded_settings = persistence::load_settings();
+        state.apply_settings_from_disk(loaded_settings);
         state.recent_files = persistence::load_recent_files();
-        if initial_file.is_none() {
+        if initial_file.is_none() && state.settings.autorecover_enabled {
             state.autorecover_prompt = persistence::check_autorecover_available();
         }
         theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
         state.theme_dirty = false;
-        updater::check_for_updates_async(state.update_tx.clone(), cc.egui_ctx.clone());
+        if state.settings.auto_check_updates {
+            updater::check_for_updates_async(state.update_tx.clone(), cc.egui_ctx.clone());
+        }
 
         if let Some(path) = initial_file {
             if path.exists() {
@@ -60,7 +65,7 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
         if state.editing || state.formula_bar_focused {
             state.commit_edit();
         }
-        if state.wb.has_unsaved_changes() {
+        if state.settings.prompt_save_on_close && state.wb.has_unsaved_changes() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             state.pending_dirty_action = state::PendingDirtyAction::CloseApp;
             state.confirm_close_open = true;
@@ -2319,6 +2324,99 @@ mod ui_smoke_tests {
                 st_r
             );
         }
+    }
+
+    /// MS Excel tarzı Ayarlar / Seçenekler penceresi, 5 tema paleti, Enter yönü,
+    /// El İle hesaplama modu (`F9`), durum çubuğu gizleme ve JSON kalıcılık testi.
+    #[test]
+    fn test_ui_v8_3_0_settings_themes_enter_dir_calc_mode_and_persistence() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Tüm 5 tema + 5 ayar sekmesi sıfır çökme ile çizilmeli ve tema geçişi canlı uygulanmalı!
+        state.settings_open = true;
+        for &mode in theme::ThemeMode::ALL {
+            state.settings.theme = mode;
+            state.theme_mode = mode;
+            state.theme_dirty = true;
+            for cat in [
+                settings::SettingsCategory::General,
+                settings::SettingsCategory::Formulas,
+                settings::SettingsCategory::Save,
+                settings::SettingsCategory::Advanced,
+                settings::SettingsCategory::About,
+            ] {
+                state.settings_category = cat;
+                run_frame(&ctx, &mut state, vec![]);
+            }
+        }
+        state.settings_open = false;
+
+        // 2. Enter yönü (MS Excel Gelişmiş): Sağa / Aşağı / Hareket Etme doğrulaması
+        state.selection.set_single(2, 2); // C3
+        state.settings.enter_move_dir = persistence::EnterMoveDirection::Right;
+        state.advance_selection_after_enter(100, 26);
+        assert_eq!((state.selection.anchor.row, state.selection.anchor.col), (2, 3)); // D3
+        state.settings.enter_move_dir = persistence::EnterMoveDirection::None;
+        state.advance_selection_after_enter(100, 26);
+        assert_eq!((state.selection.anchor.row, state.selection.anchor.col), (2, 3)); // hala D3
+        state.settings.enter_move_dir = persistence::EnterMoveDirection::Down;
+        state.advance_selection_after_enter(100, 26);
+        assert_eq!((state.selection.anchor.row, state.selection.anchor.col), (3, 3)); // D4
+
+        // 3. El İle (Manual) hesaplama modu + F9 doğrulaması
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(10));
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2");
+        assert_eq!(state.wb.active_sheet().get_cell(0, 1, &state.wb.string_pool), CellValue::Int(20));
+        state.settings.calc_mode = persistence::CalcMode::Manual;
+        state.selection.set_single(0, 0);
+        state.editing = true;
+        state.edit_buffer = "50".to_string();
+        state.commit_edit();
+        // Manual modda B1 henüz 20 kalmalı!
+        assert_eq!(state.wb.active_sheet().get_cell(0, 1, &state.wb.string_pool), CellValue::Int(20));
+        // F9 ile anında 100 olarak hesaplanmalı!
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::F9,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.wb.active_sheet().get_cell(0, 1, &state.wb.string_pool), CellValue::Int(100));
+
+        // 4. Yeni kitapta varsayılan sayfa sayısı (3 sayfa) + JSON serileştirme gidiş-dönüş
+        state.settings.default_sheet_count = 3;
+        state.reset_to_new_workbook();
+        assert_eq!(state.wb.sheets.len(), 3);
+        let json = serde_json::to_string(&state.settings).unwrap();
+        let back: persistence::AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state.settings);
+
+        // 5. Durum çubuğu gizleme + Ctrl+, ile Ayarlar açma
+        state.settings.show_status_bar = false;
+        run_frame(&ctx, &mut state, vec![]);
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::Key {
+                    key: egui::Key::Comma,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                modifiers: Modifiers::CTRL,
+                ..Default::default()
+            },
+        );
+        assert!(state.settings_open, "Ctrl+, Ayarlar penceresini açmalıydı!");
     }
 
     #[test]

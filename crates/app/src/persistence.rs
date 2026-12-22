@@ -8,7 +8,150 @@ use std::path::{Path, PathBuf};
 use anvilgrid_core::Workbook;
 use serde::{Deserialize, Serialize};
 
+use crate::theme::ThemeMode;
+
 const MAX_RECENT_FILES: usize = 12;
+
+/// MS Excel Gelişmiş: Enter tuşuna basınca seçimin hareket edeceği yön.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EnterMoveDirection {
+    #[default]
+    Down,
+    Right,
+    Up,
+    Left,
+    None,
+}
+
+impl EnterMoveDirection {
+    pub const ALL: &'static [EnterMoveDirection] = &[
+        EnterMoveDirection::Down,
+        EnterMoveDirection::Right,
+        EnterMoveDirection::Up,
+        EnterMoveDirection::Left,
+        EnterMoveDirection::None,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            EnterMoveDirection::Down => "Aşağı (Varsayılan)",
+            EnterMoveDirection::Right => "Sağa",
+            EnterMoveDirection::Up => "Yukarı",
+            EnterMoveDirection::Left => "Sola",
+            EnterMoveDirection::None => "Hareket Etme (Aynı Hücre)",
+        }
+    }
+}
+
+/// MS Excel Formüller: Çalışma kitabı hesaplama modu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CalcMode {
+    #[default]
+    Automatic,
+    Manual,
+}
+
+impl CalcMode {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            CalcMode::Automatic => "Otomatik (Değişiklikte anında DAG hesapla)",
+            CalcMode::Manual => "El İle (Yalnızca F9 veya Şimdi Hesapla ile)",
+        }
+    }
+}
+
+/// MS Excel Kaydet: Varsayılan dosya kaydetme biçimi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultSaveFormat {
+    #[default]
+    Xlsx,
+    Csv,
+}
+
+impl DefaultSaveFormat {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            DefaultSaveFormat::Xlsx => "Excel Çalışma Kitabı (*.xlsx)",
+            DefaultSaveFormat::Csv => "UTF-8 Virgül/Noktalı Virgül Ayrılmış (*.csv)",
+        }
+    }
+}
+
+/// Kalıcı kullanıcı ayarları (`%LOCALAPPDATA%\AnvilGrid\settings.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    // Genel & Tema
+    pub theme: ThemeMode,
+    pub default_font_name: String,
+    pub default_font_size: u8,
+    pub default_sheet_count: usize,
+    pub default_zoom_pct: u16,
+    // Formüller
+    pub turkish_formulas: bool,
+    pub calc_mode: CalcMode,
+    pub formula_autocomplete: bool,
+    pub show_formulas: bool,
+    // Kaydet & Kurtarma
+    pub default_save_format: DefaultSaveFormat,
+    pub autorecover_enabled: bool,
+    pub autorecover_minutes: u32,
+    pub prompt_save_on_close: bool,
+    // Gelişmiş (MS Excel Advanced)
+    pub enter_move_dir: EnterMoveDirection,
+    pub enable_fill_handle_and_drag: bool,
+    pub show_gridlines: bool,
+    pub show_headers: bool,
+    pub show_formula_bar: bool,
+    pub show_status_bar: bool,
+    // Güncellemeler
+    pub auto_check_updates: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            default_font_name: "Segoe UI".to_string(),
+            default_font_size: 11,
+            default_sheet_count: 1,
+            default_zoom_pct: 100,
+            turkish_formulas: true,
+            calc_mode: CalcMode::Automatic,
+            formula_autocomplete: true,
+            show_formulas: false,
+            default_save_format: DefaultSaveFormat::Xlsx,
+            autorecover_enabled: true,
+            autorecover_minutes: 3,
+            prompt_save_on_close: true,
+            enter_move_dir: EnterMoveDirection::Down,
+            enable_fill_handle_and_drag: true,
+            show_gridlines: true,
+            show_headers: true,
+            show_formula_bar: true,
+            show_status_bar: true,
+            auto_check_updates: true,
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    let p = settings_path();
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_settings(settings: &AppSettings) {
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(settings_path(), json);
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutoRecoverInfo {

@@ -48,6 +48,7 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
     draw_update_dialog(ctx, state);
+    crate::settings::draw_settings_dialog(ctx, state);
 }
 
 /// Çökme / ani kapanma sonrası algılanan Otomatik Kurtarma penceresi.
@@ -939,6 +940,7 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
         ("Hedef Ara (Durum Çözümlemesi / Goal Seek)", "v5.0", 20),
         ("Köprü / Bağlantı Ekle", "v5.0", 21),
         ("Formül Hata Denetimi", "v5.0", 22),
+        ("Ayarlar / Seçenekler (Tema, Formüller, Kaydet, Gelişmiş)", "Ctrl+,", 23),
     ];
 
     let mut chosen: Option<u8> = None;
@@ -1033,6 +1035,7 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
             20 => state.open_goal_seek_dialog(),
             21 => state.open_hyperlink_dialog(),
             22 => state.open_error_audit(),
+            23 => state.settings_open = true,
             _ => {}
         }
     }

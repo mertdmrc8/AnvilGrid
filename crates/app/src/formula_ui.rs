@@ -360,7 +360,7 @@ pub fn draw_formula_assist_popup(
     editor_id: Id,
     area_id_salt: &str,
 ) -> bool {
-    if !is_formula_editing(state) {
+    if !is_formula_editing(state) || !state.settings.formula_autocomplete {
         return false;
     }
     let screen = ctx.screen_rect();

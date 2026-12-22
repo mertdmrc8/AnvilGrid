@@ -16,7 +16,7 @@ use anvilgrid_core::{
 
 use crate::icons::{paint_icon, Icon};
 use crate::state::{AppState, RibbonPopup, RibbonTab};
-use crate::theme::{bold_font, regular_font, ExcelPalette, ThemeMode, OFFICE_COLOR_PALETTE};
+use crate::theme::{bold_font, regular_font, ExcelPalette, OFFICE_COLOR_PALETTE};
 use crate::updater;
 
 const RIBBON_CARD_HEIGHT: f32 = 92.0;
@@ -37,8 +37,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                let top_icon_col = if pal.dark { pal.icon_stroke } else { Color32::WHITE };
-                let top_acc = if pal.dark {
+                let light_top = state.theme_mode.has_light_title_bar();
+                let top_icon_col = if pal.dark || light_top {
+                    pal.icon_stroke
+                } else {
+                    Color32::WHITE
+                };
+                let top_acc = if pal.dark || light_top {
                     pal.excel_green_bright
                 } else {
                     Color32::from_rgb(200, 245, 215)
@@ -91,16 +96,28 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 // Sağ taraf: Pencere daraldığında asla sol sekmelerin (`Görünüm`) üstüne binmez!
                 // Öğeler öncelik sırasıyla sığdığı kadar çizilir (daralırken sırayla Dosya Adı → RAM → uzun buton kısaltılır).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mode_icon = match state.theme_mode {
-                        ThemeMode::Dark => Icon::ThemeSun,
-                        ThemeMode::Light => Icon::ThemeMoon,
+                    let r_settings = top_icon_btn(
+                        ui,
+                        Icon::SettingsGear,
+                        top_icon_col,
+                        top_acc,
+                        "Ayarlar / Seçenekler (Ctrl+,)",
+                    );
+                    right_min_x = right_min_x.min(r_settings.rect.min.x);
+                    if r_settings.clicked() {
+                        state.settings_open = !state.settings_open;
+                    }
+                    let mode_icon = if state.theme_mode.is_dark() {
+                        Icon::ThemeSun
+                    } else {
+                        Icon::ThemeMoon
                     };
                     let r_theme = top_icon_btn(
                         ui,
                         mode_icon,
                         top_icon_col,
                         top_acc,
-                        "Koyu / Açık Mod Değiştir",
+                        "Koyu / Açık Mod Hızlı Geçiş (5 Tema için Ayarlar)",
                     );
                     right_min_x = right_min_x.min(r_theme.rect.min.x);
                     if r_theme.clicked() {
@@ -146,18 +163,22 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         }
                     } else if rem_after_icons >= 74.0 {
                         ui.add_space(4.0);
-                        let lbl_col = if pal.dark {
+                        let lbl_col = if pal.dark || light_top {
                             pal.text_primary
                         } else {
                             Color32::WHITE
                         };
                         let bg_col = if pal.dark {
                             Color32::from_rgb(44, 49, 57)
+                        } else if light_top {
+                            Color32::from_rgb(232, 236, 242)
                         } else {
                             Color32::from_rgb(13, 98, 52)
                         };
                         let border_col = if pal.dark {
                             Color32::from_rgb(66, 73, 84)
+                        } else if light_top {
+                            pal.ribbon_border
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 42)
                         };
@@ -198,10 +219,12 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         ui.add_space(8.0);
                         let ram_pill_bg = if pal.dark {
                             Color32::from_rgb(24, 52, 37)
+                        } else if light_top {
+                            Color32::from_rgb(228, 245, 235)
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 28)
                         };
-                        let ram_col = if pal.dark {
+                        let ram_col = if pal.dark || light_top {
                             pal.excel_green_bright
                         } else {
                             Color32::from_rgb(225, 252, 234)
@@ -245,7 +268,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             .and_then(|n| n.to_str())
                             .unwrap_or("Kitap1");
                         let dirty_mark = if state.wb.has_unsaved_changes() { " *" } else { "" };
-                        let title_col = if pal.dark {
+                        let title_col = if pal.dark || light_top {
                             pal.text_muted
                         } else {
                             Color32::from_rgb(236, 246, 240)
@@ -444,18 +467,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if state.formula_bar_focused && !state.editing {
                         if enter_pressed {
                             state.commit_edit();
-                            let next_r = state.selection.anchor.row + 1;
-                            let max_r = state
+                            let vis_rows = state
                                 .wb
                                 .active_sheet()
                                 .filter
                                 .visible_row_count(state.wb.active_sheet().row_count)
-                                .max(50)
-                                .saturating_sub(1);
-                            state
-                                .selection
-                                .set_single(next_r.min(max_r), state.selection.anchor.col);
-                            state.sync_formula_bar_from_selection();
+                                .max(50);
+                            let cols = state.wb.active_sheet().col_count().max(26);
+                            state.advance_selection_after_enter(vis_rows, cols);
                         } else if esc_pressed {
                             state.formula_bar_focused = false;
                             state.editing = false;
@@ -982,18 +1001,30 @@ fn draw_tab_button(
     }
     let painter = ui.painter();
 
+    let light_title_bg = !pal.dark && pal.title_bg.r() > 200 && pal.title_bg.g() > 200;
+
     if is_file && selected {
         painter.rect_filled(rect, CornerRadius::same(5), pal.excel_green);
     } else if resp.hovered() && !selected {
         let hover_bg = if pal.dark {
             Color32::from_rgb(44, 49, 57)
+        } else if light_title_bg {
+            pal.btn_hover_bg
         } else {
             Color32::from_rgba_unmultiplied(255, 255, 255, 34)
         };
         painter.rect_filled(rect, CornerRadius::same(5), hover_bg);
     }
 
-    let text_col = if pal.dark {
+    let text_col = if is_file && selected {
+        Color32::WHITE
+    } else if light_title_bg {
+        if selected {
+            pal.excel_green
+        } else {
+            pal.text_primary
+        }
+    } else if pal.dark {
         if selected {
             Color32::WHITE
         } else {
@@ -1012,7 +1043,7 @@ fn draw_tab_button(
     );
 
     if selected && !is_file {
-        let line_col = if pal.dark {
+        let line_col = if pal.dark || light_title_bg {
             pal.excel_green_bright
         } else {
             Color32::WHITE
@@ -1565,6 +1596,21 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Uygulama", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::SettingsGear,
+            "Seçenekler",
+            "(Ayarlar)",
+            state.settings_open,
+            false,
+            true,
+            "AnvilGrid Seçenekleri: Temalar, Formüller, Kaydet, Gelişmiş ve Güncelleme ayarları (Ctrl+,)",
+        )
+        .clicked()
+        {
+            state.settings_open = true;
+        }
         if big_btn(
             ui,
             pal,
@@ -3607,9 +3653,10 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
 
     ribbon_group(ui, pal, "Tema", |ui| {
-        let icon = match state.theme_mode {
-            ThemeMode::Dark => Icon::ThemeSun,
-            ThemeMode::Light => Icon::ThemeMoon,
+        let icon = if state.theme_mode.is_dark() {
+            Icon::ThemeSun
+        } else {
+            Icon::ThemeMoon
         };
         if big_btn(
             ui,
@@ -3617,14 +3664,30 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             icon,
             "Mod",
             "Değiştir",
-            state.theme_mode == ThemeMode::Dark,
+            state.theme_mode.is_dark(),
             false,
             true,
-            "MS Excel Koyu Mod / Açık Mod geçişi",
+            "Koyu / Açık Mod hızlı geçişi",
         )
         .clicked()
         {
             state.toggle_theme();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::SettingsGear,
+            "Temalar",
+            "(5 Tema)",
+            state.settings_open && state.settings_category == crate::settings::SettingsCategory::General,
+            false,
+            true,
+            "5 MS Excel 365 teması (Koyu, Koyu Gri, Renkli, Beyaz, Gece Mavisi) ve Seçenekler",
+        )
+        .clicked()
+        {
+            state.settings_category = crate::settings::SettingsCategory::General;
+            state.settings_open = true;
         }
     });
 
