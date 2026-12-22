@@ -246,6 +246,54 @@ mod ui_smoke_tests {
     }
 
     #[test]
+    fn test_ui_live_formulas_autocomplete_fx_dialog_and_tr_en_switch() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // A1=10, A2=25
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(25), &mut state.wb.string_pool);
+        state.wb.sheets[0].finalize_dimensions();
+
+        // A3'te Türkçe formül gir ve onayla -> 35 hesaplanmalı
+        state.selection.set_single(2, 0);
+        state.editing = true;
+        state.edit_buffer = "=TOPLA(A1:A2)".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool),
+            CellValue::Int(35)
+        );
+        assert_eq!(state.edit_buffer, "=TOPLA(A1:A2)");
+
+        // İngilizce moda geç -> formül çubuğu =SUM(A1:A2) göstermeli
+        state.turkish_formulas = false;
+        state.sync_formula_bar_from_selection();
+        assert_eq!(state.edit_buffer, "=SUM(A1:A2)");
+        state.turkish_formulas = true;
+
+        // A1'i 100 yap -> A3 otomatik 125 olmalı (artımlı DAG)
+        state.selection.set_single(0, 0);
+        state.editing = true;
+        state.edit_buffer = "100".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool),
+            CellValue::Int(125)
+        );
+
+        // Canlı otomatik tamamlama + fx kataloğu + Formülleri Göster çizimi
+        state.formula_bar_focused = true;
+        state.edit_buffer = "=TOP".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.fx_dialog_open = true;
+        state.show_formulas = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.fx_dialog_open = false;
+    }
+
+    #[test]
     fn test_ui_click_font_button_and_all_ribbon_popups() {
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);

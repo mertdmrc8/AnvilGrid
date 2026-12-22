@@ -275,6 +275,10 @@ pub struct AppState {
     pub show_formula_bar: bool,
     pub show_headers: bool,
     pub turkish_formulas: bool,
+    pub show_formulas: bool,
+    pub fx_dialog_open: bool,
+    pub fx_search: String,
+    pub fx_category: String,
     pub stats_modal_open: bool,
     pub last_fill_color: ColorRgb,
     pub last_font_color: ColorRgb,
@@ -337,6 +341,10 @@ impl AppState {
             show_formula_bar: true,
             show_headers: true,
             turkish_formulas: true,
+            show_formulas: false,
+            fx_dialog_open: false,
+            fx_search: String::new(),
+            fx_category: "Tümü".to_string(),
             stats_modal_open: false,
             last_fill_color: ColorRgb::new(255, 242, 204),
             last_font_color: ColorRgb::new(255, 80, 80),
@@ -417,40 +425,82 @@ impl AppState {
         }
     }
 
-    /// Otomatik Özet (Toplam / Ortalama / Say / Min / Mak): aktif hücrenin üstündeki görünür sayıları hesaplayıp yazar.
+    /// Otomatik Özet (Toplam / Ortalama / Say / Min / Mak): üstteki ardışık sayısal aralık için
+    /// canlı Excel formülü (`=TOPLA(B2:B10)` veya filtre aktifse `=ALTTOPLAM(109; B2:B10)`) yazar!
     pub fn insert_quick_aggregate(&mut self, mode: &str) {
         let s_idx = self.wb.active_sheet;
         let vr = self.selection.anchor.row;
         let col = self.selection.anchor.col;
-        let mut nums = Vec::new();
-        // Üstteki ardışık görünür sayıları topla (boş/başlık görünce dur)
+        let target_pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+
+        let mut first_pr: Option<usize> = None;
+        let mut last_pr: Option<usize> = None;
         for r in (0..vr).rev() {
             let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(r) else {
                 continue;
             };
-            if let Some(v) = self.wb.sheets[s_idx].columns.get(col).and_then(|c| c.get_numeric(pr)) {
-                nums.push(v);
-            } else if !nums.is_empty() {
+            if self.wb.sheets[s_idx]
+                .columns
+                .get(col)
+                .and_then(|c| c.get_numeric(pr))
+                .is_some()
+            {
+                if last_pr.is_none() {
+                    last_pr = Some(pr);
+                }
+                first_pr = Some(pr);
+            } else if last_pr.is_some() {
                 break;
             }
         }
-        if nums.is_empty() {
+        let (Some(r0), Some(r1)) = (first_pr, last_pr) else {
             self.status_message = "Üst hücrelerde toplanacak sayısal veri bulunamadı".to_string();
             return;
-        }
-        let result = match mode {
-            "SUM" => nums.iter().sum::<f64>(),
-            "AVG" => nums.iter().sum::<f64>() / nums.len() as f64,
-            "COUNT" => nums.len() as f64,
-            "MIN" => nums.iter().copied().fold(f64::INFINITY, f64::min),
-            "MAX" => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            _ => 0.0,
         };
-        let target_pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-        self.wb
-            .set_cell_with_undo(s_idx, target_pr, col, CellValue::Float(result));
+        let col_l = col_index_to_letters(col);
+        let range = format!("{col_l}{}:{col_l}{}", r0 + 1, r1 + 1);
+        let filter_active = self.wb.sheets[s_idx].filter.has_active_rules();
+        let canonical = if filter_active {
+            let code = match mode {
+                "AVG" => 101,
+                "COUNT" => 102,
+                "MAX" => 104,
+                "MIN" => 105,
+                _ => 109,
+            };
+            format!("=SUBTOTAL({code}, {range})")
+        } else {
+            let fname = match mode {
+                "AVG" => "AVERAGE",
+                "COUNT" => "COUNT",
+                "MAX" => "MAX",
+                "MIN" => "MIN",
+                _ => "SUM",
+            };
+            format!("={fname}({range})")
+        };
+
+        let old = self.wb.sheets[s_idx].get_cell(target_pr, col, &self.wb.string_pool);
+        let sid = self.wb.sheets[s_idx].get_style_id(target_pr, col);
+        let val = rustexcel_formula::FormulaEngine::set_formula_cell(
+            &mut self.wb,
+            s_idx,
+            target_pr,
+            col,
+            &canonical,
+        );
+        self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
+            sheet_idx: s_idx,
+            row: target_pr,
+            col,
+            old_val: old,
+            new_val: val,
+            old_style: sid,
+            new_style: sid,
+        });
         self.sync_formula_bar_from_selection();
-        self.status_message = format!("{} hesaplandı ({} hücre): {:.2}", mode, nums.len(), result);
+        let disp = rustexcel_formula::format_formula_for_display(&canonical, self.turkish_formulas);
+        self.status_message = format!("Canlı formül eklendi: {}", disp);
     }
 
     pub fn palette(&self) -> ExcelPalette {
@@ -479,7 +529,8 @@ impl AppState {
         self.name_box_buffer = format!("{}{}", col_index_to_letters(c.col), phys_row + 1);
 
         if let Some(formula) = sheet.formulas.get(&(phys_row as u32, c.col as u32)) {
-            self.edit_buffer = formula.clone();
+            self.edit_buffer =
+                rustexcel_formula::format_formula_for_display(formula, self.turkish_formulas);
         } else {
             let mut buf = String::new();
             sheet.format_cell_into(
@@ -505,21 +556,41 @@ impl AppState {
             .physical_row(c.row)
             .unwrap_or(c.row);
         let text = self.edit_buffer.clone();
-        if text.starts_with('=') {
-            self.wb.sheets[s_idx]
-                .formulas
-                .insert((phys_row as u32, c.col as u32), text.clone());
-            self.wb
-                .set_cell_with_undo(s_idx, phys_row, c.col, CellValue::Text(text));
+        if text.trim_start().starts_with('=') {
+            let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
+            let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
+            let evaluated = rustexcel_formula::FormulaEngine::set_formula_cell(
+                &mut self.wb,
+                s_idx,
+                phys_row,
+                c.col,
+                &text,
+            );
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
+                sheet_idx: s_idx,
+                row: phys_row,
+                col: c.col,
+                old_val: old,
+                new_val: evaluated,
+                old_style: sid,
+                new_style: sid,
+            });
         } else {
             self.wb.sheets[s_idx]
                 .formulas
                 .remove(&(phys_row as u32, c.col as u32));
             let val = CellValue::parse_user_input(&text);
             self.wb.set_cell_with_undo(s_idx, phys_row, c.col, val);
+            let _ = rustexcel_formula::FormulaEngine::recalculate_from(
+                &mut self.wb,
+                s_idx,
+                phys_row,
+                c.col,
+            );
         }
         self.editing = false;
         self.formula_bar_focused = false;
+        self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
     }
 
@@ -716,6 +787,9 @@ impl AppState {
             }
         }
         self.wb.dirty = true;
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
         if self.wb.sheets[s_idx].filter.has_active_rules() {
             self.wb.recompute_filter(s_idx);
         }
@@ -739,7 +813,8 @@ impl AppState {
             };
             for c in c0..=end_c {
                 let old = self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool);
-                if !old.is_empty() {
+                if !old.is_empty() || self.wb.sheets[s_idx].formulas.contains_key(&(pr as u32, c as u32)) {
+                    self.wb.sheets[s_idx].formulas.remove(&(pr as u32, c as u32));
                     self.wb.sheets[s_idx].set_cell_raw(
                         pr,
                         c,
@@ -756,6 +831,9 @@ impl AppState {
                 changes,
             });
             self.wb.dirty = true;
+            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            }
             self.sync_formula_bar_from_selection();
         }
     }
@@ -872,7 +950,10 @@ impl AppState {
             self.busy_label = None;
             match ev {
                 BgTaskResult::OpenedWorkbook { result, elapsed_ms } => match result {
-                    Ok(wb) => {
+                    Ok(mut wb) => {
+                        if wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                            rustexcel_formula::FormulaEngine::recalculate_all(&mut wb);
+                        }
                         let rows = wb.active_sheet().row_count;
                         let cols = wb.active_sheet().col_count();
                         let sheets = wb.sheets.len();

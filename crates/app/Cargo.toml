@@ -18,6 +18,7 @@ memory-stats = "1.2"
 native-tls = "0.2"
 rfd = "0.15"
 rustexcel-core = { path = "../core" }
+rustexcel-formula = { path = "../formula" }
 rustexcel-io = { path = "../io" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

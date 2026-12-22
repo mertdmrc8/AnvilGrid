@@ -537,3 +537,37 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
     assert_eq!(st.borders.right, BorderLine::Medium);
     assert_eq!(st.borders.color, Some(ColorRgb::new(192, 0, 0)));
 }
+
+#[test]
+fn test_xlsx_formula_roundtrip_and_calamine_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("formul_test.xlsx");
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Formuller");
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut wb.string_pool);
+    wb.sheets[0]
+        .formulas
+        .insert((3, 0), "=SUM(A1:A3)".to_string());
+    wb.sheets[0].set_cell_raw(3, 0, CellValue::Int(60), &mut wb.string_pool);
+    wb.sheets[0].finalize_dimensions();
+
+    rustexcel_io::save_workbook(&wb, &path).unwrap();
+
+    // 1. Kendi okuyucumuz hem <f> formülünü hem de önbellek <v> değerini okumalı
+    let re = rustexcel_io::open_workbook(&path).unwrap();
+    assert_eq!(
+        re.sheets[0].formulas.get(&(3, 0)).map(|s| s.as_str()),
+        Some("=SUM(A1:A3)")
+    );
+    assert_eq!(re.sheets[0].get_cell(3, 0, &re.string_pool), CellValue::Int(60));
+
+    // 2. Bağımsız calamine doğrulaması (OOXML <f> + <v> uyumluluğu)
+    let mut cal = open_workbook_auto(&path).expect("calamine formüllü XLSX açabilmeli");
+    let rng = cal.worksheet_range("Formuller").unwrap();
+    assert_eq!(rng.get((3, 0)).unwrap().to_string(), "60");
+    let f_rng = cal.worksheet_formula("Formuller").unwrap();
+    assert_eq!(f_rng.get_value((3, 0)).map(|s| s.as_str()), Some("SUM(A1:A3)"));
+}

@@ -266,9 +266,31 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             }
 
             if let Some(pr) = phys_row {
-                let (has_text, is_num) = {
+                let (has_text, is_num, is_err) = {
                     let sheet = state.wb.active_sheet();
-                    if c < sheet.col_count() && pr < sheet.row_count {
+                    if state.show_formulas {
+                        if let Some(f) = sheet.formulas.get(&(pr as u32, c as u32)) {
+                            text_buf.clear();
+                            text_buf.push_str(&rustexcel_formula::format_formula_for_display(
+                                f,
+                                state.turkish_formulas,
+                            ));
+                            (true, false, false)
+                        } else if c < sheet.col_count() && pr < sheet.row_count {
+                            sheet.format_cell_into(
+                                pr,
+                                c,
+                                &state.wb.string_pool,
+                                &state.wb.style_table,
+                                &mut text_buf,
+                            );
+                            let err = text_buf.starts_with('#');
+                            (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some(), err)
+                        } else {
+                            text_buf.clear();
+                            (false, false, false)
+                        }
+                    } else if c < sheet.col_count() && pr < sheet.row_count {
                         sheet.format_cell_into(
                             pr,
                             c,
@@ -276,12 +298,20 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                             &state.wb.style_table,
                             &mut text_buf,
                         );
-                        (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some())
+                        let err = text_buf.starts_with('#')
+                            && matches!(
+                                text_buf.as_str(),
+                                "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#N/A" | "#NUM!" | "#CYCLE!" | "#ERROR!"
+                            );
+                        (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some(), err)
                     } else {
                         text_buf.clear();
-                        (false, false)
+                        (false, false, false)
                     }
                 };
+                if is_err {
+                    fg = Color32::from_rgb(240, 82, 82);
+                }
                 if has_text {
                     let right_pad = if is_header_row { 20.0 } else { 6.0 };
                     let cy = rect.center().y.round();
@@ -1033,6 +1063,7 @@ fn handle_grid_keyboard(
         || state.filter_popup.is_some()
         || state.active_ribbon_popup.is_some()
         || state.confirm_close_open
+        || state.fx_dialog_open
         || state.find_dialog.open
     {
         return;
@@ -1041,7 +1072,35 @@ fn handle_grid_keyboard(
         return;
     }
 
-    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+    let (ctrl, shift, alt) = ui.input(|i| {
+        (
+            i.modifiers.ctrl || i.modifiers.command,
+            i.modifiers.shift,
+            i.modifiers.alt,
+        )
+    });
+
+    // Alt+= : MS Excel Otomatik Toplam kısayolu!
+    if alt && ui.input(|i| i.key_pressed(egui::Key::Equals)) {
+        state.insert_quick_aggregate("SUM");
+        return;
+    }
+    // Ctrl+B / Ctrl+I / Ctrl+U : Kalın / İtalik / Altı Çizili
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::B)) {
+        let target = !state.active_cell_style().bold;
+        state.apply_style_to_selection(|st| st.bold = target);
+        return;
+    }
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::I)) {
+        let target = !state.active_cell_style().italic;
+        state.apply_style_to_selection(|st| st.italic = target);
+        return;
+    }
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
+        let target = !state.active_cell_style().underline;
+        state.apply_style_to_selection(|st| st.underline = target);
+        return;
+    }
 
     if ctrl && shift && ui.input(|i| i.key_pressed(egui::Key::L)) {
         let s = state.wb.active_sheet;

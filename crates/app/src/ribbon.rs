@@ -277,10 +277,10 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if formula_bar_btn(ui, &pal, Icon::CheckOk, "Değeri Onayla (Enter)").clicked() {
                         state.commit_edit();
                     }
-                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "Formül Sekmesine Git")
+                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "İşlev Ekle (fx — 71 Türkçe/İngilizce Excel İşlevi)")
                         .clicked()
                     {
-                        state.active_tab = RibbonTab::Formulas;
+                        state.fx_dialog_open = true;
                     }
 
                     ui.add_space(4.0);
@@ -294,7 +294,84 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if fb_resp.gained_focus() {
                         state.formula_bar_focused = true;
                     }
-                    if fb_resp.lost_focus() {
+                    // Formül düzenlerken F4: son hücre başvurusunda $A$1 kilidini çevir
+                    if fb_resp.has_focus()
+                        && state.edit_buffer.trim_start().starts_with('=')
+                        && ui.input(|i| i.key_pressed(egui::Key::F4))
+                    {
+                        state.edit_buffer =
+                            rustexcel_formula::toggle_last_ref_absolute(&state.edit_buffer);
+                    }
+                    // Canlı formül otomatik tamamlama açılır önerisi
+                    let mut picked_autocomplete = false;
+                    if (fb_resp.has_focus() || state.formula_bar_focused)
+                        && state.edit_buffer.trim_start().starts_with('=')
+                    {
+                        if let Some((start_byte, prefix)) = trailing_formula_ident(&state.edit_buffer) {
+                            let suggestions = rustexcel_formula::autocomplete_functions(
+                                prefix,
+                                state.turkish_formulas,
+                                8,
+                            );
+                            if !suggestions.is_empty() {
+                                let ac_pos = Pos2::new(fb_resp.rect.min.x, fb_resp.rect.max.y + 3.0);
+                                egui::Area::new(Id::new("formula_autocomplete_popup"))
+                                    .order(Order::Foreground)
+                                    .fixed_pos(ac_pos)
+                                    .show(ctx, |ui| {
+                                        Frame::new()
+                                            .fill(pal.ribbon_card_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(360.0);
+                                                for meta in suggestions {
+                                                    let disp = if state.turkish_formulas {
+                                                        meta.tr
+                                                    } else {
+                                                        meta.en
+                                                    };
+                                                    let syn = if state.turkish_formulas {
+                                                        meta.syntax_tr
+                                                    } else {
+                                                        meta.syntax_en
+                                                    };
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(352.0, 24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    if resp.hovered() {
+                                                        paint_hover_plate(ui.painter(), r, &pal, 4);
+                                                    }
+                                                    ui.painter().text(
+                                                        Pos2::new(r.min.x + 6.0, r.center().y.round()),
+                                                        Align2::LEFT_CENTER,
+                                                        disp,
+                                                        bold_font(11.5),
+                                                        pal.excel_green_bright,
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(r.min.x + 128.0, r.center().y.round()),
+                                                        Align2::LEFT_CENTER,
+                                                        truncate_label(syn, 34),
+                                                        regular_font(10.5),
+                                                        pal.text_muted,
+                                                    );
+                                                    if resp.clicked() {
+                                                        state.edit_buffer.truncate(start_byte);
+                                                        state.edit_buffer.push_str(disp);
+                                                        state.edit_buffer.push('(');
+                                                        fb_resp.request_focus();
+                                                        picked_autocomplete = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                    }
+                    if fb_resp.lost_focus() && !picked_autocomplete {
                         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             state.commit_edit();
                         } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2181,7 +2258,22 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
 }
 
 fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
-    ribbon_group(ui, pal, "İşlev Dili", |ui| {
+    ribbon_group(ui, pal, "İşlev Kitaplığı", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::FunctionFx,
+            "İşlev",
+            "Ekle",
+            state.fx_dialog_open,
+            false,
+            true,
+            "71 Türkçe/İngilizce Excel işlev kataloğunu aç (TOPLA, EĞER, DÜŞEYARA, ÇAPRAZARA, ALTTOPLAM...)",
+        )
+        .clicked()
+        {
+            state.fx_dialog_open = true;
+        }
         let lang_top = if state.turkish_formulas {
             "Türkçe"
         } else {
@@ -2206,6 +2298,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.turkish_formulas = !state.turkish_formulas;
+            state.sync_formula_bar_from_selection();
         }
     });
 
@@ -2219,7 +2312,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             false,
             false,
             true,
-            "Üst hücrelerdeki görünür sayıların toplamını aktif hücreye hesaplayıp yazar",
+            "Üst sayısal aralık için canlı =TOPLA(...) / =ALTTOPLAM(109; ...) formülü ekler (Alt+=)",
         )
         .clicked()
         {
@@ -2235,7 +2328,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 false,
                 true,
                 96.0,
-                "Üst hücrelerin ortalamasını hesapla",
+                "Canlı =ORTALAMA(...) formülü ekle",
             )
             .clicked()
             {
@@ -2249,7 +2342,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 false,
                 true,
                 96.0,
-                "Üst hücrelerdeki sayı adedini yaz",
+                "Canlı =SAY(...) formülü ekle",
             )
             .clicked()
             {
@@ -2263,7 +2356,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 false,
                 true,
                 96.0,
-                "Üst hücrelerdeki en büyük sayıyı yaz",
+                "Canlı =MAK(...) formülü ekle",
             )
             .clicked()
             {
@@ -2279,11 +2372,56 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             false,
             false,
             true,
-            "Üst hücrelerdeki en küçük sayıyı yaz",
+            "Canlı =MİN(...) formülü ekle",
         )
         .clicked()
         {
             state.insert_quick_aggregate("MIN");
+        }
+    });
+
+    ribbon_group(ui, pal, "Denetleme & Hesaplama", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Search,
+            "Formülleri",
+            "Göster",
+            state.show_formulas,
+            false,
+            true,
+            "Hücrelerde sonuç yerine formül metnini göster",
+        )
+        .clicked()
+        {
+            state.show_formulas = !state.show_formulas;
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::UpdateSync,
+            "Şimdi",
+            "Hesapla",
+            false,
+            false,
+            true,
+            "Tüm çalışma kitabındaki formülleri bağımlılık sırasıyla yeniden hesapla",
+        )
+        .clicked()
+        {
+            let t0 = std::time::Instant::now();
+            let rep = rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+            state.sync_formula_bar_from_selection();
+            state.status_message = format!(
+                "{} formül yeniden hesaplandı ({} ms){}",
+                rep.evaluated_cells,
+                t0.elapsed().as_millis(),
+                if rep.cycles_detected > 0 {
+                    format!(" — {} döngüsel başvuru!", rep.cycles_detected)
+                } else {
+                    String::new()
+                }
+            );
         }
     });
 }
@@ -2434,6 +2572,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             .clicked()
             {
                 state.wb.clear_all_filters(s_idx);
+                rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                 state.scroll_y = 0.0;
                 state.sync_formula_bar_from_selection();
                 state.status_message = "Tüm filtreler temizlendi".to_string();
@@ -2452,6 +2591,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             {
                 let t0 = std::time::Instant::now();
                 state.wb.recompute_filter(s_idx);
+                rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                 state.sync_formula_bar_from_selection();
                 state.status_message =
                     format!("Filtre yeniden uygulandı ({} ms)", t0.elapsed().as_millis());
@@ -2812,4 +2952,30 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{}…", cut)
     }
+}
+
+/// Formül çubuğunun sonundaki fonksiyon adı önekini (ör. `=EĞER(TOP` -> `(7, "TOP")`) çıkarır.
+fn trailing_formula_ident(buf: &str) -> Option<(usize, &str)> {
+    let trimmed = buf.trim_end();
+    if trimmed.len() <= 1 || !trimmed.starts_with('=') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut start = trimmed.len();
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if ch.is_alphabetic() || ch == '_' || ch == '.' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    let prefix = &trimmed[start..];
+    if prefix.chars().count() < 1 {
+        return None;
+    }
+    // Hücre başvurusu gibi sadece 1-2 harf+rakam değil, tamamen harf/nokta/altçizgi ise öner
+    Some((start, prefix))
 }

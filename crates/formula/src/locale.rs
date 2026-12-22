@@ -179,6 +179,8 @@ pub fn normalize_to_canonical_en(input: &str) -> String {
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
+    // Formülde ';' argüman ayırıcı varsa sayı içindeki virgül (ör. 1,18) Türkçe ondalık ayırıcıdır!
+    let has_semicolon = trimmed.contains(';');
     let mut out = String::with_capacity(trimmed.len() + 8);
     let mut i = 0;
     let mut in_string = false;
@@ -217,6 +219,17 @@ pub fn normalize_to_canonical_en(input: &str) -> String {
         if ch == '\'' {
             in_quoted_sheet = true;
             out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ','
+            && has_semicolon
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            out.push('.');
             i += 1;
             continue;
         }

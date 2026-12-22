@@ -134,7 +134,7 @@ fn write_xlsx_internal(
         let entry_name = format!("xl/worksheets/sheet{}.xml", pos + 1);
         zip.start_file(&entry_name, opts)?;
         let visible_only = only_visible_sheet.is_some();
-        write_sheet_xml(&mut zip, &wb.sheets[s_idx], visible_only)?;
+        write_sheet_xml(&mut zip, &wb.sheets[s_idx], &wb.string_pool, visible_only)?;
     }
 
     zip.finish()?;
@@ -283,7 +283,12 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
     Ok(())
 }
 
-fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Result<(), IoError> {
+fn write_sheet_xml<W: Write>(
+    w: &mut W,
+    sheet: &Sheet,
+    pool: &rustexcel_core::StringPool,
+    visible_only: bool,
+) -> Result<(), IoError> {
     write!(
         w,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -335,7 +340,10 @@ fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Re
         // Quick scan to skip completely empty rows
         let mut has_any = false;
         for c in 0..col_count {
-            if !sheet.columns[c].is_cell_empty(phys_row) || sheet.get_style_id(phys_row, c) != 0 {
+            if !sheet.columns[c].is_cell_empty(phys_row)
+                || sheet.get_style_id(phys_row, c) != 0
+                || sheet.formulas.contains_key(&(phys_row as u32, c as u32))
+            {
                 has_any = true;
                 break;
             }
@@ -349,7 +357,12 @@ fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Re
             let col = &sheet.columns[c];
             let sid = sheet.get_style_id(phys_row, c);
             let empty = col.is_cell_empty(phys_row);
-            if empty && sid == 0 {
+            let formula_opt = if !visible_only {
+                sheet.formulas.get(&(phys_row as u32, c as u32))
+            } else {
+                None
+            };
+            if empty && sid == 0 && formula_opt.is_none() {
                 continue;
             }
 
@@ -360,8 +373,23 @@ fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Re
                 String::new()
             };
 
+            let formula_xml = match formula_opt {
+                Some(f) => {
+                    let body = f.strip_prefix('=').unwrap_or(f);
+                    format!("<f>{}</f>", escape_xml(body))
+                }
+                None => String::new(),
+            };
+
             if empty {
-                write!(w, "<c r=\"{col_ref}{out_row_1based}\"{style_attr}/>")?;
+                if formula_xml.is_empty() {
+                    write!(w, "<c r=\"{col_ref}{out_row_1based}\"{style_attr}/>")?;
+                } else {
+                    write!(
+                        w,
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}</c>"
+                    )?;
+                }
                 continue;
             }
 
@@ -369,64 +397,91 @@ fn write_sheet_xml<W: Write>(w: &mut W, sheet: &Sheet, visible_only: bool) -> Re
                 ColumnData::Int { values, .. } => {
                     write!(
                         w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{}</v></c>",
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{}</v></c>",
                         values[phys_row]
                     )?;
                 }
                 ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
                     write!(
                         w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{}</v></c>",
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{}</v></c>",
                         values[phys_row]
                     )?;
                 }
                 ColumnData::Bool { values, .. } => {
                     write!(
                         w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\"><v>{}</v></c>",
+                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\">{formula_xml}<v>{}</v></c>",
                         if values.get(phys_row) { 1 } else { 0 }
                     )?;
                 }
                 ColumnData::Text { ids, .. } => {
-                    write!(
-                        w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{}</v></c>",
-                        ids[phys_row]
-                    )?;
+                    if formula_xml.is_empty() {
+                        write!(
+                            w,
+                            "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{}</v></c>",
+                            ids[phys_row]
+                        )?;
+                    } else {
+                        let txt = pool.get(ids[phys_row]);
+                        write!(
+                            w,
+                            "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"str\">{formula_xml}<v>{}</v></c>",
+                            escape_xml(txt)
+                        )?;
+                    }
                 }
                 ColumnData::Mixed { values } => {
                     use rustexcel_core::column::CompactValue;
                     match values[phys_row] {
-                        CompactValue::Empty => {}
+                        CompactValue::Empty => {
+                            if !formula_xml.is_empty() {
+                                write!(
+                                    w,
+                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}</c>"
+                                )?;
+                            }
+                        }
                         CompactValue::Int(v) => {
                             write!(
                                 w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{v}</v></c>"
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{v}</v></c>"
                             )?;
                         }
                         CompactValue::Float(v) | CompactValue::Date(v) => {
                             write!(
                                 w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}><v>{v}</v></c>"
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{v}</v></c>"
                             )?;
                         }
                         CompactValue::Bool(b) => {
                             write!(
                                 w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\"><v>{}</v></c>",
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\">{formula_xml}<v>{}</v></c>",
                                 if b { 1 } else { 0 }
                             )?;
                         }
                         CompactValue::Text(id) => {
-                            write!(
-                                w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
-                            )?;
+                            if formula_xml.is_empty() {
+                                write!(
+                                    w,
+                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
+                                )?;
+                            } else {
+                                let txt = pool.get(id);
+                                write!(
+                                    w,
+                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"str\">{formula_xml}<v>{}</v></c>",
+                                    escape_xml(txt)
+                                )?;
+                            }
                         }
                         CompactValue::Error(id) => {
+                            let err_str = pool.get(id);
                             write!(
                                 w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
+                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"e\">{formula_xml}<v>{}</v></c>",
+                                escape_xml(err_str)
                             )?;
                         }
                     }

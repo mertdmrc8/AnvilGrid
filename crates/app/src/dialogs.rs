@@ -10,6 +10,7 @@ use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_close_dialog(ctx, state);
+    draw_fx_dialog(ctx, state);
     draw_confirm_delete_filtered(ctx, state);
     draw_find_replace_dialog(ctx, state);
     draw_sort_dialog(ctx, state);
@@ -121,6 +122,138 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
 
     if !open {
         state.confirm_close_open = false;
+    }
+}
+
+/// İşlev Ekle (`fx`) penceresi: 71 Türkçe/İngilizce Excel işlevinde kategori ve arama filtresi.
+fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.fx_dialog_open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let categories = [
+        "Tümü",
+        "Matematik",
+        "İstatistik",
+        "Koşullu",
+        "Mantıksal",
+        "Arama",
+        "Metin",
+        "Tarih",
+        "Bilgi",
+    ];
+
+    egui::Window::new("İşlev Ekle (fx) — Çift Dilli Formül Kataloğu")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.horizontal(|ui| {
+                ui.label("Ara:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.fx_search)
+                        .hint_text("TOPLA, DÜŞEYARA, EĞER, SUM, VLOOKUP...")
+                        .desired_width(240.0),
+                );
+                ui.label("Kategori:");
+                egui::ComboBox::from_id_salt("fx_cat_combo")
+                    .selected_text(&state.fx_category)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for &cat in &categories {
+                            ui.selectable_value(&mut state.fx_category, cat.to_string(), cat);
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            let q = state.fx_search.trim().to_lowercase();
+            let filtered: Vec<&rustexcel_formula::FuncMeta> = rustexcel_formula::FUNCTION_CATALOG
+                .iter()
+                .filter(|m| {
+                    (state.fx_category == "Tümü" || m.category == state.fx_category)
+                        && (q.is_empty()
+                            || m.tr.to_lowercase().contains(&q)
+                            || m.en.to_lowercase().contains(&q)
+                            || m.description_tr.to_lowercase().contains(&q))
+                })
+                .collect();
+
+            ui.label(
+                RichText::new(format!(
+                    "{} işlev bulundu (tıklayınca formül çubuğuna eklenir)",
+                    filtered.len()
+                ))
+                .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for meta in filtered {
+                        let name = if state.turkish_formulas { meta.tr } else { meta.en };
+                        let syn = if state.turkish_formulas {
+                            meta.syntax_tr
+                        } else {
+                            meta.syntax_en
+                        };
+                        egui::Frame::new()
+                            .fill(pal.input_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(472.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}  ({})", meta.tr, meta.en))
+                                            .font(bold_font(12.0))
+                                            .color(pal.excel_green_bright),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Ekle")
+                                                            .font(bold_font(11.0))
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(pal.excel_green),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.edit_buffer = format!("={}(", name);
+                                                state.formula_bar_focused = true;
+                                                state.editing = true;
+                                                state.fx_dialog_open = false;
+                                                state.status_message = format!(
+                                                    "İşlev eklendi: {} — parametreleri tamamlayıp Enter'a basın",
+                                                    syn
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(RichText::new(syn).monospace().size(11.0));
+                                ui.label(
+                                    RichText::new(meta.description_tr)
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        ui.add_space(3.0);
+                    }
+                });
+        });
+
+    if !open {
+        state.fx_dialog_open = false;
     }
 }
 
