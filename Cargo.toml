@@ -8,11 +8,11 @@ members = [
 ]
 
 [workspace.package]
-version = "8.1.2"
+version = "8.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["mertdmrc8"]
-repository = "https://github.com/mertdmrc8/RustExcel"
+repository = "https://github.com/mertdmrc8/AnvilGrid"
 
 [profile.release]
 opt-level = 3

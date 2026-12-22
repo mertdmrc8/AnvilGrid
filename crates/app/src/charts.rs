@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
-use rustexcel_core::{ChartKind, ChartSpec};
+use anvilgrid_core::{ChartKind, ChartSpec};
 
 use crate::state::AppState;
 use crate::theme::{bold_font, regular_font, ExcelPalette};
@@ -37,7 +37,7 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
     let mut open = true;
     let mut delete_active = false;
 
-    egui::Window::new("Canlı Grafikler — RustExcel")
+    egui::Window::new("Canlı Grafikler — AnvilGrid")
         .open(&mut open)
         .default_size([560.0, 380.0])
         .min_width(420.0)

@@ -2,7 +2,7 @@
 //! sayfa yeniden adlandırma, çalışma kitabı istatistikleri ve GitHub otomatik güncelleme diyaloğu.
 
 use egui::{Color32, RichText};
-use rustexcel_core::{
+use anvilgrid_core::{
     col_index_to_letters, create_pivot_sheet, format_as_table, parse_a1_ref, BorderLine,
     CellBorders, CellValue, ChartKind, ChartSpec, ColorRgb, CondFormatKind, CondFormatRule,
     DataValidation, HAlign, NumberFormat, PivotAgg, PivotSpec, TablePreset, ValidationKind,
@@ -57,7 +57,7 @@ fn draw_autorecover_dialog(ctx: &egui::Context, state: &mut AppState) {
     };
     let pal = state.palette();
     let mut keep = true;
-    egui::Window::new("RustExcel — Otomatik Kurtarma")
+    egui::Window::new("AnvilGrid — Otomatik Kurtarma")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -242,7 +242,7 @@ fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
         });
 
     let mut open = true;
-    egui::Window::new("RustExcel — Değişiklikleri Kaydet")
+    egui::Window::new("AnvilGrid — Değişiklikleri Kaydet")
         .open(&mut open)
         .order(egui::Order::Foreground)
         .collapsible(false)
@@ -904,7 +904,7 @@ fn draw_chart_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-/// Hızlı Komut Paleti (`Ctrl+K`): tüm RustExcel komutlarına anında erişim.
+/// Hızlı Komut Paleti (`Ctrl+K`): tüm AnvilGrid komutlarına anında erişim.
 fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
     if !state.command_palette_open {
         return;
@@ -1077,7 +1077,7 @@ fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                 let rf = state.name_manager_dialog.new_ref.trim().to_string();
                 if !nm.is_empty() && !rf.is_empty() {
                     state.wb.set_defined_name(nm.clone(), rf);
-                    rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                    anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
                     state.name_manager_dialog.new_name.clear();
                     state.status_message = format!("Tanımlı ad kaydedildi: {}", nm.to_uppercase());
                 }
@@ -1108,7 +1108,7 @@ fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                 });
                 if let Some(rm) = to_remove {
                     state.wb.remove_defined_name(&rm);
-                    rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                    anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
                 }
             }
         });
@@ -1155,7 +1155,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                             }
                         }
                         if !changes.is_empty() {
-                            state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                            state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
                                 sheet_idx: s_idx,
                                 changes,
                             });
@@ -1172,14 +1172,14 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                     for vr in vis_rows {
                         let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
                         let old_h = state.wb.sheets[s_idx].row_height(pr);
-                        state.wb.sheets[s_idx].set_row_height(pr, rustexcel_core::DEFAULT_ROW_HEIGHT);
+                        state.wb.sheets[s_idx].set_row_height(pr, anvilgrid_core::DEFAULT_ROW_HEIGHT);
                         let new_h = state.wb.sheets[s_idx].row_height(pr);
                         if (old_h - new_h).abs() > 0.1 {
                             changes.push((pr, old_h, new_h));
                         }
                     }
                     if !changes.is_empty() {
-                        state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                        state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
                             sheet_idx: s_idx,
                             changes,
                         });
@@ -1346,7 +1346,7 @@ fn draw_hyperlink_dialog(ctx: &egui::Context, state: &mut AppState) {
                 ui.label("Adres (URL):  ");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.hyperlink_dialog.url)
-                        .hint_text("https://github.com/mertdmrc8/RustExcel veya #Sayfa2!A1")
+                        .hint_text("https://github.com/mertdmrc8/AnvilGrid veya #Sayfa2!A1")
                         .desired_width(260.0),
                 );
             });
@@ -1459,7 +1459,7 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                     match (t_ref, c_ref, goal_v) {
                         (Some((tr, tc)), Some((cr, cc)), Ok(gv)) => {
                             let s_idx = state.wb.active_sheet;
-                            match rustexcel_formula::goal_seek(&mut state.wb, s_idx, tr, tc, gv, cr, cc) {
+                            match anvilgrid_formula::goal_seek(&mut state.wb, s_idx, tr, tc, gv, cr, cc) {
                                 Ok((sol, iters)) => {
                                     state.sync_formula_bar_from_selection();
                                     let msg = format!(
@@ -1814,9 +1814,9 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(RichText::new("Dikey Metin Hizalama:").font(bold_font(12.0)));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Top, "Üste Hizala");
-                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Center, "Ortaya Hizala");
-                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Bottom, "Alta Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, anvilgrid_core::VAlign::Top, "Üste Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, anvilgrid_core::VAlign::Center, "Ortaya Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, anvilgrid_core::VAlign::Bottom, "Alta Hizala");
                     });
                     ui.add_space(10.0);
                     ui.label(RichText::new("Metin Denetimi:").font(bold_font(12.0)));
@@ -2077,7 +2077,7 @@ fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
             });
             ui.add_space(6.0);
             let q = state.fx_search.trim().to_lowercase();
-            let filtered: Vec<&rustexcel_formula::FuncMeta> = rustexcel_formula::FUNCTION_CATALOG
+            let filtered: Vec<&anvilgrid_formula::FuncMeta> = anvilgrid_formula::FUNCTION_CATALOG
                 .iter()
                 .filter(|m| {
                     (state.fx_category == "Tümü" || m.category == state.fx_category)
@@ -2736,7 +2736,7 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
     let pal = state.palette();
     let mut open = true;
-    egui::Window::new("RustExcel Otomatik Güncelleme")
+    egui::Window::new("AnvilGrid Otomatik Güncelleme")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)

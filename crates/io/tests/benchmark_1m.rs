@@ -1,7 +1,7 @@
 use ahash::AHashSet;
 use std::time::Instant;
 
-use rustexcel_core::{CellValue, ColumnFilterRule, Sheet, Workbook};
+use anvilgrid_core::{CellValue, ColumnFilterRule, Sheet, Workbook};
 
 #[test]
 fn roundtrip_xlsx_and_csv_with_filter_delete() {
@@ -28,8 +28,8 @@ fn roundtrip_xlsx_and_csv_with_filter_delete() {
     wb.sheets[0].finalize_dimensions();
 
     // Write XLSX & re-read
-    rustexcel_io::save_workbook(&wb, &xlsx_path).unwrap();
-    let mut loaded = rustexcel_io::open_workbook(&xlsx_path).unwrap();
+    anvilgrid_io::save_workbook(&wb, &xlsx_path).unwrap();
+    let mut loaded = anvilgrid_io::open_workbook(&xlsx_path).unwrap();
     assert_eq!(loaded.sheets[0].row_count, 201);
 
     // Filter Durum == "İPTAL" (50 rows)
@@ -47,8 +47,8 @@ fn roundtrip_xlsx_and_csv_with_filter_delete() {
     assert_eq!(loaded.sheets[0].filter.visible_rows.len(), 51);
 
     // Export visible rows only
-    rustexcel_io::export_visible_rows(&loaded, 0, &visible_xlsx).unwrap();
-    let vis_wb = rustexcel_io::open_workbook(&visible_xlsx).unwrap();
+    anvilgrid_io::export_visible_rows(&loaded, 0, &visible_xlsx).unwrap();
+    let vis_wb = anvilgrid_io::open_workbook(&visible_xlsx).unwrap();
     assert_eq!(vis_wb.sheets[0].row_count, 51);
 
     // Delete filtered rows
@@ -57,8 +57,8 @@ fn roundtrip_xlsx_and_csv_with_filter_delete() {
     assert_eq!(loaded.sheets[0].row_count, 151);
 
     // Save CSV & re-read (verifies Turkish chars + semicolon delimiter)
-    rustexcel_io::save_workbook(&loaded, &csv_path).unwrap();
-    let csv_wb = rustexcel_io::open_workbook(&csv_path).unwrap();
+    anvilgrid_io::save_workbook(&loaded, &csv_path).unwrap();
+    let csv_wb = anvilgrid_io::open_workbook(&csv_path).unwrap();
     assert_eq!(csv_wb.sheets[0].row_count, 151);
     let mut buf = String::new();
     csv_wb.sheets[0].format_cell_into(1, 1, &csv_wb.string_pool, &csv_wb.style_table, &mut buf);

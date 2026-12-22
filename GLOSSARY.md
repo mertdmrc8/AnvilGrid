@@ -1,16 +1,16 @@
-# RustExcel Domain Glossary & Module Seams
+# AnvilGrid Domain Glossary & Module Seams
 
 Bu sözlük projedeki temel alan terimlerini ve test edilen derin modül sınırlarını (**seams**) tanımlar.
 
 ## Domain Terms
 
-- **Workbook (`rustexcel-core`)**: Çok sayfalı elektronik tablo belgesi; ortak `StringPool`, tekilleştirilmiş `StyleTable` ve disk taşmalı LZ4 `UndoStack` barındırır.
-- **Sheet (`rustexcel-core`)**: Sütun tabanlı (`ColumnData`) depolama, RLE stil sütunları (`RleStyleColumn`), 1-bit `BitMask`, `SheetFilter`, birleşik hücreler (`MergeRange`), koşullu biçimlendirme kuralları (`CondFormatRule`), veri doğrulama kuralları (`DataValidation`), hücre notları (`comments`) ve grafik tanımları (`ChartSpec`) içeren çalışma sayfası.
+- **Workbook (`anvilgrid-core`)**: Çok sayfalı elektronik tablo belgesi; ortak `StringPool`, tekilleştirilmiş `StyleTable` ve disk taşmalı LZ4 `UndoStack` barındırır.
+- **Sheet (`anvilgrid-core`)**: Sütun tabanlı (`ColumnData`) depolama, RLE stil sütunları (`RleStyleColumn`), 1-bit `BitMask`, `SheetFilter`, birleşik hücreler (`MergeRange`), koşullu biçimlendirme kuralları (`CondFormatRule`), veri doğrulama kuralları (`DataValidation`), hücre notları (`comments`) ve grafik tanımları (`ChartSpec`) içeren çalışma sayfası.
 - **Physical Row vs Visual Row**: `Physical Row`, verinin sütunlardaki gerçek indeksidir (`0..row_count`). `Visual Row`, aktif `SheetFilter` altında ekranda görünen satır indeksidir (`0..visible_rows.len()`).
-- **FormulaEngine (`rustexcel-formula`)**: Çift dilli (Türkçe ↔ İngilizce) Excel formül çözümleyici, değerlendirici ve artımlı bağımlılık grafiği (DAG) motoru. Formüller dahili bellekte ve `.xlsx` içinde kanonik İngilizce biçimde saklanır, arayüz tercihine göre TR veya EN gösterilir.
-- **PivotEngine (`rustexcel-core`)**: Ham veri sayfasından milisaniyede gruplanmış özet tablo (Satır / Sütun / Toplam-Sayı-Ortalama-Min-Mak) üreten analitik motor.
-- **XlsxCodec (`rustexcel-io`)**: Akış tabanlı (streaming) `.xlsx`/`.xlsm` okuyucu ve yazıcı; veriler, stiller, kenarlıklar, formüller (`<f>`), birleşik hücreler (`<mergeCells>`), otomatik filtreler (`<autoFilter>`), donmuş bölmeler ve sütun genişliklerini round-trip korur.
-- **AppState (`rustexcel-app`)**: `egui` arayüzünün tek gerçeklik kaynağı; başsız (headless) `egui::Context` test sınırı üzerinden tam tıklama/klavye/kapatma senaryolarıyla test edilir.
+- **FormulaEngine (`anvilgrid-formula`)**: Çift dilli (Türkçe ↔ İngilizce) Excel formül çözümleyici, değerlendirici ve artımlı bağımlılık grafiği (DAG) motoru. Formüller dahili bellekte ve `.xlsx` içinde kanonik İngilizce biçimde saklanır, arayüz tercihine göre TR veya EN gösterilir.
+- **PivotEngine (`anvilgrid-core`)**: Ham veri sayfasından milisaniyede gruplanmış özet tablo (Satır / Sütun / Toplam-Sayı-Ortalama-Min-Mak) üreten analitik motor.
+- **XlsxCodec (`anvilgrid-io`)**: Akış tabanlı (streaming) `.xlsx`/`.xlsm` okuyucu ve yazıcı; veriler, stiller, kenarlıklar, formüller (`<f>`), birleşik hücreler (`<mergeCells>`), otomatik filtreler (`<autoFilter>`), donmuş bölmeler ve sütun genişliklerini round-trip korur.
+- **AppState (`anvilgrid-app`)**: `egui` arayüzünün tek gerçeklik kaynağı; başsız (headless) `egui::Context` test sınırı üzerinden tam tıklama/klavye/kapatma senaryolarıyla test edilir.
 
 ## Pre-Agreed Test Seams
 

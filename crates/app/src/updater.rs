@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::os::windows::process::CommandExt;
 
 pub const GITHUB_OWNER: &str = "mertdmrc8";
-pub const GITHUB_REPO: &str = "RustExcel";
+pub const GITHUB_REPO: &str = "AnvilGrid";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Windows Schannel (`native-tls`) destekli HTTPS istemcisi oluşturur.
@@ -48,7 +48,7 @@ pub enum UpdateEvent {
     DownloadError(String),
 }
 
-/// Önceki taşınabilir güncellemeden kalan `RustExcel.old.exe` dosyasını temizler.
+/// Önceki taşınabilir güncellemeden kalan `AnvilGrid.old.exe` dosyasını temizler.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("old.exe");
@@ -69,7 +69,7 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
         "https://github.com/{}/{}/releases/latest",
         GITHUB_OWNER, GITHUB_REPO
     );
-    let ua = format!("RustExcel/{}", CURRENT_VERSION);
+    let ua = format!("AnvilGrid/{}", CURRENT_VERSION);
 
     // `releases/latest` -> 302 yönlendirmesi ile `.../releases/tag/vX.Y.Z` adresine gider (kota sınırı YOK!)
     let resp = agent.head(&latest_url).set("User-Agent", &ua).call();
@@ -107,12 +107,12 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
     }
 
     // Önce Setup kurulum paketini, yoksa taşınabilir `.exe` dosyasını doğrula
-    let setup_name = format!("RustExcel-Setup-{}.exe", tag_name);
+    let setup_name = format!("AnvilGrid-Setup-{}.exe", tag_name);
     let setup_url = format!(
         "https://github.com/{}/{}/releases/download/{}/{}",
         GITHUB_OWNER, GITHUB_REPO, tag_name, setup_name
     );
-    let portable_name = "RustExcel-windows-x86_64.exe".to_string();
+    let portable_name = "AnvilGrid-windows-x86_64.exe".to_string();
     let portable_url = format!(
         "https://github.com/{}/{}/releases/download/{}/{}",
         GITHUB_OWNER, GITHUB_REPO, tag_name, portable_name
@@ -171,7 +171,7 @@ pub fn download_and_install_async(
         };
         let resp = agent
             .get(&download_url)
-            .set("User-Agent", &format!("RustExcel/{}", CURRENT_VERSION))
+            .set("User-Agent", &format!("AnvilGrid/{}", CURRENT_VERSION))
             .call();
 
         let resp = match resp {
@@ -184,7 +184,7 @@ pub fn download_and_install_async(
         };
 
         if is_setup_installer {
-            let setup_path = std::env::temp_dir().join("RustExcel-Setup-Update.exe");
+            let setup_path = std::env::temp_dir().join("AnvilGrid-Setup-Update.exe");
             let mut reader = resp.into_reader();
             let mut out_file = match std::fs::File::create(&setup_path) {
                 Ok(f) => f,

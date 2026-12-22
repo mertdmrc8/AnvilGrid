@@ -1,4 +1,4 @@
-//! `rustexcel-core`: Sütun bazlı (columnar) düşük RAM elektronik tablo çekirdek motoru.
+//! `anvilgrid-core`: Sütun bazlı (columnar) düşük RAM elektronik tablo çekirdek motoru.
 //!
 //! Temel tasarım ilkeleri:
 //! - Hücre bazlı ağır nesneler yerine sütun başına tip-özel diziler (`ColumnData`)

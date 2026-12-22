@@ -461,6 +461,12 @@ impl RleStyleColumn {
         }
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        if self.runs.capacity() > self.runs.len() + 64 {
+            self.runs.shrink_to_fit();
+        }
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.runs.capacity() * std::mem::size_of::<StyleRun>()
     }

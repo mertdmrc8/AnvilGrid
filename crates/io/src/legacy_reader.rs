@@ -2,7 +2,7 @@ use std::path::Path;
 
 use calamine::{open_workbook_auto, Data, Reader};
 
-use rustexcel_core::{CellValue, Sheet, Workbook};
+use anvilgrid_core::{CellValue, Sheet, Workbook};
 
 use crate::IoError;
 

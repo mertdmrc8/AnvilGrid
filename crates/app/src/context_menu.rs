@@ -5,7 +5,7 @@ use egui::{
     Align2, Color32, CornerRadius, Frame, Id, Margin, Order, Pos2, Rect, Response, Sense, Stroke,
     Ui, Vec2,
 };
-use rustexcel_core::{
+use anvilgrid_core::{
     BorderLine, CellBorders, CellStyle, CellValue, ColumnFilterRule, HAlign, NumberFormat,
 };
 
@@ -361,7 +361,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 if !state.wb.sheets[s_idx].filter.enabled {
                                     state.wb.toggle_autofilter(s_idx);
                                 }
-                                let mut allowed = rustexcel_core::AHashSet::new();
+                                let mut allowed = anvilgrid_core::AHashSet::new();
                                 let inc_blank = cell_txt.trim().is_empty();
                                 if !inc_blank {
                                     allowed.insert(cell_txt.clone());
@@ -375,7 +375,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                         condition: None,
                                     }),
                                 );
-                                rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+                                anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                                 state.scroll_y = 0.0;
                                 state.sync_formula_bar_from_selection();
                                 state.status_message = format!("Sütun \"{}\" değerine göre filtrelendi", cell_txt.trim());
@@ -386,7 +386,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                     && ctx_row(ui, &pal, Some(Icon::FilterClear), "Filtreyi Temizle", "", false, menu_w).clicked()
                                 {
                                     state.wb.clear_all_filters(s_idx);
-                                    rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+                                    anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                                     state.scroll_y = 0.0;
                                     state.sync_formula_bar_from_selection();
                                     close_now = true;
@@ -601,7 +601,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                     && ctx_row(ui, &pal, Some(Icon::FilterClear), "Göster (Filtreleri Temizle)", "", false, menu_w).clicked()
                                 {
                                     state.wb.clear_all_filters(s_idx);
-                                    rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+                                    anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                                     state.scroll_y = 0.0;
                                     state.sync_formula_bar_from_selection();
                                     close_now = true;
@@ -683,7 +683,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
             let s_idx = state.wb.active_sheet;
             state.wb.set_cell_with_undo(s_idx, phys_row, col, CellValue::parse_user_input(&val));
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
             }
             state.sync_formula_bar_from_selection();
         }
@@ -724,7 +724,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
 /// Hücre sağ tıkında "Aşağı Açılan Listeden Al" için sütundaki en fazla 25 benzersiz değeri toplar.
 pub fn collect_column_pick_list(state: &AppState, col: usize) -> Vec<String> {
     let sheet = state.wb.active_sheet();
-    let mut seen = rustexcel_core::AHashSet::new();
+    let mut seen = anvilgrid_core::AHashSet::new();
     let mut out = Vec::new();
     let mut buf = String::with_capacity(48);
     let max_r = sheet.row_count.min(2000);

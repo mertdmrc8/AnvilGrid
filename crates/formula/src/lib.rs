@@ -1,4 +1,4 @@
-//! `rustexcel-formula`: Çift dilli (Türkçe ↔ İngilizce) Excel formül motoru ve artımlı DAG.
+//! `anvilgrid-formula`: Çift dilli (Türkçe ↔ İngilizce) Excel formül motoru ve artımlı DAG.
 
 pub mod audit;
 pub mod engine;

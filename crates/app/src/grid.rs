@@ -4,7 +4,7 @@
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
-use rustexcel_core::{
+use anvilgrid_core::{
     col_index_to_letters, BorderLine, CellBorders, CellValue, CondFormatCache, HAlign, Sheet,
     VAlign, ValidationKind, DEFAULT_ROW_HEIGHT,
 };
@@ -607,7 +607,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     if state.show_formulas {
                         if let Some(f) = sheet.formulas.get(&(pr as u32, c as u32)) {
                             text_buf.clear();
-                            text_buf.push_str(&rustexcel_formula::format_formula_for_display(
+                            text_buf.push_str(&anvilgrid_formula::format_formula_for_display(
                                 f,
                                 state.turkish_formulas,
                             ));
@@ -917,7 +917,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             Color32::from_rgb(227, 108, 9),   // Turuncu
             Color32::from_rgb(0, 128, 128),   // Petrol
         ];
-        let highlights = rustexcel_formula::extract_formula_ref_highlights(&state.edit_buffer);
+        let highlights = anvilgrid_formula::extract_formula_ref_highlights(&state.edit_buffer);
         let sheet_ref = state.wb.active_sheet();
         for (idx, (pr0, c0, pr1, c1)) in highlights.into_iter().enumerate() {
             let color = REF_COLORS[idx % REF_COLORS.len()];
@@ -1274,7 +1274,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                                         CellValue::parse_user_input(item),
                                     );
                                     if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                                        rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                                        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
                                     }
                                     state.sync_formula_bar_from_selection();
                                     close = true;
@@ -1748,7 +1748,7 @@ fn handle_grid_pointer(
                 }
             }
             if !changes.is_empty() {
-                state.wb.undo_stack.push(rustexcel_core::UndoAction::SetColWidths {
+                state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -1797,7 +1797,7 @@ fn handle_grid_pointer(
                 }
             }
             if !changes.is_empty() {
-                state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -2109,7 +2109,7 @@ fn handle_grid_pointer(
                             }
                         }
                         if !changes.is_empty() {
-                            state.wb.undo_stack.push(rustexcel_core::UndoAction::SetColWidths {
+                            state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
                                 sheet_idx: s_idx,
                                 changes,
                             });
@@ -2175,7 +2175,7 @@ fn handle_grid_pointer(
                             }
                         }
                         if !changes.is_empty() {
-                            state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                            state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
                                 sheet_idx: s_idx,
                                 changes,
                             });
@@ -2638,7 +2638,7 @@ fn handle_grid_keyboard(
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Z)) {
         if state.wb.undo() {
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
             }
             state.sync_formula_bar_from_selection();
             state.refresh_ram_usage();
@@ -2649,7 +2649,7 @@ fn handle_grid_keyboard(
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Y)) {
         if state.wb.redo() {
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
             }
             state.sync_formula_bar_from_selection();
             state.refresh_ram_usage();
@@ -3611,7 +3611,7 @@ fn draw_floating_objects_overlay(
 #[cfg(test)]
 mod row_metrics_tests {
     use super::*;
-    use rustexcel_core::{CellValue, StringPool};
+    use anvilgrid_core::{CellValue, StringPool};
 
     #[test]
     fn test_row_metrics_exact_scroll_and_tall_rows() {
@@ -3649,7 +3649,7 @@ mod row_metrics_tests {
 
     #[test]
     fn test_row_metrics_with_active_filter() {
-        use rustexcel_core::{ColumnFilterRule, StyleTable};
+        use anvilgrid_core::{ColumnFilterRule, StyleTable};
         let mut sheet = Sheet::new("Filtered");
         let mut pool = StringPool::new();
         let style_table = StyleTable::new();

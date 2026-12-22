@@ -1,6 +1,9 @@
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_WORKBOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::bitmask::BitMask;
 use crate::column::{CellValue, ColumnData, CompactValue};
@@ -588,7 +591,22 @@ impl Sheet {
         }
 
         self.row_count = new_count;
+        self.shrink_excess_capacity();
         deleted
+    }
+
+    /// Toplu satır silme sonrası tüm yardımcı tamponların (stil, formül, filtre listesi)
+    /// kullanılmayan kapasitesini işletim sistemine geri iade eder.
+    pub fn shrink_excess_capacity(&mut self) {
+        for s in &mut self.styles {
+            s.shrink_to_fit();
+        }
+        if self.formulas.capacity() > self.formulas.len() * 2 + 128 {
+            self.formulas.shrink_to_fit();
+        }
+        if self.filter.visible_rows.capacity() > self.filter.visible_rows.len() + 4096 {
+            self.filter.visible_rows.shrink_to_fit();
+        }
     }
 
     pub fn insert_empty_row(&mut self, at_row: usize) {
@@ -898,6 +916,10 @@ pub struct Workbook {
     pub undo_stack: UndoStack,
     /// Tanımlı Adlar (`Ad Yöneticisi` / `<definedNames>`): büyük harf ad -> formül veya aralık (`Sayfa1!$B$2:$B$100`, `0.20`).
     pub defined_names: std::collections::BTreeMap<String, String>,
+    /// Formül AST/DAG önbelleğinin çalışma kitabını O(1) tanıması için benzersiz kimlik.
+    pub id: u64,
+    /// Formüller veya sayfa yapısı değiştiğinde artan sürüm sayacı (DAG önbellek geçersizleştirme).
+    pub formula_version: u64,
 }
 
 impl Default for Workbook {
@@ -920,7 +942,15 @@ impl Workbook {
             clean_undo_len: Some(0),
             undo_stack: UndoStack::new(),
             defined_names: std::collections::BTreeMap::new(),
+            id: NEXT_WORKBOOK_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            formula_version: 0,
         }
+    }
+
+    /// Formül veya yapısal değişiklikte DAG önbelleğinin yenilenmesini tetikler.
+    #[inline]
+    pub fn bump_formula_version(&mut self) {
+        self.formula_version = self.formula_version.wrapping_add(1);
     }
 
     /// Çalışma kitabını kaydedilmiş/temiz olarak işaretler.
@@ -952,6 +982,7 @@ impl Workbook {
         if !key.is_empty() {
             let val = refers_to.into().trim().trim_start_matches('=').to_string();
             self.defined_names.insert(key, val);
+            self.bump_formula_version();
             self.dirty = true;
         }
     }
@@ -959,6 +990,7 @@ impl Workbook {
     pub fn remove_defined_name(&mut self, name: &str) -> bool {
         let removed = self.defined_names.remove(&name.trim().to_uppercase()).is_some();
         if removed {
+            self.bump_formula_version();
             self.dirty = true;
         }
         removed
@@ -1183,10 +1215,13 @@ impl Workbook {
             &self.string_pool,
             &self.style_table,
         );
+        self.bump_formula_version();
         self.dirty = true;
     }
 
-    /// Çok seviyeli MS Excel sıralaması (en fazla 3+ anahtar sütun ile eşitlik bozma).
+    /// Çok seviyeli paralel MS Excel sıralaması (`rayon::par_sort_unstable_by` + sıfır
+    /// `String` tahsisli ön-hesaplı metin sıralama tablosu; sütun yeniden dizimi sıralı
+    /// yapıldığı için ek RAM sıçraması oluşturmaz).
     pub fn sort_sheet_multi(
         &mut self,
         sheet_idx: usize,
@@ -1204,6 +1239,7 @@ impl Workbook {
                 &self.string_pool,
                 &self.style_table,
             );
+            self.bump_formula_version();
             self.dirty = true;
             return;
         }
@@ -1218,22 +1254,40 @@ impl Workbook {
             return;
         }
 
+        let pool = &self.string_pool;
+
+        // Metin sütun anahtarları için `StringPool` küçük harf sıralama derecesini tek seferde
+        // ön-hesapla → karşılaştırma başına 0 heap tahsisi (1 döngülük `u32` karşılaştırması!)
+        let has_text_key = keys.iter().any(|&(c, _)| {
+            matches!(sheet.columns.get(c), Some(ColumnData::Text { .. }))
+        });
+        let text_ranks: Vec<u32> = if has_text_key && !pool.is_empty() {
+            let mut order: Vec<u32> = (0..pool.len() as u32).collect();
+            let lowered: Vec<String> = (0..pool.len() as u32)
+                .map(|id| pool.get(id).to_lowercase())
+                .collect();
+            order.sort_unstable_by(|&a, &b| lowered[a as usize].cmp(&lowered[b as usize]));
+            let mut ranks = vec![0u32; pool.len()];
+            for (rank, &id) in order.iter().enumerate() {
+                ranks[id as usize] = rank as u32;
+            }
+            ranks
+        } else {
+            Vec::new()
+        };
+
         let mut perm: Vec<u32> = (0..sheet.row_count as u32).collect();
         let data_slice = &mut perm[start..];
-        let pool = &self.string_pool;
-        let styles = &self.style_table;
 
-        data_slice.sort_by(|&a, &b| {
+        data_slice.par_sort_unstable_by(|&a, &b| {
             let ra = a as usize;
             let rb = b as usize;
-            let mut ba = String::new();
-            let mut bb = String::new();
             for &(col, asc) in keys {
-                if col >= sheet.columns.len() {
+                let Some(col_data) = sheet.columns.get(col) else {
                     continue;
-                }
-                let ea = sheet.columns[col].is_cell_empty(ra);
-                let eb = sheet.columns[col].is_cell_empty(rb);
+                };
+                let ea = col_data.is_cell_empty(ra);
+                let eb = col_data.is_cell_empty(rb);
                 if ea && eb {
                     continue;
                 }
@@ -1243,16 +1297,25 @@ impl Workbook {
                 if eb {
                     return std::cmp::Ordering::Less;
                 }
-                let ord = match (
-                    sheet.columns[col].get_numeric(ra),
-                    sheet.columns[col].get_numeric(rb),
-                ) {
-                    (Some(na), Some(nb)) => na.total_cmp(&nb),
-                    _ => {
-                        sheet.format_cell_into(ra, col, pool, styles, &mut ba);
-                        sheet.format_cell_into(rb, col, pool, styles, &mut bb);
-                        ba.to_lowercase().cmp(&bb.to_lowercase())
+                let ord = match col_data {
+                    ColumnData::Int { values, .. } => values[ra].cmp(&values[rb]),
+                    ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
+                        values[ra].total_cmp(&values[rb])
                     }
+                    ColumnData::Bool { values, .. } => values.get(ra).cmp(&values.get(rb)),
+                    ColumnData::Text { ids, .. } => {
+                        let ia = ids[ra];
+                        let ib = ids[rb];
+                        if ia == ib {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            text_ranks[ia as usize].cmp(&text_ranks[ib as usize])
+                        }
+                    }
+                    ColumnData::Mixed { .. } => {
+                        col_data.compare_rows(ra, rb, pool, true)
+                    }
+                    ColumnData::Empty { .. } => std::cmp::Ordering::Equal,
                 };
                 if ord != std::cmp::Ordering::Equal {
                     return if asc { ord } else { ord.reverse() };
@@ -1262,6 +1325,9 @@ impl Workbook {
         });
 
         for c in &mut sheet.columns {
+            if c.len() < sheet.row_count {
+                c.resize_empty(sheet.row_count);
+            }
             c.reorder(&perm);
         }
         for s in &mut sheet.styles {
@@ -1283,6 +1349,7 @@ impl Workbook {
         if sheet.filter.has_active_rules() {
             self.recompute_filter(sheet_idx);
         }
+        self.bump_formula_version();
         self.dirty = true;
     }
 
@@ -1382,6 +1449,7 @@ impl Workbook {
 
         let deleted = self.sheets[sheet_idx].compact_by_keep_mask(&keep);
         if deleted > 0 {
+            self.bump_formula_version();
             self.dirty = true;
             if self.sheets[sheet_idx].filter.has_active_rules() {
                 self.recompute_filter(sheet_idx);
@@ -1747,6 +1815,7 @@ impl Workbook {
             }
         }
         self.undo_stack.push_redo(action);
+        self.bump_formula_version();
         self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
         true
     }
@@ -1834,6 +1903,7 @@ impl Workbook {
             }
         }
         self.undo_stack.push_undo_direct(action);
+        self.bump_formula_version();
         self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
         true
     }

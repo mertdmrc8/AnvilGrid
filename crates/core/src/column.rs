@@ -796,7 +796,8 @@ fn compact_vec_in_place<T: Copy>(v: &mut Vec<T>, keep: &BitMask) {
         }
     }
     v.truncate(write_idx);
-    if v.capacity() > v.len() + (v.len() / 4) + 4096 {
+    // Toplu silme sonrası %6+ fazla kapasiteyi hemen işletim sistemine geri iade et
+    if v.capacity() > v.len() + (v.len() / 16) + 4096 {
         v.shrink_to_fit();
     }
 }

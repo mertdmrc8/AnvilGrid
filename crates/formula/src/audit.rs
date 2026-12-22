@@ -1,7 +1,7 @@
 //! Formül Denetleme (`Etkileyenleri İzle`, `Bağımlıları İzle`, `Hata Denetimi`)
 //! ve `Durum Çözümlemesi → Hedef Ara (Goal Seek)` sayısal çözücüsü.
 
-use rustexcel_core::{CellValue, Workbook};
+use anvilgrid_core::{CellValue, Workbook};
 
 use crate::engine::FormulaEngine;
 use crate::parser::{collect_dependencies, parse_formula, FormulaDeps};

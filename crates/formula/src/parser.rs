@@ -1,7 +1,7 @@
 //! Excel formül sözdizimi çözümleyicisi (Recursive-Descent / Pratt Parser) ve AST.
 //! Excel'in tam işleç önceliğini (`:` > tekli +/- > `%` > `^` > `* /` > `+ -` > `&` > karşılaştırma) uygular.
 
-use rustexcel_core::{letters_to_col_index, parse_a1_ref};
+use anvilgrid_core::{letters_to_col_index, parse_a1_ref};
 
 use crate::lexer::{tokenize, Token};
 use crate::locale::resolve_canonical_func_name;

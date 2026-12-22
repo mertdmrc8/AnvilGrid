@@ -5,11 +5,11 @@
 //! - Yazdırılabilir HTML5 rapor dışa aktarıcısı (`rowspan`/`colspan`, stiller, `@media print`)
 
 use calamine::{open_workbook_auto, Reader};
-use rustexcel_core::{
+use anvilgrid_core::{
     create_pivot_sheet, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, ColumnFilterRule,
     HAlign, NumberFormat, PivotAgg, PivotSpec, Sheet, Workbook,
 };
-use rustexcel_formula::FormulaEngine;
+use anvilgrid_formula::FormulaEngine;
 
 #[test]
 fn test_v3_supply_chain_pivot_formulas_and_html_export() {
@@ -83,7 +83,7 @@ fn test_v3_supply_chain_pivot_formulas_and_html_export() {
 
     // 3. Pivot Table oluştur: Satır = Product Category (1), Sütun = Shipping Mode (2), Değer = Total Cost (6)
     //    Önce sadece 1..1001 veri aralığını özetlemek için 1001..1003 formüllerini etkilemeden filtrele (Air/Sea/Road)
-    let mut allowed = rustexcel_core::AHashSet::new();
+    let mut allowed = anvilgrid_core::AHashSet::new();
     allowed.insert("Air".to_string());
     allowed.insert("Sea".to_string());
     allowed.insert("Road".to_string());
@@ -123,7 +123,7 @@ fn test_v3_supply_chain_pivot_formulas_and_html_export() {
     // 4. Pivot sayfasına başlık birleştirme ekle ve HTML5 raporu + XLSX kaydet/doğrula
     let dir = tempfile::tempdir().unwrap();
     let html_path = dir.path().join("supply_pivot.html");
-    let rows_html = rustexcel_io::export_html_report(&wb, pivot_idx, &html_path, true).unwrap();
+    let rows_html = anvilgrid_io::export_html_report(&wb, pivot_idx, &html_path, true).unwrap();
     assert_eq!(rows_html, 6);
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("<!DOCTYPE html>"));
@@ -132,8 +132,8 @@ fn test_v3_supply_chain_pivot_formulas_and_html_export() {
     assert!(html.contains("Electronics"));
 
     let xlsx_path = dir.path().join("supply_v3.xlsx");
-    rustexcel_io::save_workbook(&wb, &xlsx_path).unwrap();
-    if let Ok(extra_out) = std::env::var("RUSTEXCEL_VERIFY_OUT") {
+    anvilgrid_io::save_workbook(&wb, &xlsx_path).unwrap();
+    if let Ok(extra_out) = std::env::var("ANVILGRID_VERIFY_OUT") {
         let _ = std::fs::copy(&xlsx_path, &extra_out);
     }
     let mut cal = open_workbook_auto(&xlsx_path).expect("calamine v3 XLSX açabilmeli");
@@ -150,7 +150,7 @@ fn test_open_user_reference_supply_chain_xlsx_if_present() {
     if !ref_path.exists() {
         return;
     }
-    let mut wb = rustexcel_io::open_workbook(ref_path).expect("07_Supply_Chain.xlsx açılabilmeli");
+    let mut wb = anvilgrid_io::open_workbook(ref_path).expect("07_Supply_Chain.xlsx açılabilmeli");
     assert!(wb.sheets[0].row_count >= 1001, "1001 satır bekleniyordu");
     assert!(wb.sheets[0].col_count() >= 10, "En az 10 sütun bekleniyordu");
 

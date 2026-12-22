@@ -2,7 +2,7 @@
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
-use rustexcel_core::{col_index_to_letters, AHashSet, ColumnFilterRule, FilterCondition};
+use anvilgrid_core::{col_index_to_letters, AHashSet, ColumnFilterRule, FilterCondition};
 
 use crate::state::{AppState, ConditionKind, FilterPopupState};
 use crate::theme::{bold_font, fluent_primary_btn, fluent_secondary_btn, regular_font};
@@ -368,7 +368,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         );
     } else if clear_col_filter {
         state.wb.set_column_filter(s_idx, col, None);
-        rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+        anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
         state.scroll_y = 0.0;
         state.sync_formula_bar_from_selection();
         state.status_message = format!("Sütun {} filtresi temizlendi", col_letter);
@@ -418,7 +418,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         } else {
             state.wb.set_column_filter(s_idx, col, None);
         }
-        rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+        anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
         state.scroll_y = 0.0;
         state.selection.set_single(0, col);
         state.sync_formula_bar_from_selection();

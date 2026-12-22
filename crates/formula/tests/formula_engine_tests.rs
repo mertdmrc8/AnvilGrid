@@ -3,8 +3,8 @@
 //! ve göreli/mutlak referans kaydırma.
 
 use ahash::AHashSet;
-use rustexcel_core::{CellValue, ColumnFilterRule, Sheet, Workbook};
-use rustexcel_formula::{
+use anvilgrid_core::{CellValue, ColumnFilterRule, Sheet, Workbook};
+use anvilgrid_formula::{
     autocomplete_functions, format_formula_for_display, normalize_to_canonical_en,
     shift_formula_references, toggle_last_ref_absolute, FormulaEngine,
 };
@@ -298,7 +298,7 @@ fn test_v4_financial_stats_date_text_and_defined_names() {
 
 #[test]
 fn test_v6_structural_formula_ref_shifting_and_highlights() {
-    use rustexcel_formula::{
+    use anvilgrid_formula::{
         extract_formula_ref_highlights, rewrite_formula_on_cols_deleted,
         rewrite_formula_on_cols_inserted, rewrite_formula_on_rows_deleted,
         rewrite_formula_on_rows_inserted,

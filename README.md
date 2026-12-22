@@ -1,10 +1,10 @@
-# RustExcel v5.0.0
+# AnvilGrid v8.2.0
 
-**Saf Native Rust (`egui` / `glow`)** ile geliştirilen, MS Excel 365 arayüzüne ve çalışma mantığına tam sadık, **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
+**Anvil Launcher** ekosisteminin **Saf Native Rust (`egui` / `glow`)** ile geliştirilen, MS Excel 365 arayüzüne ve çalışma mantığına tam sadık, **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
 
-> MS Excel'de 1 milyon satırlık bir dosyada filtreleyip satır silmek **10–12 GB RAM** tüketebilirken, RustExcel 1 milyon satır × 8 sütunda yalnızca **~76.8 MB veri belleği** kullanır ve 500.000 filtrelenmiş satırı **~160 ms** içinde silerek belleği **40.3 MB**'ye düşürür. Üretilen `.xlsx` dosyaları gerçek **Microsoft Excel** tarafından **0 onarım uyarısı** ile açılır.
+> MS Excel'de 1 milyon satırlık bir dosyada filtreleyip satır silmek **10–12 GB RAM** tüketebilirken, AnvilGrid 1 milyon satır × 10 sütunda yalnızca **~96 MB veri belleği (~99 MB OS RSS)** kullanır; 3-sütunlu AutoFilter **~7 ms**, 50K dağınık satır silme **~49 ms**, LZ4 disk taşmalı `Ctrl+Z` **~180 ms**, 1M satır çoklu sıralama **~106 ms** sürer. 200.000 satır stilli + formüllü `.xlsx` dosyası **~104 ms** içinde kaydedilir ve gerçek **Microsoft Excel** tarafından **0 onarım uyarısı** ile açılır.
 
-## Öne Çıkan Özellikler (v5.0.0)
+## Öne Çıkan Özellikler (v8.2.0)
 - **115 Çift Dilli (TR ↔ EN) Canlı Formül Motoru & Tanımlı Adlar:**
   - Finansal (`DEVRESEL_ÖDEME`/`PMT`, `GD`/`FV`, `BD`/`PV`, `NBD`/`NPV`, `TAKSİT_SAYISI`/`NPER`), Matematik & Trigonometri (`TOPLA`, `ALTTOPLAM`, `TAVANAYUVARLA`, `TABANAYUVARLA`, `KUVVET`, `KAREKÖK`, `LN`, `LOG`, `SİN`/`COS`/`TAN`, `ÇARPINIM`, `RASTGELEARADA`), İstatistik (`ORTALAMA`, `ORTANCA`, `BÜYÜK`, `KÜÇÜK`, `RANK`, `STDSAPMA`, `VAR`, `YÜZDEBİRLİK`, `ETOPLA`, `ÇOKETOPLA`, `ÇOKORTALAMAEĞER`, `ÇOKEĞERMAK`, `ÇOKEĞERMİN`), Arama (`DÜŞEYARA`, `YATAYARA`, `ÇAPRAZARA`, `İNDİS`, `KAÇINCI`, `ELEMAN`), Metin (`METNEÇEVİR`, `METİNBİRLEŞTİR`, `SOLDAN`, `SAĞDAN`, `PARÇAAL`, `YERİNEKOY`, `ÖZDEŞ`, `TEMİZ`), Tarih (`BUGÜN`, `ŞİMDİ`, `SERİAY`, `SERİTARİH`, `HAFTANINGÜNÜ`, `TAMİŞGÜNÜ`)
   - Artımlı DAG bağımlılık grafiği, `#CYCLE!` döngü koruması, `Ad Yöneticisi` (`<definedNames>`), canlı otomatik tamamlama, `fx` kataloğu, `Formülleri Göster`, `F4` (`$A$1`) ve `Alt+=`
@@ -22,7 +22,7 @@
   - `Ctrl+K` Hızlı Komut Paleti, akıllı 2D `Bölmeleri Dondur`, kaydedilmemiş değişiklik koruması
 - **Tam MS Excel OOXML Kalıcılığı & Çoklu Format:**
   - `.xlsx` / `.xlsm` (özel `<numFmts>` binlik ayırıcılarla `₺`/`$`/`€`, `<definedNames>`, `<mergeCells>`, `<conditionalFormatting>` + `<dxfs>`, `<dataValidations>`, `<hyperlinks>` + harici `_rels`, `<tabColor>`, satır yüksekliği `ht`, gizli satır/sütun `hidden="1"`), `.csv` / `.tsv`, `.xls` / `.xlsb` / `.ods`, yazdırılabilir **HTML5 / PDF Raporu**
-  - Türkçe **Windows Setup Kurulumu** (`Program Files\RustExcel`, Program Ekle/Kaldır destekli) ve GitHub Releases otomatik güncelleme
+  - Türkçe **Windows Setup Kurulumu** (`Program Files\AnvilGrid`, Program Ekle/Kaldır destekli) ve GitHub Releases otomatik güncelleme
 
 ## Mimari
 - `crates/core` — Sütun bazlı (`ColumnData`) veri motoru, `StringPool`, RLE stil sıkıştırma, 1-bit `BitMask` AutoFilter, LZ4 disk taşmalı `UndoStack`, Koşullu Biçimlendirme, Veri Doğrulama, Pivot, Tablo Biçimi ve Flash Fill motoru
@@ -32,6 +32,6 @@
 
 ## Derleme ve Test
 ```bash
-cargo build --release -p rustexcel-app
+cargo build --release -p anvilgrid-app
 cargo test --workspace --release -- --nocapture
 ```

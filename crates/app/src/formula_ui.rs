@@ -12,8 +12,8 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, EventFilter, Frame, Id, Key, Margin, Modifiers,
     Order, Pos2, Rect, Sense, Stroke, Vec2,
 };
-use rustexcel_core::col_index_to_letters;
-use rustexcel_formula::{
+use anvilgrid_core::col_index_to_letters;
+use anvilgrid_formula::{
     autocomplete_functions, resolve_canonical_func_name, FuncMeta, FUNCTION_CATALOG,
 };
 
@@ -277,7 +277,7 @@ pub fn handle_formula_keys_before_textedit(
 
     // F4: Son hücre başvurusunda $A$1 ↔ A$1 ↔ $A1 ↔ A1 kilidini çevir
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
-        state.edit_buffer = rustexcel_formula::toggle_last_ref_absolute(&state.edit_buffer);
+        state.edit_buffer = anvilgrid_formula::toggle_last_ref_absolute(&state.edit_buffer);
         state.formula_cursor_to_end = true;
         return false;
     }

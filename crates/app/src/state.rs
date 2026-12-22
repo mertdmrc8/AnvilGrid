@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use rustexcel_core::{
+use anvilgrid_core::{
     col_index_to_letters, flash_fill_column, infer_fill_value, parse_a1_ref, AHashSet, BorderLine,
     CellStyle, CellValue, ChartKind, ColorRgb, ColumnSummary, FindMatch, PivotAgg, SelectionStats,
     TablePreset, UniqueColumnValues, Workbook,
@@ -345,7 +345,7 @@ pub struct InternalClipboard {
     pub rows: usize,
     pub cols: usize,
     /// `(value, formula, style_id)` satır-öncelikli ızgara
-    pub cells: Vec<(CellValue, Option<String>, rustexcel_core::StyleId)>,
+    pub cells: Vec<(CellValue, Option<String>, anvilgrid_core::StyleId)>,
 }
 
 pub struct NameManagerDialogState {
@@ -871,7 +871,7 @@ impl AppState {
         if !changes.is_empty() {
             self.wb
                 .undo_stack
-                .push(rustexcel_core::UndoAction::SetStylesBatch {
+                .push(anvilgrid_core::UndoAction::SetStylesBatch {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -930,7 +930,7 @@ impl AppState {
         if !changes.is_empty() {
             self.wb
                 .undo_stack
-                .push(rustexcel_core::UndoAction::SetStylesBatch {
+                .push(anvilgrid_core::UndoAction::SetStylesBatch {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -994,14 +994,14 @@ impl AppState {
 
         let old = self.wb.sheets[s_idx].get_cell(target_pr, col, &self.wb.string_pool);
         let sid = self.wb.sheets[s_idx].get_style_id(target_pr, col);
-        let val = rustexcel_formula::FormulaEngine::set_formula_cell(
+        let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
             &mut self.wb,
             s_idx,
             target_pr,
             col,
             &canonical,
         );
-        self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
+        self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCell {
             sheet_idx: s_idx,
             row: target_pr,
             col,
@@ -1011,7 +1011,7 @@ impl AppState {
             new_style: sid,
         });
         self.sync_formula_bar_from_selection();
-        let disp = rustexcel_formula::format_formula_for_display(&canonical, self.turkish_formulas);
+        let disp = anvilgrid_formula::format_formula_for_display(&canonical, self.turkish_formulas);
         self.status_message = format!("Canlı formül eklendi: {}", disp);
     }
 
@@ -1042,7 +1042,7 @@ impl AppState {
 
         if let Some(formula) = sheet.formulas.get(&(phys_row as u32, c.col as u32)) {
             self.edit_buffer =
-                rustexcel_formula::format_formula_for_display(formula, self.turkish_formulas);
+                anvilgrid_formula::format_formula_for_display(formula, self.turkish_formulas);
         } else {
             let mut buf = String::new();
             sheet.format_cell_into(
@@ -1089,7 +1089,7 @@ impl AppState {
         }
         if text.trim_start().starts_with('=') {
             let balanced = crate::formula_ui::auto_close_formula_parens(&text);
-            let new_canon = rustexcel_formula::normalize_to_canonical_en(&balanced);
+            let new_canon = anvilgrid_formula::normalize_to_canonical_en(&balanced);
             let existing_f = self.wb.sheets[s_idx]
                 .formulas
                 .get(&(phys_row as u32, c.col as u32))
@@ -1097,14 +1097,14 @@ impl AppState {
             if existing_f.as_deref() != Some(new_canon.as_str()) {
                 let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
                 let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
-                let evaluated = rustexcel_formula::FormulaEngine::set_formula_cell(
+                let evaluated = anvilgrid_formula::FormulaEngine::set_formula_cell(
                     &mut self.wb,
                     s_idx,
                     phys_row,
                     c.col,
                     &balanced,
                 );
-                self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
+                self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCell {
                     sheet_idx: s_idx,
                     row: phys_row,
                     col: c.col,
@@ -1120,7 +1120,7 @@ impl AppState {
                 .remove(&(phys_row as u32, c.col as u32));
             let val = CellValue::parse_user_input(&text);
             self.wb.set_cell_with_undo(s_idx, phys_row, c.col, val);
-            let _ = rustexcel_formula::FormulaEngine::recalculate_from(
+            let _ = anvilgrid_formula::FormulaEngine::recalculate_from(
                 &mut self.wb,
                 s_idx,
                 phys_row,
@@ -1186,9 +1186,9 @@ impl AppState {
         let new_ranges = self.wb.sheets[s_idx].merged_ranges.clone();
         if merged {
             self.wb.apply_style_to_range(s_idx, pr0, pr0, c0, c0, |st| {
-                st.h_align = rustexcel_core::HAlign::Center;
+                st.h_align = anvilgrid_core::HAlign::Center;
             });
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetMergedRanges {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetMergedRanges {
                 sheet_idx: s_idx,
                 old_ranges,
                 new_ranges,
@@ -1202,7 +1202,7 @@ impl AppState {
                 pr1 + 1
             );
         } else if new_ranges != old_ranges {
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetMergedRanges {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetMergedRanges {
                 sheet_idx: s_idx,
                 old_ranges,
                 new_ranges,
@@ -1281,7 +1281,7 @@ impl AppState {
 
         // 1. Önce kaynak bloğun tam anlık görüntüsünü al (çakışan taşımalarda veri kaybını önler)
         let mut src_phys_coords: Vec<(usize, usize)> = Vec::with_capacity(rows * cols);
-        let mut src_snap: Vec<(CellValue, rustexcel_core::StyleId, Option<String>)> =
+        let mut src_snap: Vec<(CellValue, anvilgrid_core::StyleId, Option<String>)> =
             Vec::with_capacity(rows * cols);
         for dr in 0..rows {
             let spr = self.wb.sheets[s_idx]
@@ -1311,7 +1311,7 @@ impl AppState {
         }
         let mut before_map: std::collections::BTreeMap<
             (usize, usize),
-            (CellValue, rustexcel_core::StyleId, Option<String>),
+            (CellValue, anvilgrid_core::StyleId, Option<String>),
         > = std::collections::BTreeMap::new();
         for &(r, c) in src_phys_coords.iter().chain(dst_phys_coords.iter()) {
             before_map.entry((r, c)).or_insert_with(|| {
@@ -1351,14 +1351,14 @@ impl AppState {
             }
         }
         if !changes.is_empty() {
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsFullBatch {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                 sheet_idx: s_idx,
                 changes,
             });
             self.wb.dirty = true;
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         if self.wb.sheets[s_idx].filter.has_active_rules() {
             self.wb.recompute_filter(s_idx);
@@ -1421,7 +1421,7 @@ impl AppState {
             usize,
             usize,
             CellValue,
-            rustexcel_core::StyleId,
+            anvilgrid_core::StyleId,
             Option<String>,
         )> = Vec::new();
 
@@ -1468,7 +1468,7 @@ impl AppState {
                         .unwrap_or(sr0 + src_idx);
                     if let Some(ref f) = src_formulas[src_idx] {
                         let dr = pr as isize - src_pr as isize;
-                        let shifted = rustexcel_formula::shift_formula_references(f, dr, 0);
+                        let shifted = anvilgrid_formula::shift_formula_references(f, dr, 0);
                         self.wb.sheets[s_idx]
                             .formulas
                             .insert((pr as u32, c as u32), shifted);
@@ -1526,7 +1526,7 @@ impl AppState {
                     let src_c = sc0 + src_idx;
                     if let Some(ref f) = src_formulas[src_idx] {
                         let dc = c as isize - src_c as isize;
-                        let shifted = rustexcel_formula::shift_formula_references(f, 0, dc);
+                        let shifted = anvilgrid_formula::shift_formula_references(f, 0, dc);
                         self.wb.sheets[s_idx]
                             .formulas
                             .insert((pr as u32, c as u32), shifted);
@@ -1550,7 +1550,7 @@ impl AppState {
         if touched > 0 {
             self.wb.sheets[s_idx].finalize_dimensions();
             if any_formula || self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
             let mut changes = Vec::with_capacity(undo_snaps.len());
             for (pr, c, old_val, old_sid, old_f) in undo_snaps {
@@ -1565,7 +1565,7 @@ impl AppState {
                 }
             }
             if !changes.is_empty() {
-                self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsFullBatch {
+                self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -1615,7 +1615,7 @@ impl AppState {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = rustexcel_io::open_workbook(&path).map_err(|e| e.to_string());
+            let res = anvilgrid_io::open_workbook(&path).map_err(|e| e.to_string());
             let _ = tx.send(BgTaskResult::OpenedWorkbook {
                 result: res,
                 elapsed_ms: t0.elapsed().as_millis(),
@@ -1656,7 +1656,7 @@ impl AppState {
         };
 
         let t0 = Instant::now();
-        match rustexcel_io::save_workbook(&self.wb, &path) {
+        match anvilgrid_io::save_workbook(&self.wb, &path) {
             Ok(()) => {
                 self.wb.file_path = Some(path.clone());
                 self.wb.mark_clean();
@@ -1687,7 +1687,7 @@ impl AppState {
         };
         let t0 = Instant::now();
         let s_idx = self.wb.active_sheet;
-        match rustexcel_io::export_visible_rows(&self.wb, s_idx, &path) {
+        match anvilgrid_io::export_visible_rows(&self.wb, s_idx, &path) {
             Ok(()) => {
                 self.status_message = format!(
                     "Yalnızca görünür satırlar dışa aktarıldı: {} ({} ms)",
@@ -1713,7 +1713,7 @@ impl AppState {
         };
         let t0 = Instant::now();
         let s_idx = self.wb.active_sheet;
-        match rustexcel_io::export_html_report(&self.wb, s_idx, &path, true) {
+        match anvilgrid_io::export_html_report(&self.wb, s_idx, &path, true) {
             Ok(rows) => {
                 #[cfg(target_os = "windows")]
                 {
@@ -1896,7 +1896,7 @@ impl AppState {
         self.wb.sheets[s_idx].finalize_dimensions();
         self.wb.dirty = true;
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         self.sync_formula_bar_from_selection();
         self.status_message = format!("Özel Yapıştır tamamlandı ({} hücre)", pasted);
@@ -1915,7 +1915,7 @@ impl AppState {
         }
         if count > 0 {
             self.wb.dirty = true;
-            rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
+            anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
             self.status_message = format!("{} satır gizlendi (Göster ile geri açabilirsiniz)", count);
         }
     }
@@ -1926,7 +1926,7 @@ impl AppState {
         self.wb.sheets[s_idx].hidden_rows.clear();
         if n > 0 {
             self.wb.dirty = true;
-            rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
+            anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
             self.status_message = format!("Gizli {} satır tekrar gösterildi", n);
         }
     }
@@ -2063,7 +2063,7 @@ impl AppState {
         let vr = self.selection.anchor.row;
         let col = self.selection.anchor.col;
         let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-        let precs = rustexcel_formula::trace_precedents(&self.wb, s_idx, pr, col);
+        let precs = anvilgrid_formula::trace_precedents(&self.wb, s_idx, pr, col);
         self.audit_arrows.clear();
         for (ps, r, c) in precs {
             if ps == s_idx {
@@ -2082,7 +2082,7 @@ impl AppState {
         let vr = self.selection.anchor.row;
         let col = self.selection.anchor.col;
         let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-        let deps = rustexcel_formula::trace_dependents(&self.wb, s_idx, pr, col);
+        let deps = anvilgrid_formula::trace_dependents(&self.wb, s_idx, pr, col);
         self.audit_arrows.clear();
         for (ds, r, c) in deps {
             if ds == s_idx {
@@ -2098,7 +2098,7 @@ impl AppState {
 
     pub fn open_error_audit(&mut self) {
         let s_idx = self.wb.active_sheet;
-        self.error_audit_dialog.errors = rustexcel_formula::audit_sheet_errors(&self.wb, s_idx);
+        self.error_audit_dialog.errors = anvilgrid_formula::audit_sheet_errors(&self.wb, s_idx);
         self.error_audit_dialog.open = true;
     }
 
@@ -2144,11 +2144,11 @@ impl AppState {
     pub fn open_format_cells_dialog(&mut self) {
         let cur = self.active_cell_style();
         self.format_cells_dialog.custom_fmt_text = match &cur.num_fmt {
-            rustexcel_core::NumberFormat::Custom(s) => s.clone(),
-            rustexcel_core::NumberFormat::CurrencyTry => "#,##0.00 \"₺\"".to_string(),
-            rustexcel_core::NumberFormat::CurrencyUsd => "$#,##0.00".to_string(),
-            rustexcel_core::NumberFormat::Percent => "0.00%".to_string(),
-            rustexcel_core::NumberFormat::DateTr => "dd.mm.yyyy".to_string(),
+            anvilgrid_core::NumberFormat::Custom(s) => s.clone(),
+            anvilgrid_core::NumberFormat::CurrencyTry => "#,##0.00 \"₺\"".to_string(),
+            anvilgrid_core::NumberFormat::CurrencyUsd => "$#,##0.00".to_string(),
+            anvilgrid_core::NumberFormat::Percent => "0.00%".to_string(),
+            anvilgrid_core::NumberFormat::DateTr => "dd.mm.yyyy".to_string(),
             _ => "#,##0.00".to_string(),
         };
         self.format_cells_dialog.border_color = cur.borders.color;
@@ -2165,12 +2165,12 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         for _ in 0..count {
             self.wb.sheets[s_idx].insert_empty_row(at_phys_row);
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::InsertRow {
                 sheet_idx: s_idx,
                 at_row: at_phys_row,
             });
         }
-        rustexcel_formula::rewrite_sheet_formulas_on_rows_inserted(
+        anvilgrid_formula::rewrite_sheet_formulas_on_rows_inserted(
             &mut self.wb,
             s_idx,
             at_phys_row,
@@ -2178,7 +2178,7 @@ impl AppState {
         );
         self.wb.dirty = true;
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         self.sync_formula_bar_from_selection();
         self.status_message = if count == 1 {
@@ -2197,7 +2197,7 @@ impl AppState {
         for _ in 0..count {
             self.wb.sheets[s_idx].insert_empty_col(at_col);
         }
-        rustexcel_formula::rewrite_sheet_formulas_on_cols_inserted(
+        anvilgrid_formula::rewrite_sheet_formulas_on_cols_inserted(
             &mut self.wb,
             s_idx,
             at_col,
@@ -2205,7 +2205,7 @@ impl AppState {
         );
         self.wb.dirty = true;
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         self.sync_formula_bar_from_selection();
         self.status_message = if count == 1 {
@@ -2225,7 +2225,7 @@ impl AppState {
             }
         }
         if removed > 0 {
-            rustexcel_formula::rewrite_sheet_formulas_on_cols_deleted(
+            anvilgrid_formula::rewrite_sheet_formulas_on_cols_deleted(
                 &mut self.wb,
                 s_idx,
                 c0,
@@ -2235,7 +2235,7 @@ impl AppState {
             let max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
             self.selection.set_single(self.selection.anchor.row, c0.min(max_c));
             if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
             self.sync_formula_bar_from_selection();
             self.status_message = if removed == 1 {
@@ -2255,7 +2255,7 @@ impl AppState {
         r1: usize,
         c0: usize,
         c1: usize,
-    ) -> Vec<(usize, usize, CellValue, rustexcel_core::StyleId, Option<String>)> {
+    ) -> Vec<(usize, usize, CellValue, anvilgrid_core::StyleId, Option<String>)> {
         let sheet = &self.wb.sheets[s_idx];
         let max_r = r1.min(sheet.row_count.saturating_sub(1));
         let max_c = c1.min(sheet.col_count().saturating_sub(1));
@@ -2280,7 +2280,7 @@ impl AppState {
     fn push_full_cell_diff_undo(
         &mut self,
         s_idx: usize,
-        before: Vec<(usize, usize, CellValue, rustexcel_core::StyleId, Option<String>)>,
+        before: Vec<(usize, usize, CellValue, anvilgrid_core::StyleId, Option<String>)>,
         r0: usize,
         r1: usize,
         c0: usize,
@@ -2310,7 +2310,7 @@ impl AppState {
         if !changes.is_empty() {
             self.wb
                 .undo_stack
-                .push(rustexcel_core::UndoAction::SetCellsFullBatch {
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
                     changes,
                 });
@@ -2372,7 +2372,7 @@ impl AppState {
             }
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         self.sync_formula_bar_from_selection();
     }
@@ -2437,7 +2437,7 @@ impl AppState {
             }
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         self.sync_formula_bar_from_selection();
     }
@@ -2489,14 +2489,14 @@ impl AppState {
             }
         }
         if !changes.is_empty() {
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsBatch {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsBatch {
                 sheet_idx: s_idx,
                 changes,
             });
             self.wb.dirty = true;
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }
         if self.wb.sheets[s_idx].filter.has_active_rules() {
             self.wb.recompute_filter(s_idx);
@@ -2544,13 +2544,13 @@ impl AppState {
             }
         }
         if !changes.is_empty() {
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsBatch {
+            self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsBatch {
                 sheet_idx: s_idx,
                 changes,
             });
             self.wb.dirty = true;
             if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
             self.sync_formula_bar_from_selection();
         }
@@ -2622,13 +2622,13 @@ impl AppState {
         phys_sorted.dedup();
         let deleted = self.wb.delete_rows_by_indices(s_idx, &phys_sorted, true);
         if deleted > 0 {
-            rustexcel_formula::rewrite_sheet_formulas_on_rows_deleted(
+            anvilgrid_formula::rewrite_sheet_formulas_on_rows_deleted(
                 &mut self.wb,
                 s_idx,
                 &phys_sorted,
             );
             if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
             self.selected_extra_rows.clear();
             let new_vis_count = self.wb.sheets[s_idx]
@@ -2666,13 +2666,13 @@ impl AppState {
         deleted_rows.sort_unstable();
         let deleted = self.wb.delete_filtered_visible_rows(s_idx);
         if deleted > 0 && !deleted_rows.is_empty() {
-            rustexcel_formula::rewrite_sheet_formulas_on_rows_deleted(
+            anvilgrid_formula::rewrite_sheet_formulas_on_rows_deleted(
                 &mut self.wb,
                 s_idx,
                 &deleted_rows,
             );
             if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
         }
         self.scroll_y = 0.0;
@@ -2710,7 +2710,7 @@ impl AppState {
                 BgTaskResult::OpenedWorkbook { result, elapsed_ms } => match result {
                     Ok(mut wb) => {
                         if wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                            rustexcel_formula::FormulaEngine::recalculate_all(&mut wb);
+                            anvilgrid_formula::FormulaEngine::recalculate_all(&mut wb);
                         }
                         wb.mark_clean();
                         let rows = wb.active_sheet().row_count;

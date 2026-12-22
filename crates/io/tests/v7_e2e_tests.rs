@@ -1,10 +1,10 @@
 use std::fs::File;
 use std::io::BufReader;
 
-use rustexcel_core::{
+use anvilgrid_core::{
     format_as_table, CellValue, ChartKind, ChartSpec, EmbeddedImage, TablePreset, Workbook,
 };
-use rustexcel_io::{open_workbook, save_workbook};
+use anvilgrid_io::{open_workbook, save_workbook};
 use zip::ZipArchive;
 
 /// Minimal geçerli 1x1 şeffaf PNG dosyası (67 bayt).
@@ -59,9 +59,9 @@ fn test_v7_ooxml_charts_tables_images_and_sheet_protection_roundtrip() {
     // 4. Sayfa Koruması (`<sheetProtection sheet="1"/>`)
     wb.sheets[0].protected = true;
 
-    let tmp_path = std::env::var_os("RUSTEXCEL_V7_OUT")
+    let tmp_path = std::env::var_os("ANVILGRID_V7_OUT")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("rustexcel_v7_ooxml_test.xlsx"));
+        .unwrap_or_else(|| std::env::temp_dir().join("anvilgrid_v7_ooxml_test.xlsx"));
     save_workbook(&wb, &tmp_path).expect("v7 xlsx yazilamadi");
 
     // ZIP içi OOXML parçalarını doğrula
@@ -81,7 +81,7 @@ fn test_v7_ooxml_charts_tables_images_and_sheet_protection_roundtrip() {
     assert_eq!(loaded.sheets[0].images.len(), 1, "Gömülü görsel geri okunamadi!");
     assert_eq!(loaded.sheets[0].images[0].bytes, TINY_PNG);
 
-    if std::env::var_os("RUSTEXCEL_V7_OUT").is_none() {
+    if std::env::var_os("ANVILGRID_V7_OUT").is_none() {
         let _ = std::fs::remove_file(&tmp_path);
     }
 }

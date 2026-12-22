@@ -1,7 +1,7 @@
 //! Formül hücre başvurularını göreli/mutlak (`$A$1`, `$A1`, `A$1`, `A1`) kurallarına göre
 //! kaydıran yardımcı modül (Doldurma Tutamacı, Ctrl+D / Ctrl+R, kopyala-yapıştır ve satır/sütun ekleme).
 
-use rustexcel_core::{col_index_to_letters, letters_to_col_index};
+use anvilgrid_core::{col_index_to_letters, letters_to_col_index};
 
 /// Kanonik formüldeki göreli hücre başvurularını `(d_row, d_col)` kadar kaydırır.
 /// `$` ile kilitlenmiş satır veya sütunlara dokunmaz; sınır dışına düşenleri `#REF!` yapar.
@@ -464,7 +464,7 @@ pub fn rewrite_formula_on_cols_deleted(formula: &str, at_col: usize, count: usiz
 
 /// Aktif sayfadaki tüm formülleri satır eklemesi sonrası günceller.
 pub fn rewrite_sheet_formulas_on_rows_inserted(
-    wb: &mut rustexcel_core::Workbook,
+    wb: &mut anvilgrid_core::Workbook,
     sheet_idx: usize,
     at_row: usize,
     count: usize,
@@ -479,7 +479,7 @@ pub fn rewrite_sheet_formulas_on_rows_inserted(
 
 /// Aktif sayfadaki tüm formülleri satır silmesi sonrası günceller.
 pub fn rewrite_sheet_formulas_on_rows_deleted(
-    wb: &mut rustexcel_core::Workbook,
+    wb: &mut anvilgrid_core::Workbook,
     sheet_idx: usize,
     deleted_rows_sorted: &[u32],
 ) {
@@ -496,7 +496,7 @@ pub fn rewrite_sheet_formulas_on_rows_deleted(
 
 /// Aktif sayfadaki tüm formülleri sütun eklemesi sonrası günceller.
 pub fn rewrite_sheet_formulas_on_cols_inserted(
-    wb: &mut rustexcel_core::Workbook,
+    wb: &mut anvilgrid_core::Workbook,
     sheet_idx: usize,
     at_col: usize,
     count: usize,
@@ -511,7 +511,7 @@ pub fn rewrite_sheet_formulas_on_cols_inserted(
 
 /// Aktif sayfadaki tüm formülleri sütun silmesi sonrası günceller.
 pub fn rewrite_sheet_formulas_on_cols_deleted(
-    wb: &mut rustexcel_core::Workbook,
+    wb: &mut anvilgrid_core::Workbook,
     sheet_idx: usize,
     at_col: usize,
     count: usize,

@@ -1,4 +1,4 @@
-//! `rustexcel-io`: Çok formatlı akışlı (streaming) elektronik tablo G/Ç katmanı.
+//! `anvilgrid-io`: Çok formatlı akışlı (streaming) elektronik tablo G/Ç katmanı.
 //!
 //! Desteklenen formatlar:
 //! - `.xlsx` / `.xlsm`: DOM oluşturmadan doğrudan sütun motoruna yazan `zip` + `quick-xml` akışı
@@ -14,7 +14,7 @@ pub mod xlsx_writer;
 use std::path::Path;
 use thiserror::Error;
 
-use rustexcel_core::Workbook;
+use anvilgrid_core::Workbook;
 
 #[derive(Debug, Error)]
 pub enum IoError {

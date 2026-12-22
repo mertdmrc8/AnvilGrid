@@ -1,0 +1,99 @@
+; AnvilGrid Windows Kurulum Betiği (Inno Setup 6)
+; Varsayılan kurulum yeri: C:\Program Files\AnvilGrid (kullanıcı değiştirebilir)
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.3.1"
+#endif
+
+#define MyAppName "AnvilGrid"
+#define MyAppPublisher "mertdmrc8"
+#define MyAppURL "https://github.com/mertdmrc8/AnvilGrid"
+#define MyAppExeName "AnvilGrid.exe"
+
+[Setup]
+AppId={{A4C7E912-3B58-4D1F-8E24-9C61A5F0B3D2}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+; Varsayılan olarak 64-bit Program Files altında kurar, kullanıcı kurulum yolunu seçebilir
+DefaultDirName={autopf}\{#MyAppName}
+DisableDirPage=no
+UsePreviousAppDir=yes
+DefaultGroupName={#MyAppName}
+AllowNoIcons=yes
+LicenseFile=..\LICENSE
+OutputDir=..\dist
+OutputBaseFilename=AnvilGrid-Setup-v{#MyAppVersion}
+SetupIconFile=anvilgrid.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=yes
+ChangesAssociations=yes
+
+[Languages]
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Masaüstünde kısayol oluştur"; GroupDescription: "Ek simgeler:"
+Name: "contextmenu"; Description: "Sağ tık menüsüne 'AnvilGrid ile Aç' ekle (.xlsx, .xlsm, .xlsb, .xls, .csv, .tsv, .ods)"; GroupDescription: "Windows entegrasyonu:"
+Name: "assoc_xlsx"; Description: ".xlsx ve .csv dosyalarını varsayılan olarak AnvilGrid ile ilişkilendir"; GroupDescription: "Dosya ilişkilendirmeleri (İsteğe bağlı):"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "anvilgrid.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"
+Name: "{group}\AnvilGrid Kaldır"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"; Tasks: desktopicon
+
+[Registry]
+; "AnvilGrid ile Aç" sağ tık menüsü (mevcut MS Excel varsayılanını bozmadan!)
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xls\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xls\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tsv\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tsv\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ods\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ods\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+; İsteğe bağlı varsayılan dosya ilişkilendirmesi
+Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet"; ValueType: string; ValueData: "AnvilGrid Elektronik Tablo"; Tasks: assoc_xlsx; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet\DefaultIcon"; ValueType: string; ValueData: "{app}\anvilgrid.ico"; Tasks: assoc_xlsx
+Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_xlsx
+Root: HKLM; Subkey: "Software\Classes\.xlsx"; ValueType: string; ValueData: "AnvilGrid.Spreadsheet"; Tasks: assoc_xlsx
+Root: HKLM; Subkey: "Software\Classes\.csv"; ValueType: string; ValueData: "AnvilGrid.Spreadsheet"; Tasks: assoc_xlsx
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını şimdi başlat"; Flags: nowait postinstall skipifsilent
+; Otomatik sessiz güncelleme (/SILENT) tamamlandığında AnvilGrid'i normal kullanıcı olarak otomatik yeniden başlat
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser

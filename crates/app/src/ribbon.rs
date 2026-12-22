@@ -9,7 +9,7 @@ use egui::{
     Ui, Vec2,
 };
 
-use rustexcel_core::{
+use anvilgrid_core::{
     parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ChartKind, ColorRgb, HAlign,
     NumberFormat,
 };
@@ -226,7 +226,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}{}  |  RustExcel v{}",
+                            "{}{}  |  AnvilGrid v{}",
                             fname,
                             dirty_mark,
                             updater::CURRENT_VERSION
@@ -1844,34 +1844,34 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     ui,
                     pal,
                     Icon::AlignTop,
-                    active_st.v_align == rustexcel_core::VAlign::Top,
+                    active_st.v_align == anvilgrid_core::VAlign::Top,
                     "Üste Hizala",
                 )
                 .clicked()
                 {
-                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Top);
+                    state.apply_style_to_selection(|st| st.v_align = anvilgrid_core::VAlign::Top);
                 }
                 if mini_icon_btn(
                     ui,
                     pal,
                     Icon::AlignMiddle,
-                    active_st.v_align == rustexcel_core::VAlign::Center,
+                    active_st.v_align == anvilgrid_core::VAlign::Center,
                     "Ortaya Hizala (Dikey)",
                 )
                 .clicked()
                 {
-                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Center);
+                    state.apply_style_to_selection(|st| st.v_align = anvilgrid_core::VAlign::Center);
                 }
                 if mini_icon_btn(
                     ui,
                     pal,
                     Icon::AlignBottom,
-                    active_st.v_align == rustexcel_core::VAlign::Bottom,
+                    active_st.v_align == anvilgrid_core::VAlign::Bottom,
                     "Alta Hizala",
                 )
                 .clicked()
                 {
-                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Bottom);
+                    state.apply_style_to_selection(|st| st.v_align = anvilgrid_core::VAlign::Bottom);
                 }
                 if mini_icon_btn(
                     ui,
@@ -2577,9 +2577,9 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
                     .width(74.0)
                     .show_ui(ui, |ui| {
                         for p in [
-                            rustexcel_core::PaperSize::A4,
-                            rustexcel_core::PaperSize::A3,
-                            rustexcel_core::PaperSize::Letter,
+                            anvilgrid_core::PaperSize::A4,
+                            anvilgrid_core::PaperSize::A3,
+                            anvilgrid_core::PaperSize::Letter,
                         ] {
                             if ui.selectable_value(&mut cur_paper, p, p.label()).clicked() {
                                 state.wb.sheets[s_idx].page_setup.paper_size = p;
@@ -2596,9 +2596,9 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
                     .width(74.0)
                     .show_ui(ui, |ui| {
                         for m in [
-                            rustexcel_core::MarginPreset::Normal,
-                            rustexcel_core::MarginPreset::Narrow,
-                            rustexcel_core::MarginPreset::Wide,
+                            anvilgrid_core::MarginPreset::Normal,
+                            anvilgrid_core::MarginPreset::Narrow,
+                            anvilgrid_core::MarginPreset::Wide,
                         ] {
                             if ui.selectable_value(&mut cur_margin, m, m.label()).clicked() {
                                 state.wb.sheets[s_idx].page_setup.margin_preset = m;
@@ -2961,7 +2961,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             let t0 = std::time::Instant::now();
-            let rep = rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+            let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
             state.sync_formula_bar_from_selection();
             state.status_message = format!(
                 "{} formül yeniden hesaplandı ({} ms){}",
@@ -3123,7 +3123,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             .clicked()
             {
                 state.wb.clear_all_filters(s_idx);
-                rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+                anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                 state.scroll_y = 0.0;
                 state.sync_formula_bar_from_selection();
                 state.status_message = "Tüm filtreler temizlendi".to_string();
@@ -3142,7 +3142,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             {
                 let t0 = std::time::Instant::now();
                 state.wb.recompute_filter(s_idx);
-                rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
+                anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
                 state.sync_formula_bar_from_selection();
                 state.status_message =
                     format!("Filtre yeniden uygulandı ({} ms)", t0.elapsed().as_millis());

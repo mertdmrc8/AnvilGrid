@@ -1,11 +1,11 @@
 //! Son Kullanılan Dosyalar (`recent_files.json`) ve Otomatik Kurtarma (`autorecover.xlsx`) modülü.
 //!
-//! `%LOCALAPPDATA%\RustExcel` altında hafif JSON ve kurtarma yedeği saklar;
+//! `%LOCALAPPDATA%\AnvilGrid` altında hafif JSON ve kurtarma yedeği saklar;
 //! temiz çıkışta veya kullanıcı kaydettiğinde kurtarma yedeğini otomatik siler.
 
 use std::path::{Path, PathBuf};
 
-use rustexcel_core::Workbook;
+use anvilgrid_core::Workbook;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT_FILES: usize = 12;
@@ -21,7 +21,7 @@ pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("RustExcel");
+    let dir = base.join("AnvilGrid");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -64,7 +64,7 @@ pub fn record_recent_file(list: &mut Vec<PathBuf>, path: &Path) {
 pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, String> {
     let target = autorecover_xlsx_path();
     let tmp = app_data_dir().join("autorecover.tmp.xlsx");
-    rustexcel_io::save_workbook(wb, &tmp).map_err(|e| e.to_string())?;
+    anvilgrid_io::save_workbook(wb, &tmp).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&target);
     std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
 

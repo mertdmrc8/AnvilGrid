@@ -178,7 +178,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 let mut dup_req: Option<usize> = None;
                 let mut move_req: Option<(usize, isize)> = None;
                 let mut del_req: Option<usize> = None;
-                let mut color_req: Option<(usize, Option<rustexcel_core::ColorRgb>)> = None;
+                let mut color_req: Option<(usize, Option<anvilgrid_core::ColorRgb>)> = None;
                 let sheet_count = state.wb.sheets.len();
 
                 for (idx, sheet) in state.wb.sheets.iter().enumerate() {
@@ -263,11 +263,11 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         ui.separator();
                         ui.menu_button("Sekme Rengi", |ui| {
                             for (lbl, col) in [
-                                ("Yeşil", Some(rustexcel_core::ColorRgb::new(33, 150, 83))),
-                                ("Mavi", Some(rustexcel_core::ColorRgb::new(68, 114, 196))),
-                                ("Turuncu", Some(rustexcel_core::ColorRgb::new(237, 125, 49))),
-                                ("Kırmızı", Some(rustexcel_core::ColorRgb::new(220, 62, 66))),
-                                ("Mor", Some(rustexcel_core::ColorRgb::new(155, 89, 182))),
+                                ("Yeşil", Some(anvilgrid_core::ColorRgb::new(33, 150, 83))),
+                                ("Mavi", Some(anvilgrid_core::ColorRgb::new(68, 114, 196))),
+                                ("Turuncu", Some(anvilgrid_core::ColorRgb::new(237, 125, 49))),
+                                ("Kırmızı", Some(anvilgrid_core::ColorRgb::new(220, 62, 66))),
+                                ("Mor", Some(anvilgrid_core::ColorRgb::new(155, 89, 182))),
                                 ("Renk Yok", None),
                             ] {
                                 if ui.button(lbl).clicked() {

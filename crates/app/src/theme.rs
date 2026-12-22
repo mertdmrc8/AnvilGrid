@@ -1,7 +1,7 @@
 //! MS Excel 365 Koyu/Açık tema renk paleti ve MS Office 40'lı renk kartelası.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Style, Ui, Vec2, Visuals};
-use rustexcel_core::ColorRgb;
+use anvilgrid_core::ColorRgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {

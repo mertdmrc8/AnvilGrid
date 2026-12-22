@@ -4,10 +4,10 @@
 //! - Formül Denetleme: Etkileyenleri İzle, Bağımlıları İzle, Hata Denetimi
 //! - Tablo Olarak Biçimlendir + Harici/Dahili Köprüler (`<hyperlinks>`) + Sekme Rengi (`<tabColor>`) OOXML round-trip
 
-use rustexcel_core::{
+use anvilgrid_core::{
     flash_fill_column, format_as_table, CellValue, ColorRgb, Sheet, TablePreset, Workbook,
 };
-use rustexcel_formula::{
+use anvilgrid_formula::{
     audit_sheet_errors, goal_seek, trace_dependents, trace_precedents, FormulaEngine,
 };
 
@@ -58,8 +58,8 @@ fn test_v5_flash_fill_goal_seek_audit_tables_hyperlinks_and_ooxml() {
     let styled_rows = format_as_table(&mut wb, 0, 0, 3, 0, 1, TablePreset::OfficeBlue, true);
     assert_eq!(styled_rows, 4);
     wb.sheets[0].tab_color = Some(ColorRgb::new(33, 150, 83));
-    wb.sheets[0].hyperlinks.insert((0, 4), "https://github.com/mertdmrc8/RustExcel".to_string());
-    wb.sheets[0].set_cell_raw(0, 4, CellValue::Text("RustExcel Repo".into()), &mut wb.string_pool);
+    wb.sheets[0].hyperlinks.insert((0, 4), "https://github.com/mertdmrc8/AnvilGrid".to_string());
+    wb.sheets[0].set_cell_raw(0, 4, CellValue::Text("AnvilGrid Repo".into()), &mut wb.string_pool);
 
     let dup_idx = wb.duplicate_sheet(0).expect("Sayfa çoğaltılabilmeli");
     assert_eq!(wb.sheets[dup_idx].name, "Analiz (2)");
@@ -70,17 +70,17 @@ fn test_v5_flash_fill_goal_seek_audit_tables_hyperlinks_and_ooxml() {
     // 5. OOXML Round-trip + gerçek MS Excel doğrulaması için isteğe bağlı çıktı
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5_full.xlsx");
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
-    if let Ok(extra) = std::env::var("RUSTEXCEL_V5_VERIFY_OUT") {
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
+    if let Ok(extra) = std::env::var("ANVILGRID_V5_VERIFY_OUT") {
         let _ = std::fs::copy(&path, &extra);
     }
 
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(re.sheets.len(), 2);
     assert_eq!(re.sheets[0].tab_color, Some(ColorRgb::new(33, 150, 83)));
     assert_eq!(
         re.sheets[0].hyperlinks.get(&(0, 4)).map(|s| s.as_str()),
-        Some("https://github.com/mertdmrc8/RustExcel")
+        Some("https://github.com/mertdmrc8/AnvilGrid")
     );
     assert_eq!(
         re.sheets[0].hyperlinks.get(&(1, 4)).map(|s| s.as_str()),

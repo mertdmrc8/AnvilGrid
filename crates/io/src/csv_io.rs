@@ -6,7 +6,7 @@ use std::path::Path;
 use encoding_rs::WINDOWS_1254;
 use memmap2::Mmap;
 
-use rustexcel_core::{CellValue, Sheet, Workbook};
+use anvilgrid_core::{CellValue, Sheet, Workbook};
 
 use crate::IoError;
 

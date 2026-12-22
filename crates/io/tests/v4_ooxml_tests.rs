@@ -5,11 +5,11 @@
 //! - `<conditionalFormatting>` + `<dxfs>` (GreaterThan, DataBar, ColorScale3, Duplicates)
 //! - `<dataValidations>` (Liste ve Sayı Aralığı)
 
-use rustexcel_core::{
+use anvilgrid_core::{
     CellStyle, CellValue, ColorRgb, CondFormatKind, CondFormatRule, DataValidation, NumberFormat,
     Sheet, ValidationKind, Workbook,
 };
-use rustexcel_formula::FormulaEngine;
+use anvilgrid_formula::FormulaEngine;
 
 #[test]
 fn test_v4_full_ooxml_roundtrip_numfmts_names_hide_cf_and_dv() {
@@ -129,12 +129,12 @@ fn test_v4_full_ooxml_roundtrip_numfmts_names_hide_cf_and_dv() {
     // Kaydet ve geri oku!
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v4_ooxml_full.xlsx");
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
-    if let Ok(extra) = std::env::var("RUSTEXCEL_V4_VERIFY_OUT") {
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
+    if let Ok(extra) = std::env::var("ANVILGRID_V4_VERIFY_OUT") {
         let _ = std::fs::copy(&path, &extra);
     }
 
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(re.defined_names.get("KDV_ORANI").map(|s| s.as_str()), Some("0.20"));
     assert_eq!(
         re.defined_names.get("TL_TOPLAM_ARALIK").map(|s| s.as_str()),

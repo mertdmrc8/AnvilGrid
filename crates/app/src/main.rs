@@ -1,4 +1,4 @@
-//! `RustExcel`: Saf Native Rust (`egui` / `glow`) MS Excel 365 arayüzlü, ultra düşük RAM elektronik tablo uygulaması.
+//! `AnvilGrid`: Saf Native Rust (`egui` / `glow`) MS Excel 365 arayüzlü, ultra düşük RAM elektronik tablo uygulaması.
 //!
 //! WebView veya ağır DX12/Vulkan sürücü yığını olmadan hafif OpenGL (`glow`) arka ucu ile
 //! yalnızca ekranda görünür hücreleri keskin sistem fontlarıyla çizer ve GitHub Releases üzerinden güncellenir.
@@ -26,11 +26,11 @@ use eframe::egui;
 
 use state::AppState;
 
-struct RustExcelApp {
+struct AnvilGridApp {
     state: AppState,
 }
 
-impl RustExcelApp {
+impl AnvilGridApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&cc.egui_ctx);
         updater::cleanup_old_binary();
@@ -72,7 +72,7 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-impl eframe::App for RustExcelApp {
+impl eframe::App for AnvilGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         handle_close_request(ctx, &mut self.state);
 
@@ -189,7 +189,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!(
-                "RustExcel v{} — Yüksek Performanslı Elektronik Tablo",
+                "AnvilGrid v{} — Yüksek Performanslı Elektronik Tablo",
                 updater::CURRENT_VERSION
             ))
             .with_inner_size([1360.0, 820.0])
@@ -202,9 +202,9 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "RustExcel",
+        "AnvilGrid",
         native_options,
-        Box::new(move |cc| Ok(Box::new(RustExcelApp::new(cc, initial_file)))),
+        Box::new(move |cc| Ok(Box::new(AnvilGridApp::new(cc, initial_file)))),
     )
 }
 
@@ -212,7 +212,7 @@ fn main() -> eframe::Result<()> {
 mod ui_smoke_tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-    use rustexcel_core::{BorderLine, CellBorders, CellValue, ColorRgb};
+    use anvilgrid_core::{BorderLine, CellBorders, CellValue, ColorRgb};
     use state::{RibbonPopup, RibbonTab};
 
     fn run_frame_with_input(
@@ -380,7 +380,7 @@ mod ui_smoke_tests {
         state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut state.wb.string_pool);
-        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2");
         state.wb.sheets[0].finalize_dimensions();
 
         state.selection.anchor = state::CellCoord { row: 0, col: 1 };
@@ -408,12 +408,12 @@ mod ui_smoke_tests {
         // 3. Veri Doğrulama: C1 için [Evet, Hayır] -> "Geçersiz" reddedilmeli, "Evet" kabul edilmeli
         state.wb.sheets[0]
             .validations
-            .push(rustexcel_core::DataValidation {
+            .push(anvilgrid_core::DataValidation {
                 r0: 0,
                 c0: 2,
                 r1: 0,
                 c1: 2,
-                kind: rustexcel_core::ValidationKind::List(vec!["Evet".into(), "Hayır".into()]),
+                kind: anvilgrid_core::ValidationKind::List(vec!["Evet".into(), "Hayır".into()]),
             });
         state.selection.set_single(0, 2);
         state.editing = true;
@@ -434,12 +434,12 @@ mod ui_smoke_tests {
         // 4. Koşullu Biçimlendirme + Hücre Notu + Diyaloglar sorunsuz çizilmeli
         state.wb.sheets[0]
             .cond_formats
-            .push(rustexcel_core::CondFormatRule {
+            .push(anvilgrid_core::CondFormatRule {
                 r0: 0,
                 c0: 0,
                 r1: 2,
                 c1: 1,
-                kind: rustexcel_core::CondFormatKind::DataBar {
+                kind: anvilgrid_core::CondFormatKind::DataBar {
                     color: ColorRgb::new(68, 114, 196),
                 },
                 fill_color: None,
@@ -497,14 +497,14 @@ mod ui_smoke_tests {
         state.open_pivot_dialog();
         run_frame(&ctx, &mut state, vec![]);
         state.pivot_dialog.open = false;
-        let pidx = rustexcel_core::create_pivot_sheet(
+        let pidx = anvilgrid_core::create_pivot_sheet(
             &mut state.wb,
-            &rustexcel_core::PivotSpec {
+            &anvilgrid_core::PivotSpec {
                 source_sheet: 0,
                 row_col: 0,
                 col_col: Some(1),
                 val_col: 2,
-                agg: rustexcel_core::PivotAgg::Sum,
+                agg: anvilgrid_core::PivotAgg::Sum,
                 has_header: true,
             },
         )
@@ -515,12 +515,12 @@ mod ui_smoke_tests {
         // 2. Canlı Grafik Penceresi: Sütun, Çizgi ve Pasta grafiklerini tek tek çiz!
         state.wb.active_sheet = 0;
         for kind in [
-            rustexcel_core::ChartKind::Bar,
-            rustexcel_core::ChartKind::Line,
-            rustexcel_core::ChartKind::Pie,
+            anvilgrid_core::ChartKind::Bar,
+            anvilgrid_core::ChartKind::Line,
+            anvilgrid_core::ChartKind::Pie,
         ] {
             state.wb.sheets[0].charts.clear();
-            state.wb.sheets[0].charts.push(rustexcel_core::ChartSpec {
+            state.wb.sheets[0].charts.push(anvilgrid_core::ChartSpec {
                 title: kind.label().to_string(),
                 kind,
                 label_col: 0,
@@ -581,7 +581,7 @@ mod ui_smoke_tests {
         state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(20), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(30), &mut state.wb.string_pool);
-        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 1, "=A1+B1");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 1, "=A1+B1");
         state.wb.sheets[0].finalize_dimensions();
 
         // Kopyala + Özel Yapıştır (Yalnızca Değerler + Devrik Dönüşüm -> D1:E2)
@@ -636,7 +636,7 @@ mod ui_smoke_tests {
         state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Ayşe Demir".into()), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("A. Yılmaz".into()), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(0, 3, CellValue::Int(10), &mut state.wb.string_pool);
-        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 3, "=D1*5");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 3, "=D1*5");
         state.wb.sheets[0].finalize_dimensions();
 
         // 1. Ctrl+E Flash Fill
@@ -783,7 +783,7 @@ mod ui_smoke_tests {
         state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut state.wb.string_pool);
         state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut state.wb.string_pool);
-        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 0, "=SUM(A1:A3)");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 0, "=SUM(A1:A3)");
         state.wb.sheets[0].finalize_dimensions();
         assert_eq!(state.wb.sheets[0].get_cell(3, 0, &state.wb.string_pool), CellValue::Int(60));
 
@@ -866,7 +866,7 @@ mod ui_smoke_tests {
         // 1. Yeni boş Kitap1'de tıklama, no-op stil (Genel/default), tek hücre Birleştir -> ASLA dirty olmamalı!
         assert!(!state.wb.has_unsaved_changes());
         state.selection.set_single(11, 3); // D12
-        state.apply_style_to_selection(|st| *st = rustexcel_core::CellStyle::default());
+        state.apply_style_to_selection(|st| *st = anvilgrid_core::CellStyle::default());
         assert!(!state.wb.has_unsaved_changes(), "No-op stil uygulaması boş Kitap1'i dirty yaptı!");
         state.toggle_merge_selection();
         assert!(!state.wb.has_unsaved_changes(), "1x1 hücrede Birleştir boş Kitap1'i dirty yaptı!");
@@ -879,8 +879,8 @@ mod ui_smoke_tests {
 
         // 3. Sayfa Düzeni (Yatay + A3 + Dar Kenar + Yazdırma Alanı) & Ana Hat Satır Gruplandırma
         state.wb.sheets[0].page_setup.landscape = true;
-        state.wb.sheets[0].page_setup.paper_size = rustexcel_core::PaperSize::A3;
-        state.wb.sheets[0].page_setup.margin_preset = rustexcel_core::MarginPreset::Narrow;
+        state.wb.sheets[0].page_setup.paper_size = anvilgrid_core::PaperSize::A3;
+        state.wb.sheets[0].page_setup.margin_preset = anvilgrid_core::MarginPreset::Narrow;
         state.wb.sheets[0].page_setup.print_area = Some((0, 0, 5, 3));
         state.wb.sheets[0].group_rows(2, 4);
         assert_eq!(state.wb.sheets[0].set_all_row_groups_collapsed(true), 3);
@@ -903,7 +903,7 @@ mod ui_smoke_tests {
         let mut state = AppState::new(font_mgr);
 
         state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(100), &mut state.wb.string_pool);
-        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 0, "=A1*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 0, "=A1*2");
         state.wb.sheets[0].finalize_dimensions();
 
         // 1. Sayfa Koruması (yalnızca formüller) -> A2 (formül) kilitli, A1 düzenlenebilir olmalı!
@@ -1403,9 +1403,9 @@ mod ui_smoke_tests {
         assert!((reset_h - 22.0).abs() < 0.5);
 
         // 5. XLSX kayıt & geri yükleme doğrulaması (özel satır yükseklikleri dosyaya yazılıp okunmalı)
-        let tmp = std::env::temp_dir().join("rustexcel_v701_row_heights.xlsx");
-        rustexcel_io::save_workbook(&state.wb, &tmp).expect("XLSX kaydı başarısız!");
-        let loaded = rustexcel_io::open_workbook(&tmp).expect("XLSX yükleme başarısız!");
+        let tmp = std::env::temp_dir().join("anvilgrid_v701_row_heights.xlsx");
+        anvilgrid_io::save_workbook(&state.wb, &tmp).expect("XLSX kaydı başarısız!");
+        let loaded = anvilgrid_io::open_workbook(&tmp).expect("XLSX yükleme başarısız!");
         let _ = std::fs::remove_file(&tmp);
         let loaded_h0 = loaded.sheets[0].row_height(0);
         assert!(
@@ -1418,7 +1418,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_ui_v8_0_0_valign_freeze_undo_resize_merge_cut_drag_and_floating() {
-        use rustexcel_core::{ChartKind, ChartSpec, EmbeddedImage, VAlign};
+        use anvilgrid_core::{ChartKind, ChartSpec, EmbeddedImage, VAlign};
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -1439,9 +1439,9 @@ mod ui_smoke_tests {
         state.scroll_x = 240.0;
         state.scroll_y = 180.0;
         run_frame(&ctx, &mut state, vec![]);
-        let tmp = std::env::temp_dir().join("rustexcel_v800_roundtrip.xlsx");
-        rustexcel_io::save_workbook(&state.wb, &tmp).expect("v8 XLSX kaydı başarısız");
-        let loaded = rustexcel_io::open_workbook(&tmp).expect("v8 XLSX okuma başarısız");
+        let tmp = std::env::temp_dir().join("anvilgrid_v800_roundtrip.xlsx");
+        anvilgrid_io::save_workbook(&state.wb, &tmp).expect("v8 XLSX kaydı başarısız");
+        let loaded = anvilgrid_io::open_workbook(&tmp).expect("v8 XLSX okuma başarısız");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.sheets[0].freeze_rows, 3);
         assert_eq!(loaded.sheets[0].freeze_cols, 2);
@@ -1998,8 +1998,8 @@ mod ui_smoke_tests {
 
         run_frame(&ctx, &mut state, vec![]);
         let cells_rect = state.last_cells_rect.expect("cells_rect kaydedilmiş olmalı");
-        let col_w = rustexcel_core::DEFAULT_COL_WIDTH;
-        let row_h = rustexcel_core::DEFAULT_ROW_HEIGHT;
+        let col_w = anvilgrid_core::DEFAULT_COL_WIDTH;
+        let row_h = anvilgrid_core::DEFAULT_ROW_HEIGHT;
         let cell_center = |r: usize, c: usize| {
             Pos2::new(
                 cells_rect.min.x + c as f32 * col_w + col_w * 0.5,
@@ -2171,7 +2171,7 @@ mod ui_smoke_tests {
         let n = 1_000_000usize;
         {
             let wb = &mut state.wb;
-            wb.sheets[0] = rustexcel_core::Sheet::new("UIStres1M");
+            wb.sheets[0] = anvilgrid_core::Sheet::new("UIStres1M");
             wb.sheets[0].ensure_dimensions(n + 1, 8);
             for (c, h) in ["ID", "Şehir", "Durum", "Adet", "Fiyat", "Toplam", "Kategori", "Not"].iter().enumerate() {
                 wb.sheets[0].set_cell_raw(0, c, CellValue::Text((*h).into()), &mut wb.string_pool);
@@ -2227,12 +2227,12 @@ mod ui_smoke_tests {
         }
 
         // 1M satırda AutoFilter aç + 500K satırı gizle + kaydırma + sürükle-seçim imleç testi
-        let mut allowed = rustexcel_core::AHashSet::new();
+        let mut allowed = anvilgrid_core::AHashSet::new();
         allowed.insert("AKTİF".to_string());
         state.wb.set_column_filter(
             0,
             2,
-            Some(rustexcel_core::ColumnFilterRule {
+            Some(anvilgrid_core::ColumnFilterRule {
                 allowed_values: Some(allowed),
                 include_blanks: false,
                 condition: None,

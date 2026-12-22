@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use rustexcel_core::{BorderLine, CondFormatCache, HAlign, Workbook};
+use anvilgrid_core::{BorderLine, CondFormatCache, HAlign, Workbook};
 
 use crate::IoError;
 
@@ -51,7 +51,7 @@ pub fn export_sheet_html(
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
-<title>{title} — RustExcel Rapor</title>
+<title>{title} — AnvilGrid Rapor</title>
 <style>
   @page {{ size: {paper} {orient}; margin: {margin_mm}mm; }}
   body {{ font-family: 'Segoe UI', Calibri, Arial, sans-serif; margin: 18px; color: #1b1b1b; background: #fff; }}
@@ -72,7 +72,7 @@ pub fn export_sheet_html(
 </head>
 <body>
 <div class="toolbar">
-  <div><h1 style="display:inline;">RustExcel Rapor — {title}</h1><span class="badge">{setup_badge}</span></div>
+  <div><h1 style="display:inline;">AnvilGrid Rapor — {title}</h1><span class="badge">{setup_badge}</span></div>
   <button class="btn" onclick="window.print()">Yazdır / PDF Olarak Kaydet</button>
 </div>
 <table>"#

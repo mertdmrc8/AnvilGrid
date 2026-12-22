@@ -1,5 +1,5 @@
 [package]
-name = "rustexcel-formula"
+name = "anvilgrid-formula"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,4 +9,4 @@ repository.workspace = true
 [dependencies]
 ahash = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rustexcel-core = { path = "../core" }
+anvilgrid-core = { path = "../core" }

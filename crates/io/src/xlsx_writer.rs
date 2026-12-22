@@ -5,7 +5,7 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use rustexcel_core::{
+use anvilgrid_core::{
     col_index_to_letters, CellStyle, ChartKind, ChartSpec, ColorRgb, ColumnData, CondFormatKind,
     EmbeddedImage, HAlign, NumberFormat, Sheet, TableSpec, ValidationKind, Workbook,
 };
@@ -30,7 +30,9 @@ fn write_xlsx_internal(
 ) -> Result<(), IoError> {
     let file = File::create(path)?;
     let mut zip = ZipWriter::new(BufWriter::with_capacity(512 * 1024, file));
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(1));
 
     let sheet_indices: Vec<usize> = match only_visible_sheet {
         Some(idx) => vec![idx],
@@ -501,7 +503,7 @@ fn write_styles_xml<W: Write>(
         let border_id = border_indices[idx];
         let fill_id = fill_indices[idx];
         let has_align = st.h_align != HAlign::General
-            || st.v_align != rustexcel_core::VAlign::Center
+            || st.v_align != anvilgrid_core::VAlign::Center
             || st.wrap_text;
         write!(
             w,
@@ -519,9 +521,9 @@ fn write_styles_xml<W: Write>(
                 HAlign::Right => "right",
             };
             let v = match st.v_align {
-                rustexcel_core::VAlign::Top => "top",
-                rustexcel_core::VAlign::Center => "center",
-                rustexcel_core::VAlign::Bottom => "bottom",
+                anvilgrid_core::VAlign::Top => "top",
+                anvilgrid_core::VAlign::Center => "center",
+                anvilgrid_core::VAlign::Bottom => "bottom",
             };
             write!(
                 w,
@@ -570,7 +572,7 @@ fn intern_num_fmt(list: &mut Vec<(u32, String)>, code: &str) -> u32 {
 fn write_sheet_xml<W: Write>(
     w: &mut W,
     sheet: &Sheet,
-    pool: &rustexcel_core::StringPool,
+    pool: &anvilgrid_core::StringPool,
     visible_only: bool,
     is_active: bool,
     cf_dxf_ids: &[Option<usize>],
@@ -656,6 +658,57 @@ fn write_sheet_xml<W: Write>(
         sheet.row_count
     };
 
+    // Tek 128 KB yeniden kullanılabilir tampon + itoa/ryu: satır/hücre başına SIFIR heap tahsisi!
+    let mut xml_buf: Vec<u8> = Vec::with_capacity(131_072);
+    let mut ibuf = itoa::Buffer::new();
+    let mut rbuf = ryu::Buffer::new();
+    let has_formulas = !visible_only && !sheet.formulas.is_empty();
+    let has_row_heights = !visible_only && !sheet.row_heights.is_empty();
+    let has_hidden_rows = !visible_only && !sheet.hidden_rows.is_empty();
+    let col_has_styles: Vec<bool> = (0..col_count)
+        .map(|c| sheet.styles.get(c).map(|s| !s.is_empty()).unwrap_or(false))
+        .collect();
+    let col_bytes: Vec<&[u8]> = col_letters.iter().map(|s| s.as_bytes()).collect();
+
+    #[inline]
+    fn push_cell_open(
+        buf: &mut Vec<u8>,
+        col_b: &[u8],
+        row_str: &[u8],
+        sid: u32,
+        type_attr: Option<&[u8]>,
+        ibuf: &mut itoa::Buffer,
+    ) {
+        buf.extend_from_slice(b"<c r=\"");
+        buf.extend_from_slice(col_b);
+        buf.extend_from_slice(row_str);
+        buf.push(b'"');
+        if sid != 0 {
+            buf.extend_from_slice(b" s=\"");
+            buf.extend_from_slice(ibuf.format(sid).as_bytes());
+            buf.push(b'"');
+        }
+        if let Some(t) = type_attr {
+            buf.extend_from_slice(b" t=\"");
+            buf.extend_from_slice(t);
+            buf.push(b'"');
+        }
+    }
+
+    #[inline]
+    fn push_escaped_xml(buf: &mut Vec<u8>, s: &str) {
+        for &b in s.as_bytes() {
+            match b {
+                b'&' => buf.extend_from_slice(b"&amp;"),
+                b'<' => buf.extend_from_slice(b"&lt;"),
+                b'>' => buf.extend_from_slice(b"&gt;"),
+                b'"' => buf.extend_from_slice(b"&quot;"),
+                b'\'' => buf.extend_from_slice(b"&apos;"),
+                _ => buf.push(b),
+            }
+        }
+    }
+
     for out_idx in 0..row_iter_len {
         let phys_row = if visible_only && sheet.filter.has_active_rules() {
             sheet.filter.visible_rows[out_idx] as usize
@@ -664,40 +717,59 @@ fn write_sheet_xml<W: Write>(
         };
         let out_row_1based = out_idx + 1;
 
-        // Quick scan to skip completely empty rows
+        // Tamamen boş satırları hızlıca atla
         let mut has_any = false;
         for c in 0..col_count {
             if !sheet.columns[c].is_cell_empty(phys_row)
-                || sheet.get_style_id(phys_row, c) != 0
-                || sheet.formulas.contains_key(&(phys_row as u32, c as u32))
+                || (col_has_styles[c] && sheet.get_style_id(phys_row, c) != 0)
+                || (has_formulas && sheet.formulas.contains_key(&(phys_row as u32, c as u32)))
             {
                 has_any = true;
                 break;
             }
         }
-        let has_row_meta = !visible_only
-            && (sheet.row_heights.contains_key(&(phys_row as u32))
-                || sheet.hidden_rows.contains(&(phys_row as u32)));
-        if !has_any && !has_row_meta {
+        let custom_ht = if has_row_heights {
+            sheet.row_heights.get(&(phys_row as u32)).copied()
+        } else {
+            None
+        };
+        let is_hidden_row = has_hidden_rows && sheet.hidden_rows.contains(&(phys_row as u32));
+        if !has_any && custom_ht.is_none() && !is_hidden_row {
             continue;
         }
 
-        let mut row_attrs = format!("r=\"{out_row_1based}\"");
-        if !visible_only {
-            if let Some(&px_h) = sheet.row_heights.get(&(phys_row as u32)) {
-                let pt = (px_h * 0.75).clamp(8.0, 409.0);
-                row_attrs.push_str(&format!(" ht=\"{pt:.1}\" customHeight=\"1\""));
-            }
-            if sheet.hidden_rows.contains(&(phys_row as u32)) {
-                row_attrs.push_str(" hidden=\"1\"");
-            }
+        let row_num_str = ibuf.format(out_row_1based);
+        let mut row_num_bytes = [0u8; 24];
+        let rlen = row_num_str.len();
+        row_num_bytes[..rlen].copy_from_slice(row_num_str.as_bytes());
+        let row_b = &row_num_bytes[..rlen];
+
+        xml_buf.extend_from_slice(b"<row r=\"");
+        xml_buf.extend_from_slice(row_b);
+        xml_buf.push(b'"');
+        if let Some(px_h) = custom_ht {
+            let pt = (px_h * 0.75).clamp(8.0, 409.0);
+            let pt_tenths = (pt * 10.0).round() as i64;
+            xml_buf.extend_from_slice(b" ht=\"");
+            xml_buf.extend_from_slice(ibuf.format(pt_tenths / 10).as_bytes());
+            xml_buf.push(b'.');
+            xml_buf.extend_from_slice(ibuf.format((pt_tenths % 10).abs()).as_bytes());
+            xml_buf.extend_from_slice(b"\" customHeight=\"1\"");
         }
-        write!(w, "<row {row_attrs}>")?;
+        if is_hidden_row {
+            xml_buf.extend_from_slice(b" hidden=\"1\"");
+        }
+        xml_buf.push(b'>');
+
         for c in 0..col_count {
             let col = &sheet.columns[c];
-            let sid = sheet.get_style_id(phys_row, c);
+            let sid = if col_has_styles[c] {
+                sheet.get_style_id(phys_row, c)
+            } else {
+                0
+            };
             let empty = col.is_cell_empty(phys_row);
-            let formula_opt = if !visible_only {
+            let formula_opt = if has_formulas {
                 sheet.formulas.get(&(phys_row as u32, c as u32))
             } else {
                 None
@@ -706,132 +778,189 @@ fn write_sheet_xml<W: Write>(
                 continue;
             }
 
-            let col_ref = &col_letters[c];
-            let style_attr = if sid != 0 {
-                format!(" s=\"{sid}\"")
-            } else {
-                String::new()
-            };
-
-            let formula_xml = match formula_opt {
-                Some(f) => {
-                    let body = f.strip_prefix('=').unwrap_or(f);
-                    format!("<f>{}</f>", escape_xml(body))
-                }
-                None => String::new(),
-            };
+            let col_b = col_bytes[c];
 
             if empty {
-                if formula_xml.is_empty() {
-                    write!(w, "<c r=\"{col_ref}{out_row_1based}\"{style_attr}/>")?;
+                push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                if let Some(f) = formula_opt {
+                    let body = f.strip_prefix('=').unwrap_or(f);
+                    xml_buf.extend_from_slice(b"><f>");
+                    push_escaped_xml(&mut xml_buf, body);
+                    xml_buf.extend_from_slice(b"</f></c>");
                 } else {
-                    write!(
-                        w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}</c>"
-                    )?;
+                    xml_buf.extend_from_slice(b"/>");
                 }
                 continue;
             }
 
             match col {
                 ColumnData::Int { values, .. } => {
-                    write!(
-                        w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{}</v></c>",
-                        values[phys_row]
-                    )?;
+                    push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                    xml_buf.push(b'>');
+                    if let Some(f) = formula_opt {
+                        let body = f.strip_prefix('=').unwrap_or(f);
+                        xml_buf.extend_from_slice(b"<f>");
+                        push_escaped_xml(&mut xml_buf, body);
+                        xml_buf.extend_from_slice(b"</f>");
+                    }
+                    xml_buf.extend_from_slice(b"<v>");
+                    xml_buf.extend_from_slice(ibuf.format(values[phys_row]).as_bytes());
+                    xml_buf.extend_from_slice(b"</v></c>");
                 }
                 ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
-                    write!(
-                        w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{}</v></c>",
-                        values[phys_row]
-                    )?;
+                    let v = values[phys_row];
+                    push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                    xml_buf.push(b'>');
+                    if let Some(f) = formula_opt {
+                        let body = f.strip_prefix('=').unwrap_or(f);
+                        xml_buf.extend_from_slice(b"<f>");
+                        push_escaped_xml(&mut xml_buf, body);
+                        xml_buf.extend_from_slice(b"</f>");
+                    }
+                    xml_buf.extend_from_slice(b"<v>");
+                    if v.is_finite() {
+                        xml_buf.extend_from_slice(rbuf.format(v).as_bytes());
+                    } else {
+                        xml_buf.push(b'0');
+                    }
+                    xml_buf.extend_from_slice(b"</v></c>");
                 }
                 ColumnData::Bool { values, .. } => {
-                    write!(
-                        w,
-                        "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\">{formula_xml}<v>{}</v></c>",
-                        if values.get(phys_row) { 1 } else { 0 }
-                    )?;
+                    push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"b"), &mut ibuf);
+                    xml_buf.push(b'>');
+                    if let Some(f) = formula_opt {
+                        let body = f.strip_prefix('=').unwrap_or(f);
+                        xml_buf.extend_from_slice(b"<f>");
+                        push_escaped_xml(&mut xml_buf, body);
+                        xml_buf.extend_from_slice(b"</f>");
+                    }
+                    xml_buf.extend_from_slice(if values.get(phys_row) {
+                        b"<v>1</v></c>"
+                    } else {
+                        b"<v>0</v></c>"
+                    });
                 }
                 ColumnData::Text { ids, .. } => {
-                    if formula_xml.is_empty() {
-                        write!(
-                            w,
-                            "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{}</v></c>",
-                            ids[phys_row]
-                        )?;
-                    } else {
+                    if let Some(f) = formula_opt {
+                        let body = f.strip_prefix('=').unwrap_or(f);
                         let txt = pool.get(ids[phys_row]);
-                        write!(
-                            w,
-                            "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"str\">{formula_xml}<v>{}</v></c>",
-                            escape_xml(txt)
-                        )?;
+                        push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"str"), &mut ibuf);
+                        xml_buf.extend_from_slice(b"><f>");
+                        push_escaped_xml(&mut xml_buf, body);
+                        xml_buf.extend_from_slice(b"</f><v>");
+                        push_escaped_xml(&mut xml_buf, txt);
+                        xml_buf.extend_from_slice(b"</v></c>");
+                    } else {
+                        push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"s"), &mut ibuf);
+                        xml_buf.extend_from_slice(b"><v>");
+                        xml_buf.extend_from_slice(ibuf.format(ids[phys_row]).as_bytes());
+                        xml_buf.extend_from_slice(b"</v></c>");
                     }
                 }
                 ColumnData::Mixed { values } => {
-                    use rustexcel_core::column::CompactValue;
+                    use anvilgrid_core::column::CompactValue;
                     match values[phys_row] {
                         CompactValue::Empty => {
-                            if !formula_xml.is_empty() {
-                                write!(
-                                    w,
-                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}</c>"
-                                )?;
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
+                                push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                                xml_buf.extend_from_slice(b"><f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f></c>");
                             }
                         }
                         CompactValue::Int(v) => {
-                            write!(
-                                w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{v}</v></c>"
-                            )?;
+                            push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                            xml_buf.push(b'>');
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
+                                xml_buf.extend_from_slice(b"<f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f>");
+                            }
+                            xml_buf.extend_from_slice(b"<v>");
+                            xml_buf.extend_from_slice(ibuf.format(v).as_bytes());
+                            xml_buf.extend_from_slice(b"</v></c>");
                         }
                         CompactValue::Float(v) | CompactValue::Date(v) => {
-                            write!(
-                                w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr}>{formula_xml}<v>{v}</v></c>"
-                            )?;
+                            push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
+                            xml_buf.push(b'>');
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
+                                xml_buf.extend_from_slice(b"<f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f>");
+                            }
+                            xml_buf.extend_from_slice(b"<v>");
+                            if v.is_finite() {
+                                xml_buf.extend_from_slice(rbuf.format(v).as_bytes());
+                            } else {
+                                xml_buf.push(b'0');
+                            }
+                            xml_buf.extend_from_slice(b"</v></c>");
                         }
                         CompactValue::Bool(b) => {
-                            write!(
-                                w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"b\">{formula_xml}<v>{}</v></c>",
-                                if b { 1 } else { 0 }
-                            )?;
+                            push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"b"), &mut ibuf);
+                            xml_buf.push(b'>');
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
+                                xml_buf.extend_from_slice(b"<f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f>");
+                            }
+                            xml_buf.extend_from_slice(if b {
+                                b"<v>1</v></c>"
+                            } else {
+                                b"<v>0</v></c>"
+                            });
                         }
                         CompactValue::Text(id) => {
-                            if formula_xml.is_empty() {
-                                write!(
-                                    w,
-                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"s\"><v>{id}</v></c>"
-                                )?;
-                            } else {
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
                                 let txt = pool.get(id);
-                                write!(
-                                    w,
-                                    "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"str\">{formula_xml}<v>{}</v></c>",
-                                    escape_xml(txt)
-                                )?;
+                                push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"str"), &mut ibuf);
+                                xml_buf.extend_from_slice(b"><f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f><v>");
+                                push_escaped_xml(&mut xml_buf, txt);
+                                xml_buf.extend_from_slice(b"</v></c>");
+                            } else {
+                                push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"s"), &mut ibuf);
+                                xml_buf.extend_from_slice(b"><v>");
+                                xml_buf.extend_from_slice(ibuf.format(id).as_bytes());
+                                xml_buf.extend_from_slice(b"</v></c>");
                             }
                         }
                         CompactValue::Error(id) => {
                             let err_str = pool.get(id);
-                            write!(
-                                w,
-                                "<c r=\"{col_ref}{out_row_1based}\"{style_attr} t=\"e\">{formula_xml}<v>{}</v></c>",
-                                escape_xml(err_str)
-                            )?;
+                            push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"e"), &mut ibuf);
+                            xml_buf.push(b'>');
+                            if let Some(f) = formula_opt {
+                                let body = f.strip_prefix('=').unwrap_or(f);
+                                xml_buf.extend_from_slice(b"<f>");
+                                push_escaped_xml(&mut xml_buf, body);
+                                xml_buf.extend_from_slice(b"</f>");
+                            }
+                            xml_buf.extend_from_slice(b"<v>");
+                            push_escaped_xml(&mut xml_buf, err_str);
+                            xml_buf.extend_from_slice(b"</v></c>");
                         }
                     }
                 }
                 ColumnData::Empty { .. } => {}
             }
         }
-        write!(w, "</row>")?;
+        xml_buf.extend_from_slice(b"</row>");
+        if xml_buf.len() >= 120 * 1024 {
+            w.write_all(&xml_buf)?;
+            xml_buf.clear();
+        }
     }
 
+    if !xml_buf.is_empty() {
+        w.write_all(&xml_buf)?;
+        xml_buf.clear();
+    }
     write!(w, "</sheetData>")?;
 
     // Sayfa Koruması (OOXML XSD sırası: sheetData -> sheetProtection -> autoFilter)
@@ -1004,7 +1133,7 @@ fn write_sheet_xml<W: Write>(
     }
 
     // Sayfa Düzeni & Baskı Ayarları (OOXML XSD sırası: hyperlinks -> pageMargins -> pageSetup)
-    if sheet.page_setup != rustexcel_core::PageSetup::default() {
+    if sheet.page_setup != anvilgrid_core::PageSetup::default() {
         let (lr, tb) = sheet.page_setup.margin_preset.ooxml_inches();
         write!(
             w,
@@ -1046,8 +1175,8 @@ fn write_table_xml<W: Write>(
     table_id: usize,
     tbl: &TableSpec,
     sheet: &Sheet,
-    pool: &rustexcel_core::StringPool,
-    style_table: &rustexcel_core::StyleTable,
+    pool: &anvilgrid_core::StringPool,
+    style_table: &anvilgrid_core::StyleTable,
 ) -> Result<(), IoError> {
     let ref_str = format!(
         "{}{}:{}{}",

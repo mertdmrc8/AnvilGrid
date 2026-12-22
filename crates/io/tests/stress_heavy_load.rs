@@ -1,4 +1,4 @@
-//! Ağır Yük (Stress) ve Dayanıklılık Test Paketi — RustExcel
+//! Ağır Yük (Stress) ve Dayanıklılık Test Paketi — AnvilGrid
 //!
 //! Çalıştırma:
 //! `cargo test --workspace --release --offline -- --ignored --nocapture`
@@ -17,11 +17,11 @@ use ahash::AHashSet;
 use calamine::{open_workbook_auto, Reader};
 use std::time::Instant;
 
-use rustexcel_core::{
+use anvilgrid_core::{
     BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, ColumnFilterRule, FilterCondition,
     HAlign, NumberFormat, Sheet, VAlign, Workbook,
 };
-use rustexcel_formula::{normalize_to_canonical_en, FormulaEngine, FUNCTION_CATALOG};
+use anvilgrid_formula::{normalize_to_canonical_en, FormulaEngine, FUNCTION_CATALOG};
 
 fn rss_mb() -> f64 {
     memory_stats::memory_stats()
@@ -266,10 +266,11 @@ fn stress_50k_live_formulas_dag_recalc_and_structural_shift() {
     let t_inc = Instant::now();
     wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(100), &mut wb.string_pool);
     let inc_rep = FormulaEngine::recalculate_from(&mut wb, 0, 1, 0);
-    let inc_ms = t_inc.elapsed().as_millis();
+    let inc_us = t_inc.elapsed().as_micros();
     let sum_after = as_f64(&wb.sheets[0].get_cell(0, 4, &wb.string_pool));
     assert!((sum_after - 2_750_980.0).abs() < 1e-3, "Artımlı DAG toplamı yanlış: {sum_after}");
     assert!(inc_rep.evaluated_cells <= 10, "Artımlı DAG tüm 50K hücreyi değil sadece bağımlıları hesaplamalı!");
+    assert!(inc_us < 15_000, "Önbellekli 50K DAG tek hücre güncellemesi <15ms olmalıydı: {}us", inc_us);
 
     // Döngüsel başvuru koruması (#CYCLE!)
     let cyc_a = FormulaEngine::set_formula_cell(&mut wb, 0, 0, 5, "=F2+1");
@@ -286,8 +287,8 @@ fn stress_50k_live_formulas_dag_recalc_and_structural_shift() {
     }
 
     println!(
-        "[STRESS 50K FORMULAS] FullRecalc({} cells): {}ms | IncrementalSingleEdit({} cells): {}ms | Catalog: {} funcs | RSS: {:.1}MB",
-        rep.evaluated_cells, all_ms, inc_rep.evaluated_cells, inc_ms, FUNCTION_CATALOG.len(), rss_mb()
+        "[STRESS 50K FORMULAS] FullRecalc({} cells): {}ms | IncrementalSingleEdit({} cells): {:.2}ms ({}us) | Catalog: {} funcs | RSS: {:.1}MB",
+        rep.evaluated_cells, all_ms, inc_rep.evaluated_cells, inc_us as f64 / 1000.0, inc_us, FUNCTION_CATALOG.len(), rss_mb()
     );
 }
 
@@ -322,13 +323,13 @@ fn stress_500k_csv_and_200k_xlsx_io_roundtrip() {
             wb.sheets[0].set_cell_raw(r, 6, CellValue::Float((r % 100) as f64 * 14.75), &mut wb.string_pool);
             wb.sheets[0].set_text_id_raw(r, 7, n1);
         }
-        rustexcel_io::save_workbook(&wb, &csv_path).unwrap();
+        anvilgrid_io::save_workbook(&wb, &csv_path).unwrap();
     }
     let csv_w_ms = t_csv_w.elapsed().as_millis();
     let csv_mb = std::fs::metadata(&csv_path).unwrap().len() as f64 / (1024.0 * 1024.0);
 
     let t_csv_r = Instant::now();
-    let mut csv_wb = rustexcel_io::open_workbook(&csv_path).unwrap();
+    let mut csv_wb = anvilgrid_io::open_workbook(&csv_path).unwrap();
     let csv_r_ms = t_csv_r.elapsed().as_millis();
     assert_eq!(csv_wb.sheets[0].row_count, 500_001);
     let mut buf = String::new();
@@ -344,7 +345,7 @@ fn stress_500k_csv_and_200k_xlsx_io_roundtrip() {
     assert_eq!(csv_wb.sheets[0].row_count, 250_001);
     drop(csv_wb);
 
-    // B) 200.000 satır × 8 sütun stilli + dondurulmuş + formüllü XLSX yaz → rustexcel_io & calamine ile aç!
+    // B) 200.000 satır × 8 sütun stilli + dondurulmuş + formüllü XLSX yaz → anvilgrid_io & calamine ile aç!
     let xlsx_path = dir.path().join("stress_200k.xlsx");
     let t_x_w = Instant::now();
     {
@@ -378,13 +379,13 @@ fn stress_500k_csv_and_200k_xlsx_io_roundtrip() {
             wb.sheets[0].set_cell_raw(r, 7, CellValue::Bool(true), &mut wb.string_pool);
         }
         FormulaEngine::set_formula_cell(&mut wb, 0, 200_001, 6, "=TOPLA(G2:G200001)");
-        rustexcel_io::save_workbook(&wb, &xlsx_path).unwrap();
+        anvilgrid_io::save_workbook(&wb, &xlsx_path).unwrap();
     }
     let x_w_ms = t_x_w.elapsed().as_millis();
     let xlsx_mb = std::fs::metadata(&xlsx_path).unwrap().len() as f64 / (1024.0 * 1024.0);
 
     let t_x_r = Instant::now();
-    let x_wb = rustexcel_io::open_workbook(&xlsx_path).unwrap();
+    let x_wb = anvilgrid_io::open_workbook(&xlsx_path).unwrap();
     let x_r_ms = t_x_r.elapsed().as_millis();
     assert_eq!(x_wb.sheets[0].row_count, 200_002);
     assert_eq!(x_wb.sheets[0].freeze_rows, 1);
@@ -431,7 +432,7 @@ fn stress_50_mixed_undo_redo_operations_integrity() {
         let old_h = wb.sheets[0].row_height(i);
         let new_h = 30.0 + i as f32 * 4.0;
         wb.sheets[0].set_row_height(i, new_h);
-        wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+        wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
             sheet_idx: 0,
             changes: vec![(i, old_h, new_h)],
         });
@@ -445,7 +446,7 @@ fn stress_50_mixed_undo_redo_operations_integrity() {
     }
     assert_eq!(wb.sheets[0].get_cell(0, 0, &wb.string_pool), baseline_a1);
     assert_eq!(wb.sheets[0].row_count, baseline_rows);
-    assert!((wb.sheets[0].row_height(5) - rustexcel_core::DEFAULT_ROW_HEIGHT).abs() < 0.01);
+    assert!((wb.sheets[0].row_height(5) - anvilgrid_core::DEFAULT_ROW_HEIGHT).abs() < 0.01);
 
     // 50 kez Ctrl+Y → tüm değişiklikler eksiksiz geri gelmeli!
     for step in 0..50 {

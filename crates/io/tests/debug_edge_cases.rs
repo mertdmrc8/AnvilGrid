@@ -3,7 +3,7 @@ use calamine::{open_workbook_auto, Reader};
 use encoding_rs::WINDOWS_1254;
 use std::fs;
 
-use rustexcel_core::{
+use anvilgrid_core::{
     col_index_to_letters, letters_to_col_index, parse_a1_ref, BitMask, BorderLine, CellBorders,
     CellStyle, CellValue, ColorRgb, ColumnData, ColumnFilterRule, FilterCondition, HAlign,
     NumberFormat, RleStyleColumn, Sheet, StringPool, Workbook,
@@ -272,7 +272,7 @@ fn test_turkish_windows1254_csv_and_leading_zeros() {
     assert!(!had_errors);
     fs::write(&path, encoded.as_ref()).unwrap();
 
-    let wb = rustexcel_io::open_workbook(&path).unwrap();
+    let wb = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(wb.sheets[0].row_count, 3);
     let mut buf = String::new();
     // Leading zeros preserved!
@@ -327,10 +327,10 @@ fn test_multisheet_styled_xlsx_verified_by_calamine() {
     wb.sheets[s2].set_cell_raw(1, 0, CellValue::Bool(true), &mut wb.string_pool);
     wb.sheets[s2].finalize_dimensions();
 
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
 
     // 1. Verify our own streaming XLSX reader reads styles, freeze panes, filter, & XML escapes back
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(re.sheets.len(), 2);
     assert_eq!(re.sheets[0].name, "Özet & Rapor");
     assert_eq!(re.sheets[0].freeze_rows, 1);
@@ -496,7 +496,7 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
         font_color: Some(ColorRgb::new(0, 112, 192)),
         bg_color: Some(ColorRgb::new(255, 242, 204)),
         h_align: HAlign::Center,
-        v_align: rustexcel_core::VAlign::Top,
+        v_align: anvilgrid_core::VAlign::Top,
         num_fmt: NumberFormat::General,
         wrap_text: true,
         borders: CellBorders {
@@ -521,8 +521,8 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
     assert!(wb.sheets[0].delete_col(1));
     assert_eq!(wb.sheets[0].col_count(), 2);
 
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     let sid = re.sheets[0].get_style_id(0, 0);
     let st = re.style_table.get(sid);
     assert_eq!(st.font_name, "Aptos Narrow");
@@ -555,10 +555,10 @@ fn test_xlsx_formula_roundtrip_and_calamine_compat() {
     wb.sheets[0].set_cell_raw(3, 0, CellValue::Int(60), &mut wb.string_pool);
     wb.sheets[0].finalize_dimensions();
 
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
 
     // 1. Kendi okuyucumuz hem <f> formülünü hem de önbellek <v> değerini okumalı
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(
         re.sheets[0].formulas.get(&(3, 0)).map(|s| s.as_str()),
         Some("=SUM(A1:A3)")
@@ -575,7 +575,7 @@ fn test_xlsx_formula_roundtrip_and_calamine_compat() {
 
 #[test]
 fn test_v2_merge_cells_condfmt_validation_multisort_and_fill_series() {
-    use rustexcel_core::{
+    use anvilgrid_core::{
         infer_fill_value, CondFormatCache, CondFormatKind, CondFormatRule, DataValidation,
         ValidationKind,
     };
@@ -589,8 +589,8 @@ fn test_v2_merge_cells_condfmt_validation_multisort_and_fill_series() {
     assert!(wb.sheets[0].toggle_merge(0, 0, 0, 3));
     assert_eq!(wb.sheets[0].find_merge(0, 2), Some((0, 0, 0, 3)));
     wb.sheets[0].finalize_dimensions();
-    rustexcel_io::save_workbook(&wb, &path).unwrap();
-    let re = rustexcel_io::open_workbook(&path).unwrap();
+    anvilgrid_io::save_workbook(&wb, &path).unwrap();
+    let re = anvilgrid_io::open_workbook(&path).unwrap();
     assert_eq!(re.sheets[0].merged_ranges, vec![(0, 0, 0, 3)]);
 
     // 2. CondFormatCache (tüm 8 kural türü)

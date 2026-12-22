@@ -6,7 +6,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
 
-use rustexcel_core::{
+use anvilgrid_core::{
     parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, CondFormatKind,
     CondFormatRule, DataValidation, HAlign, NumberFormat, Sheet, StyleId, ValidationKind, Workbook,
 };
@@ -229,7 +229,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     let mut cur_xf_border: usize = 0;
     let mut cur_xf_numfmt: u32 = 0;
     let mut cur_xf_align = HAlign::General;
-    let mut cur_xf_valign = rustexcel_core::VAlign::Center;
+    let mut cur_xf_valign = anvilgrid_core::VAlign::Center;
     let mut cur_xf_wrap = false;
 
     loop {
@@ -295,7 +295,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     cur_xf_border = attr_usize(e, b"borderId").unwrap_or(0);
                     cur_xf_numfmt = attr_usize(e, b"numFmtId").unwrap_or(0) as u32;
                     cur_xf_align = HAlign::General;
-                    cur_xf_valign = rustexcel_core::VAlign::Center;
+                    cur_xf_valign = anvilgrid_core::VAlign::Center;
                     cur_xf_wrap = false;
                 }
                 _ => {}
@@ -380,9 +380,9 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     }
                     if let Some(v) = attr_str(e, b"vertical") {
                         cur_xf_valign = match v.as_str() {
-                            "top" => rustexcel_core::VAlign::Top,
-                            "bottom" => rustexcel_core::VAlign::Bottom,
-                            _ => rustexcel_core::VAlign::Center,
+                            "top" => anvilgrid_core::VAlign::Top,
+                            "bottom" => anvilgrid_core::VAlign::Bottom,
+                            _ => anvilgrid_core::VAlign::Center,
                         };
                     }
                     if attr_str(e, b"wrapText").as_deref() == Some("1") {
@@ -401,7 +401,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         nf_id,
                         &custom_num_fmts,
                         HAlign::General,
-                        rustexcel_core::VAlign::Center,
+                        anvilgrid_core::VAlign::Center,
                         false,
                     );
                     xf_to_style.push(wb.style_table.intern(st));
@@ -471,7 +471,7 @@ fn build_cell_style(
     num_fmt_id: u32,
     custom_num_fmts: &std::collections::HashMap<u32, String>,
     h_align: HAlign,
-    v_align: rustexcel_core::VAlign,
+    v_align: anvilgrid_core::VAlign,
     wrap_text: bool,
 ) -> (CellStyle, bool) {
     let mut style = CellStyle {
@@ -1260,7 +1260,7 @@ fn load_sheet_tables_and_images(
                                 .next()
                                 .unwrap_or("image.png")
                                 .to_string();
-                            sheet.images.push(rustexcel_core::EmbeddedImage {
+                            sheet.images.push(anvilgrid_core::EmbeddedImage {
                                 name,
                                 ext,
                                 anchor_row: 1,
@@ -1277,7 +1277,7 @@ fn load_sheet_tables_and_images(
     }
 }
 
-fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<rustexcel_core::TableSpec> {
+fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::TableSpec> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::new();
     let mut name = String::new();
@@ -1312,7 +1312,7 @@ fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<rustexcel_core::Tabl
         buf.clear();
     }
     let (r0, c0, r1, c1) = range?;
-    Some(rustexcel_core::TableSpec {
+    Some(anvilgrid_core::TableSpec {
         name,
         r0,
         c0,

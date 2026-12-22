@@ -3,7 +3,7 @@
 //! sayfalar arası başvurular, filtre uyumlu `SUBTOTAL` (101-111) ve Excel hata yayılımı.
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
-use rustexcel_core::{CellValue, Workbook};
+use anvilgrid_core::{CellValue, Workbook};
 
 use crate::parser::{BinaryOp, CellRef, Expr, RangeRef, UnaryOp};
 
@@ -2005,9 +2005,9 @@ fn eval_text_format(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         return Val::Error("#VALUE!".to_string());
     };
     match v {
-        Val::Num(n) => Val::Text(rustexcel_core::format_with_excel_pattern(n, &pat)),
+        Val::Num(n) => Val::Text(anvilgrid_core::format_with_excel_pattern(n, &pat)),
         Val::Text(s) => Val::Text(s),
-        Val::Empty => Val::Text(rustexcel_core::format_with_excel_pattern(0.0, &pat)),
+        Val::Empty => Val::Text(anvilgrid_core::format_with_excel_pattern(0.0, &pat)),
         Val::Error(e) => Val::Error(e),
         Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
     }
