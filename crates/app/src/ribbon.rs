@@ -1879,7 +1879,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 5. Stiller (Koşullu Biçimlendirme + Hazır MS Excel Hücre Stilleri)
+    // 5. Stiller (Koşullu Biçimlendirme + Tablo Olarak Biçimlendir + Hazır MS Excel Hücre Stilleri)
     ribbon_group(ui, pal, "Stiller", |ui| {
         if big_btn(
             ui,
@@ -1895,6 +1895,21 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.cond_fmt_dialog.open = true;
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Tablo",
+            "Biçimi",
+            state.table_format_dialog.open,
+            false,
+            true,
+            "Seçili aralığı MS Excel Tablo stiliyle (kalın başlık, zebra şeritler ve filtre) biçimlendir",
+        )
+        .clicked()
+        {
+            state.table_format_dialog.open = true;
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
@@ -2345,6 +2360,21 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.sync_formula_bar_from_selection();
             state.status_message = "Bugünün tarihi eklendi".to_string();
         }
+        if big_btn(
+            ui,
+            pal,
+            Icon::GlobeLang,
+            "Bağlantı",
+            "(Köprü)",
+            state.hyperlink_dialog.open,
+            false,
+            true,
+            "Aktif hücreye Web adresi (https://...) veya sayfa içi köprü (#Sayfa2!A1) ekle",
+        )
+        .clicked()
+        {
+            state.open_hyperlink_dialog();
+        }
     });
 }
 
@@ -2551,6 +2581,67 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Denetleme & Hesaplama", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::SortAsc,
+                "Etkileyenleri İzle",
+                false,
+                true,
+                122.0,
+                "Aktif formülün beslendiği kaynak hücreleri mavi oklarla göster",
+            )
+            .clicked()
+            {
+                state.trace_active_precedents();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::SortDesc,
+                "Bağımlıları İzle",
+                false,
+                true,
+                122.0,
+                "Bu hücreye bağlı olan formülleri turuncu oklarla göster",
+            )
+            .clicked()
+            {
+                state.trace_active_dependents();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::CancelX,
+                "Okları Kaldır",
+                false,
+                !state.audit_arrows.is_empty(),
+                122.0,
+                "Formül izleme oklarını temizle",
+            )
+            .clicked()
+            {
+                state.audit_arrows.clear();
+                state.status_message = "İzleme okları kaldırıldı".to_string();
+            }
+        });
+        if big_btn(
+            ui,
+            pal,
+            Icon::DataValidation,
+            "Hata",
+            "Denetimi",
+            state.error_audit_dialog.open,
+            false,
+            true,
+            "Sayfadaki tüm #DIV/0!, #REF!, #NAME?, #VALUE!, #N/A, #CYCLE! hatalarını listele",
+        )
+        .clicked()
+        {
+            state.open_error_audit();
+        }
         if big_btn(
             ui,
             pal,
@@ -2854,6 +2945,22 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.validation_dialog.open = true;
         }
 
+        if big_btn(
+            ui,
+            pal,
+            Icon::CommandPalette,
+            "Hızlı",
+            "Doldurma",
+            false,
+            false,
+            true,
+            "Hızlı Doldurma (Ctrl+E): örnek hücreden sol sütun örüntüsünü algılayıp tüm sütunu otomatik doldurur",
+        )
+        .clicked()
+        {
+            state.run_flash_fill();
+        }
+
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             if small_row_btn(
@@ -2919,8 +3026,23 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 4. Analiz
-    ribbon_group(ui, pal, "Analiz", |ui| {
+    // 4. Analiz & Tahmin
+    ribbon_group(ui, pal, "Analiz & Tahmin", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::FunctionFx,
+            "Hedef Ara",
+            "(Goal Seek)",
+            state.goal_seek_dialog.open,
+            false,
+            true,
+            "Durum Çözümlemesi → Hedef Ara: hedef formül değerine ulaşmak için giriş hücresini otomatik çöz",
+        )
+        .clicked()
+        {
+            state.open_goal_seek_dialog();
+        }
         if big_btn(
             ui,
             pal,
@@ -3126,7 +3248,8 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Pencere", |ui| {
-        let frozen = state.wb.sheets[s_idx].freeze_rows > 0;
+        let frozen =
+            state.wb.sheets[s_idx].freeze_rows > 0 || state.wb.sheets[s_idx].freeze_cols > 0;
         if big_btn(
             ui,
             pal,
@@ -3136,11 +3259,11 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             frozen,
             false,
             true,
-            "1. başlık satırını kaydırmada sabit tutar",
+            "A1'deyken 1. satırı; başka hücredeyken üstündeki satırları ve solundaki sütunları dondurur",
         )
         .clicked()
         {
-            state.wb.sheets[s_idx].freeze_rows = if frozen { 0 } else { 1 };
+            state.toggle_freeze_panes_smart();
         }
     });
 }

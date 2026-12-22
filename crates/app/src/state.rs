@@ -6,8 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use rustexcel_core::{
-    col_index_to_letters, infer_fill_value, AHashSet, BorderLine, CellStyle, CellValue, ChartKind,
-    ColorRgb, ColumnSummary, FindMatch, PivotAgg, SelectionStats, UniqueColumnValues, Workbook,
+    col_index_to_letters, flash_fill_column, infer_fill_value, parse_a1_ref, AHashSet, BorderLine,
+    CellStyle, CellValue, ChartKind, ColorRgb, ColumnSummary, FindMatch, PivotAgg, SelectionStats,
+    TablePreset, UniqueColumnValues, Workbook,
 };
 
 use crate::context_menu::ContextMenuState;
@@ -325,6 +326,76 @@ impl Default for RowHeightDialogState {
     }
 }
 
+pub struct TableFormatDialogState {
+    pub open: bool,
+    pub preset: TablePreset,
+    pub enable_filter: bool,
+}
+
+impl Default for TableFormatDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            preset: TablePreset::OfficeBlue,
+            enable_filter: true,
+        }
+    }
+}
+
+pub struct HyperlinkDialogState {
+    pub open: bool,
+    pub phys_row: usize,
+    pub col: usize,
+    pub url: String,
+    pub display_text: String,
+}
+
+impl Default for HyperlinkDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            phys_row: 0,
+            col: 0,
+            url: "https://".to_string(),
+            display_text: String::new(),
+        }
+    }
+}
+
+pub struct GoalSeekDialogState {
+    pub open: bool,
+    pub target_ref: String,
+    pub goal_str: String,
+    pub change_ref: String,
+    pub result_msg: String,
+}
+
+impl Default for GoalSeekDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            target_ref: String::new(),
+            goal_str: "0".to_string(),
+            change_ref: String::new(),
+            result_msg: String::new(),
+        }
+    }
+}
+
+pub struct ErrorAuditDialogState {
+    pub open: bool,
+    pub errors: Vec<(usize, usize, String)>,
+}
+
+impl Default for ErrorAuditDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            errors: Vec::new(),
+        }
+    }
+}
+
 pub struct TextToColsDialogState {
     pub open: bool,
     pub col: usize,
@@ -423,6 +494,12 @@ pub struct AppState {
     pub chart_dialog: ChartDialogState,
     pub name_manager_dialog: NameManagerDialogState,
     pub row_height_dialog: RowHeightDialogState,
+    pub table_format_dialog: TableFormatDialogState,
+    pub hyperlink_dialog: HyperlinkDialogState,
+    pub goal_seek_dialog: GoalSeekDialogState,
+    pub error_audit_dialog: ErrorAuditDialogState,
+    /// Formül denetleme okları: `(from_phys_r, from_c), (to_phys_r, to_c), is_dependent`
+    pub audit_arrows: Vec<((usize, usize), (usize, usize), bool)>,
     pub paste_special_open: bool,
     pub paste_special_mode: PasteSpecialMode,
     pub paste_special_transpose: bool,
@@ -519,6 +596,11 @@ impl AppState {
             chart_dialog: ChartDialogState::default(),
             name_manager_dialog: NameManagerDialogState::default(),
             row_height_dialog: RowHeightDialogState::default(),
+            table_format_dialog: TableFormatDialogState::default(),
+            hyperlink_dialog: HyperlinkDialogState::default(),
+            goal_seek_dialog: GoalSeekDialogState::default(),
+            error_audit_dialog: ErrorAuditDialogState::default(),
+            audit_arrows: Vec::new(),
             paste_special_open: false,
             paste_special_mode: PasteSpecialMode::ValuesOnly,
             paste_special_transpose: false,
@@ -1417,6 +1499,166 @@ impl AppState {
             )
         };
         self.name_manager_dialog.open = true;
+    }
+
+    /// `Ctrl+E` / `Veri → Hızlı Doldurma`: aktif sütunu sol sütunlarla örüntü çıkararak doldurur.
+    pub fn run_flash_fill(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let col = self.selection.anchor.col;
+        match flash_fill_column(&mut self.wb, s_idx, col) {
+            Ok(n) => {
+                self.sync_formula_bar_from_selection();
+                self.status_message = format!("Hızlı Doldurma tamamlandı: {} hücre dolduruldu", n);
+            }
+            Err(e) => {
+                self.status_message = format!("Hızlı Doldurma: {}", e);
+            }
+        }
+    }
+
+    /// Hücredeki köprüyü açar (harici URL -> tarayıcı, dahili `#Sayfa2!A1` -> o hücreye atlar).
+    pub fn open_hyperlink(&mut self, phys_row: usize, col: usize) {
+        let s_idx = self.wb.active_sheet;
+        let Some(target) = self.wb.sheets[s_idx]
+            .hyperlinks
+            .get(&(phys_row as u32, col as u32))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(loc) = target.strip_prefix('#') {
+            if let Some((sname, cell_part)) = loc.split_once('!') {
+                let clean_s = sname.trim_matches('\'');
+                if let Some(ti) = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(clean_s))
+                {
+                    self.wb.active_sheet = ti;
+                }
+                if let Some((r, c)) = parse_a1_ref(cell_part) {
+                    self.selection.set_single(r, c);
+                    self.scroll_y = (r as f64 * 22.0 * self.zoom as f64 - 120.0).max(0.0);
+                    self.sync_formula_bar_from_selection();
+                    self.status_message = format!("Köprüye gidildi: {}", loc);
+                    return;
+                }
+            } else if let Some((r, c)) = parse_a1_ref(loc) {
+                self.selection.set_single(r, c);
+                self.scroll_y = (r as f64 * 22.0 * self.zoom as f64 - 120.0).max(0.0);
+                self.sync_formula_bar_from_selection();
+                self.status_message = format!("Köprüye gidildi: {}", loc);
+                return;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &target])
+                .spawn();
+        }
+        self.status_message = format!("Köprü açıldı: {}", target);
+    }
+
+    pub fn open_hyperlink_dialog(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        self.hyperlink_dialog.phys_row = pr;
+        self.hyperlink_dialog.col = col;
+        self.hyperlink_dialog.url = self.wb.sheets[s_idx]
+            .hyperlinks
+            .get(&(pr as u32, col as u32))
+            .cloned()
+            .unwrap_or_else(|| "https://".to_string());
+        let mut buf = String::new();
+        self.wb.sheets[s_idx].format_cell_into(pr, col, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+        self.hyperlink_dialog.display_text = buf;
+        self.hyperlink_dialog.open = true;
+    }
+
+    pub fn trace_active_precedents(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        let precs = rustexcel_formula::trace_precedents(&self.wb, s_idx, pr, col);
+        self.audit_arrows.clear();
+        for (ps, r, c) in precs {
+            if ps == s_idx {
+                self.audit_arrows.push(((r, c), (pr, col), false));
+            }
+        }
+        self.status_message = if self.audit_arrows.is_empty() {
+            "Bu hücrede etkileyen formül başvurusu bulunamadı".to_string()
+        } else {
+            format!("{} etkileyen hücre mavi oklarla gösterildi", self.audit_arrows.len())
+        };
+    }
+
+    pub fn trace_active_dependents(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        let deps = rustexcel_formula::trace_dependents(&self.wb, s_idx, pr, col);
+        self.audit_arrows.clear();
+        for (ds, r, c) in deps {
+            if ds == s_idx {
+                self.audit_arrows.push(((pr, col), (r, c), true));
+            }
+        }
+        self.status_message = if self.audit_arrows.is_empty() {
+            "Bu hücreye bağımlı başka formül bulunamadı".to_string()
+        } else {
+            format!("{} bağımlı formül hücresi oklarla gösterildi", self.audit_arrows.len())
+        };
+    }
+
+    pub fn open_error_audit(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        self.error_audit_dialog.errors = rustexcel_formula::audit_sheet_errors(&self.wb, s_idx);
+        self.error_audit_dialog.open = true;
+    }
+
+    pub fn open_goal_seek_dialog(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        self.goal_seek_dialog.target_ref = format!("{}{}", col_index_to_letters(col), pr + 1);
+        self.goal_seek_dialog.result_msg.clear();
+        self.goal_seek_dialog.open = true;
+    }
+
+    /// Akıllı Bölmeleri Dondur: A1'deyken 1. satırı dondurur; başka bir hücredeyken üstündeki satırları ve solundaki sütunları dondurur.
+    pub fn toggle_freeze_panes_smart(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let frozen = self.wb.sheets[s_idx].freeze_rows > 0 || self.wb.sheets[s_idx].freeze_cols > 0;
+        if frozen {
+            self.wb.sheets[s_idx].freeze_rows = 0;
+            self.wb.sheets[s_idx].freeze_cols = 0;
+            self.status_message = "Bölme dondurma kaldırıldı".to_string();
+        } else {
+            let r = self.selection.anchor.row;
+            let c = self.selection.anchor.col;
+            if r == 0 && c == 0 {
+                self.wb.sheets[s_idx].freeze_rows = 1;
+                self.wb.sheets[s_idx].freeze_cols = 0;
+                self.status_message = "1. başlık satırı donduruldu".to_string();
+            } else {
+                self.wb.sheets[s_idx].freeze_rows = r.min(20);
+                self.wb.sheets[s_idx].freeze_cols = c.min(10);
+                self.status_message = format!(
+                    "İlk {} satır ve {} sütun donduruldu",
+                    self.wb.sheets[s_idx].freeze_rows,
+                    self.wb.sheets[s_idx].freeze_cols
+                );
+            }
+        }
+        self.wb.dirty = true;
     }
 
     pub fn paste_from_clipboard(&mut self) {

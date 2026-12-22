@@ -555,6 +555,55 @@ mod ui_smoke_tests {
     }
 
     #[test]
+    fn test_ui_v5_tables_hyperlinks_audit_arrows_flash_fill_and_goal_seek() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ad".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("BaşHarf".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Ali Yılmaz".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Ayşe Demir".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("A. Yılmaz".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 3, CellValue::Int(10), &mut state.wb.string_pool);
+        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 3, "=D1*5");
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 1. Ctrl+E Flash Fill
+        state.selection.set_single(1, 1);
+        state.run_flash_fill();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(2, 1, &state.wb.string_pool),
+            CellValue::Text("A. Demir".into())
+        );
+
+        // 2. Formül Denetleme okları + çizimi
+        state.selection.set_single(1, 3);
+        state.trace_active_precedents();
+        assert_eq!(state.audit_arrows.len(), 1);
+        run_frame(&ctx, &mut state, vec![]);
+
+        // 3. v5.0 diyalogları, tablo biçimi, köprü, hedef ara, hata denetimi & sekme rengi
+        state.wb.sheets[0].tab_color = Some(ColorRgb::new(68, 114, 196));
+        state.wb.sheets[0].hyperlinks.insert((0, 0), "https://example.com".to_string());
+        state.table_format_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.table_format_dialog.open = false;
+
+        state.open_hyperlink_dialog();
+        run_frame(&ctx, &mut state, vec![]);
+        state.hyperlink_dialog.open = false;
+
+        state.open_goal_seek_dialog();
+        run_frame(&ctx, &mut state, vec![]);
+        state.goal_seek_dialog.open = false;
+
+        state.open_error_audit();
+        run_frame(&ctx, &mut state, vec![]);
+        state.error_audit_dialog.open = false;
+    }
+
+    #[test]
     fn test_ui_click_font_button_and_all_ribbon_popups() {
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);

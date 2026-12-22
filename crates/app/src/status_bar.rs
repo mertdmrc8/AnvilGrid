@@ -136,6 +136,11 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
             ui.horizontal_centered(|ui| {
                 let mut switch_to: Option<usize> = None;
                 let mut rename_req: Option<(usize, String)> = None;
+                let mut dup_req: Option<usize> = None;
+                let mut move_req: Option<(usize, isize)> = None;
+                let mut del_req: Option<usize> = None;
+                let mut color_req: Option<(usize, Option<rustexcel_core::ColorRgb>)> = None;
+                let sheet_count = state.wb.sheets.len();
 
                 for (idx, sheet) in state.wb.sheets.iter().enumerate() {
                     let active = idx == state.wb.active_sheet;
@@ -154,22 +159,83 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     } else {
                         regular_font(12.0)
                     };
+                    let border_col = sheet
+                        .tab_color
+                        .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
+                        .unwrap_or(if active {
+                            pal.excel_green_bright
+                        } else {
+                            pal.ribbon_border
+                        });
                     let resp = ui.add(
                         egui::Button::new(RichText::new(&sheet.name).font(font).color(text_col))
                             .fill(fill)
-                            .stroke(if active {
-                                Stroke::new(1.5_f32, pal.excel_green_bright)
-                            } else {
-                                Stroke::new(1.0_f32, pal.ribbon_border)
-                            })
+                            .stroke(Stroke::new(
+                                if active || sheet.tab_color.is_some() { 1.8_f32 } else { 1.0_f32 },
+                                border_col,
+                            ))
                             .corner_radius(CornerRadius::same(3)),
                     );
+                    if let Some(tc) = sheet.tab_color {
+                        let r = resp.rect;
+                        ui.painter().line_segment(
+                            [
+                                egui::Pos2::new(r.min.x + 3.0, r.max.y - 1.5),
+                                egui::Pos2::new(r.max.x - 3.0, r.max.y - 1.5),
+                            ],
+                            Stroke::new(3.0_f32, egui::Color32::from_rgb(tc.r, tc.g, tc.b)),
+                        );
+                    }
                     if resp.clicked() && !active {
                         switch_to = Some(idx);
                     }
                     if resp.double_clicked() {
                         rename_req = Some((idx, sheet.name.clone()));
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Yeniden Adlandır").clicked() {
+                            rename_req = Some((idx, sheet.name.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Sayfayı Çoğalt (Kopyala)").clicked() {
+                            dup_req = Some(idx);
+                            ui.close_menu();
+                        }
+                        if idx > 0 && ui.button("Sola Taşı").clicked() {
+                            move_req = Some((idx, -1));
+                            ui.close_menu();
+                        }
+                        if idx + 1 < sheet_count && ui.button("Sağa Taşı").clicked() {
+                            move_req = Some((idx, 1));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Sekme Rengi", |ui| {
+                            for (lbl, col) in [
+                                ("Yeşil", Some(rustexcel_core::ColorRgb::new(33, 150, 83))),
+                                ("Mavi", Some(rustexcel_core::ColorRgb::new(68, 114, 196))),
+                                ("Turuncu", Some(rustexcel_core::ColorRgb::new(237, 125, 49))),
+                                ("Kırmızı", Some(rustexcel_core::ColorRgb::new(220, 62, 66))),
+                                ("Mor", Some(rustexcel_core::ColorRgb::new(155, 89, 182))),
+                                ("Renk Yok", None),
+                            ] {
+                                if ui.button(lbl).clicked() {
+                                    color_req = Some((idx, col));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if sheet_count > 1 {
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Sayfayı Sil").color(pal.danger_red))
+                                .clicked()
+                            {
+                                del_req = Some(idx);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
 
                 if let Some(idx) = switch_to {
@@ -179,10 +245,34 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     state.scroll_y = 0.0;
                     state.selection = Default::default();
                     state.filter_popup = None;
+                    state.audit_arrows.clear();
                     state.sync_formula_bar_from_selection();
                 }
                 if let Some(req) = rename_req {
                     state.rename_sheet_modal = Some(req);
+                }
+                if let Some(idx) = dup_req {
+                    if let Some(ni) = state.wb.duplicate_sheet(idx) {
+                        state.sync_formula_bar_from_selection();
+                        state.status_message =
+                            format!("Sayfa çoğaltıldı: {}", state.wb.sheets[ni].name);
+                    }
+                }
+                if let Some((idx, delta)) = move_req {
+                    state.wb.move_sheet(idx, delta);
+                }
+                if let Some((idx, col)) = color_req {
+                    if let Some(s) = state.wb.sheets.get_mut(idx) {
+                        s.tab_color = col;
+                        state.wb.dirty = true;
+                    }
+                }
+                if let Some(idx) = del_req {
+                    if state.wb.delete_sheet(idx) {
+                        state.selection = Default::default();
+                        state.sync_formula_bar_from_selection();
+                        state.status_message = "Sayfa silindi".to_string();
+                    }
                 }
 
                 if ui

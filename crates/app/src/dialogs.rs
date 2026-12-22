@@ -3,8 +3,9 @@
 
 use egui::{Color32, RichText};
 use rustexcel_core::{
-    col_index_to_letters, create_pivot_sheet, ChartKind, ChartSpec, ColorRgb, CondFormatKind,
-    CondFormatRule, DataValidation, PivotAgg, PivotSpec, ValidationKind,
+    col_index_to_letters, create_pivot_sheet, format_as_table, parse_a1_ref, CellValue, ChartKind,
+    ChartSpec, ColorRgb, CondFormatKind, CondFormatRule, DataValidation, PivotAgg, PivotSpec,
+    TablePreset, ValidationKind,
 };
 
 use crate::state::{AppState, PasteSpecialMode, PendingDirtyAction};
@@ -19,6 +20,10 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_name_manager_dialog(ctx, state);
     draw_row_height_dialog(ctx, state);
     draw_paste_special_dialog(ctx, state);
+    draw_table_format_dialog(ctx, state);
+    draw_hyperlink_dialog(ctx, state);
+    draw_goal_seek_dialog(ctx, state);
+    draw_error_audit_dialog(ctx, state);
     draw_fx_dialog(ctx, state);
     draw_cond_fmt_dialog(ctx, state);
     draw_validation_dialog(ctx, state);
@@ -827,6 +832,11 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
         ("Güncellemeleri Denetle (GitHub)", "", 15),
         ("Ad Yöneticisi / Ad Tanımla (Defined Names)", "v4.0", 16),
         ("Özel Yapıştır (Değerler / Formüller / Devrik Dönüşüm)", "Ctrl+Alt+V", 17),
+        ("Tablo Olarak Biçimlendir (Zebra Stilleri)", "v5.0", 18),
+        ("Hızlı Doldurma (Flash Fill)", "Ctrl+E", 19),
+        ("Hedef Ara (Durum Çözümlemesi / Goal Seek)", "v5.0", 20),
+        ("Köprü / Bağlantı Ekle", "v5.0", 21),
+        ("Formül Hata Denetimi", "v5.0", 22),
     ];
 
     let mut chosen: Option<u8> = None;
@@ -916,6 +926,11 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
             }
             16 => state.open_name_manager_for_selection(),
             17 => state.paste_special_open = true,
+            18 => state.table_format_dialog.open = true,
+            19 => state.run_flash_fill(),
+            20 => state.open_goal_seek_dialog(),
+            21 => state.open_hyperlink_dialog(),
+            22 => state.open_error_audit(),
             _ => {}
         }
     }
@@ -1126,6 +1141,339 @@ fn draw_paste_special_dialog(ctx: &egui::Context, state: &mut AppState) {
         });
     if !open {
         state.paste_special_open = false;
+    }
+}
+
+/// Tablo Olarak Biçimlendir (`Giriş → Stiller → Tablo Olarak Biçimlendir`).
+fn draw_table_format_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.table_format_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Tablo Olarak Biçimlendir")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(350.0);
+            let (r0, r1, c0, c1) = state.selection.normalized();
+            ui.label(
+                RichText::new(format!(
+                    "Seçili Aralık: {}{}:{}{}",
+                    col_index_to_letters(c0),
+                    r0 + 1,
+                    col_index_to_letters(c1),
+                    r1 + 1
+                ))
+                .font(bold_font(12.0)),
+            );
+            ui.add_space(6.0);
+            for preset in [
+                TablePreset::OfficeBlue,
+                TablePreset::ExcelGreen,
+                TablePreset::WarmOrange,
+                TablePreset::SlateGray,
+                TablePreset::MidnightDark,
+            ] {
+                ui.radio_value(&mut state.table_format_dialog.preset, preset, preset.label());
+            }
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut state.table_format_dialog.enable_filter,
+                "Başlık satırında Otomatik Filtreyi etkinleştir",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("İptal").clicked() {
+                        state.table_format_dialog.open = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Tablo Uygula")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green),
+                        )
+                        .clicked()
+                    {
+                        let s_idx = state.wb.active_sheet;
+                        let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                        let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                        let rows = format_as_table(
+                            &mut state.wb,
+                            s_idx,
+                            pr0.min(pr1),
+                            pr0.max(pr1),
+                            c0.min(c1),
+                            c0.max(c1),
+                            state.table_format_dialog.preset,
+                            state.table_format_dialog.enable_filter,
+                        );
+                        state.table_format_dialog.open = false;
+                        state.status_message = format!("{} satırlık alan tablo olarak biçimlendirildi", rows);
+                    }
+                });
+            });
+        });
+    if !open {
+        state.table_format_dialog.open = false;
+    }
+}
+
+/// Köprü / Bağlantı Ekleme penceresi (`Ekle → Bağlantı` & Sağ Tık `Bağlantı`).
+fn draw_hyperlink_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.hyperlink_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let cref = format!(
+        "{}{}",
+        col_index_to_letters(state.hyperlink_dialog.col),
+        state.hyperlink_dialog.phys_row + 1
+    );
+    egui::Window::new(format!("Bağlantı / Köprü Ekle — {}", cref))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new("Web adresi (https://...) veya sayfa içi bağlantı (#Sayfa2!A1) girin.")
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Görünen Metin:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.hyperlink_dialog.display_text)
+                        .desired_width(260.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Adres (URL):  ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.hyperlink_dialog.url)
+                        .hint_text("https://github.com/mertdmrc8/RustExcel veya #Sayfa2!A1")
+                        .desired_width(260.0),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Bağlantıyı Kaydet")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    let s_idx = state.wb.active_sheet;
+                    let pr = state.hyperlink_dialog.phys_row;
+                    let col = state.hyperlink_dialog.col;
+                    let url = state.hyperlink_dialog.url.trim().to_string();
+                    if !url.is_empty() {
+                        state.wb.sheets[s_idx]
+                            .hyperlinks
+                            .insert((pr as u32, col as u32), url.clone());
+                        let disp = if state.hyperlink_dialog.display_text.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            state.hyperlink_dialog.display_text.trim().to_string()
+                        };
+                        state.wb.sheets[s_idx].set_cell_raw(
+                            pr,
+                            col,
+                            CellValue::Text(disp),
+                            &mut state.wb.string_pool,
+                        );
+                        state.wb.apply_style_to_range(s_idx, pr, pr, col, col, |st| {
+                            st.font_color = Some(ColorRgb::new(56, 139, 253));
+                            st.underline = true;
+                        });
+                        state.wb.dirty = true;
+                        state.sync_formula_bar_from_selection();
+                        state.status_message = format!("Köprü eklendi: {} (Ctrl+Tık ile aç)", url);
+                    }
+                    state.hyperlink_dialog.open = false;
+                }
+                let s_idx = state.wb.active_sheet;
+                let key = (
+                    state.hyperlink_dialog.phys_row as u32,
+                    state.hyperlink_dialog.col as u32,
+                );
+                if state.wb.sheets[s_idx].hyperlinks.contains_key(&key)
+                    && ui.button("Bağlantıyı Kaldır").clicked()
+                {
+                    state.wb.sheets[s_idx].hyperlinks.remove(&key);
+                    state.wb.dirty = true;
+                    state.hyperlink_dialog.open = false;
+                    state.status_message = "Bağlantı kaldırıldı".to_string();
+                }
+            });
+        });
+    if !open {
+        state.hyperlink_dialog.open = false;
+    }
+}
+
+/// Durum Çözümlemesi → Hedef Ara (Goal Seek) penceresi.
+fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.goal_seek_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Durum Çözümlemesi — Hedef Ara (Goal Seek)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(370.0);
+            ui.horizontal(|ui| {
+                ui.label("Hedef Hücre (Formül):   ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.goal_seek_dialog.target_ref)
+                        .desired_width(120.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Ulaşılacak Değer:        ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.goal_seek_dialog.goal_str)
+                        .desired_width(120.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Değiştirilecek Hücre:    ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.goal_seek_dialog.change_ref)
+                        .hint_text("ör. B2")
+                        .desired_width(120.0),
+                );
+            });
+            if !state.goal_seek_dialog.result_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&state.goal_seek_dialog.result_msg)
+                        .color(pal.excel_green_bright),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Hedefi Bul")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    let t_ref = parse_a1_ref(&state.goal_seek_dialog.target_ref);
+                    let c_ref = parse_a1_ref(&state.goal_seek_dialog.change_ref);
+                    let goal_v = state
+                        .goal_seek_dialog
+                        .goal_str
+                        .trim()
+                        .replace(',', ".")
+                        .parse::<f64>();
+                    match (t_ref, c_ref, goal_v) {
+                        (Some((tr, tc)), Some((cr, cc)), Ok(gv)) => {
+                            let s_idx = state.wb.active_sheet;
+                            match rustexcel_formula::goal_seek(&mut state.wb, s_idx, tr, tc, gv, cr, cc) {
+                                Ok((sol, iters)) => {
+                                    state.sync_formula_bar_from_selection();
+                                    let msg = format!(
+                                        "Çözüm bulundu: {} = {:.4} ({} adımda)",
+                                        state.goal_seek_dialog.change_ref.to_uppercase(),
+                                        sol,
+                                        iters
+                                    );
+                                    state.goal_seek_dialog.result_msg = msg.clone();
+                                    state.status_message = msg;
+                                }
+                                Err(e) => {
+                                    state.goal_seek_dialog.result_msg = e;
+                                }
+                            }
+                        }
+                        _ => {
+                            state.goal_seek_dialog.result_msg =
+                                "Lütfen geçerli hücre adresleri (ör. C5, B2) ve sayısal hedef girin."
+                                    .to_string();
+                        }
+                    }
+                }
+                if ui.button("Kapat").clicked() {
+                    state.goal_seek_dialog.open = false;
+                }
+            });
+        });
+    if !open {
+        state.goal_seek_dialog.open = false;
+    }
+}
+
+/// Formül Hata Denetimi penceresi (`Formüller → Hata Denetimi`).
+fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.error_audit_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let mut jump_to: Option<(usize, usize)> = None;
+    egui::Window::new("Formül Hata Denetimi")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            if state.error_audit_dialog.errors.is_empty() {
+                ui.label(
+                    RichText::new("Harika! Aktif sayfada hiçbir formül hatası bulunmadı.")
+                        .font(bold_font(12.0))
+                        .color(pal.excel_green_bright),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "{} adet formül hatası bulundu (tıklayınca hücreye gider):",
+                        state.error_audit_dialog.errors.len()
+                    ))
+                    .color(pal.danger_red),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for &(r, c, ref err) in &state.error_audit_dialog.errors {
+                        let lbl = format!("{}{}  →  {}", col_index_to_letters(c), r + 1, err);
+                        if ui.selectable_label(false, lbl).clicked() {
+                            jump_to = Some((r, c));
+                        }
+                    }
+                });
+            }
+        });
+    if let Some((r, c)) = jump_to {
+        state.selection.set_single(r, c);
+        state.scroll_y = (r as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
+        state.sync_formula_bar_from_selection();
+        state.error_audit_dialog.open = false;
+    } else if !open {
+        state.error_audit_dialog.open = false;
     }
 }
 

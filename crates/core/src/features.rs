@@ -682,3 +682,314 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
 
     source_vals[step_from_start % source_vals.len()].clone()
 }
+
+// ======================= TABLO OLARAK BİÇİMLENDİR (v5.0) =======================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TablePreset {
+    OfficeBlue,
+    ExcelGreen,
+    WarmOrange,
+    SlateGray,
+    MidnightDark,
+}
+
+impl TablePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            TablePreset::OfficeBlue => "Office Mavi Tablo",
+            TablePreset::ExcelGreen => "Excel Yeşil Tablo",
+            TablePreset::WarmOrange => "Turuncu Tablo",
+            TablePreset::SlateGray => "Kurumsal Gri Tablo",
+            TablePreset::MidnightDark => "Koyu Antrasit Tablo",
+        }
+    }
+
+    pub fn colors(self) -> (ColorRgb, ColorRgb, ColorRgb, ColorRgb) {
+        // (header_bg, band_bg, border_color, header_fg)
+        match self {
+            TablePreset::OfficeBlue => (
+                ColorRgb::new(68, 114, 196),
+                ColorRgb::new(217, 225, 242),
+                ColorRgb::new(142, 169, 219),
+                ColorRgb::new(255, 255, 255),
+            ),
+            TablePreset::ExcelGreen => (
+                ColorRgb::new(33, 115, 70),
+                ColorRgb::new(226, 239, 218),
+                ColorRgb::new(169, 208, 142),
+                ColorRgb::new(255, 255, 255),
+            ),
+            TablePreset::WarmOrange => (
+                ColorRgb::new(237, 125, 49),
+                ColorRgb::new(252, 228, 214),
+                ColorRgb::new(244, 176, 132),
+                ColorRgb::new(255, 255, 255),
+            ),
+            TablePreset::SlateGray => (
+                ColorRgb::new(91, 107, 124),
+                ColorRgb::new(237, 240, 244),
+                ColorRgb::new(180, 190, 200),
+                ColorRgb::new(255, 255, 255),
+            ),
+            TablePreset::MidnightDark => (
+                ColorRgb::new(38, 42, 48),
+                ColorRgb::new(56, 62, 70),
+                ColorRgb::new(96, 104, 116),
+                ColorRgb::new(255, 255, 255),
+            ),
+        }
+    }
+}
+
+/// Seçili aralığı MS Excel `Tablo Olarak Biçimlendir` şablonuyla biçimlendirir:
+/// kalın başlık, zebra satırlar, kenarlıklar, AutoFilter ve isteğe bağlı alt toplam satırı!
+pub fn format_as_table(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    preset: TablePreset,
+    enable_filter: bool,
+) -> usize {
+    if sheet_idx >= wb.sheets.len() || r1 < r0 || c1 < c0 {
+        return 0;
+    }
+    let (hdr_bg, band_bg, bdr_col, hdr_fg) = preset.colors();
+    let max_r = r1.min(r0 + 50_000);
+
+    // Başlık satırı
+    wb.apply_style_to_range(sheet_idx, r0, r0, c0, c1, |st| {
+        st.bold = true;
+        st.bg_color = Some(hdr_bg);
+        st.font_color = Some(hdr_fg);
+        st.borders.top = BorderLine::Thin;
+        st.borders.bottom = BorderLine::Medium;
+        st.borders.color = Some(bdr_col);
+    });
+
+    // Veri satırları (zebra şeritler + ince yatay çizgiler)
+    for r in (r0 + 1)..=max_r {
+        let is_band = (r - r0) % 2 == 1;
+        wb.apply_style_to_range(sheet_idx, r, r, c0, c1, |st| {
+            if is_band {
+                st.bg_color = Some(band_bg);
+            } else {
+                st.bg_color = None;
+            }
+            st.borders.bottom = BorderLine::Thin;
+            st.borders.color = Some(bdr_col);
+            if r == max_r {
+                st.borders.bottom = BorderLine::Medium;
+            }
+        });
+    }
+
+    if enable_filter {
+        wb.sheets[sheet_idx].filter.enabled = true;
+        wb.sheets[sheet_idx].filter.header_row = r0;
+    }
+    wb.dirty = true;
+    max_r - r0 + 1
+}
+
+// ======================= HIZLI DOLDURMA / FLASH FILL (Ctrl+E — v5.0) =======================
+
+#[derive(Clone, Debug)]
+enum FlashPattern {
+    Upper(usize),
+    Lower(usize),
+    PrefixBefore { src_col: usize, delim: String },
+    SuffixAfter { src_col: usize, delim: String },
+    FirstWord(usize),
+    LastWord(usize),
+    InitialAndLast(usize),
+    ConcatTwo { c1: usize, sep: String, c2: usize },
+}
+
+/// MS Excel `Hızlı Doldurma (Ctrl+E)`: hedef sütundaki örnek hücre(ler)den sol sütunlarla
+/// olan örüntüyü otomatik çıkarır ve sütunun geri kalanını milisaniyede doldurur!
+pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize) -> Result<usize, String> {
+    if sheet_idx >= wb.sheets.len() || target_col == 0 {
+        return Err("Hızlı Doldurma için sol tarafta kaynak veri sütunu olmalıdır".to_string());
+    }
+    let row_count = wb.sheets[sheet_idx].row_count;
+    if row_count < 2 {
+        return Err("Doldurulacak yeterli satır yok".to_string());
+    }
+
+    // Hedef sütundaki ilk dolu veri örneğini bul (satır 1'den başlayarak, satır 0 başlık olabilir)
+    let mut example_row: Option<usize> = None;
+    let mut example_out = String::new();
+    let mut buf = String::new();
+    for r in 1..row_count.min(200) {
+        if target_col < wb.sheets[sheet_idx].col_count()
+            && !wb.sheets[sheet_idx].columns[target_col].is_cell_empty(r)
+        {
+            wb.sheets[sheet_idx].format_cell_into(r, target_col, &wb.string_pool, &wb.style_table, &mut buf);
+            if !buf.trim().is_empty() {
+                example_row = Some(r);
+                example_out = buf.trim().to_string();
+                break;
+            }
+        }
+    }
+    let Some(ex_r) = example_row else {
+        return Err("Önce hedef sütunda en az 1 örnek hücre yazın (ör. ilk satıra sonuç örneği)".to_string());
+    };
+
+    // Sol komşu sütun değerlerini oku
+    let left_c = target_col - 1;
+    let mut left_ex = String::new();
+    wb.sheets[sheet_idx].format_cell_into(ex_r, left_c, &wb.string_pool, &wb.style_table, &mut left_ex);
+    let left_ex = left_ex.trim().to_string();
+
+    let mut pattern: Option<FlashPattern> = None;
+
+    // 1. İki sol sütunun birleşimi mi? (ör. Ad + " " + Soyad)
+    if target_col >= 2 {
+        let c1 = target_col - 2;
+        let c2 = target_col - 1;
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        wb.sheets[sheet_idx].format_cell_into(ex_r, c1, &wb.string_pool, &wb.style_table, &mut s1);
+        wb.sheets[sheet_idx].format_cell_into(ex_r, c2, &wb.string_pool, &wb.style_table, &mut s2);
+        let (t1, t2) = (s1.trim(), s2.trim());
+        if !t1.is_empty() && !t2.is_empty() && example_out.starts_with(t1) && example_out.ends_with(t2) {
+            let mid_start = t1.len();
+            let mid_end = example_out.len().saturating_sub(t2.len());
+            if mid_end >= mid_start {
+                let sep = example_out[mid_start..mid_end].to_string();
+                pattern = Some(FlashPattern::ConcatTwo { c1, sep, c2 });
+            }
+        }
+    }
+
+    // 2. Tek sol sütun dönüşümleri
+    if pattern.is_none() && !left_ex.is_empty() {
+        if example_out == left_ex.to_uppercase() && example_out != left_ex {
+            pattern = Some(FlashPattern::Upper(left_c));
+        } else if example_out == left_ex.to_lowercase() && example_out != left_ex {
+            pattern = Some(FlashPattern::Lower(left_c));
+        } else {
+            // Ayırıcı bazlı önek/sonek (`-`, `_`, `/`, `@`, `.`, ` `)
+            for delim in ["-", "_", "@", "/", ".", " ", ":", ";"] {
+                if let Some((pre, suf)) = left_ex.split_once(delim) {
+                    if example_out == pre.trim() {
+                        pattern = Some(FlashPattern::PrefixBefore {
+                            src_col: left_c,
+                            delim: delim.to_string(),
+                        });
+                        break;
+                    }
+                    if example_out == suf.trim() {
+                        pattern = Some(FlashPattern::SuffixAfter {
+                            src_col: left_c,
+                            delim: delim.to_string(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Kelime çıkarımı (ilk kelime, son kelime, baş harf + soyad)
+    if pattern.is_none() && !left_ex.is_empty() {
+        let words: Vec<&str> = left_ex.split_whitespace().collect();
+        if words.len() >= 2 {
+            if example_out == words[0] {
+                pattern = Some(FlashPattern::FirstWord(left_c));
+            } else if example_out == *words.last().unwrap() {
+                pattern = Some(FlashPattern::LastWord(left_c));
+            } else if let Some(first_ch) = words[0].chars().next() {
+                let init_last = format!("{}. {}", first_ch, words.last().unwrap());
+                if example_out.eq_ignore_ascii_case(&init_last) {
+                    pattern = Some(FlashPattern::InitialAndLast(left_c));
+                }
+            }
+        }
+    }
+
+    let Some(pat) = pattern else {
+        return Err("Örnek ile sol sütun arasında eşleşen bir Hızlı Doldurma örüntüsü bulunamadı".to_string());
+    };
+
+    let mut filled = 0usize;
+    let mut b1 = String::new();
+    let mut b2 = String::new();
+    for r in 1..row_count {
+        if r == ex_r {
+            continue;
+        }
+        if target_col < wb.sheets[sheet_idx].col_count()
+            && !wb.sheets[sheet_idx].columns[target_col].is_cell_empty(r)
+        {
+            continue; // Kullanıcının zaten doldurduğu satıra dokunma
+        }
+        let val_opt: Option<String> = match &pat {
+            FlashPattern::Upper(c) => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
+                let t = b1.trim();
+                if t.is_empty() { None } else { Some(t.to_uppercase()) }
+            }
+            FlashPattern::Lower(c) => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
+                let t = b1.trim();
+                if t.is_empty() { None } else { Some(t.to_lowercase()) }
+            }
+            FlashPattern::PrefixBefore { src_col, delim } => {
+                wb.sheets[sheet_idx].format_cell_into(r, *src_col, &wb.string_pool, &wb.style_table, &mut b1);
+                b1.trim().split_once(delim.as_str()).map(|(p, _)| p.trim().to_string())
+            }
+            FlashPattern::SuffixAfter { src_col, delim } => {
+                wb.sheets[sheet_idx].format_cell_into(r, *src_col, &wb.string_pool, &wb.style_table, &mut b1);
+                b1.trim().split_once(delim.as_str()).map(|(_, s)| s.trim().to_string())
+            }
+            FlashPattern::FirstWord(c) => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
+                b1.split_whitespace().next().map(|w| w.to_string())
+            }
+            FlashPattern::LastWord(c) => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
+                b1.split_whitespace().last().map(|w| w.to_string())
+            }
+            FlashPattern::InitialAndLast(c) => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
+                let ws: Vec<&str> = b1.split_whitespace().collect();
+                if ws.len() >= 2 {
+                    ws[0].chars().next().map(|ch| format!("{}. {}", ch, ws.last().unwrap()))
+                } else {
+                    None
+                }
+            }
+            FlashPattern::ConcatTwo { c1, sep, c2 } => {
+                wb.sheets[sheet_idx].format_cell_into(r, *c1, &wb.string_pool, &wb.style_table, &mut b1);
+                wb.sheets[sheet_idx].format_cell_into(r, *c2, &wb.string_pool, &wb.style_table, &mut b2);
+                let (t1, t2) = (b1.trim(), b2.trim());
+                if t1.is_empty() && t2.is_empty() {
+                    None
+                } else {
+                    Some(format!("{}{}{}", t1, sep, t2))
+                }
+            }
+        };
+        if let Some(res) = val_opt {
+            wb.sheets[sheet_idx].set_cell_raw(
+                r,
+                target_col,
+                CellValue::parse_user_input(&res),
+                &mut wb.string_pool,
+            );
+            filled += 1;
+        }
+    }
+
+    if filled > 0 {
+        wb.sheets[sheet_idx].finalize_dimensions();
+        wb.dirty = true;
+    }
+    Ok(filled)
+}

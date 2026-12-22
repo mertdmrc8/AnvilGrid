@@ -81,12 +81,25 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         let Some(actual_path) = resolved else {
             continue;
         };
+        // Varsa sayfa bazlı _rels dosyasını oku (harici köprüler için)
+        let rels_path = if let Some((dir_part, fname)) = actual_path.rsplit_once('/') {
+            format!("{}/_rels/{}.rels", dir_part, fname)
+        } else {
+            format!("_rels/{}.rels", actual_path)
+        };
+        let sheet_rels = if archive.by_name(&rels_path).is_ok() {
+            let re = archive.by_name(&rels_path)?;
+            parse_sheet_rels(BufReader::new(re))?
+        } else {
+            Vec::new()
+        };
         let entry = archive.by_name(&actual_path)?;
         let sheet = parse_worksheet(
             name,
             BufReader::with_capacity(512 * 1024, entry),
             &sst_map,
             &parsed_styles,
+            &sheet_rels,
             &mut wb,
         )?;
         wb.sheets.push(sheet);
@@ -581,11 +594,34 @@ fn parse_workbook_sheets<R: Read>(
     Ok(sheets)
 }
 
+fn parse_sheet_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<(String, String)>, IoError> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(1024);
+    let mut rels = Vec::new();
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                if let (Some(id), Some(target)) = (attr_str(e, b"Id"), attr_str(e, b"Target")) {
+                    rels.push((id, target));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(IoError::Xml(e.to_string())),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(rels)
+}
+
 fn parse_worksheet<R: Read>(
     name: String,
     reader: BufReader<R>,
     sst_map: &[u32],
     styles: &ParsedStyles,
+    sheet_rels: &[(String, String)],
     wb: &mut Workbook,
 ) -> Result<Sheet, IoError> {
     let mut sheet = Sheet::new(name);
@@ -668,6 +704,27 @@ fn parse_worksheet<R: Read>(
                                 fill_color: fill_c,
                                 text_color: text_c,
                             });
+                        }
+                    }
+                }
+                b"tabColor" => {
+                    if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
+                        sheet.tab_color = Some(rgb);
+                    }
+                }
+                b"hyperlink" => {
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let first = ref_str.split(':').next().unwrap_or(&ref_str);
+                        if let Some((r, c)) = parse_a1_ref(first) {
+                            if let Some(loc) = attr_str(e, b"location") {
+                                sheet
+                                    .hyperlinks
+                                    .insert((r as u32, c as u32), format!("#{}", loc));
+                            } else if let Some(rid) = attr_str_local(e, b"id") {
+                                if let Some((_, url)) = sheet_rels.iter().find(|(k, _)| k == &rid) {
+                                    sheet.hyperlinks.insert((r as u32, c as u32), url.clone());
+                                }
+                            }
                         }
                     }
                 }

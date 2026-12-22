@@ -483,6 +483,31 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 state.open_name_manager_for_selection();
                                 close_now = true;
                             }
+                            let has_link = state.wb.sheets[s_idx]
+                                .hyperlinks
+                                .contains_key(&(phys_row as u32, col as u32));
+                            if matches_q("Bağlantı Köprü")
+                                && ctx_row(
+                                    ui,
+                                    &pal,
+                                    Some(Icon::GlobeLang),
+                                    if has_link { "Bağlantıyı Düzenle..." } else { "Bağlantı..." },
+                                    "",
+                                    false,
+                                    menu_w,
+                                )
+                                .clicked()
+                            {
+                                state.open_hyperlink_dialog();
+                                close_now = true;
+                            }
+                            if has_link
+                                && matches_q("Köprü Aç")
+                                && ctx_row(ui, &pal, Some(Icon::Export), "Köprü Aç", "Ctrl+Tık", false, menu_w).clicked()
+                            {
+                                state.open_hyperlink(phys_row, col);
+                                close_now = true;
+                            }
                             if matches_q("Aşağı Açılan Listeden Al")
                                 && ctx_row(
                                     ui,

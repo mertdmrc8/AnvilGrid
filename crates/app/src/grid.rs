@@ -409,6 +409,9 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 };
                 if is_err {
                     fg = Color32::from_rgb(240, 82, 82);
+                } else if state.wb.active_sheet().hyperlinks.contains_key(&(pr as u32, c as u32)) {
+                    fg = Color32::from_rgb(76, 154, 255);
+                    is_underline = true;
                 }
                 if has_text {
                     let right_pad = if is_header_row { 20.0 } else { 6.0 };
@@ -487,6 +490,15 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                             hovered_comment = Some((
                                 Pos2::new(rect.max.x + 6.0, rect.min.y),
                                 comment.clone(),
+                            ));
+                        }
+                    }
+                } else if let Some(link) = state.wb.active_sheet().hyperlinks.get(&(pr as u32, c as u32)) {
+                    if let Some(hp) = hover_pos {
+                        if rect.contains(hp) && hovered_comment.is_none() {
+                            hovered_comment = Some((
+                                Pos2::new(rect.min.x, rect.max.y + 4.0),
+                                format!("Köprü: {} (Ctrl+Tık ile aç)", link),
                             ));
                         }
                     }
@@ -601,6 +613,39 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             [Pos2::new(cells_rect.min.x, fy), Pos2::new(cells_rect.max.x, fy)],
             Stroke::new(1.5_f32, pal.excel_green_bright),
         );
+    }
+
+    // Formül Denetleme Okları (`Etkileyenleri İzle` = Mavi, `Bağımlıları İzle` = Turuncu)
+    if !state.audit_arrows.is_empty() {
+        let cell_center = |phys_r: usize, col: usize| -> Option<Pos2> {
+            let sheet = state.wb.active_sheet();
+            let &( _, sx, cw) = visible_cols.iter().find(|(c, _, _)| *c == col)?;
+            let &(_, sy) = visible_rows_layout
+                .iter()
+                .find(|(vr, _)| sheet.filter.physical_row(*vr) == Some(phys_r))?;
+            Some(Pos2::new(sx + cw * 0.5, sy + row_h * 0.5))
+        };
+        for &((r0, c0), (r1, c1), is_dep) in &state.audit_arrows {
+            if let (Some(p0), Some(p1)) = (cell_center(r0, c0), cell_center(r1, c1)) {
+                let arrow_col = if is_dep {
+                    Color32::from_rgb(245, 148, 48)
+                } else {
+                    Color32::from_rgb(56, 139, 253)
+                };
+                cell_painter.circle_filled(p0, 3.8, arrow_col);
+                cell_painter.line_segment([p0, p1], Stroke::new(1.8_f32, arrow_col));
+                let dir = (p1 - p0).normalized();
+                let perp = Vec2::new(-dir.y, dir.x);
+                let tip = p1 - dir * 3.0;
+                let left = tip - dir * 8.0 + perp * 4.0;
+                let right = tip - dir * 8.0 - perp * 4.0;
+                cell_painter.add(egui::Shape::convex_polygon(
+                    vec![tip, left, right],
+                    arrow_col,
+                    Stroke::NONE,
+                ));
+            }
+        }
     }
 
     // 2. Aktif Seçim Yeşil Çerçevesi ve Doldurma Tutamacı
@@ -995,6 +1040,10 @@ fn handle_grid_pointer(
         || state.name_manager_dialog.open
         || state.row_height_dialog.open
         || state.paste_special_open
+        || state.table_format_dialog.open
+        || state.hyperlink_dialog.open
+        || state.goal_seek_dialog.open
+        || state.error_audit_dialog.open
     {
         return;
     }
@@ -1297,7 +1346,16 @@ fn handle_grid_pointer(
                     }
                 }
 
-                let shift = ui.input(|i| i.modifiers.shift);
+                let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
+                // Ctrl+Tık köprü hücresindeyse bağlantıyı aç!
+                if ctrl && response.clicked() {
+                    if let Some(pr) = phys_row {
+                        if state.wb.active_sheet().hyperlinks.contains_key(&(pr as u32, c as u32)) {
+                            state.open_hyperlink(pr, c);
+                            return;
+                        }
+                    }
+                }
                 state.selected_extra_rows.clear();
                 state.is_full_row_selection = false;
                 if shift {
@@ -1412,6 +1470,10 @@ fn handle_grid_keyboard(
         || state.name_manager_dialog.open
         || state.row_height_dialog.open
         || state.paste_special_open
+        || state.table_format_dialog.open
+        || state.hyperlink_dialog.open
+        || state.goal_seek_dialog.open
+        || state.error_audit_dialog.open
     {
         return;
     }
@@ -1453,6 +1515,12 @@ fn handle_grid_keyboard(
     if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
         state.command_palette_open = true;
         state.command_palette_query.clear();
+        return;
+    }
+
+    // Ctrl+E : Hızlı Doldurma (Flash Fill)
+    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::E)) {
+        state.run_flash_fill();
         return;
     }
 

@@ -1,5 +1,6 @@
 //! `rustexcel-formula`: Çift dilli (Türkçe ↔ İngilizce) Excel formül motoru ve artımlı DAG.
 
+pub mod audit;
 pub mod engine;
 pub mod eval;
 pub mod lexer;
@@ -7,6 +8,7 @@ pub mod locale;
 pub mod parser;
 pub mod shift;
 
+pub use audit::{audit_sheet_errors, goal_seek, trace_dependents, trace_precedents};
 pub use engine::{FormulaEngine, RecalcReport};
 pub use eval::{eval_expr, EvalCtx, Val};
 pub use locale::{

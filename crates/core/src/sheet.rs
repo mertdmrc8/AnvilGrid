@@ -9,7 +9,7 @@ use crate::filter::{
     extract_unique_values_cascading, ColumnFilterRule, SheetFilter, UniqueColumnValues,
 };
 use crate::string_pool::StringPool;
-use crate::style::{CellStyle, RleStyleColumn, StyleId, StyleTable};
+use crate::style::{CellStyle, ColorRgb, RleStyleColumn, StyleId, StyleTable};
 use crate::undo::{BulkStorage, CompactUndoCell, DeletedRowSnapshot, UndoAction, UndoStack};
 
 pub const DEFAULT_COL_WIDTH: f32 = 96.0;
@@ -67,6 +67,10 @@ pub struct Sheet {
     pub cond_formats: Vec<CondFormatRule>,
     pub validations: Vec<DataValidation>,
     pub comments: AHashMap<(u32, u32), String>,
+    /// Hücre köprüleri (`https://...` veya dahili `#Sayfa2!A1`).
+    pub hyperlinks: AHashMap<(u32, u32), String>,
+    /// Sayfa sekmesi rengi (Excel Tab Color).
+    pub tab_color: Option<ColorRgb>,
     pub charts: Vec<ChartSpec>,
 }
 
@@ -89,6 +93,8 @@ impl Sheet {
             cond_formats: Vec::new(),
             validations: Vec::new(),
             comments: AHashMap::new(),
+            hyperlinks: AHashMap::new(),
+            tab_color: None,
             charts: Vec::new(),
         }
     }
@@ -472,6 +478,54 @@ impl Workbook {
             self.dirty = true;
         }
         removed
+    }
+
+    /// Belirtilen sayfayı kopyalar ve hemen yanına benzersiz bir isimle ekler.
+    pub fn duplicate_sheet(&mut self, idx: usize) -> Option<usize> {
+        if idx >= self.sheets.len() {
+            return None;
+        }
+        let mut copy = self.sheets[idx].clone();
+        let base = copy.name.clone();
+        let mut n = 2usize;
+        let mut cand = format!("{} ({})", base, n);
+        while self.sheets.iter().any(|s| s.name == cand) {
+            n += 1;
+            cand = format!("{} ({})", base, n);
+        }
+        copy.name = cand;
+        let new_idx = idx + 1;
+        self.sheets.insert(new_idx, copy);
+        self.active_sheet = new_idx;
+        self.dirty = true;
+        Some(new_idx)
+    }
+
+    /// Sayfayı sola (`delta = -1`) veya sağa (`delta = 1`) taşır.
+    pub fn move_sheet(&mut self, idx: usize, delta: isize) -> Option<usize> {
+        let target = idx as isize + delta;
+        if idx >= self.sheets.len() || target < 0 || target as usize >= self.sheets.len() {
+            return None;
+        }
+        let dest = target as usize;
+        let s = self.sheets.remove(idx);
+        self.sheets.insert(dest, s);
+        self.active_sheet = dest;
+        self.dirty = true;
+        Some(dest)
+    }
+
+    /// Belirtilen sayfayı siler (en az 1 sayfa kalır).
+    pub fn delete_sheet(&mut self, idx: usize) -> bool {
+        if self.sheets.len() <= 1 || idx >= self.sheets.len() {
+            return false;
+        }
+        self.sheets.remove(idx);
+        if self.active_sheet >= self.sheets.len() {
+            self.active_sheet = self.sheets.len() - 1;
+        }
+        self.dirty = true;
+        true
     }
 
     pub fn active_sheet(&self) -> &Sheet {

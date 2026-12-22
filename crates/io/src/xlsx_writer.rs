@@ -167,13 +167,13 @@ fn write_xlsx_internal(
     }
     write!(zip, "</sst>")?;
 
-    // 7. xl/worksheets/sheet{i}.xml
+    // 7. xl/worksheets/sheet{i}.xml (+ varsa harici köprüler için _rels/sheet{i}.xml.rels)
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
         let entry_name = format!("xl/worksheets/sheet{}.xml", pos + 1);
         zip.start_file(&entry_name, opts)?;
         let visible_only = only_visible_sheet.is_some();
         let is_active = pos == active_tab;
-        write_sheet_xml(
+        let ext_rels = write_sheet_xml(
             &mut zip,
             &wb.sheets[s_idx],
             &wb.string_pool,
@@ -181,6 +181,22 @@ fn write_xlsx_internal(
             is_active,
             &sheet_cf_dxf_ids[pos],
         )?;
+        if !ext_rels.is_empty() {
+            let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", pos + 1);
+            zip.start_file(&rels_name, opts)?;
+            write!(
+                zip,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            )?;
+            for (rid, url) in ext_rels {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+                    escape_xml(&url)
+                )?;
+            }
+            write!(zip, "\n</Relationships>")?;
+        }
     }
 
     zip.finish()?;
@@ -397,12 +413,20 @@ fn write_sheet_xml<W: Write>(
     visible_only: bool,
     is_active: bool,
     cf_dxf_ids: &[Option<usize>],
-) -> Result<(), IoError> {
+) -> Result<Vec<(String, String)>, IoError> {
     write!(
         w,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#
     )?;
+
+    if let Some(tc) = sheet.tab_color {
+        write!(
+            w,
+            "\n  <sheetPr><tabColor rgb=\"{}\"/></sheetPr>",
+            tc.to_argb_hex()
+        )?;
+    }
 
     let tab_sel = if is_active { " tabSelected=\"1\"" } else { "" };
     if sheet.freeze_rows > 0 || sheet.freeze_cols > 0 {
@@ -783,8 +807,32 @@ fn write_sheet_xml<W: Write>(
         write!(w, "</dataValidations>")?;
     }
 
+    // Hyperlinks (OOXML XSD sırası: dataValidations -> hyperlinks)
+    let mut ext_rels: Vec<(String, String)> = Vec::new();
+    if !visible_only && !sheet.hyperlinks.is_empty() {
+        let mut sorted: Vec<((u32, u32), &String)> =
+            sheet.hyperlinks.iter().map(|(&k, v)| (k, v)).collect();
+        sorted.sort_by_key(|&(k, _)| k);
+        write!(w, "\n  <hyperlinks>")?;
+        for ((r, c), target) in sorted {
+            let cell_ref = format!("{}{}", col_index_to_letters(c as usize), r + 1);
+            if let Some(loc) = target.strip_prefix('#') {
+                write!(
+                    w,
+                    "<hyperlink ref=\"{cell_ref}\" location=\"{}\"/>",
+                    escape_xml(loc)
+                )?;
+            } else {
+                let rid = format!("rIdH{}", ext_rels.len() + 1);
+                ext_rels.push((rid.clone(), target.clone()));
+                write!(w, "<hyperlink ref=\"{cell_ref}\" r:id=\"{rid}\"/>")?;
+            }
+        }
+        write!(w, "</hyperlinks>")?;
+    }
+
     write!(w, "\n</worksheet>")?;
-    Ok(())
+    Ok(ext_rels)
 }
 
 fn escape_xml(s: &str) -> String {
