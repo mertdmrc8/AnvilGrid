@@ -1,18 +1,29 @@
 //! MS Excel 365 (Fluent UI) üst şerit menü (`Dosya`, `Giriş`, `Ekle`, `Sayfa Düzeni`,
-//! `Formüller`, `Veri`, `Gözden Geçir`, `Görünüm`), gruplandırılmış vektörel simgeli komutlar,
-//! Ad Kutusu (`A1`) ve `× / ✓ / fx` Formül Çubuğu.
+//! `Formüller`, `Veri`, `Gözden Geçir`, `Görünüm`), canlı font/renk/kenarlık seçici açılır
+//! pencereleri, Ad Kutusu (`A1`) ve `× / ✓ / fx` Formül Çubuğu.
 
-use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustexcel_core::{parse_a1_ref, ColorRgb, HAlign, NumberFormat, Workbook};
+use egui::{
+    Align2, Color32, CornerRadius, Frame, Id, Margin, Order, Pos2, Rect, Response, Sense, Stroke,
+    Ui, Vec2,
+};
+
+use rustexcel_core::{
+    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat,
+    Workbook,
+};
 
 use crate::icons::{paint_icon, Icon};
-use crate::state::{AppState, RibbonTab};
-use crate::theme::{bold_font, regular_font, ExcelPalette, ThemeMode};
+use crate::state::{AppState, RibbonPopup, RibbonTab};
+use crate::theme::{bold_font, regular_font, ExcelPalette, ThemeMode, OFFICE_COLOR_PALETTE};
 use crate::updater;
 
-const RIBBON_CARD_HEIGHT: f32 = 86.0;
-const RIBBON_CONTENT_HEIGHT: f32 = 58.0;
+const RIBBON_CARD_HEIGHT: f32 = 92.0;
+const RIBBON_CONTENT_HEIGHT: f32 = 64.0;
+const POPUP_OPEN_FRAME_KEY: &str = "rustexcel_ribbon_popup_open_frame";
+
+const FONT_SIZES: &[u8] = &[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48];
 
 pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     let pal = state.palette();
@@ -71,10 +82,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     let selected = state.active_tab == tab;
                     if draw_tab_button(ui, &pal, tab == RibbonTab::File, selected, label).clicked() {
                         state.active_tab = tab;
+                        state.active_ribbon_popup = None;
                     }
                 }
 
-                // Sağ taraf: Güncelleme, Tema Değiştir, RAM ve Dosya Adı
+                // Sağ taraf: Tema Değiştir, Güncelleme, RAM ve Dosya Adı + Sürüm
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mode_icon = match state.theme_mode {
                         ThemeMode::Dark => Icon::ThemeSun,
@@ -106,7 +118,6 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             state.update_modal_open = true;
                         }
                     } else {
-                        // Her sekmeden 1 tıkla erişilebilen "Güncellemeleri Denetle" tuşu!
                         ui.add_space(4.0);
                         let lbl_col = if pal.dark {
                             pal.text_primary
@@ -183,7 +194,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
             });
         });
 
-    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı — sıfır siyah boşluk, sıfır kaydırma çubuğu!
+    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı
     egui::TopBottomPanel::top("excel_ribbon")
         .exact_height(RIBBON_CARD_HEIGHT + 8.0)
         .resizable(false)
@@ -229,7 +240,6 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Ad Kutusu (A1)
                     let nb_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.name_box_buffer)
                             .desired_width(84.0)
@@ -258,8 +268,9 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
 
                     ui.add_space(4.0);
 
-                    // [×] İptal, [✓] Onayla, [fx] İşlev düğmeleri (ekran görüntülerindeki gibi)
-                    if formula_bar_btn(ui, &pal, Icon::CancelX, "Düzenlemeyi İptal Et (Esc)").clicked() {
+                    if formula_bar_btn(ui, &pal, Icon::CancelX, "Düzenlemeyi İptal Et (Esc)")
+                        .clicked()
+                    {
                         state.editing = false;
                         state.formula_bar_focused = false;
                         state.sync_formula_bar_from_selection();
@@ -267,7 +278,9 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if formula_bar_btn(ui, &pal, Icon::CheckOk, "Değeri Onayla (Enter)").clicked() {
                         state.commit_edit();
                     }
-                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "Formül Sekmesine Git").clicked() {
+                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "Formül Sekmesine Git")
+                        .clicked()
+                    {
                         state.active_tab = RibbonTab::Formulas;
                     }
 
@@ -298,7 +311,465 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+// ======================= AÇILIR ŞERİT SEÇİCİLERİ (FONT / RENK / KENARLIK) =======================
+
+fn toggle_ribbon_popup(ctx: &egui::Context, state: &mut AppState, popup: RibbonPopup) {
+    let same_kind = match (&state.active_ribbon_popup, &popup) {
+        (Some(RibbonPopup::FontPicker(_)), RibbonPopup::FontPicker(_))
+        | (Some(RibbonPopup::FillColor(_)), RibbonPopup::FillColor(_))
+        | (Some(RibbonPopup::FontColor(_)), RibbonPopup::FontColor(_))
+        | (Some(RibbonPopup::BorderMenu(_)), RibbonPopup::BorderMenu(_)) => true,
+        _ => false,
+    };
+    if same_kind {
+        state.active_ribbon_popup = None;
+    } else {
+        state.active_ribbon_popup = Some(popup);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(POPUP_OPEN_FRAME_KEY), ctx.cumulative_pass_nr())
+        });
+    }
+}
+
+/// Şerit açılır pencerelerini (Font seçici, Dolgu rengi, Yazı rengi, Kenarlık menüsü) çizer.
+pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
+    let Some(popup) = state.active_ribbon_popup else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.active_ribbon_popup = None;
+        return;
+    }
+
+    let pal = state.palette();
+    let screen = ctx.screen_rect();
+    let mut close_now = false;
+
+    let area_pos = match popup {
+        RibbonPopup::FontPicker(p) => Pos2::new(p.x.min(screen.max.x - 270.0).max(8.0), p.y),
+        RibbonPopup::FillColor(p) | RibbonPopup::FontColor(p) => {
+            Pos2::new(p.x.min(screen.max.x - 230.0).max(8.0), p.y)
+        }
+        RibbonPopup::BorderMenu(p) => Pos2::new(p.x.min(screen.max.x - 235.0).max(8.0), p.y),
+    };
+
+    let area_resp = egui::Area::new(Id::new("ribbon_floating_popup"))
+        .order(Order::Foreground)
+        .fixed_pos(area_pos)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.ribbon_card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                })
+                .show(ui, |ui| match popup {
+                    RibbonPopup::FontPicker(_) => {
+                        close_now = draw_font_picker_body(ui, &pal, state);
+                    }
+                    RibbonPopup::FillColor(_) => {
+                        close_now = draw_color_picker_body(ui, &pal, state, true);
+                    }
+                    RibbonPopup::FontColor(_) => {
+                        close_now = draw_color_picker_body(ui, &pal, state, false);
+                    }
+                    RibbonPopup::BorderMenu(_) => {
+                        close_now = draw_border_menu_body(ui, &pal, state);
+                    }
+                });
+        });
+
+    // Açıldığı karede kapanmasını önle; sonraki karede dış tıklamada kapat
+    let opened_frame: u64 = ctx
+        .data(|d| d.get_temp(Id::new(POPUP_OPEN_FRAME_KEY)))
+        .unwrap_or(0);
+    if !close_now && opened_frame != ctx.cumulative_pass_nr() {
+        let clicked_outside = ctx.input(|i| {
+            if !i.pointer.any_pressed() {
+                return false;
+            }
+            match i.pointer.interact_pos() {
+                Some(pos) => !area_resp.response.rect.contains(pos),
+                None => false,
+            }
+        });
+        if clicked_outside {
+            close_now = true;
+        }
+    }
+
+    if close_now {
+        state.active_ribbon_popup = None;
+    }
+}
+
+fn draw_font_picker_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut picked = false;
+    let current_font = state.active_cell_style().font_name;
+
+    ui.set_width(248.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "Yazı Tipleri ({} kurulu)",
+                state.fonts.family_names.len()
+            ))
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+        );
+    });
+    ui.add_space(4.0);
+
+    ui.add(
+        egui::TextEdit::singleline(&mut state.font_search_query)
+            .hint_text("Font ara (Aptos, Calibri, Arial...)")
+            .desired_width(244.0)
+            .font(regular_font(12.0)),
+    );
+    ui.add_space(4.0);
+
+    let q = state.font_search_query.trim().to_lowercase();
+    let filtered: Vec<String> = state
+        .fonts
+        .family_names
+        .iter()
+        .filter(|name| q.is_empty() || name.to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+
+    if filtered.is_empty() {
+        ui.label(
+            egui::RichText::new("Eşleşen font bulunamadı.")
+                .font(regular_font(11.5))
+                .color(pal.text_muted),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .auto_shrink([false, false])
+            .show_rows(ui, 24.0, filtered.len(), |ui, range| {
+                for idx in range {
+                    let name = &filtered[idx];
+                    let is_cur = name.eq_ignore_ascii_case(&current_font);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(236.0, 23.0), Sense::click());
+                    if is_cur {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), pal.btn_active_bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, pal.excel_green_bright),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
+                    }
+                    let txt = if is_cur {
+                        format!("✓  {}", name)
+                    } else {
+                        name.clone()
+                    };
+                    ui.painter().text(
+                        Pos2::new(rect.min.x + 8.0, rect.center().y.round()),
+                        Align2::LEFT_CENTER,
+                        txt,
+                        if is_cur {
+                            bold_font(12.0)
+                        } else {
+                            regular_font(12.0)
+                        },
+                        pal.text_primary,
+                    );
+                    if resp.clicked() {
+                        let chosen = name.clone();
+                        state.apply_style_to_selection(|st| st.font_name = chosen.clone());
+                        state.status_message = format!("Yazı tipi değiştirildi: {}", name);
+                        picked = true;
+                    }
+                }
+            });
+    }
+    picked
+}
+
+fn draw_color_picker_body(
+    ui: &mut Ui,
+    pal: &ExcelPalette,
+    state: &mut AppState,
+    is_fill: bool,
+) -> bool {
+    let mut picked = false;
+    ui.set_width(210.0);
+
+    let title = if is_fill {
+        "Dolgu Rengi (MS Office)"
+    } else {
+        "Yazı Tipi Rengi (MS Office)"
+    };
+    ui.label(
+        egui::RichText::new(title)
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.add_space(6.0);
+
+    let swatch_sz = Vec2::splat(22.0);
+    for row in OFFICE_COLOR_PALETTE {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for &c in *row {
+                let c32 = Color32::from_rgb(c.r, c.g, c.b);
+                let (rect, resp) = ui.allocate_exact_size(swatch_sz, Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::same(3), c32);
+                let border_col = if resp.hovered() {
+                    pal.excel_green_bright
+                } else {
+                    Color32::from_gray(115)
+                };
+                let stroke_w = if resp.hovered() { 2.0_f32 } else { 1.0_f32 };
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(3),
+                    Stroke::new(stroke_w, border_col),
+                    egui::StrokeKind::Inside,
+                );
+                if resp.clicked() {
+                    if is_fill {
+                        state.last_fill_color = c;
+                        state.apply_style_to_selection(|st| st.bg_color = Some(c));
+                        state.status_message = "Hücre dolgu rengi uygulandı".to_string();
+                    } else {
+                        state.last_font_color = c;
+                        state.apply_style_to_selection(|st| st.font_color = Some(c));
+                        state.status_message = "Yazı tipi rengi uygulandı".to_string();
+                    }
+                    picked = true;
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let clear_label = if is_fill {
+        "Dolgu Yok (Temizle)"
+    } else {
+        "Otomatik Renk"
+    };
+    if popup_action_row(ui, pal, clear_label, 206.0).clicked() {
+        if is_fill {
+            state.apply_style_to_selection(|st| st.bg_color = None);
+            state.status_message = "Hücre dolgusu temizlendi".to_string();
+        } else {
+            state.apply_style_to_selection(|st| st.font_color = None);
+            state.status_message = "Yazı rengi otomatik yapıldı".to_string();
+        }
+        picked = true;
+    }
+
+    picked
+}
+
+fn draw_border_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut picked = false;
+    ui.set_width(214.0);
+    ui.label(
+        egui::RichText::new("Kenarlık Seçenekleri")
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.add_space(4.0);
+
+    let col = state.last_border_color;
+    let items: [(&str, u8); 9] = [
+        ("⊞  Tüm Kenarlıklar", 0),
+        ("□  Dış Kenarlıklar", 1),
+        ("▣  Kalın Dış Kenarlık", 2),
+        ("▁  Alt Kenarlık", 3),
+        ("▔  Üst Kenarlık", 4),
+        ("▏  Sol Kenarlık", 5),
+        ("▕  Sağ Kenarlık", 6),
+        ("═  Çift Alt Kenarlık", 7),
+        ("✕  Kenarlık Yok (Temizle)", 8),
+    ];
+
+    for (label, id) in items {
+        if popup_action_row(ui, pal, label, 210.0).clicked() {
+            match id {
+                0 => state.apply_style_to_selection(|st| {
+                    st.borders = CellBorders::all(BorderLine::Thin, col);
+                }),
+                1 => state.apply_outside_border(BorderLine::Thin, col),
+                2 => state.apply_outside_border(BorderLine::Thick, col),
+                3 => state.apply_style_to_selection(|st| {
+                    st.borders.bottom = BorderLine::Thin;
+                    st.borders.color = col;
+                }),
+                4 => state.apply_style_to_selection(|st| {
+                    st.borders.top = BorderLine::Thin;
+                    st.borders.color = col;
+                }),
+                5 => state.apply_style_to_selection(|st| {
+                    st.borders.left = BorderLine::Thin;
+                    st.borders.color = col;
+                }),
+                6 => state.apply_style_to_selection(|st| {
+                    st.borders.right = BorderLine::Thin;
+                    st.borders.color = col;
+                }),
+                7 => state.apply_style_to_selection(|st| {
+                    st.borders.bottom = BorderLine::Double;
+                    st.borders.color = col;
+                }),
+                _ => state.apply_style_to_selection(|st| {
+                    st.borders = CellBorders::default();
+                }),
+            }
+            state.status_message = format!("Kenarlık uygulandı: {}", label.trim());
+            picked = true;
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Kenarlık Çizgi Rengi")
+            .font(regular_font(10.5))
+            .color(pal.text_muted),
+    );
+    ui.add_space(3.0);
+
+    let border_colors: [(Option<ColorRgb>, Color32, &str); 8] = [
+        (None, pal.icon_stroke, "Otomatik"),
+        (Some(ColorRgb::new(0, 0, 0)), Color32::BLACK, "Siyah"),
+        (Some(ColorRgb::new(255, 255, 255)), Color32::WHITE, "Beyaz"),
+        (
+            Some(ColorRgb::new(128, 128, 128)),
+            Color32::from_rgb(128, 128, 128),
+            "Gri",
+        ),
+        (
+            Some(ColorRgb::new(33, 115, 70)),
+            Color32::from_rgb(33, 115, 70),
+            "Excel Yeşil",
+        ),
+        (
+            Some(ColorRgb::new(0, 112, 192)),
+            Color32::from_rgb(0, 112, 192),
+            "Mavi",
+        ),
+        (
+            Some(ColorRgb::new(192, 0, 0)),
+            Color32::from_rgb(192, 0, 0),
+            "Kırmızı",
+        ),
+        (
+            Some(ColorRgb::new(237, 125, 49)),
+            Color32::from_rgb(237, 125, 49),
+            "Turuncu",
+        ),
+    ];
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+        for (opt_rgb, preview, tip) in border_colors {
+            let selected = state.last_border_color == opt_rgb;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(3), preview);
+            let stroke_col = if selected || resp.hovered() {
+                pal.excel_green_bright
+            } else {
+                Color32::from_gray(115)
+            };
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(3),
+                Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+            if resp.on_hover_text(tip).clicked() {
+                state.last_border_color = opt_rgb;
+                state.apply_style_to_selection(|st| {
+                    if st.borders.any() {
+                        st.borders.color = opt_rgb;
+                    }
+                });
+                state.status_message = format!("Kenarlık rengi: {}", tip);
+            }
+        }
+    });
+
+    picked
+}
+
+fn popup_action_row(ui: &mut Ui, pal: &ExcelPalette, label: &str, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    if resp.hovered() {
+        paint_hover_plate(ui.painter(), rect, pal, 4);
+    }
+    ui.painter().text(
+        Pos2::new(rect.min.x + 8.0, rect.center().y.round()),
+        Align2::LEFT_CENTER,
+        label,
+        regular_font(12.0),
+        pal.text_primary,
+    );
+    resp
+}
+
 // ======================= YARDIMCI BİLEŞENLER =======================
+
+fn hover_border_color(pal: &ExcelPalette) -> Color32 {
+    if pal.dark {
+        Color32::from_rgb(86, 86, 86)
+    } else {
+        Color32::from_rgb(182, 206, 192)
+    }
+}
+
+/// MS Excel 365 hover vurgusu: yumuşak arka plan + 1px ince çerçeve ile bölmeye tam oturur.
+fn paint_hover_plate(painter: &egui::Painter, rect: Rect, pal: &ExcelPalette, radius: u8) {
+    painter.rect_filled(rect, CornerRadius::same(radius), pal.btn_hover_bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, hover_border_color(pal)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_active_plate(painter: &egui::Painter, rect: Rect, pal: &ExcelPalette, radius: u8) {
+    painter.rect_filled(rect, CornerRadius::same(radius), pal.btn_active_bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, pal.excel_green_bright),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn measure_text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .size()
+        .x
+}
 
 fn draw_tab_button(
     ui: &mut Ui,
@@ -307,7 +778,12 @@ fn draw_tab_button(
     selected: bool,
     label: &str,
 ) -> Response {
-    let text_w = label.chars().count() as f32 * 7.2 + 18.0;
+    let font = if selected {
+        bold_font(12.0)
+    } else {
+        regular_font(12.0)
+    };
+    let text_w = measure_text_width(ui, label, font.clone()) + 20.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w.max(48.0), 28.0), Sense::click());
     let painter = ui.painter();
 
@@ -315,7 +791,7 @@ fn draw_tab_button(
         painter.rect_filled(rect, CornerRadius::same(4), pal.excel_green);
     } else if resp.hovered() && !selected {
         let hover_bg = if pal.dark {
-            Color32::from_rgb(46, 46, 46)
+            Color32::from_rgb(48, 48, 48)
         } else {
             Color32::from_rgb(24, 92, 55)
         };
@@ -332,11 +808,6 @@ fn draw_tab_button(
         Color32::WHITE
     };
 
-    let font = if selected {
-        bold_font(12.0)
-    } else {
-        regular_font(12.0)
-    };
     painter.text(
         Pos2::new(rect.center().x.round(), rect.center().y.round()),
         Align2::CENTER_CENTER,
@@ -345,7 +816,6 @@ fn draw_tab_button(
         text_col,
     );
 
-    // Excel 365 alt yeşil seçim çizgisi
     if selected && !is_file {
         let line_col = if pal.dark {
             pal.excel_green_bright
@@ -373,7 +843,7 @@ fn top_icon_btn(
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 25),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
         );
     }
     paint_icon(ui.painter(), rect.shrink(4.0), icon, color, accent);
@@ -383,8 +853,7 @@ fn top_icon_btn(
 fn formula_bar_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), pal.btn_hover_bg);
+        paint_hover_plate(ui.painter(), rect, pal, 3);
     }
     paint_icon(
         ui.painter(),
@@ -396,50 +865,50 @@ fn formula_bar_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, tooltip: &str) -
     resp.on_hover_text(tooltip)
 }
 
-/// MS Excel şerit grubu: yalnızca kendi içeriği kadar genişler (ekranı şişirmez!),
-/// alt grup adını grubun tam ortasına keskin şekilde çizer ve sağa ince ayırıcı ekler.
+/// MS Excel 365 şerit grubu: yalnızca içeriği kadar genişler, alt grup başlığını tam ortaya
+/// çizer ve sağa tam boy ince dikey ayırıcı yerleştirir.
 fn ribbon_group(
     ui: &mut Ui,
     pal: &ExcelPalette,
     title: &str,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let min_title_w = (title.chars().count() as f32 * 6.2 + 12.0).max(48.0);
+    let min_title_w = (measure_text_width(ui, title, regular_font(10.5)) + 14.0).max(52.0);
     let inner = ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
         ui.set_min_width(min_title_w);
         ui.set_min_height(RIBBON_CONTENT_HEIGHT + 16.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
             ui.set_min_height(RIBBON_CONTENT_HEIGHT);
             add_contents(ui);
         });
-        // Grup başlığı için 14px alt boşluk ayır (genişliği şişirmeden!)
         ui.allocate_exact_size(Vec2::new(min_title_w, 14.0), Sense::hover());
     });
 
-    // Grup başlığını grubun gerçek sınırının tam altına ortala
     let grect = inner.response.rect;
     ui.painter().text(
-        Pos2::new(grect.center().x.round(), (grect.max.y - 7.0).round()),
+        Pos2::new(grect.center().x.round(), (grect.max.y - 6.0).round()),
         Align2::CENTER_CENTER,
         title,
         regular_font(10.5),
         pal.ribbon_group_label,
     );
 
-    // Sağ dikey ayırıcı çizgi
     let (sep_rect, _) =
-        ui.allocate_exact_size(Vec2::new(10.0, RIBBON_CONTENT_HEIGHT + 14.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(9.0, RIBBON_CONTENT_HEIGHT + 14.0), Sense::hover());
     let x = sep_rect.center().x.round();
     ui.painter().line_segment(
         [
-            Pos2::new(x, sep_rect.min.y + 4.0),
-            Pos2::new(x, sep_rect.max.y - 4.0),
+            Pos2::new(x, sep_rect.min.y + 3.0),
+            Pos2::new(x, sep_rect.max.y - 3.0),
         ],
         Stroke::new(1.0_f32, pal.ribbon_divider),
     );
 }
 
-/// Büyük dikey Excel şerit düğmesi (üstte 24px vektör simge, altta 1 veya 2 satır anlaşılır yazı).
+/// Büyük dikey Excel 365 şerit düğmesi: gerçek ölçülmüş metin genişliği, 24px ortalanmış simge
+/// ve bölmeye tam oturan hover/aktif vurgulama.
 #[allow(clippy::too_many_arguments)]
 fn big_btn(
     ui: &mut Ui,
@@ -452,8 +921,11 @@ fn big_btn(
     enabled: bool,
     tooltip: &str,
 ) -> Response {
-    let max_chars = line1.chars().count().max(line2.chars().count());
-    let width = ((max_chars as f32 * 6.5) + 18.0).clamp(54.0, 118.0);
+    let f = regular_font(11.0);
+    let w1 = measure_text_width(ui, line1, f.clone());
+    let w2 = measure_text_width(ui, line2, f.clone());
+    let width = (w1.max(w2) + 16.0).clamp(50.0, 108.0).round();
+
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, RIBBON_CONTENT_HEIGHT), sense);
     let painter = ui.painter();
@@ -465,16 +937,18 @@ fn big_btn(
             pal.danger_red
         };
         painter.rect_filled(rect, CornerRadius::same(4), fill);
+        if resp.hovered() {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, Color32::from_rgb(255, 160, 160)),
+                egui::StrokeKind::Inside,
+            );
+        }
     } else if active && enabled {
-        painter.rect_filled(rect, CornerRadius::same(4), pal.btn_active_bg);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, pal.excel_green_bright),
-            egui::StrokeKind::Inside,
-        );
+        paint_active_plate(painter, rect, pal, 4);
     } else if resp.hovered() && enabled {
-        painter.rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
+        paint_hover_plate(painter, rect, pal, 4);
     }
 
     let icon_color = if !enabled {
@@ -499,10 +973,13 @@ fn big_btn(
         pal.text_primary
     };
 
-    let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.center().x, rect.min.y + 18.0),
-        Vec2::splat(22.0),
-    );
+    let icon_center_y = if line2.is_empty() {
+        rect.min.y + 22.0
+    } else {
+        rect.min.y + 19.0
+    };
+    let icon_rect =
+        Rect::from_center_size(Pos2::new(rect.center().x, icon_center_y), Vec2::splat(24.0));
     paint_icon(painter, icon_rect, icon, icon_color, accent);
 
     if line2.is_empty() {
@@ -510,7 +987,7 @@ fn big_btn(
             Pos2::new(rect.center().x.round(), (rect.max.y - 16.0).round()),
             Align2::CENTER_CENTER,
             line1,
-            regular_font(11.0),
+            f,
             text_color,
         );
     } else {
@@ -518,14 +995,14 @@ fn big_btn(
             Pos2::new(rect.center().x.round(), (rect.max.y - 21.0).round()),
             Align2::CENTER_CENTER,
             line1,
-            regular_font(11.0),
+            f.clone(),
             text_color,
         );
         painter.text(
             Pos2::new(rect.center().x.round(), (rect.max.y - 8.0).round()),
             Align2::CENTER_CENTER,
             line2,
-            regular_font(11.0),
+            f,
             text_color,
         );
     }
@@ -533,22 +1010,30 @@ fn big_btn(
     resp.on_hover_text(tooltip)
 }
 
-/// Yatay kompakt simge + yazı düğmesi (üst üste 2 veya 3 satır yığınlar için).
+/// Yatay kompakt simge + yazı düğmesi (3 satırlı dikey yığınlarda 20px × 3 + 4px = 64px tam oturur).
 fn small_row_btn(
     ui: &mut Ui,
     pal: &ExcelPalette,
     icon: Icon,
     label: &str,
+    active: bool,
     enabled: bool,
+    fixed_width: f32,
     tooltip: &str,
 ) -> Response {
-    let w = (label.chars().count() as f32 * 6.5 + 30.0).clamp(76.0, 148.0);
+    let w = if fixed_width > 0.0 {
+        fixed_width
+    } else {
+        (measure_text_width(ui, label, regular_font(11.0)) + 28.0).clamp(68.0, 140.0)
+    };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.round(), 20.0), sense);
     let painter = ui.painter();
 
-    if resp.hovered() && enabled {
-        painter.rect_filled(rect, CornerRadius::same(3), pal.btn_hover_bg);
+    if active && enabled {
+        paint_active_plate(painter, rect, pal, 4);
+    } else if resp.hovered() && enabled {
+        paint_hover_plate(painter, rect, pal, 4);
     }
 
     let col = if enabled {
@@ -567,7 +1052,10 @@ fn small_row_btn(
         col
     };
 
-    let icon_rect = Rect::from_min_size(Pos2::new(rect.min.x + 3.0, rect.min.y + 2.0), Vec2::splat(15.0));
+    let icon_rect = Rect::from_center_size(
+        Pos2::new((rect.min.x + 11.0).round(), rect.center().y.round()),
+        Vec2::splat(15.0),
+    );
     paint_icon(painter, icon_rect, icon, col, acc);
     painter.text(
         Pos2::new((rect.min.x + 22.0).round(), rect.center().y.round()),
@@ -579,7 +1067,7 @@ fn small_row_btn(
     resp.on_hover_text(tooltip)
 }
 
-/// Yalnızca simgeli kompakt 24×24 düğme (Yazı Tipi / Hizalama / Sayı satırları için).
+/// Yalnızca simgeli kompakt 24×24 düğme (bölmeye tam oturan hover + aktif vurgu).
 fn mini_icon_btn(
     ui: &mut Ui,
     pal: &ExcelPalette,
@@ -590,13 +1078,13 @@ fn mini_icon_btn(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
     let painter = ui.painter();
     if active {
-        painter.rect_filled(rect, CornerRadius::same(3), pal.btn_active_bg);
+        paint_active_plate(painter, rect, pal, 4);
     } else if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(3), pal.btn_hover_bg);
+        paint_hover_plate(painter, rect, pal, 4);
     }
     paint_icon(
         painter,
-        rect.shrink(3.0),
+        rect.shrink(3.5),
         icon,
         pal.icon_stroke,
         pal.excel_green_bright,
@@ -604,11 +1092,137 @@ fn mini_icon_btn(
     resp.on_hover_text(tooltip)
 }
 
+/// İki parçalı MS Excel düğmesi: sol (24×24) hızlı uygular, sağ `▾` (13×24) açılır menüyü açar.
+/// Dönen değer: `(ana_tıklandı, ok_tıklandı, açılır_pencere_konumu)`.
+fn split_icon_dropdown_btn(
+    ui: &mut Ui,
+    pal: &ExcelPalette,
+    icon: Icon,
+    active: bool,
+    main_tip: &str,
+    drop_tip: &str,
+) -> (bool, bool, Pos2) {
+    let (total_rect, _) = ui.allocate_exact_size(Vec2::new(37.0, 24.0), Sense::hover());
+    let left_rect = Rect::from_min_max(
+        total_rect.min,
+        Pos2::new(total_rect.min.x + 24.0, total_rect.max.y),
+    );
+    let right_rect = Rect::from_min_max(
+        Pos2::new(total_rect.min.x + 24.0, total_rect.min.y),
+        total_rect.max,
+    );
+
+    let left_id = ui.id().with("split_l").with(total_rect.min.x as i32);
+    let right_id = ui.id().with("split_r").with(total_rect.min.x as i32);
+    let left_resp = ui.interact(left_rect, left_id, Sense::click());
+    let right_resp = ui.interact(right_rect, right_id, Sense::click());
+
+    let painter = ui.painter();
+    let any_hover = left_resp.hovered() || right_resp.hovered();
+
+    if active {
+        paint_active_plate(painter, total_rect, pal, 4);
+    } else if any_hover {
+        paint_hover_plate(painter, total_rect, pal, 4);
+        // Hover olunan yarımı ekstra hafif vurgula + orta ayırıcı çiz
+        let sub_rect = if left_resp.hovered() {
+            left_rect
+        } else {
+            right_rect
+        };
+        painter.rect_filled(
+            sub_rect.shrink(1.0),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 14 } else { 22 }),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(left_rect.max.x.round(), total_rect.min.y + 3.0),
+                Pos2::new(left_rect.max.x.round(), total_rect.max.y - 3.0),
+            ],
+            Stroke::new(1.0_f32, hover_border_color(pal)),
+        );
+    }
+
+    paint_icon(
+        painter,
+        Rect::from_center_size(left_rect.center(), Vec2::splat(17.0)),
+        icon,
+        pal.icon_stroke,
+        pal.excel_green_bright,
+    );
+
+    // Sağ kısımda keskin küçük aşağı ok (▾)
+    let cx = right_rect.center().x.round();
+    let cy = right_rect.center().y.round();
+    let chev = Stroke::new(1.3_f32, pal.text_muted);
+    painter.line_segment([Pos2::new(cx - 3.0, cy - 1.5), Pos2::new(cx, cy + 2.0)], chev);
+    painter.line_segment([Pos2::new(cx + 3.0, cy - 1.5), Pos2::new(cx, cy + 2.0)], chev);
+
+    let l_clicked = left_resp.on_hover_text(main_tip).clicked();
+    let r_clicked = right_resp.on_hover_text(drop_tip).clicked();
+    (
+        l_clicked,
+        r_clicked,
+        Pos2::new(total_rect.min.x, total_rect.max.y + 4.0),
+    )
+}
+
+/// Stil galerisi için kompakt canlı önizlemeli düğme (Normal, Başlık, İyi, Kötü, Nötr, Vurgu).
+fn style_preset_chip(
+    ui: &mut Ui,
+    pal: &ExcelPalette,
+    label: &str,
+    bg: Color32,
+    fg: Color32,
+    bold: bool,
+    width: f32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    let border = if resp.hovered() {
+        pal.excel_green_bright
+    } else {
+        pal.input_border
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(if resp.hovered() { 1.5_f32 } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(rect.center().x.round(), rect.center().y.round()),
+        Align2::CENTER_CENTER,
+        label,
+        if bold {
+            bold_font(11.0)
+        } else {
+            regular_font(11.0)
+        },
+        fg,
+    );
+    resp
+}
+
 // ======================= SEKMELER =======================
 
 fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     ribbon_group(ui, pal, "Çalışma Kitabı", |ui| {
-        if big_btn(ui, pal, Icon::NewFile, "Yeni", "Kitap", false, false, true, "Yeni boş çalışma kitabı oluştur").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::NewFile,
+            "Yeni",
+            "Kitap",
+            false,
+            false,
+            true,
+            "Yeni boş çalışma kitabı oluştur",
+        )
+        .clicked()
+        {
             state.wb = Workbook::new_empty();
             state.scroll_x = 0.0;
             state.scroll_y = 0.0;
@@ -616,13 +1230,49 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.sync_formula_bar_from_selection();
             state.status_message = "Yeni çalışma kitabı oluşturuldu".to_string();
         }
-        if big_btn(ui, pal, Icon::OpenFolder, "Dosya", "Aç", true, false, true, "XLSX, XLSM, XLSB, XLS, CSV, TSV, ODS aç (Ctrl+O)").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::OpenFolder,
+            "Dosya",
+            "Aç",
+            true,
+            false,
+            true,
+            "XLSX, XLSM, XLSB, XLS, CSV, TSV, ODS aç (Ctrl+O)",
+        )
+        .clicked()
+        {
             state.start_open_file_dialog();
         }
-        if big_btn(ui, pal, Icon::Save, "Kaydet", "", false, false, true, "Mevcut dosyayı kaydet (Ctrl+S)").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Save,
+            "Kaydet",
+            "",
+            false,
+            false,
+            true,
+            "Mevcut dosyayı kaydet (Ctrl+S)",
+        )
+        .clicked()
+        {
             state.save_current_or_prompt(false);
         }
-        if big_btn(ui, pal, Icon::Save, "Farklı", "Kaydet", false, false, true, "Yeni XLSX veya CSV olarak kaydet").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::SaveAs,
+            "Farklı",
+            "Kaydet",
+            false,
+            false,
+            true,
+            "Yeni XLSX veya CSV olarak kaydet",
+        )
+        .clicked()
+        {
             state.save_current_or_prompt(true);
         }
     });
@@ -667,92 +1317,271 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 }
 
 fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
+    let active_st = state.active_cell_style();
+
     // 1. Pano
     ribbon_group(ui, pal, "Pano", |ui| {
-        if big_btn(ui, pal, Icon::Paste, "Yapıştır", "", false, false, true, "Panodan yapıştır (Ctrl+V)").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Paste,
+            "Yapıştır",
+            "",
+            false,
+            false,
+            true,
+            "Panodan yapıştır (Ctrl+V)",
+        )
+        .clicked()
+        {
             state.paste_from_clipboard();
         }
         ui.vertical(|ui| {
-            if small_row_btn(ui, pal, Icon::Cut, "Kes", true, "Kopyala ve temizle").clicked() {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(ui, pal, Icon::Cut, "Kes", false, true, 108.0, "Kopyala ve temizle (Ctrl+X)").clicked() {
                 state.copy_selection_to_clipboard();
                 state.clear_selected_cells();
             }
-            if small_row_btn(ui, pal, Icon::Copy, "Kopyala", true, "Seçimi panoya kopyala (Ctrl+C)").clicked() {
+            if small_row_btn(ui, pal, Icon::Copy, "Kopyala", false, true, 108.0, "Seçimi panoya kopyala (Ctrl+C)").clicked() {
                 state.copy_selection_to_clipboard();
             }
-            if small_row_btn(ui, pal, Icon::ClearEraser, "Temizle", true, "Seçili hücreleri temizle (Del)").clicked() {
-                state.clear_selected_cells();
+            let fp_active = state.format_painter_style.is_some();
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FormatPainter,
+                "Biçim Boyacısı",
+                fp_active,
+                true,
+                108.0,
+                "Aktif hücrenin stilini kopyala; tıkladığın bir sonraki hücreye uygular",
+            )
+            .clicked()
+            {
+                if fp_active {
+                    state.format_painter_style = None;
+                    state.status_message = "Biçim Boyacısı kapatıldı".to_string();
+                } else {
+                    state.format_painter_style = Some(active_st.clone());
+                    state.status_message =
+                        "Biçim Boyacısı aktif — biçimi uygulamak için bir hücreye tıklayın".to_string();
+                }
             }
         });
     });
 
-    // 2. Yazı Tipi
+    // 2. Yazı Tipi (Tümü canlı ve çalışır: 100+ sistem/Office fontu, boyut, K/T/A_, Kenarlık, Dolgu, Yazı Rengi)
     ribbon_group(ui, pal, "Yazı Tipi", |ui| {
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.add_space(5.0);
+
+            // Satır 1: Font Seçici + Boyut ComboBox + A↑ + A↓
             ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(pal.input_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.input_border))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Segoe UI").font(regular_font(12.0)));
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+
+                // Tıklanabilir Font Seçici Kutusu (tüm sistem & MS Office fontlarını açar)
+                let font_open = matches!(state.active_ribbon_popup, Some(RibbonPopup::FontPicker(_)));
+                let (frect, fresp) = ui.allocate_exact_size(Vec2::new(124.0, 24.0), Sense::click());
+                ui.painter().rect_filled(
+                    frect,
+                    CornerRadius::same(4),
+                    if font_open {
+                        pal.btn_active_bg
+                    } else if fresp.hovered() {
+                        pal.btn_hover_bg
+                    } else {
+                        pal.input_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    frect,
+                    CornerRadius::same(4),
+                    Stroke::new(
+                        1.0_f32,
+                        if font_open {
+                            pal.excel_green_bright
+                        } else if fresp.hovered() {
+                            hover_border_color(pal)
+                        } else {
+                            pal.input_border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                let display_font = truncate_label(&active_st.font_name, 14);
+                ui.painter().text(
+                    Pos2::new(frect.min.x + 7.0, frect.center().y.round()),
+                    Align2::LEFT_CENTER,
+                    display_font,
+                    regular_font(11.5),
+                    pal.text_primary,
+                );
+                let cx = (frect.max.x - 9.0).round();
+                let cy = frect.center().y.round();
+                let chev = Stroke::new(1.3_f32, pal.text_muted);
+                ui.painter()
+                    .line_segment([Pos2::new(cx - 3.0, cy - 1.5), Pos2::new(cx, cy + 2.0)], chev);
+                ui.painter()
+                    .line_segment([Pos2::new(cx + 3.0, cy - 1.5), Pos2::new(cx, cy + 2.0)], chev);
+
+                if fresp
+                    .on_hover_text(format!(
+                        "Yazı Tipi: {} ({} sistem & Office fontu arasından seç)",
+                        active_st.font_name,
+                        state.fonts.family_names.len()
+                    ))
+                    .clicked()
+                {
+                    state.font_search_query.clear();
+                    toggle_ribbon_popup(
+                        ui.ctx(),
+                        state,
+                        RibbonPopup::FontPicker(Pos2::new(frect.min.x, frect.max.y + 4.0)),
+                    );
+                }
+
+                // Çalışan Yazı Boyutu Seçici (8..48)
+                let mut chosen_sz = active_st.font_size;
+                egui::ComboBox::from_id_salt("ribbon_font_size_combo")
+                    .selected_text(format!("{}", chosen_sz))
+                    .width(46.0)
+                    .height(220.0)
+                    .show_ui(ui, |ui| {
+                        for &sz in FONT_SIZES {
+                            if ui
+                                .selectable_value(&mut chosen_sz, sz, format!("{}", sz))
+                                .clicked()
+                            {
+                                state.apply_style_to_selection(|st| st.font_size = sz);
+                                state.status_message = format!("Yazı boyutu {} pt yapıldı", sz);
+                            }
+                        }
                     });
-                Frame::new()
-                    .fill(pal.input_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.input_border))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("11").font(regular_font(12.0)));
-                    });
+
+                // Yazı Boyutunu Büyüt (A↑) / Küçült (A↓)
+                if mini_icon_btn(ui, pal, Icon::FontSizeUp, false, "Yazı Tipi Boyutunu Büyüt")
+                    .clicked()
+                {
+                    let next = FONT_SIZES
+                        .iter()
+                        .copied()
+                        .find(|&s| s > active_st.font_size)
+                        .unwrap_or(48);
+                    state.apply_style_to_selection(|st| st.font_size = next);
+                }
+                if mini_icon_btn(ui, pal, Icon::FontSizeDown, false, "Yazı Tipi Boyutunu Küçült")
+                    .clicked()
+                {
+                    let prev = FONT_SIZES
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&s| s < active_st.font_size)
+                        .unwrap_or(8);
+                    state.apply_style_to_selection(|st| st.font_size = prev);
+                }
             });
-            ui.add_space(4.0);
+
+            // Satır 2: Kalın, İtalik, Altı Çizili, Kenarlık ▾, Dolgu Rengi ▾, Yazı Rengi ▾
             ui.horizontal(|ui| {
-                if mini_icon_btn(ui, pal, Icon::Bold, false, "Kalın").clicked() {
-                    apply_style_toggle(state, |st| st.bold = !st.bold);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if mini_icon_btn(ui, pal, Icon::Bold, active_st.bold, "Kalın (Ctrl+B)").clicked() {
+                    let target = !active_st.bold;
+                    state.apply_style_to_selection(|st| st.bold = target);
                 }
-                if mini_icon_btn(ui, pal, Icon::Italic, false, "İtalik").clicked() {
-                    apply_style_toggle(state, |st| st.italic = !st.italic);
-                }
-                if mini_icon_btn(ui, pal, Icon::Underline, false, "Altı Çizili").clicked() {
-                    apply_style_toggle(state, |st| st.underline = !st.underline);
-                }
-                if mini_icon_btn(ui, pal, Icon::BorderGrid, false, "Kenarlık Aç/Kapat").clicked() {
-                    apply_style_toggle(state, |st| st.border_thin = !st.border_thin);
+                if mini_icon_btn(ui, pal, Icon::Italic, active_st.italic, "İtalik (Ctrl+I)")
+                    .clicked()
+                {
+                    let target = !active_st.italic;
+                    state.apply_style_to_selection(|st| st.italic = target);
                 }
                 if mini_icon_btn(
                     ui,
                     pal,
-                    Icon::FillColor(Some(Color32::from_rgb(245, 200, 66))),
-                    false,
-                    "Sarı Hücre Dolgusu",
+                    Icon::Underline,
+                    active_st.underline,
+                    "Altı Çizili (Ctrl+U)",
                 )
                 .clicked()
                 {
-                    apply_style_toggle(state, |st| st.bg_color = Some(ColorRgb::new(255, 242, 204)));
+                    let target = !active_st.underline;
+                    state.apply_style_to_selection(|st| st.underline = target);
                 }
-                if mini_icon_btn(
+
+                // Kenarlık (Sol: Tüm kenarlık aç/kapat | Sağ ▾: 9 kenarlık + renk menüsü)
+                let border_open =
+                    matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_)));
+                let (b_main, b_drop, b_pos) = split_icon_dropdown_btn(
                     ui,
                     pal,
-                    Icon::FillColor(Some(Color32::from_rgb(130, 205, 130))),
-                    false,
-                    "Yeşil Hücre Dolgusu",
-                )
-                .clicked()
-                {
-                    apply_style_toggle(state, |st| st.bg_color = Some(ColorRgb::new(226, 239, 218)));
+                    Icon::BorderGrid,
+                    active_st.borders.any() || border_open,
+                    "Tüm Kenarlıkları Aç / Kapat",
+                    "Kenarlık türünü ve çizgi rengini özelleştir",
+                );
+                if b_main {
+                    let turn_on = !active_st.borders.any();
+                    let col = state.last_border_color;
+                    state.apply_style_to_selection(|st| {
+                        st.borders = if turn_on {
+                            CellBorders::all(BorderLine::Thin, col)
+                        } else {
+                            CellBorders::default()
+                        };
+                    });
                 }
-                if mini_icon_btn(
+                if b_drop {
+                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::BorderMenu(b_pos));
+                }
+
+                // Dolgu Rengi (Sol: Son seçili rengi uygula | Sağ ▾: 40 renkli Office paleti)
+                let fill_open =
+                    matches!(state.active_ribbon_popup, Some(RibbonPopup::FillColor(_)));
+                let fill_preview = Color32::from_rgb(
+                    state.last_fill_color.r,
+                    state.last_fill_color.g,
+                    state.last_fill_color.b,
+                );
+                let (f_main, f_drop, f_pos) = split_icon_dropdown_btn(
                     ui,
                     pal,
-                    Icon::FontColor(Color32::from_rgb(220, 65, 65)),
-                    false,
-                    "Dolguyu Temizle",
-                )
-                .clicked()
-                {
-                    apply_style_toggle(state, |st| st.bg_color = None);
+                    Icon::FillBucket(fill_preview),
+                    fill_open,
+                    "Seçili dolgu rengini uygula",
+                    "40 renkli MS Office dolgu paletini aç",
+                );
+                if f_main {
+                    let c = state.last_fill_color;
+                    state.apply_style_to_selection(|st| st.bg_color = Some(c));
+                }
+                if f_drop {
+                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::FillColor(f_pos));
+                }
+
+                // Yazı Tipi Rengi (Sol: Son yazı rengini uygula | Sağ ▾: 40 renkli Office paleti)
+                let fc_open =
+                    matches!(state.active_ribbon_popup, Some(RibbonPopup::FontColor(_)));
+                let fc_preview = Color32::from_rgb(
+                    state.last_font_color.r,
+                    state.last_font_color.g,
+                    state.last_font_color.b,
+                );
+                let (fc_main, fc_drop, fc_pos) = split_icon_dropdown_btn(
+                    ui,
+                    pal,
+                    Icon::FontColor(fc_preview),
+                    fc_open,
+                    "Seçili yazı rengini uygula",
+                    "40 renkli MS Office yazı rengi paletini aç",
+                );
+                if fc_main {
+                    let c = state.last_font_color;
+                    state.apply_style_to_selection(|st| st.font_color = Some(c));
+                }
+                if fc_drop {
+                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::FontColor(fc_pos));
                 }
             });
         });
@@ -761,20 +1590,70 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     // 3. Hizalama
     ribbon_group(ui, pal, "Hizalama", |ui| {
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                if mini_icon_btn(ui, pal, Icon::AlignLeft, false, "Sola Hizala").clicked() {
-                    apply_style_toggle(state, |st| st.h_align = HAlign::Left);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignLeft,
+                    active_st.h_align == HAlign::Left,
+                    "Sola Hizala",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.h_align = HAlign::Left);
                 }
-                if mini_icon_btn(ui, pal, Icon::AlignCenter, false, "Ortala").clicked() {
-                    apply_style_toggle(state, |st| st.h_align = HAlign::Center);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignCenter,
+                    active_st.h_align == HAlign::Center,
+                    "Ortala",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.h_align = HAlign::Center);
                 }
-                if mini_icon_btn(ui, pal, Icon::AlignRight, false, "Sağa Hizala").clicked() {
-                    apply_style_toggle(state, |st| st.h_align = HAlign::Right);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignRight,
+                    active_st.h_align == HAlign::Right,
+                    "Sağa Hizala",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.h_align = HAlign::Right);
+                }
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::ClearStyle,
+                    false,
+                    "Seçili hücrelerin tüm biçimlendirmesini sıfırla",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| *st = CellStyle::default());
+                    state.status_message = "Hücre biçimleri sıfırlandı".to_string();
                 }
             });
-            ui.add_space(4.0);
-            if small_row_btn(ui, pal, Icon::WrapText, "Metni Kaydır", true, "Hücre içi metin kaydırma").clicked() {
-                apply_style_toggle(state, |st| st.wrap_text = !st.wrap_text);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::WrapText,
+                "Metni Kaydır",
+                active_st.wrap_text,
+                true,
+                105.0,
+                "Hücre içi metni kaydır",
+            )
+            .clicked()
+            {
+                let target = !active_st.wrap_text;
+                state.apply_style_to_selection(|st| st.wrap_text = target);
             }
         });
     });
@@ -782,52 +1661,309 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     // 4. Sayı
     ribbon_group(ui, pal, "Sayı", |ui| {
         ui.vertical(|ui| {
-            Frame::new()
-                .fill(pal.input_bg)
-                .stroke(Stroke::new(1.0_f32, pal.input_border))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(Margin::symmetric(10, 3))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Genel").font(regular_font(12.0)));
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.add_space(5.0);
+
+            let formats = [
+                NumberFormat::General,
+                NumberFormat::Integer,
+                NumberFormat::Decimal2,
+                NumberFormat::CurrencyTry,
+                NumberFormat::CurrencyUsd,
+                NumberFormat::Percent,
+                NumberFormat::DateTr,
+                NumberFormat::DateIso,
+            ];
+            let mut cur_fmt = active_st.num_fmt.clone();
+            egui::ComboBox::from_id_salt("ribbon_num_fmt_combo")
+                .selected_text(cur_fmt.display_label())
+                .width(114.0)
+                .show_ui(ui, |ui| {
+                    for fmt in &formats {
+                        if ui
+                            .selectable_value(&mut cur_fmt, fmt.clone(), fmt.display_label())
+                            .clicked()
+                        {
+                            let chosen = fmt.clone();
+                            state.apply_style_to_selection(|st| st.num_fmt = chosen.clone());
+                        }
+                    }
                 });
-            ui.add_space(4.0);
+
             ui.horizontal(|ui| {
-                if mini_icon_btn(ui, pal, Icon::Currency, false, "TL Para Birimi").clicked() {
-                    apply_style_toggle(state, |st| st.num_fmt = NumberFormat::CurrencyTry);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::Currency,
+                    active_st.num_fmt == NumberFormat::CurrencyTry,
+                    "TL Para Birimi (₺)",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.num_fmt = NumberFormat::CurrencyTry);
                 }
-                if mini_icon_btn(ui, pal, Icon::Percent, false, "Yüzde Biçimi").clicked() {
-                    apply_style_toggle(state, |st| st.num_fmt = NumberFormat::Percent);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::Percent,
+                    active_st.num_fmt == NumberFormat::Percent,
+                    "Yüzde Biçimi (%)",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.num_fmt = NumberFormat::Percent);
                 }
-                if mini_icon_btn(ui, pal, Icon::Decimals, false, "2 Ondalık Basamak").clicked() {
-                    apply_style_toggle(state, |st| st.num_fmt = NumberFormat::Decimal2);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::Decimals,
+                    active_st.num_fmt == NumberFormat::Decimal2,
+                    "2 Ondalık Basamak (0,00)",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.num_fmt = NumberFormat::Decimal2);
                 }
-                if mini_icon_btn(ui, pal, Icon::DateCal, false, "Tarih Biçimi (GG.AA.YYYY)").clicked() {
-                    apply_style_toggle(state, |st| st.num_fmt = NumberFormat::DateTr);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::DateCal,
+                    active_st.num_fmt == NumberFormat::DateTr,
+                    "Tarih Biçimi (GG.AA.YYYY)",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.num_fmt = NumberFormat::DateTr);
                 }
             });
         });
     });
 
-    // 5. Hücreler
-    ribbon_group(ui, pal, "Hücreler", |ui| {
-        if big_btn(ui, pal, Icon::InsertRow, "Ekle", "", false, false, true, "Seçili konumun üstüne boş satır ekle").clicked() {
-            let s_idx = state.wb.active_sheet;
-            let vr = state.selection.anchor.row;
-            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-            state.wb.sheets[s_idx].insert_empty_row(pr);
-            state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                sheet_idx: s_idx,
-                at_row: pr,
+    // 5. Stiller (Hazır MS Excel Hücre Stilleri)
+    ribbon_group(ui, pal, "Stiller", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "Normal",
+                    pal.input_bg,
+                    pal.text_primary,
+                    false,
+                    50.0,
+                )
+                .on_hover_text("Varsayılan hücre stiline dön")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| *st = CellStyle::default());
+                }
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "Başlık",
+                    Color32::from_rgb(33, 115, 70),
+                    Color32::WHITE,
+                    true,
+                    50.0,
+                )
+                .on_hover_text("Yeşil tablo başlığı (Kalın + Beyaz yazı + Alt çizgi)")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| {
+                        st.bold = true;
+                        st.bg_color = Some(ColorRgb::new(33, 115, 70));
+                        st.font_color = Some(ColorRgb::new(255, 255, 255));
+                        st.borders.bottom = BorderLine::Medium;
+                    });
+                }
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "İyi",
+                    Color32::from_rgb(198, 239, 206),
+                    Color32::from_rgb(0, 97, 0),
+                    false,
+                    44.0,
+                )
+                .on_hover_text("Olumlu / İyi vurgusu (Yeşil)")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| {
+                        st.bg_color = Some(ColorRgb::new(198, 239, 206));
+                        st.font_color = Some(ColorRgb::new(0, 97, 0));
+                    });
+                }
             });
-            state.wb.dirty = true;
-            state.sync_formula_bar_from_selection();
-        }
-        if big_btn(ui, pal, Icon::DeleteRow, "Sil", "", false, false, true, "Seçili satır(lar)ı sil").clicked() {
-            state.delete_selected_rows();
-        }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "Kötü",
+                    Color32::from_rgb(255, 199, 206),
+                    Color32::from_rgb(156, 0, 6),
+                    false,
+                    50.0,
+                )
+                .on_hover_text("Uyarı / Kötü vurgusu (Kırmızı)")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| {
+                        st.bg_color = Some(ColorRgb::new(255, 199, 206));
+                        st.font_color = Some(ColorRgb::new(156, 0, 6));
+                    });
+                }
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "Nötr",
+                    Color32::from_rgb(255, 235, 156),
+                    Color32::from_rgb(156, 101, 0),
+                    false,
+                    50.0,
+                )
+                .on_hover_text("Nötr / Dikkat vurgusu (Sarı)")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| {
+                        st.bg_color = Some(ColorRgb::new(255, 235, 156));
+                        st.font_color = Some(ColorRgb::new(156, 101, 0));
+                    });
+                }
+                if style_preset_chip(
+                    ui,
+                    pal,
+                    "Vurgu",
+                    Color32::from_rgb(217, 225, 242),
+                    Color32::from_rgb(31, 78, 120),
+                    true,
+                    44.0,
+                )
+                .on_hover_text("Mavi vurgu stili")
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| {
+                        st.bold = true;
+                        st.bg_color = Some(ColorRgb::new(217, 225, 242));
+                        st.font_color = Some(ColorRgb::new(31, 78, 120));
+                    });
+                }
+            });
+        });
     });
 
-    // 6. Düzenleme (MS Excel Giriş sağ grubu!)
+    // 6. Hücreler (Satır & Sütun Ekle/Sil + Sığdır + Temizle)
+    ribbon_group(ui, pal, "Hücreler", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::InsertRow,
+                "Satır Ekle",
+                false,
+                true,
+                88.0,
+                "Seçili satırın üstüne boş satır ekle",
+            )
+            .clicked()
+            {
+                insert_row_above_selection(state);
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::DeleteRow,
+                "Satır Sil",
+                false,
+                true,
+                88.0,
+                "Seçili satır(lar)ı sil (Ctrl+-)",
+            )
+            .clicked()
+            {
+                state.delete_selected_rows();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::AutoFit,
+                "Sığdır",
+                false,
+                true,
+                88.0,
+                "Seçili sütun genişliğini içeriğe göre otomatik ayarla",
+            )
+            .clicked()
+            {
+                auto_fit_selected_columns(state);
+            }
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::InsertCol,
+                "Sütun Ekle",
+                false,
+                true,
+                92.0,
+                "Seçili sütunun soluna yeni boş sütun ekle",
+            )
+            .clicked()
+            {
+                let s_idx = state.wb.active_sheet;
+                let col = state.selection.anchor.col;
+                state.wb.sheets[s_idx].insert_empty_col(col);
+                state.wb.dirty = true;
+                state.sync_formula_bar_from_selection();
+                state.status_message = "Yeni sütun eklendi".to_string();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::DeleteCol,
+                "Sütun Sil",
+                false,
+                true,
+                92.0,
+                "Aktif sütunu sil",
+            )
+            .clicked()
+            {
+                let s_idx = state.wb.active_sheet;
+                let col = state.selection.anchor.col;
+                if state.wb.sheets[s_idx].delete_col(col) {
+                    state.wb.dirty = true;
+                    state.sync_formula_bar_from_selection();
+                    state.status_message = "Sütun silindi".to_string();
+                }
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::ClearEraser,
+                "Temizle",
+                false,
+                true,
+                92.0,
+                "Seçili hücrelerin içeriğini temizle (Del)",
+            )
+            .clicked()
+            {
+                state.clear_selected_cells();
+            }
+        });
+    });
+
+    // 7. Düzenleme
     ribbon_group(ui, pal, "Düzenleme", |ui| {
         let s_idx = state.wb.active_sheet;
         let filter_on = state.wb.active_sheet().filter.enabled;
@@ -849,8 +1985,8 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.wb.toggle_autofilter(s_idx);
         }
 
-        if has_rules {
-            if big_btn(
+        if has_rules
+            && big_btn(
                 ui,
                 pal,
                 Icon::FilterDelete,
@@ -862,12 +1998,23 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "Aktif filtrede görünen veri satırlarını düşük RAM ile anında siler",
             )
             .clicked()
-            {
-                state.confirm_delete_filtered_open = true;
-            }
+        {
+            state.confirm_delete_filtered_open = true;
         }
 
-        if big_btn(ui, pal, Icon::Search, "Bul ve", "Seç", false, false, true, "Bul ve Değiştir (Ctrl+F / Ctrl+H)").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Search,
+            "Bul ve",
+            "Seç",
+            state.find_dialog.open,
+            false,
+            true,
+            "Bul ve Değiştir (Ctrl+F / Ctrl+H)",
+        )
+        .clicked()
+        {
             state.find_dialog.open = true;
             state.find_dialog.replace_mode = true;
         }
@@ -875,30 +2022,99 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 }
 
 fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
-    ribbon_group(ui, pal, "Sayfalar & Satırlar", |ui| {
-        if big_btn(ui, pal, Icon::TableSheet, "Yeni", "Sayfa", false, false, true, "Çalışma kitabına yeni sayfa ekle").clicked() {
+    ribbon_group(ui, pal, "Sayfa & Yapı", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Yeni",
+            "Sayfa",
+            false,
+            false,
+            true,
+            "Çalışma kitabına yeni sayfa ekle",
+        )
+        .clicked()
+        {
             state.wb.add_sheet(None);
             state.scroll_x = 0.0;
             state.scroll_y = 0.0;
             state.selection = Default::default();
             state.sync_formula_bar_from_selection();
         }
-        if big_btn(ui, pal, Icon::InsertRow, "Üste Satır", "Ekle", false, false, true, "Seçili satırın üstüne boş satır ekle").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::InsertRow,
+            "Üste Satır",
+            "Ekle",
+            false,
+            false,
+            true,
+            "Seçili satırın üstüne boş satır ekle",
+        )
+        .clicked()
+        {
+            insert_row_above_selection(state);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::InsertCol,
+            "Sola Sütun",
+            "Ekle",
+            false,
+            false,
+            true,
+            "Seçili sütunun soluna boş sütun ekle",
+        )
+        .clicked()
+        {
             let s_idx = state.wb.active_sheet;
-            let vr = state.selection.anchor.row;
-            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-            state.wb.sheets[s_idx].insert_empty_row(pr);
-            state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                sheet_idx: s_idx,
-                at_row: pr,
-            });
+            let col = state.selection.anchor.col;
+            state.wb.sheets[s_idx].insert_empty_col(col);
             state.wb.dirty = true;
             state.sync_formula_bar_from_selection();
+            state.status_message = "Yeni sütun eklendi".to_string();
+        }
+    });
+
+    ribbon_group(ui, pal, "Hızlı Ekle", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::DateCal,
+            "Bugünün",
+            "Tarihi",
+            false,
+            false,
+            true,
+            "Aktif hücreye bugünün tarihini Excel tarih biçiminde ekle",
+        )
+        .clicked()
+        {
+            let s_idx = state.wb.active_sheet;
+            let vr = state.selection.anchor.row;
+            let col = state.selection.anchor.col;
+            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+            let serial = today_excel_serial();
+            state
+                .wb
+                .set_cell_with_undo(s_idx, pr, col, CellValue::Float(serial));
+            state
+                .wb
+                .apply_style_to_range(s_idx, pr, pr, col, col, |st| {
+                    st.num_fmt = NumberFormat::DateTr;
+                });
+            state.sync_formula_bar_from_selection();
+            state.status_message = "Bugünün tarihi eklendi".to_string();
         }
     });
 }
 
 fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
+    let s_idx = state.wb.active_sheet;
+
     ribbon_group(ui, pal, "Sayfa Seçenekleri", |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
@@ -907,17 +2123,68 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
         });
     });
 
-    ribbon_group(ui, pal, "Ölçeklendirme", |ui| {
-        if big_btn(ui, pal, Icon::ZoomReset, "%100", "Ölçek", false, false, true, "Görünümü %100 yap").clicked() {
+    ribbon_group(ui, pal, "Düzen & Ölçek", |ui| {
+        let frozen = state.wb.sheets[s_idx].freeze_rows > 0;
+        if big_btn(
+            ui,
+            pal,
+            Icon::FreezePanes,
+            "Başlığı",
+            "Dondur",
+            frozen,
+            false,
+            true,
+            "1. başlık satırını kaydırırken üstte sabit tut",
+        )
+        .clicked()
+        {
+            state.wb.sheets[s_idx].freeze_rows = if frozen { 0 } else { 1 };
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::AutoFit,
+            "Sütunu",
+            "Sığdır",
+            false,
+            false,
+            true,
+            "Seçili sütunları en uzun içeriğe göre otomatik genişlet",
+        )
+        .clicked()
+        {
+            auto_fit_selected_columns(state);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ZoomReset,
+            "%100",
+            "Ölçek",
+            (state.zoom - 1.0).abs() < 0.01,
+            false,
+            true,
+            "Görünümü %100 yap",
+        )
+        .clicked()
+        {
             state.zoom = 1.0;
         }
     });
 }
 
 fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
-    ribbon_group(ui, pal, "İşlev Kitaplığı", |ui| {
-        let lang_top = if state.turkish_formulas { "Türkçe" } else { "English" };
-        let lang_bot = if state.turkish_formulas { "TOPLA / EĞER" } else { "SUM / IF" };
+    ribbon_group(ui, pal, "İşlev Dili", |ui| {
+        let lang_top = if state.turkish_formulas {
+            "Türkçe"
+        } else {
+            "English"
+        };
+        let lang_bot = if state.turkish_formulas {
+            "TOPLA / EĞER"
+        } else {
+            "SUM / IF"
+        };
         if big_btn(
             ui,
             pal,
@@ -933,7 +2200,10 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.turkish_formulas = !state.turkish_formulas;
         }
-        let _ = big_btn(
+    });
+
+    ribbon_group(ui, pal, "Otomatik Hesapla", |ui| {
+        if big_btn(
             ui,
             pal,
             Icon::AutoSum,
@@ -941,20 +2211,73 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             "Toplam",
             false,
             false,
-            false,
-            "Faz 2: Çift dilli (TR/EN) formül motoru ile etkinleşecek",
-        );
-        let _ = big_btn(
+            true,
+            "Üst hücrelerdeki görünür sayıların toplamını aktif hücreye hesaplayıp yazar",
+        )
+        .clicked()
+        {
+            state.insert_quick_aggregate("SUM");
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FunctionFx,
+                "Ortalama",
+                false,
+                true,
+                96.0,
+                "Üst hücrelerin ortalamasını hesapla",
+            )
+            .clicked()
+            {
+                state.insert_quick_aggregate("AVG");
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::Decimals,
+                "Sayıları Say",
+                false,
+                true,
+                96.0,
+                "Üst hücrelerdeki sayı adedini yaz",
+            )
+            .clicked()
+            {
+                state.insert_quick_aggregate("COUNT");
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::SortDesc,
+                "En Büyük (Mak)",
+                false,
+                true,
+                96.0,
+                "Üst hücrelerdeki en büyük sayıyı yaz",
+            )
+            .clicked()
+            {
+                state.insert_quick_aggregate("MAX");
+            }
+        });
+        if big_btn(
             ui,
             pal,
-            Icon::FunctionFx,
-            "İşlev",
-            "Ekle",
+            Icon::SortAsc,
+            "En Küçük",
+            "(Min)",
             false,
             false,
-            false,
-            "Faz 2: DÜŞEYARA, EĞER, ALTTOPLAM, ÇOKETOPLA formül motoru",
-        );
+            true,
+            "Üst hücrelerdeki en küçük sayıyı yaz",
+        )
+        .clicked()
+        {
+            state.insert_quick_aggregate("MIN");
+        }
     });
 }
 
@@ -1031,22 +2354,28 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
     });
 
-    // 2. Sırala ve Filtre Uygula (MS Excel Veri sekmesi ile birebir düzen!)
+    // 2. Sırala ve Filtre Uygula
     ribbon_group(ui, pal, "Sırala ve Filtre Uygula", |ui| {
         ui.vertical(|ui| {
-            ui.add_space(4.0);
-            if mini_icon_btn(ui, pal, Icon::SortAsc, false, "Seçili sütunu A'dan Z'ye sırala").clicked() {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
+            ui.add_space(3.0);
+            if mini_icon_btn(ui, pal, Icon::SortAsc, false, "Seçili sütunu A'dan Z'ye sırala")
+                .clicked()
+            {
                 let t0 = std::time::Instant::now();
                 state.wb.sort_sheet(s_idx, active_col, true);
                 state.sync_formula_bar_from_selection();
-                state.status_message = format!("A'dan Z'ye sıralandı ({} ms)", t0.elapsed().as_millis());
+                state.status_message =
+                    format!("A'dan Z'ye sıralandı ({} ms)", t0.elapsed().as_millis());
             }
-            ui.add_space(4.0);
-            if mini_icon_btn(ui, pal, Icon::SortDesc, false, "Seçili sütunu Z'den A'ya sırala").clicked() {
+            if mini_icon_btn(ui, pal, Icon::SortDesc, false, "Seçili sütunu Z'den A'ya sırala")
+                .clicked()
+            {
                 let t0 = std::time::Instant::now();
                 state.wb.sort_sheet(s_idx, active_col, false);
                 state.sync_formula_bar_from_selection();
-                state.status_message = format!("Z'den A'ya sıralandı ({} ms)", t0.elapsed().as_millis());
+                state.status_message =
+                    format!("Z'den A'ya sıralandı ({} ms)", t0.elapsed().as_millis());
             }
         });
 
@@ -1084,19 +2413,54 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
 
         ui.vertical(|ui| {
-            if small_row_btn(ui, pal, Icon::FilterClear, "Temizle", has_rules, "Tüm aktif sütun filtrelerini temizle").clicked() {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FilterClear,
+                "Temizle",
+                false,
+                has_rules,
+                116.0,
+                "Tüm aktif sütun filtrelerini temizle",
+            )
+            .clicked()
+            {
                 state.wb.clear_all_filters(s_idx);
                 state.scroll_y = 0.0;
                 state.sync_formula_bar_from_selection();
                 state.status_message = "Tüm filtreler temizlendi".to_string();
             }
-            if small_row_btn(ui, pal, Icon::ReapplyFilter, "Yeniden Uygula", has_rules, "Aktif filtre kurallarını veriye yeniden uygula").clicked() {
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::ReapplyFilter,
+                "Yeniden Uygula",
+                false,
+                has_rules,
+                116.0,
+                "Aktif filtre kurallarını veriye yeniden uygula",
+            )
+            .clicked()
+            {
                 let t0 = std::time::Instant::now();
                 state.wb.recompute_filter(s_idx);
                 state.sync_formula_bar_from_selection();
-                state.status_message = format!("Filtre yeniden uygulandı ({} ms)", t0.elapsed().as_millis());
+                state.status_message =
+                    format!("Filtre yeniden uygulandı ({} ms)", t0.elapsed().as_millis());
             }
-            if small_row_btn(ui, pal, Icon::FilterKeep, "Sadece Tut", has_rules, "Gizli satırları sil, yalnızca filtrelenenleri tut").clicked() {
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FilterKeep,
+                "Sadece Tut",
+                false,
+                has_rules,
+                116.0,
+                "Gizli satırları sil, yalnızca filtrelenenleri tut",
+            )
+            .clicked()
+            {
                 state.execute_keep_only_filtered_rows();
             }
         });
@@ -1158,12 +2522,15 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
 
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             if small_row_btn(
                 ui,
                 pal,
                 Icon::TrimClean,
                 "Boşlukları Temizle",
+                false,
                 true,
+                126.0,
                 "Seçili sütun(lar)daki baş/son ve fazla boşlukları temizler (KIRP)",
             )
             .clicked()
@@ -1184,7 +2551,9 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 pal,
                 Icon::DeleteEmptyRows,
                 "Boş Satırları Sil",
+                false,
                 true,
+                126.0,
                 "Sayfadaki tamamen boş satırları tek tıkla siler (Ctrl+Z ile geri alınabilir)",
             )
             .clicked()
@@ -1205,7 +2574,9 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 pal,
                 Icon::DeleteRow,
                 "Seçili Satırı Sil",
+                false,
                 true,
+                126.0,
                 "Fareyle seçili görünür satır(lar)ı siler (Ctrl+-)",
             )
             .clicked()
@@ -1215,7 +2586,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 4. Analiz ve Arama
+    // 4. Analiz
     ribbon_group(ui, pal, "Analiz", |ui| {
         if big_btn(
             ui,
@@ -1270,7 +2641,19 @@ fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.stats_modal_open = true;
         }
-        if big_btn(ui, pal, Icon::Search, "Bul ve", "Değiştir", false, false, true, "Metin ara ve değiştir").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Search,
+            "Bul ve",
+            "Değiştir",
+            state.find_dialog.open,
+            false,
+            true,
+            "Metin ara ve değiştir",
+        )
+        .clicked()
+        {
             state.find_dialog.open = true;
             state.find_dialog.replace_mode = true;
         }
@@ -1280,7 +2663,7 @@ fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
 
-    ribbon_group(ui, pal, "Koyu Mod", |ui| {
+    ribbon_group(ui, pal, "Tema", |ui| {
         let icon = match state.theme_mode {
             ThemeMode::Dark => Icon::ThemeSun,
             ThemeMode::Light => Icon::ThemeMoon,
@@ -1304,6 +2687,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 
     ribbon_group(ui, pal, "Göster", |ui| {
         ui.vertical(|ui| {
+            ui.add_space(2.0);
             ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri");
             ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu");
             ui.checkbox(&mut state.show_headers, "Başlıklar");
@@ -1311,10 +2695,49 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Yakınlaştır", |ui| {
-        if big_btn(ui, pal, Icon::ZoomIn, "Yakınlaştır", "", false, false, true, "Yakınlaştırmayı +%10 artır").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::ZoomIn,
+            "Yakınlaştır",
+            "",
+            false,
+            false,
+            true,
+            "Yakınlaştırmayı +%10 artır",
+        )
+        .clicked()
+        {
             state.zoom = (state.zoom + 0.1).min(1.8);
         }
-        if big_btn(ui, pal, Icon::ZoomReset, "%100", "", (state.zoom - 1.0).abs() < 0.01, false, true, "Varsayılan %100 görünüm").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::ZoomOut,
+            "Uzaklaştır",
+            "",
+            false,
+            false,
+            true,
+            "Yakınlaştırmayı -%10 azalt",
+        )
+        .clicked()
+        {
+            state.zoom = (state.zoom - 0.1).max(0.6);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ZoomReset,
+            "%100",
+            "",
+            (state.zoom - 1.0).abs() < 0.01,
+            false,
+            true,
+            "Varsayılan %100 görünüm",
+        )
+        .clicked()
+        {
             state.zoom = 1.0;
         }
     });
@@ -1339,16 +2762,47 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 }
 
-fn apply_style_toggle(state: &mut AppState, mutate: impl Fn(&mut rustexcel_core::CellStyle)) {
-    let (r0, r1, c0, c1) = state.selection.normalized();
+// ======================= YARDIMCI İŞLEMLER =======================
+
+fn insert_row_above_selection(state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
-    let vis_total = state.wb.sheets[s_idx]
-        .filter
-        .visible_row_count(state.wb.sheets[s_idx].row_count);
-    let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
-    for vr in r0..=end_r {
-        if let Some(pr) = state.wb.sheets[s_idx].filter.physical_row(vr) {
-            state.wb.apply_style_to_range(s_idx, pr, pr, c0, c1, &mutate);
-        }
+    let vr = state.selection.anchor.row;
+    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    state.wb.sheets[s_idx].insert_empty_row(pr);
+    state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
+        sheet_idx: s_idx,
+        at_row: pr,
+    });
+    state.wb.dirty = true;
+    state.sync_formula_bar_from_selection();
+    state.status_message = "Yeni boş satır eklendi".to_string();
+}
+
+fn auto_fit_selected_columns(state: &mut AppState) {
+    let s_idx = state.wb.active_sheet;
+    let (_, _, c0, c1) = state.selection.normalized();
+    for c in c0..=c1 {
+        state.wb.sheets[s_idx].auto_fit_col(c, &state.wb.string_pool, &state.wb.style_table);
+    }
+    state.status_message = "Sütun genişliği içeriğe göre ayarlandı".to_string();
+}
+
+fn today_excel_serial() -> f64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Türkiye (UTC+3) için gün kaymasını önlemek adına yerel offset +3 saat ekle
+    let days = (secs + 3 * 3600) / 86_400;
+    (days + 25_569) as f64
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut)
     }
 }

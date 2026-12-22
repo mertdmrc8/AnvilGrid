@@ -289,6 +289,53 @@ impl Sheet {
         self.row_count += 1;
     }
 
+    /// Belirtilen konuma boş sütun ekler (mevcut sütunları sağa kaydırır).
+    pub fn insert_empty_col(&mut self, at_col: usize) {
+        let pos = at_col.min(self.columns.len());
+        self.columns.insert(pos, ColumnData::new_empty(self.row_count));
+        self.styles.insert(pos, RleStyleColumn::new());
+        self.col_widths.insert(pos, DEFAULT_COL_WIDTH);
+    }
+
+    /// Belirtilen sütunu siler (en az 1 sütun bırakır).
+    pub fn delete_col(&mut self, col: usize) -> bool {
+        if self.columns.len() <= 1 || col >= self.columns.len() {
+            return false;
+        }
+        self.columns.remove(col);
+        if col < self.styles.len() {
+            self.styles.remove(col);
+        }
+        if col < self.col_widths.len() {
+            self.col_widths.remove(col);
+        }
+        self.filter.rules.remove(&col);
+        true
+    }
+
+    /// Sütun genişliğini en uzun metne göre otomatik ayarlar (ilk 5.000 satırı tarar).
+    pub fn auto_fit_col(&mut self, col: usize, pool: &StringPool, style_table: &StyleTable) {
+        if col >= self.columns.len() {
+            return;
+        }
+        let scan_end = self.row_count.min(5_000);
+        let mut max_px = 56.0_f32;
+        let mut buf = String::with_capacity(64);
+        for r in 0..scan_end {
+            if self.columns[col].is_cell_empty(r) {
+                continue;
+            }
+            self.format_cell_into(r, col, pool, style_table, &mut buf);
+            let sid = self.get_style_id(r, col);
+            let fsize = style_table.get(sid).font_size as f32;
+            let est = (buf.chars().count() as f32 * (fsize * 0.68)) + 24.0;
+            if est > max_px {
+                max_px = est;
+            }
+        }
+        self.set_col_width(col, max_px.clamp(48.0, 420.0));
+    }
+
     pub fn heap_bytes(&self) -> usize {
         let cols: usize = self.columns.iter().map(|c| c.heap_bytes()).sum();
         let styles: usize = self.styles.iter().map(|s| s.heap_bytes()).sum();

@@ -7,6 +7,7 @@
 
 mod dialogs;
 mod filter_popup;
+mod fonts;
 mod grid;
 mod icons;
 mod ribbon;
@@ -27,10 +28,10 @@ struct RustExcelApp {
 
 impl RustExcelApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
-        theme::setup_crisp_fonts(&cc.egui_ctx);
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&cc.egui_ctx);
         updater::cleanup_old_binary();
 
-        let mut state = AppState::new();
+        let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
         state.theme_dirty = false;
         updater::check_for_updates_async(state.update_tx.clone(), cc.egui_ctx.clone());
@@ -77,9 +78,13 @@ impl eframe::App for RustExcelApp {
                 grid::draw_spreadsheet_grid(ui, &mut self.state);
             });
 
-        // AutoFilter Açılır Penceresi ve Diyaloglar
+        // AutoFilter Açılır Penceresi, Şerit Seçicileri (Font/Renk/Kenarlık) ve Diyaloglar
+        ribbon::draw_ribbon_popups(ctx, &mut self.state);
         filter_popup::draw_filter_popup(ctx, &mut self.state);
         dialogs::draw_dialogs(ctx, &mut self.state);
+
+        // Yeni lazy-load font yüklendiyse GPU font atlasını güncelle
+        self.state.fonts.flush_if_dirty(ctx);
 
         if self.state.busy_label.is_some() || self.state.updating_now {
             ctx.request_repaint();

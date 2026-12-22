@@ -4,7 +4,7 @@
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
-use rustexcel_core::{col_index_to_letters, HAlign, DEFAULT_ROW_HEIGHT};
+use rustexcel_core::{col_index_to_letters, BorderLine, CellBorders, HAlign, DEFAULT_ROW_HEIGHT};
 
 use crate::filter_popup::open_filter_popup;
 use crate::state::{AppState, CellCoord};
@@ -176,18 +176,15 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
     let cell_font_px = (12.0 * zoom).round().max(9.0);
     let hdr_font_px = (11.0 * zoom).round().max(9.0);
-    let font_normal = regular_font(cell_font_px);
-    let font_bold = bold_font(cell_font_px);
     let font_header = regular_font(hdr_font_px);
     let font_header_bold = bold_font(hdr_font_px);
 
-    // 1. Hücreleri çiz
+    // 1. Hücreleri çiz (tüm sistem/Office fontları lazy-load ile, gerçek boyut, kalın, italik, altı çizili, dolgu, metin rengi ve 4 kenarlı özel kenarlıklar!)
     let cell_painter = ui.painter_at(cells_rect);
     let mut text_buf = String::with_capacity(64);
-    let sheet = state.wb.active_sheet();
 
     for &(vr, sy) in &visible_rows_layout {
-        let phys_row = sheet.filter.physical_row(vr);
+        let phys_row = state.wb.active_sheet().filter.physical_row(vr);
         let is_header_row = filter_enabled && phys_row == Some(header_row);
 
         for &(c, sx, cw) in &visible_cols {
@@ -195,15 +192,20 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             let mut bg = pal.grid_bg;
             let mut fg = pal.text_primary;
             let mut h_align = HAlign::General;
+            let mut font_name = "Segoe UI".to_string();
+            let mut font_size: u8 = 11;
             let mut is_bold = false;
+            let mut is_italic = false;
+            let mut is_underline = false;
+            let mut borders = CellBorders::default();
 
             if let Some(pr) = phys_row {
+                let sheet = state.wb.active_sheet();
                 let sid = sheet.get_style_id(pr, c);
                 if sid != 0 {
                     let st = state.wb.style_table.get(sid);
                     if let Some(bgc) = st.bg_color {
                         bg = Color32::from_rgb(bgc.r, bgc.g, bgc.b);
-                        // Açık dolgu rengi üstünde koyu metin kontrastını koru
                         let lum = 0.299 * bgc.r as f32 + 0.587 * bgc.g as f32 + 0.114 * bgc.b as f32;
                         fg = if lum > 140.0 {
                             Color32::from_rgb(24, 24, 24)
@@ -215,7 +217,12 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         fg = Color32::from_rgb(fgc.r, fgc.g, fgc.b);
                     }
                     h_align = st.h_align;
+                    font_name = st.font_name.clone();
+                    font_size = st.font_size;
                     is_bold = st.bold;
+                    is_italic = st.italic;
+                    is_underline = st.underline;
+                    borders = st.borders;
                 }
             }
 
@@ -241,58 +248,94 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 );
             }
 
-            if let Some(pr) = phys_row {
-                if c < sheet.col_count() && pr < sheet.row_count {
-                    sheet.format_cell_into(
-                        pr,
-                        c,
-                        &state.wb.string_pool,
-                        &state.wb.style_table,
-                        &mut text_buf,
-                    );
-                    if !text_buf.is_empty() {
-                        let is_num = sheet.columns[c].get_numeric(pr).is_some();
-                        let right_pad = if is_header_row { 20.0 } else { 6.0 };
-                        let cy = rect.center().y.round();
-                        let (align, pos) = match h_align {
-                            HAlign::Right => (
-                                Align2::RIGHT_CENTER,
-                                Pos2::new((rect.max.x - right_pad).round(), cy),
-                            ),
-                            HAlign::Center => (
-                                Align2::CENTER_CENTER,
-                                Pos2::new(rect.center().x.round(), cy),
-                            ),
-                            HAlign::Left => (
-                                Align2::LEFT_CENTER,
-                                Pos2::new((rect.min.x + 6.0).round(), cy),
-                            ),
-                            HAlign::General => {
-                                if is_num {
-                                    (
-                                        Align2::RIGHT_CENTER,
-                                        Pos2::new((rect.max.x - right_pad).round(), cy),
-                                    )
-                                } else {
-                                    (
-                                        Align2::LEFT_CENTER,
-                                        Pos2::new((rect.min.x + 6.0).round(), cy),
-                                    )
-                                }
-                            }
-                        };
+            if borders.any() {
+                let bcol = borders
+                    .color
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                    .unwrap_or_else(|| {
+                        if pal.dark {
+                            Color32::from_rgb(225, 225, 225)
+                        } else {
+                            Color32::from_rgb(20, 20, 20)
+                        }
+                    });
+                paint_cell_border_side(&cell_painter, rect.left_top(), rect.right_top(), borders.top, bcol, true);
+                paint_cell_border_side(&cell_painter, rect.left_bottom(), rect.right_bottom(), borders.bottom, bcol, true);
+                paint_cell_border_side(&cell_painter, rect.left_top(), rect.left_bottom(), borders.left, bcol, false);
+                paint_cell_border_side(&cell_painter, rect.right_top(), rect.right_bottom(), borders.right, bcol, false);
+            }
 
-                        let clipped = cell_painter.with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)));
-                        clipped.text(
-                            pos,
-                            align,
-                            &text_buf,
-                            if is_bold {
-                                font_bold.clone()
+            if let Some(pr) = phys_row {
+                let (has_text, is_num) = {
+                    let sheet = state.wb.active_sheet();
+                    if c < sheet.col_count() && pr < sheet.row_count {
+                        sheet.format_cell_into(
+                            pr,
+                            c,
+                            &state.wb.string_pool,
+                            &state.wb.style_table,
+                            &mut text_buf,
+                        );
+                        (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some())
+                    } else {
+                        text_buf.clear();
+                        (false, false)
+                    }
+                };
+                if has_text {
+                    let right_pad = if is_header_row { 20.0 } else { 6.0 };
+                    let cy = rect.center().y.round();
+                    let (align, pos) = match h_align {
+                        HAlign::Right => (
+                            Align2::RIGHT_CENTER,
+                            Pos2::new((rect.max.x - right_pad).round(), cy),
+                        ),
+                        HAlign::Center => (
+                            Align2::CENTER_CENTER,
+                            Pos2::new(rect.center().x.round(), cy),
+                        ),
+                        HAlign::Left => (
+                            Align2::LEFT_CENTER,
+                            Pos2::new((rect.min.x + 6.0).round(), cy),
+                        ),
+                        HAlign::General => {
+                            if is_num {
+                                (
+                                    Align2::RIGHT_CENTER,
+                                    Pos2::new((rect.max.x - right_pad).round(), cy),
+                                )
                             } else {
-                                font_normal.clone()
-                            },
-                            fg,
+                                (
+                                    Align2::LEFT_CENTER,
+                                    Pos2::new((rect.min.x + 6.0).round(), cy),
+                                )
+                            }
+                        }
+                    };
+
+                    let fid = state
+                        .fonts
+                        .resolve_cell_font(&font_name, is_bold, is_italic, font_size as f32 * zoom);
+                    let clipped = cell_painter.with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)));
+                    let galley = clipped.layout_no_wrap(text_buf.clone(), fid, fg);
+                    let gsize = galley.size();
+                    let text_pos = match align {
+                        Align2::LEFT_CENTER => Pos2::new(pos.x, (pos.y - gsize.y * 0.5).round()),
+                        Align2::CENTER_CENTER => {
+                            Pos2::new((pos.x - gsize.x * 0.5).round(), (pos.y - gsize.y * 0.5).round())
+                        }
+                        Align2::RIGHT_CENTER => {
+                            Pos2::new((pos.x - gsize.x).round(), (pos.y - gsize.y * 0.5).round())
+                        }
+                        _ => pos,
+                    };
+                    clipped.galley(text_pos, galley, fg);
+
+                    if is_underline {
+                        let uy = (text_pos.y + gsize.y - 1.0).round();
+                        clipped.line_segment(
+                            [Pos2::new(text_pos.x, uy), Pos2::new(text_pos.x + gsize.x, uy)],
+                            Stroke::new(1.0_f32, fg),
                         );
                     }
                 }
@@ -300,6 +343,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
 
             // AutoFilter başlık düğmesi (aktif filtrede huni, sıralı sütunda ↑/↓ ok!)
             if is_header_row {
+                let sheet = state.wb.active_sheet();
                 let btn_size = (16.0 * zoom).round();
                 let btn_rect = Rect::from_min_size(
                     Pos2::new(
@@ -509,7 +553,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 Stroke::new(1.0_f32, pal.header_border),
             );
 
-            let phys_num = sheet.filter.physical_row(vr).unwrap_or(vr) + 1;
+            let phys_num = state.wb.active_sheet().filter.physical_row(vr).unwrap_or(vr) + 1;
             let text_col = if has_active_filter && vr > header_row {
                 pal.filter_row_blue
             } else if in_sel {
@@ -718,6 +762,13 @@ fn handle_grid_pointer(
             for &(c, sx, cw) in visible_cols {
                 if (pos.x - (sx + cw)).abs() <= 4.0 {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    if response.double_clicked() {
+                        let s_idx = state.wb.active_sheet;
+                        let pool = &state.wb.string_pool;
+                        let st = &state.wb.style_table;
+                        state.wb.sheets[s_idx].auto_fit_col(c, pool, st);
+                        return;
+                    }
                     if ui.input(|i| i.pointer.primary_pressed()) {
                         let base_w = state.wb.active_sheet().col_width(c);
                         state.resizing_col = Some((c, pos.x, base_w));
@@ -887,6 +938,13 @@ fn handle_grid_pointer(
                         state.editing = true;
                     } else if response.drag_started() {
                         state.is_dragging_selection = true;
+                    }
+                }
+                // Biçim Boyacısı aktifse seçili hücreye kopyalanmış stili hemen uygula!
+                if response.clicked() {
+                    if let Some(copied_style) = state.format_painter_style.take() {
+                        state.apply_style_to_selection(move |st| *st = copied_style.clone());
+                        state.status_message = "Biçim uygulandı".to_string();
                     }
                 }
             }
@@ -1209,6 +1267,38 @@ fn draw_horizontal_scrollbar(
         if let Some(pos) = resp.interact_pointer_pos() {
             let f = ((pos.x - track.min.x - thumb_w * 0.5) / travel).clamp(0.0, 1.0) as f64;
             *scroll_x = f * max_scroll;
+        }
+    }
+}
+
+/// Tek bir hücre kenarlığını (İnce, Orta, Kalın veya Çift Çizgi) piksel hizalı çizer.
+fn paint_cell_border_side(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    line: BorderLine,
+    color: Color32,
+    horizontal: bool,
+) {
+    match line {
+        BorderLine::None => {}
+        BorderLine::Thin => {
+            painter.line_segment([a, b], Stroke::new(1.0_f32, color));
+        }
+        BorderLine::Medium => {
+            painter.line_segment([a, b], Stroke::new(2.0_f32, color));
+        }
+        BorderLine::Thick => {
+            painter.line_segment([a, b], Stroke::new(3.0_f32, color));
+        }
+        BorderLine::Double => {
+            let off = if horizontal {
+                Vec2::new(0.0, -2.0)
+            } else {
+                Vec2::new(-2.0, 0.0)
+            };
+            painter.line_segment([a, b], Stroke::new(1.0_f32, color));
+            painter.line_segment([a + off, b + off], Stroke::new(1.0_f32, color));
         }
     }
 }

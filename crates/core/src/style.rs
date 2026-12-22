@@ -35,6 +35,72 @@ impl ColorRgb {
     }
 }
 
+/// Hücre kenarlık çizgi stili.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BorderLine {
+    #[default]
+    None,
+    Thin,
+    Medium,
+    Thick,
+    Double,
+}
+
+impl BorderLine {
+    pub fn is_visible(self) -> bool {
+        !matches!(self, BorderLine::None)
+    }
+
+    pub fn xlsx_style(self) -> Option<&'static str> {
+        match self {
+            BorderLine::None => None,
+            BorderLine::Thin => Some("thin"),
+            BorderLine::Medium => Some("medium"),
+            BorderLine::Thick => Some("thick"),
+            BorderLine::Double => Some("double"),
+        }
+    }
+
+    pub fn from_xlsx_style(s: &str) -> Self {
+        match s {
+            "thin" | "hair" | "dotted" | "dashed" => BorderLine::Thin,
+            "medium" | "mediumDashed" => BorderLine::Medium,
+            "thick" => BorderLine::Thick,
+            "double" => BorderLine::Double,
+            _ => BorderLine::None,
+        }
+    }
+}
+
+/// Hücrenin 4 kenarı için bağımsız kenarlık tanımı ve kenarlık rengi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct CellBorders {
+    pub top: BorderLine,
+    pub bottom: BorderLine,
+    pub left: BorderLine,
+    pub right: BorderLine,
+    pub color: Option<ColorRgb>,
+}
+
+impl CellBorders {
+    pub fn any(self) -> bool {
+        self.top.is_visible()
+            || self.bottom.is_visible()
+            || self.left.is_visible()
+            || self.right.is_visible()
+    }
+
+    pub fn all(line: BorderLine, color: Option<ColorRgb>) -> Self {
+        Self {
+            top: line,
+            bottom: line,
+            left: line,
+            right: line,
+            color,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum HAlign {
     #[default]
@@ -58,8 +124,25 @@ pub enum NumberFormat {
     Custom(String),
 }
 
+impl NumberFormat {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            NumberFormat::General => "Genel",
+            NumberFormat::Integer => "Sayı (0)",
+            NumberFormat::Decimal2 => "Ondalık (0,00)",
+            NumberFormat::Percent => "Yüzde (%)",
+            NumberFormat::CurrencyTry => "Para Birimi (₺)",
+            NumberFormat::CurrencyUsd => "Dolar ($)",
+            NumberFormat::DateTr => "Tarih (GG.AA.YYYY)",
+            NumberFormat::DateIso => "Tarih (YYYY-AA-GG)",
+            NumberFormat::Custom(_) => "Özel",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CellStyle {
+    pub font_name: String,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -69,12 +152,13 @@ pub struct CellStyle {
     pub h_align: HAlign,
     pub num_fmt: NumberFormat,
     pub wrap_text: bool,
-    pub border_thin: bool,
+    pub borders: CellBorders,
 }
 
 impl Default for CellStyle {
     fn default() -> Self {
         Self {
+            font_name: "Segoe UI".to_string(),
             bold: false,
             italic: false,
             underline: false,
@@ -84,14 +168,14 @@ impl Default for CellStyle {
             h_align: HAlign::General,
             num_fmt: NumberFormat::General,
             wrap_text: false,
-            border_thin: false,
+            borders: CellBorders::default(),
         }
     }
 }
 
 pub type StyleId = u32;
 
-/// Interned workbook-wide style table. `StyleId(0)` is always the default style.
+/// Çalışma kitabı genelinde tekilleştirilmiş stil tablosu. `StyleId(0)` her zaman varsayılan stildir.
 #[derive(Clone, Debug)]
 pub struct StyleTable {
     styles: Vec<CellStyle>,
@@ -126,9 +210,7 @@ impl StyleTable {
 
     #[inline]
     pub fn get(&self, id: StyleId) -> &CellStyle {
-        self.styles
-            .get(id as usize)
-            .unwrap_or(&self.styles[0])
+        self.styles.get(id as usize).unwrap_or(&self.styles[0])
     }
 
     pub fn all(&self) -> &[CellStyle] {
@@ -143,9 +225,7 @@ pub struct StyleRun {
     pub style_id: StyleId,
 }
 
-/// Run-Length Encoded style storage per column.
-/// Only non-zero (non-default) StyleIds are stored in sorted, non-overlapping runs.
-/// A 1,000,000-row uniformly styled column occupies just 12 bytes!
+/// Sütun başına Run-Length Encoded stil depolaması (1M satırda ~12 byte!).
 #[derive(Clone, Debug, Default)]
 pub struct RleStyleColumn {
     runs: Vec<StyleRun>,
@@ -176,7 +256,6 @@ impl RleStyleColumn {
         0
     }
 
-    /// Fast append used when loading sheets sequentially row by row.
     pub fn push_at(&mut self, row: usize, style_id: StyleId) {
         if style_id == 0 {
             return;
@@ -206,7 +285,6 @@ impl RleStyleColumn {
         self.set(row, style_id);
     }
 
-    /// Sets the style for a single row while maintaining sorted, coalesced runs.
     pub fn set(&mut self, row: usize, style_id: StyleId) {
         let r = row as u32;
         let idx = self.runs.partition_point(|run| run.start_row + run.len <= r);
@@ -216,7 +294,6 @@ impl RleStyleColumn {
                 if existing.style_id == style_id {
                     return;
                 }
-                // Split existing run around `r`
                 let left_len = r - existing.start_row;
                 let right_start = r + 1;
                 let right_len = (existing.start_row + existing.len) - right_start;
@@ -288,12 +365,10 @@ impl RleStyleColumn {
         }
     }
 
-    /// Compacts style runs in sync with deleted rows (`keep.get(old_row) == true`).
     pub fn compact_keep(&mut self, keep: &BitMask, row_count: usize) {
         if self.runs.is_empty() {
             return;
         }
-        // Build new runs by walking existing runs and prefix-counting kept rows.
         let mut new_runs: Vec<StyleRun> = Vec::with_capacity(self.runs.len().min(4096));
         let mut run_idx = 0usize;
         let mut new_row = 0u32;
@@ -336,7 +411,6 @@ impl RleStyleColumn {
         self.runs = new_runs;
     }
 
-    /// Reorders style runs according to `perm` (`new[i] = old[perm[i]]`).
     pub fn reorder(&mut self, perm: &[u32]) {
         if self.runs.is_empty() {
             return;
@@ -359,7 +433,6 @@ impl RleStyleColumn {
             if run.start_row >= r {
                 self.runs[i].start_row += 1;
             } else if run.start_row + run.len > r {
-                // Split at `r`, leaving inserted row with default style 0
                 let left_len = r - run.start_row;
                 let right_len = run.len - left_len;
                 self.runs[i].len = left_len;

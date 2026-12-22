@@ -6,12 +6,21 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use rustexcel_core::{
-    col_index_to_letters, AHashSet, CellValue, ColumnSummary, FindMatch, SelectionStats,
-    UniqueColumnValues, Workbook,
+    col_index_to_letters, AHashSet, BorderLine, CellStyle, CellValue, ColorRgb, ColumnSummary,
+    FindMatch, SelectionStats, UniqueColumnValues, Workbook,
 };
 
+use crate::fonts::SystemFontManager;
 use crate::theme::{ExcelPalette, ThemeMode};
 use crate::updater::{ReleaseInfo, UpdateEvent};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RibbonPopup {
+    FontPicker(egui::Pos2),
+    FillColor(egui::Pos2),
+    FontColor(egui::Pos2),
+    BorderMenu(egui::Pos2),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RibbonTab {
@@ -257,17 +266,24 @@ pub struct AppState {
     pub update_status: String,
     pub updating_now: bool,
 
-    // Görünüm ve tema tercihleri
+    // Görünüm, font ve biçimlendirme tercihleri
+    pub fonts: SystemFontManager,
     pub theme_mode: ThemeMode,
     pub theme_dirty: bool,
     pub show_formula_bar: bool,
     pub show_headers: bool,
     pub turkish_formulas: bool,
     pub stats_modal_open: bool,
+    pub last_fill_color: ColorRgb,
+    pub last_font_color: ColorRgb,
+    pub last_border_color: Option<ColorRgb>,
+    pub font_search_query: String,
+    pub format_painter_style: Option<CellStyle>,
+    pub active_ribbon_popup: Option<RibbonPopup>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(fonts: SystemFontManager) -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let mut s = Self {
@@ -309,15 +325,124 @@ impl AppState {
             update_modal_open: false,
             update_status: String::new(),
             updating_now: false,
+            fonts,
             theme_mode: ThemeMode::Dark,
             theme_dirty: true,
             show_formula_bar: true,
             show_headers: true,
             turkish_formulas: true,
             stats_modal_open: false,
+            last_fill_color: ColorRgb::new(255, 242, 204),
+            last_font_color: ColorRgb::new(255, 80, 80),
+            last_border_color: None,
+            font_search_query: String::new(),
+            format_painter_style: None,
+            active_ribbon_popup: None,
         };
         s.refresh_ram_usage();
         s
+    }
+
+    /// Aktif seçili hücrenin güncel stilini döndürür (Ribbon düğmelerinin canlı durumu için).
+    pub fn active_cell_style(&self) -> CellStyle {
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = sheet.filter.physical_row(vr).unwrap_or(vr);
+        let sid = sheet.get_style_id(pr, col);
+        self.wb.style_table.get(sid).clone()
+    }
+
+    /// Seçili tüm hücre aralığına (filtreli görünümde yalnızca görünür satırlara) stil değişikliği uygular.
+    pub fn apply_style_to_selection(&mut self, mutate: impl Fn(&mut CellStyle)) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let vis_total = self.wb.sheets[s_idx]
+            .filter
+            .visible_row_count(self.wb.sheets[s_idx].row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        for vr in r0..=end_r {
+            if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
+                self.wb.apply_style_to_range(s_idx, pr, pr, c0, c1, &mutate);
+            }
+        }
+    }
+
+    /// Seçili aralığın yalnızca dış çerçevesine (Üst/Alt/Sol/Sağ) kenarlık çizer (MS Excel Dış Kenarlık).
+    pub fn apply_outside_border(&mut self, line: BorderLine, color: Option<ColorRgb>) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let vis_total = self.wb.sheets[s_idx]
+            .filter
+            .visible_row_count(self.wb.sheets[s_idx].row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        for vr in r0..=end_r {
+            let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
+                continue;
+            };
+            for c in c0..=c1 {
+                let is_top = vr == r0;
+                let is_bot = vr == end_r;
+                let is_left = c == c0;
+                let is_right = c == c1;
+                if is_top || is_bot || is_left || is_right {
+                    self.wb.apply_style_to_range(s_idx, pr, pr, c, c, |st| {
+                        if is_top {
+                            st.borders.top = line;
+                        }
+                        if is_bot {
+                            st.borders.bottom = line;
+                        }
+                        if is_left {
+                            st.borders.left = line;
+                        }
+                        if is_right {
+                            st.borders.right = line;
+                        }
+                        if line.is_visible() {
+                            st.borders.color = color;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Otomatik Özet (Toplam / Ortalama / Say / Min / Mak): aktif hücrenin üstündeki görünür sayıları hesaplayıp yazar.
+    pub fn insert_quick_aggregate(&mut self, mode: &str) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let mut nums = Vec::new();
+        // Üstteki ardışık görünür sayıları topla (boş/başlık görünce dur)
+        for r in (0..vr).rev() {
+            let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(r) else {
+                continue;
+            };
+            if let Some(v) = self.wb.sheets[s_idx].columns.get(col).and_then(|c| c.get_numeric(pr)) {
+                nums.push(v);
+            } else if !nums.is_empty() {
+                break;
+            }
+        }
+        if nums.is_empty() {
+            self.status_message = "Üst hücrelerde toplanacak sayısal veri bulunamadı".to_string();
+            return;
+        }
+        let result = match mode {
+            "SUM" => nums.iter().sum::<f64>(),
+            "AVG" => nums.iter().sum::<f64>() / nums.len() as f64,
+            "COUNT" => nums.len() as f64,
+            "MIN" => nums.iter().copied().fold(f64::INFINITY, f64::min),
+            "MAX" => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            _ => 0.0,
+        };
+        let target_pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        self.wb
+            .set_cell_with_undo(s_idx, target_pr, col, CellValue::Float(result));
+        self.sync_formula_bar_from_selection();
+        self.status_message = format!("{} hesaplandı ({} hücre): {:.2}", mode, nums.len(), result);
     }
 
     pub fn palette(&self) -> ExcelPalette {

@@ -7,7 +7,8 @@ use quick_xml::Reader;
 use zip::ZipArchive;
 
 use rustexcel_core::{
-    parse_a1_ref, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat, Sheet, StyleId, Workbook,
+    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat,
+    Sheet, StyleId, Workbook,
 };
 
 use crate::IoError;
@@ -162,6 +163,7 @@ fn parse_shared_strings<R: Read>(
 
 #[derive(Clone, Default)]
 struct FontDef {
+    name: String,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -178,6 +180,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
         std::collections::HashMap::new();
     let mut fonts: Vec<FontDef> = Vec::new();
     let mut fills: Vec<Option<ColorRgb>> = Vec::new();
+    let mut borders: Vec<CellBorders> = Vec::new();
     let mut xf_to_style: Vec<StyleId> = Vec::new();
     let mut xf_is_date: Vec<bool> = Vec::new();
 
@@ -189,6 +192,10 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     let mut in_fill = false;
     let mut cur_fill: Option<ColorRgb> = None;
     let mut cur_pattern_solid = false;
+
+    let mut in_borders = false;
+    let mut in_border = false;
+    let mut cur_border = CellBorders::default();
 
     let mut in_cell_xfs = false;
     let mut in_xf = false;
@@ -219,6 +226,31 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                 b"patternFill" if in_fill => {
                     if let Some(pt) = attr_str(e, b"patternType") {
                         cur_pattern_solid = pt == "solid";
+                    }
+                }
+                b"borders" => in_borders = true,
+                b"border" if in_borders => {
+                    in_border = true;
+                    cur_border = CellBorders::default();
+                }
+                b"left" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.left = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"right" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.right = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"top" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.top = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"bottom" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.bottom = BorderLine::from_xlsx_style(&st);
                     }
                 }
                 b"cellXfs" => in_cell_xfs = true,
@@ -254,6 +286,39 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         cur_font.color = Some(rgb);
                     }
                 }
+                b"color" if in_border => {
+                    if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
+                        cur_border.color = Some(rgb);
+                    }
+                }
+                b"left" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.left = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"right" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.right = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"top" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.top = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"bottom" if in_border => {
+                    if let Some(st) = attr_str(e, b"style") {
+                        cur_border.bottom = BorderLine::from_xlsx_style(&st);
+                    }
+                }
+                b"border" if in_borders => {
+                    borders.push(CellBorders::default());
+                }
+                b"name" if in_font => {
+                    if let Some(nm) = attr_str(e, b"val") {
+                        cur_font.name = nm;
+                    }
+                }
                 b"fgColor" if in_fill && cur_pattern_solid => {
                     if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
                         cur_fill = Some(rgb);
@@ -280,7 +345,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     let (st, is_date) = build_cell_style(
                         fonts.get(f_id),
                         fills.get(fill_id).copied().flatten(),
-                        b_id > 0,
+                        borders.get(b_id).copied().unwrap_or_default(),
                         nf_id,
                         &custom_num_fmts,
                         HAlign::General,
@@ -302,13 +367,18 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     in_fill = false;
                     fills.push(cur_fill);
                 }
+                b"borders" => in_borders = false,
+                b"border" if in_border => {
+                    in_border = false;
+                    borders.push(cur_border);
+                }
                 b"cellXfs" => in_cell_xfs = false,
                 b"xf" if in_xf => {
                     in_xf = false;
                     let (st, is_date) = build_cell_style(
                         fonts.get(cur_xf_font),
                         fills.get(cur_xf_fill).copied().flatten(),
-                        cur_xf_border > 0,
+                        borders.get(cur_xf_border).copied().unwrap_or_default(),
                         cur_xf_numfmt,
                         &custom_num_fmts,
                         cur_xf_align,
@@ -335,7 +405,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
 fn build_cell_style(
     font: Option<&FontDef>,
     bg_color: Option<ColorRgb>,
-    border_thin: bool,
+    borders: CellBorders,
     num_fmt_id: u32,
     custom_num_fmts: &std::collections::HashMap<u32, String>,
     h_align: HAlign,
@@ -343,12 +413,15 @@ fn build_cell_style(
 ) -> (CellStyle, bool) {
     let mut style = CellStyle {
         bg_color,
-        border_thin,
+        borders,
         h_align,
         wrap_text,
         ..Default::default()
     };
     if let Some(f) = font {
+        if !f.name.is_empty() {
+            style.font_name = f.name.clone();
+        }
         style.bold = f.bold;
         style.italic = f.italic;
         style.underline = f.underline;

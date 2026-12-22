@@ -1,16 +1,68 @@
-//! MS Excel 365 Koyu/Açık tema renk paleti ve keskin Windows sistem fontu (`Segoe UI` + `Segoe UI Semibold`) yapılandırması.
+//! MS Excel 365 Koyu/Açık tema renk paleti ve MS Office 40'lı renk kartelası.
 
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, Style, Visuals};
-use std::sync::Arc;
+use egui::{Color32, FontFamily, FontId, Stroke, Style, Visuals};
+use rustexcel_core::ColorRgb;
 
-/// Uygulama renk teması (MS Excel 365 Koyu Mod veya Açık Mod).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
     Light,
 }
 
-/// Tüm arayüz bileşenlerinin paylaştığı Excel 365 renk paleti.
+/// MS Office tarzı 40'lı küratörlü renk paleti (Dolgu, Yazı Tipi ve Kenarlık seçicileri için).
+pub const OFFICE_COLOR_PALETTE: &[&[ColorRgb]] = &[
+    &[
+        ColorRgb::new(255, 255, 255),
+        ColorRgb::new(242, 242, 242),
+        ColorRgb::new(217, 217, 217),
+        ColorRgb::new(166, 166, 166),
+        ColorRgb::new(127, 127, 127),
+        ColorRgb::new(89, 89, 89),
+        ColorRgb::new(38, 38, 38),
+        ColorRgb::new(0, 0, 0),
+    ],
+    &[
+        ColorRgb::new(252, 228, 214),
+        ColorRgb::new(255, 242, 204),
+        ColorRgb::new(226, 239, 218),
+        ColorRgb::new(217, 225, 242),
+        ColorRgb::new(221, 235, 247),
+        ColorRgb::new(237, 225, 245),
+        ColorRgb::new(255, 220, 224),
+        ColorRgb::new(217, 242, 242),
+    ],
+    &[
+        ColorRgb::new(244, 176, 132),
+        ColorRgb::new(255, 217, 102),
+        ColorRgb::new(169, 208, 142),
+        ColorRgb::new(142, 169, 219),
+        ColorRgb::new(155, 194, 230),
+        ColorRgb::new(180, 150, 215),
+        ColorRgb::new(242, 139, 130),
+        ColorRgb::new(112, 196, 196),
+    ],
+    &[
+        ColorRgb::new(192, 0, 0),
+        ColorRgb::new(255, 0, 0),
+        ColorRgb::new(255, 192, 0),
+        ColorRgb::new(255, 255, 0),
+        ColorRgb::new(146, 208, 80),
+        ColorRgb::new(0, 176, 80),
+        ColorRgb::new(0, 176, 240),
+        ColorRgb::new(0, 112, 192),
+    ],
+    &[
+        ColorRgb::new(131, 60, 12),
+        ColorRgb::new(128, 96, 0),
+        ColorRgb::new(33, 115, 70),
+        ColorRgb::new(47, 85, 151),
+        ColorRgb::new(31, 78, 120),
+        ColorRgb::new(112, 48, 160),
+        ColorRgb::new(156, 0, 6),
+        ColorRgb::new(0, 32, 96),
+    ],
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct ExcelPalette {
     pub dark: bool,
@@ -18,7 +70,6 @@ pub struct ExcelPalette {
     pub excel_green_bright: Color32,
     pub danger_red: Color32,
 
-    // Üst çubuk ve şerit (Ribbon)
     pub title_bg: Color32,
     pub ribbon_outer_bg: Color32,
     pub ribbon_card_bg: Color32,
@@ -28,7 +79,6 @@ pub struct ExcelPalette {
     pub btn_hover_bg: Color32,
     pub btn_active_bg: Color32,
 
-    // Formül çubuğu ve metinler
     pub formula_bar_bg: Color32,
     pub input_bg: Color32,
     pub input_border: Color32,
@@ -36,7 +86,6 @@ pub struct ExcelPalette {
     pub text_muted: Color32,
     pub icon_stroke: Color32,
 
-    // Tablo ızgarası
     pub grid_bg: Color32,
     pub grid_line: Color32,
     pub header_bg: Color32,
@@ -47,7 +96,6 @@ pub struct ExcelPalette {
     pub selection_fill: Color32,
     pub filter_row_blue: Color32,
 
-    // Alt çubuklar
     pub tab_bar_bg: Color32,
     pub tab_inactive_bg: Color32,
     pub tab_active_bg: Color32,
@@ -65,7 +113,6 @@ impl ExcelPalette {
         }
     }
 
-    /// MS Excel 365 Koyu Mod renk paleti (Office 365 Fluent UI ile uyumlu).
     pub fn dark() -> Self {
         Self {
             dark: true,
@@ -109,7 +156,6 @@ impl ExcelPalette {
         }
     }
 
-    /// MS Excel 365 Açık Mod renk paleti.
     pub fn light() -> Self {
         Self {
             dark: false,
@@ -154,116 +200,14 @@ impl ExcelPalette {
     }
 }
 
-/// Gerçek `Segoe UI Semibold` yazı tipi ailesi (sahte kalınlaştırma yerine keskin ağırlık).
 pub fn bold_font(size: f32) -> FontId {
     FontId::new(size.round(), FontFamily::Name("semibold".into()))
 }
 
-/// Tam piksel boyutlu normal `Segoe UI` yazı tipi.
 pub fn regular_font(size: f32) -> FontId {
     FontId::new(size.round(), FontFamily::Proportional)
 }
 
-/// Uygulama başlangıcında keskin Windows sistem fontlarını ve DPI piksel yuvarlamasını kurar.
-pub fn setup_crisp_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::empty();
-
-    // 1. Ana metin fontu: Segoe UI Regular (Windows'un kendi Office UI fontu)
-    let regular_paths = [
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\calibri.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-    ];
-    let mut loaded_regular = false;
-    for path in regular_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("ui_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("ui_regular".to_owned());
-            loaded_regular = true;
-            break;
-        }
-    }
-
-    // 2. Kalın / Başlık fontu: Segoe UI Semibold (gerçek semibold ağırlık, bulanık değil!)
-    let bold_paths = [
-        "C:\\Windows\\Fonts\\seguisb.ttf",
-        "C:\\Windows\\Fonts\\segoeuib.ttf",
-        "C:\\Windows\\Fonts\\calibrib.ttf",
-        "C:\\Windows\\Fonts\\arialbd.ttf",
-    ];
-    let mut loaded_bold = false;
-    for path in bold_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("ui_semibold".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(FontFamily::Name("semibold".into()))
-                .or_default()
-                .push("ui_semibold".to_owned());
-            loaded_bold = true;
-            break;
-        }
-    }
-    if !loaded_bold && loaded_regular {
-        fonts
-            .families
-            .entry(FontFamily::Name("semibold".into()))
-            .or_default()
-            .push("ui_regular".to_owned());
-    }
-
-    // 3. Monospace (formül / sayı hizalama için Consolas)
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
-        fonts
-            .font_data
-            .insert("ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("ui_mono".to_owned());
-    } else if loaded_regular {
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("ui_regular".to_owned());
-    }
-
-    // 4. Fallback sembol fontu (Segoe UI Symbol — oklar/mat semboller için, emoji kutusu çıkmaz)
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
-        fonts
-            .font_data
-            .insert("ui_sym".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("ui_sym".to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Name("semibold".into()))
-            .or_default()
-            .push("ui_sym".to_owned());
-    }
-
-    ctx.set_fonts(fonts);
-
-    // Keskin piksel hizalama: metinlerin alt-piksel kaymasıyla bulanıklaşmasını engeller
-    ctx.tessellation_options_mut(|opts| {
-        opts.round_text_to_pixels = true;
-    });
-}
-
-/// Seçilen temayı (`Dark` veya `Light`) `egui::Context` görsellerine uygular.
 pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     let pal = ExcelPalette::for_mode(mode);
     let mut style = Style::default();
@@ -299,7 +243,6 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.ribbon_border);
 
-    // Tam piksel tamsayı yazı boyutları
     style.text_styles.insert(egui::TextStyle::Small, regular_font(11.0));
     style.text_styles.insert(egui::TextStyle::Body, regular_font(12.0));
     style.text_styles.insert(egui::TextStyle::Button, regular_font(12.0));

@@ -4,9 +4,9 @@ use encoding_rs::WINDOWS_1254;
 use std::fs;
 
 use rustexcel_core::{
-    col_index_to_letters, letters_to_col_index, parse_a1_ref, BitMask, CellStyle, CellValue,
-    ColorRgb, ColumnData, ColumnFilterRule, FilterCondition, HAlign, NumberFormat, RleStyleColumn,
-    Sheet, StringPool, Workbook,
+    col_index_to_letters, letters_to_col_index, parse_a1_ref, BitMask, BorderLine, CellBorders,
+    CellStyle, CellValue, ColorRgb, ColumnData, ColumnFilterRule, FilterCondition, HAlign,
+    NumberFormat, RleStyleColumn, Sheet, StringPool, Workbook,
 };
 
 #[test]
@@ -478,4 +478,62 @@ fn test_data_tools_text_to_columns_trim_empty_rows_and_summary() {
     assert!((sum.avg - 200.0).abs() < 1e-6);
     assert!((sum.min - 100.0).abs() < 1e-6);
     assert!((sum.max - 300.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("font_border_roundtrip.xlsx");
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Biçim");
+    let custom_st = wb.style_table.intern(CellStyle {
+        font_name: "Aptos Narrow".to_string(),
+        bold: true,
+        italic: true,
+        underline: true,
+        font_size: 16,
+        font_color: Some(ColorRgb::new(0, 112, 192)),
+        bg_color: Some(ColorRgb::new(255, 242, 204)),
+        h_align: HAlign::Center,
+        num_fmt: NumberFormat::General,
+        wrap_text: true,
+        borders: CellBorders {
+            top: BorderLine::Thick,
+            bottom: BorderLine::Double,
+            left: BorderLine::Thin,
+            right: BorderLine::Medium,
+            color: Some(ColorRgb::new(192, 0, 0)),
+        },
+    });
+
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Özel Başlık Metni".into()), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(0, 0, custom_st);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(42), &mut wb.string_pool);
+    wb.sheets[0].finalize_dimensions();
+
+    // Auto-fit, insert column, delete column
+    wb.sheets[0].auto_fit_col(0, &wb.string_pool, &wb.style_table);
+    assert!(wb.sheets[0].col_width(0) > 100.0);
+    wb.sheets[0].insert_empty_col(1);
+    assert_eq!(wb.sheets[0].col_count(), 3);
+    assert!(wb.sheets[0].delete_col(1));
+    assert_eq!(wb.sheets[0].col_count(), 2);
+
+    rustexcel_io::save_workbook(&wb, &path).unwrap();
+    let re = rustexcel_io::open_workbook(&path).unwrap();
+    let sid = re.sheets[0].get_style_id(0, 0);
+    let st = re.style_table.get(sid);
+    assert_eq!(st.font_name, "Aptos Narrow");
+    assert!(st.bold);
+    assert!(st.italic);
+    assert!(st.underline);
+    assert_eq!(st.font_size, 16);
+    assert_eq!(st.font_color, Some(ColorRgb::new(0, 112, 192)));
+    assert_eq!(st.bg_color, Some(ColorRgb::new(255, 242, 204)));
+    assert_eq!(st.borders.top, BorderLine::Thick);
+    assert_eq!(st.borders.bottom, BorderLine::Double);
+    assert_eq!(st.borders.left, BorderLine::Thin);
+    assert_eq!(st.borders.right, BorderLine::Medium);
+    assert_eq!(st.borders.color, Some(ColorRgb::new(192, 0, 0)));
 }

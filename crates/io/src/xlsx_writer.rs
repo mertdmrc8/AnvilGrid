@@ -165,7 +165,12 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
         if let Some(c) = st.font_color {
             write!(w, "<color rgb=\"{}\"/>", c.to_argb_hex())?;
         }
-        write!(w, "<name val=\"Calibri\"/></font>")?;
+        let fname = if st.font_name.is_empty() {
+            "Calibri"
+        } else {
+            &st.font_name
+        };
+        write!(w, "<name val=\"{}\"/></font>", escape_xml(fname))?;
     }
     write!(w, "\n  </fonts>")?;
 
@@ -195,15 +200,46 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
     }
     write!(w, "\n  </fills>")?;
 
-    // Borders (0=none, 1=thin)
+    // Borders (her stilin 4 kenarlı özel kenarlık ve rengini tam olarak yazar!)
+    let mut border_indices = Vec::with_capacity(styles.len());
+    let mut custom_borders = Vec::new();
+    for st in styles {
+        if st.borders.any() {
+            let idx = 1 + custom_borders.len();
+            custom_borders.push(st.borders);
+            border_indices.push(idx);
+        } else {
+            border_indices.push(0);
+        }
+    }
+    write!(w, "\n  <borders count=\"{}\">", 1 + custom_borders.len())?;
     write!(
         w,
-        r#"
-  <borders count="2">
-    <border><left/><right/><top/><bottom/><diagonal/></border>
-    <border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal/></border>
-  </borders>
-  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#
+        "\n    <border><left/><right/><top/><bottom/><diagonal/></border>"
+    )?;
+    for b in custom_borders {
+        let color_xml = b
+            .color
+            .map(|c| format!("<color rgb=\"{}\"/>", c.to_argb_hex()))
+            .unwrap_or_default();
+        write!(w, "\n    <border>")?;
+        for (tag, line) in [
+            ("left", b.left),
+            ("right", b.right),
+            ("top", b.top),
+            ("bottom", b.bottom),
+        ] {
+            if let Some(st_name) = line.xlsx_style() {
+                write!(w, "<{tag} style=\"{st_name}\">{color_xml}</{tag}>")?;
+            } else {
+                write!(w, "<{tag}/>")?;
+            }
+        }
+        write!(w, "<diagonal/></border>")?;
+    }
+    write!(
+        w,
+        "\n  </borders>\n  <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
     )?;
 
     // cellXfs
@@ -218,14 +254,14 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
             NumberFormat::DateIso | NumberFormat::DateTr => 14,
             NumberFormat::Custom(_) => 0,
         };
-        let border_id = if st.border_thin { 1 } else { 0 };
+        let border_id = border_indices[idx];
         let fill_id = fill_indices[idx];
         let has_align = st.h_align != HAlign::General || st.wrap_text;
         write!(
             w,
             "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
             if fill_id > 0 { 1 } else { 0 },
-            border_id,
+            if border_id > 0 { 1 } else { 0 },
             if has_align { 1 } else { 0 }
         )?;
         if has_align {

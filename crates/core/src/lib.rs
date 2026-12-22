@@ -30,7 +30,10 @@ pub use sheet::{
     DEFAULT_ROW_HEIGHT,
 };
 pub use string_pool::StringPool;
-pub use style::{CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId, StyleTable};
+pub use style::{
+    BorderLine, CellBorders, CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId,
+    StyleTable,
+};
 pub use undo::{UndoAction, UndoStack};
 
 #[cfg(test)]
