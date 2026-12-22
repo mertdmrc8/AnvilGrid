@@ -236,6 +236,40 @@ impl Default for CommentDialogState {
     }
 }
 
+/// MS Excel "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresi sekmeleri.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatCellsTab {
+    Number,
+    Alignment,
+    Font,
+    Border,
+    Fill,
+}
+
+pub struct FormatCellsDialogState {
+    pub open: bool,
+    pub tab: FormatCellsTab,
+    pub draft: CellStyle,
+    pub custom_fmt_text: String,
+    pub font_search: String,
+    pub border_line: BorderLine,
+    pub border_color: Option<ColorRgb>,
+}
+
+impl Default for FormatCellsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: FormatCellsTab::Number,
+            draft: CellStyle::default(),
+            custom_fmt_text: "#,##0.00".to_string(),
+            font_search: String::new(),
+            border_line: BorderLine::Thin,
+            border_color: None,
+        }
+    }
+}
+
 pub struct PivotDialogState {
     pub open: bool,
     pub row_col: usize,
@@ -546,6 +580,7 @@ pub struct AppState {
     pub error_audit_dialog: ErrorAuditDialogState,
     pub delete_cells_dialog: DeleteCellsDialogState,
     pub insert_cells_dialog: InsertCellsDialogState,
+    pub format_cells_dialog: FormatCellsDialogState,
     /// Formül denetleme okları: `(from_phys_r, from_c), (to_phys_r, to_c), is_dependent`
     pub audit_arrows: Vec<((usize, usize), (usize, usize), bool)>,
     pub paste_special_open: bool,
@@ -650,6 +685,7 @@ impl AppState {
             error_audit_dialog: ErrorAuditDialogState::default(),
             delete_cells_dialog: DeleteCellsDialogState::default(),
             insert_cells_dialog: InsertCellsDialogState::default(),
+            format_cells_dialog: FormatCellsDialogState::default(),
             audit_arrows: Vec::new(),
             paste_special_open: false,
             paste_special_mode: PasteSpecialMode::ValuesOnly,
@@ -1749,6 +1785,183 @@ impl AppState {
         self.wb.dirty = true;
     }
 
+    /// MS Excel "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresini aktif hücre stiliyle açar.
+    pub fn open_format_cells_dialog(&mut self) {
+        let cur = self.active_cell_style();
+        self.format_cells_dialog.custom_fmt_text = match &cur.num_fmt {
+            rustexcel_core::NumberFormat::Custom(s) => s.clone(),
+            rustexcel_core::NumberFormat::CurrencyTry => "#,##0.00 \"₺\"".to_string(),
+            rustexcel_core::NumberFormat::CurrencyUsd => "$#,##0.00".to_string(),
+            rustexcel_core::NumberFormat::Percent => "0.00%".to_string(),
+            rustexcel_core::NumberFormat::DateTr => "dd.mm.yyyy".to_string(),
+            _ => "#,##0.00".to_string(),
+        };
+        self.format_cells_dialog.border_color = cur.borders.color;
+        self.format_cells_dialog.draft = cur;
+        self.format_cells_dialog.font_search.clear();
+        self.format_cells_dialog.open = true;
+    }
+
+    /// Belirtilen fiziksel satıra `count` boş satır ekler, formül başvurularını otomatik aşağı kaydırır ve yeniden hesaplar.
+    pub fn insert_rows_at(&mut self, at_phys_row: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        for _ in 0..count {
+            self.wb.sheets[s_idx].insert_empty_row(at_phys_row);
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
+                sheet_idx: s_idx,
+                at_row: at_phys_row,
+            });
+        }
+        rustexcel_formula::rewrite_sheet_formulas_on_rows_inserted(
+            &mut self.wb,
+            s_idx,
+            at_phys_row,
+            count,
+        );
+        self.wb.dirty = true;
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        self.sync_formula_bar_from_selection();
+        self.status_message = if count == 1 {
+            "Yeni boş satır eklendi".to_string()
+        } else {
+            format!("{} yeni boş satır eklendi", count)
+        };
+    }
+
+    /// Belirtilen sütun konumuna `count` boş sütun ekler, formül başvurularını otomatik sağa kaydırır ve yeniden hesaplar.
+    pub fn insert_cols_at(&mut self, at_col: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        for _ in 0..count {
+            self.wb.sheets[s_idx].insert_empty_col(at_col);
+        }
+        rustexcel_formula::rewrite_sheet_formulas_on_cols_inserted(
+            &mut self.wb,
+            s_idx,
+            at_col,
+            count,
+        );
+        self.wb.dirty = true;
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        self.sync_formula_bar_from_selection();
+        self.status_message = if count == 1 {
+            "Yeni sütun eklendi".to_string()
+        } else {
+            format!("{} yeni sütun eklendi", count)
+        };
+    }
+
+    /// `c0..=c1` sütunlarını siler, formül başvurularını otomatik sola kaydırır/daraltır ve yeniden hesaplar.
+    pub fn delete_cols_range(&mut self, c0: usize, c1: usize) -> usize {
+        let s_idx = self.wb.active_sheet;
+        let mut removed = 0usize;
+        for c in (c0..=c1).rev() {
+            if self.wb.sheets[s_idx].delete_col(c) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            rustexcel_formula::rewrite_sheet_formulas_on_cols_deleted(
+                &mut self.wb,
+                s_idx,
+                c0,
+                removed,
+            );
+            self.wb.dirty = true;
+            let max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
+            self.selection.set_single(self.selection.anchor.row, c0.min(max_c));
+            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            }
+            self.sync_formula_bar_from_selection();
+            self.status_message = if removed == 1 {
+                "Sütun silindi".to_string()
+            } else {
+                format!("{} sütun silindi", removed)
+            };
+        }
+        removed
+    }
+
+    /// Belirtilen hücre dikdörtgenindeki değer/stil/formül anlık görüntüsünü alır (`ShiftLeft/Up/Right/Down` Undo için).
+    fn snapshot_cell_region(
+        &self,
+        s_idx: usize,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+    ) -> Vec<(usize, usize, CellValue, rustexcel_core::StyleId, Option<String>)> {
+        let sheet = &self.wb.sheets[s_idx];
+        let max_r = r1.min(sheet.row_count.saturating_sub(1));
+        let max_c = c1.min(sheet.col_count().saturating_sub(1));
+        let mut out = Vec::new();
+        if r0 > max_r || c0 > max_c {
+            return out;
+        }
+        for r in r0..=max_r {
+            for c in c0..=max_c {
+                if out.len() >= 100_000 {
+                    return out;
+                }
+                let val = sheet.get_cell(r, c, &self.wb.string_pool);
+                let sid = sheet.get_style_id(r, c);
+                let f = sheet.formulas.get(&(r as u32, c as u32)).cloned();
+                out.push((r, c, val, sid, f));
+            }
+        }
+        out
+    }
+
+    fn push_full_cell_diff_undo(
+        &mut self,
+        s_idx: usize,
+        before: Vec<(usize, usize, CellValue, rustexcel_core::StyleId, Option<String>)>,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+    ) {
+        let mut before_map = std::collections::HashMap::with_capacity(before.len());
+        for (r, c, v, s, f) in before {
+            before_map.insert((r, c), (v, s, f));
+        }
+        let sheet = &self.wb.sheets[s_idx];
+        let max_r = r1.min(sheet.row_count.saturating_sub(1));
+        let max_c = c1.min(sheet.col_count().saturating_sub(1));
+        let mut changes = Vec::new();
+        for r in r0..=max_r {
+            for c in c0..=max_c {
+                let (ov, os, of) = before_map
+                    .remove(&(r, c))
+                    .unwrap_or((CellValue::Empty, 0, None));
+                let nv = sheet.get_cell(r, c, &self.wb.string_pool);
+                let ns = sheet.get_style_id(r, c);
+                let nf = sheet.formulas.get(&(r as u32, c as u32)).cloned();
+                if ov != nv || os != ns || of != nf {
+                    changes.push((r, c, ov, nv, os, ns, of, nf));
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(rustexcel_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+        }
+    }
+
     /// MS Excel "Sil" diyaloğundaki seçimi uygular (`Hücreleri sola/yukarı sürükle`, `Tüm satır`, `Tüm sütun`).
     pub fn execute_delete_cells_mode(&mut self, mode: DeleteCellsMode) {
         let (r0, r1, c0, c1) = self.selection.normalized();
@@ -1758,6 +1971,8 @@ impl AppState {
                 let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                 let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
                 let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                let max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
+                let before = self.snapshot_cell_region(s_idx, a, b, c0, max_c);
                 self.wb.sheets[s_idx].delete_cells_shift_left(
                     a,
                     b,
@@ -1765,13 +1980,16 @@ impl AppState {
                     c1,
                     &mut self.wb.string_pool,
                 );
+                self.push_full_cell_diff_undo(s_idx, before, a, b, c0, max_c);
                 self.wb.dirty = true;
-                self.status_message = "Hücreler silindi ve sağdakiler sola kaydırıldı".to_string();
+                self.status_message = "Hücreler silindi ve sağdakiler sola kaydırıldı (Ctrl+Z ile geri alınabilir)".to_string();
             }
             DeleteCellsMode::ShiftUp => {
                 let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                 let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
                 let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                let max_r = self.wb.sheets[s_idx].row_count.saturating_sub(1);
+                let before = self.snapshot_cell_region(s_idx, a, max_r, c0, c1);
                 self.wb.sheets[s_idx].delete_cells_shift_up(
                     a,
                     b,
@@ -1779,26 +1997,17 @@ impl AppState {
                     c1,
                     &mut self.wb.string_pool,
                 );
+                self.push_full_cell_diff_undo(s_idx, before, a, max_r, c0, c1);
                 self.wb.dirty = true;
-                self.status_message = "Hücreler silindi ve alttakiler yukarı kaydırıldı".to_string();
+                self.status_message = "Hücreler silindi ve alttakiler yukarı kaydırıldı (Ctrl+Z ile geri alınabilir)".to_string();
             }
             DeleteCellsMode::EntireRow => {
                 self.delete_selected_rows();
                 return;
             }
             DeleteCellsMode::EntireColumn => {
-                let mut removed = 0usize;
-                for c in (c0..=c1).rev() {
-                    if self.wb.sheets[s_idx].delete_col(c) {
-                        removed += 1;
-                    }
-                }
-                if removed > 0 {
-                    self.wb.dirty = true;
-                    let max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
-                    self.selection.set_single(r0, c0.min(max_c));
-                    self.status_message = format!("{} sütun silindi", removed);
-                }
+                self.delete_cols_range(c0, c1);
+                return;
             }
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
@@ -1816,6 +2025,8 @@ impl AppState {
                 let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                 let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
                 let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                let old_max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
+                let before = self.snapshot_cell_region(s_idx, a, b, c0, old_max_c);
                 self.wb.sheets[s_idx].insert_cells_shift_right(
                     a,
                     b,
@@ -1823,13 +2034,17 @@ impl AppState {
                     c1,
                     &mut self.wb.string_pool,
                 );
+                let new_max_c = self.wb.sheets[s_idx].col_count().saturating_sub(1);
+                self.push_full_cell_diff_undo(s_idx, before, a, b, c0, new_max_c);
                 self.wb.dirty = true;
-                self.status_message = "Hücre eklendi ve sağa kaydırıldı".to_string();
+                self.status_message = "Hücre eklendi ve sağa kaydırıldı (Ctrl+Z ile geri alınabilir)".to_string();
             }
             InsertCellsMode::ShiftDown => {
                 let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
                 let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
                 let (a, b) = (pr0.min(pr1), pr0.max(pr1));
+                let old_max_r = self.wb.sheets[s_idx].row_count.saturating_sub(1);
+                let before = self.snapshot_cell_region(s_idx, a, old_max_r, c0, c1);
                 self.wb.sheets[s_idx].insert_cells_shift_down(
                     a,
                     b,
@@ -1837,29 +2052,21 @@ impl AppState {
                     c1,
                     &mut self.wb.string_pool,
                 );
+                let new_max_r = self.wb.sheets[s_idx].row_count.saturating_sub(1);
+                self.push_full_cell_diff_undo(s_idx, before, a, new_max_r, c0, c1);
                 self.wb.dirty = true;
-                self.status_message = "Hücre eklendi ve aşağı kaydırıldı".to_string();
+                self.status_message = "Hücre eklendi ve aşağı kaydırıldı (Ctrl+Z ile geri alınabilir)".to_string();
             }
             InsertCellsMode::EntireRow => {
                 let count = r1 - r0 + 1;
                 let pr = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                for _ in 0..count {
-                    self.wb.sheets[s_idx].insert_empty_row(pr);
-                    self.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                        sheet_idx: s_idx,
-                        at_row: pr,
-                    });
-                }
-                self.wb.dirty = true;
-                self.status_message = format!("{} satır eklendi", count);
+                self.insert_rows_at(pr, count);
+                return;
             }
             InsertCellsMode::EntireColumn => {
                 let count = c1 - c0 + 1;
-                for _ in 0..count {
-                    self.wb.sheets[s_idx].insert_empty_col(c0);
-                }
-                self.wb.dirty = true;
-                self.status_message = format!("{} sütun eklendi", count);
+                self.insert_cols_at(c0, count);
+                return;
             }
         }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
@@ -2007,8 +2214,19 @@ impl AppState {
         }
         let first_vis = vis_rows[0];
         let t0 = Instant::now();
-        let deleted = self.wb.delete_rows_by_indices(s_idx, &phys_rows, true);
+        let mut phys_sorted = phys_rows.clone();
+        phys_sorted.sort_unstable();
+        phys_sorted.dedup();
+        let deleted = self.wb.delete_rows_by_indices(s_idx, &phys_sorted, true);
         if deleted > 0 {
+            rustexcel_formula::rewrite_sheet_formulas_on_rows_deleted(
+                &mut self.wb,
+                s_idx,
+                &phys_sorted,
+            );
+            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            }
             self.selected_extra_rows.clear();
             let new_vis_count = self.wb.sheets[s_idx]
                 .filter
@@ -2030,7 +2248,30 @@ impl AppState {
     pub fn execute_delete_filtered_visible_rows(&mut self) {
         let s_idx = self.wb.active_sheet;
         let t0 = Instant::now();
+        let header = self.wb.sheets[s_idx].filter.header_row;
+        let mut deleted_rows: Vec<u32> = if self.wb.sheets[s_idx].filter.has_active_rules() {
+            self.wb.sheets[s_idx]
+                .filter
+                .visible_rows
+                .iter()
+                .copied()
+                .filter(|&r| (r as usize) > header)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        deleted_rows.sort_unstable();
         let deleted = self.wb.delete_filtered_visible_rows(s_idx);
+        if deleted > 0 && !deleted_rows.is_empty() {
+            rustexcel_formula::rewrite_sheet_formulas_on_rows_deleted(
+                &mut self.wb,
+                s_idx,
+                &deleted_rows,
+            );
+            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            }
+        }
         self.scroll_y = 0.0;
         self.selection.set_single(0, 0);
         self.sync_formula_bar_from_selection();

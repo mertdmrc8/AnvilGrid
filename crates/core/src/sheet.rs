@@ -371,15 +371,22 @@ impl Sheet {
         self.row_count += 1;
     }
 
-    /// Belirtilen konuma boş sütun ekler (mevcut sütunları sağa kaydırır).
+    /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül anahtarlarını sağa kaydırır).
     pub fn insert_empty_col(&mut self, at_col: usize) {
         let pos = at_col.min(self.columns.len());
         self.columns.insert(pos, ColumnData::new_empty(self.row_count));
         self.styles.insert(pos, RleStyleColumn::new());
         self.col_widths.insert(pos, DEFAULT_COL_WIDTH);
+        if !self.formulas.is_empty() {
+            let old = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old {
+                let nc = if (c as usize) >= pos { c + 1 } else { c };
+                self.formulas.insert((r, nc), f);
+            }
+        }
     }
 
-    /// Belirtilen sütunu siler (en az 1 sütun bırakır).
+    /// Belirtilen sütunu siler (en az 1 sütun bırakır; sağındaki formül anahtarlarını sola kaydırır).
     pub fn delete_col(&mut self, col: usize) -> bool {
         if self.columns.len() <= 1 || col >= self.columns.len() {
             return false;
@@ -392,6 +399,17 @@ impl Sheet {
             self.col_widths.remove(col);
         }
         self.filter.rules.remove(&col);
+        if !self.formulas.is_empty() {
+            let old = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old {
+                let cu = c as usize;
+                if cu < col {
+                    self.formulas.insert((r, c), f);
+                } else if cu > col {
+                    self.formulas.insert((r, c - 1), f);
+                }
+            }
+        }
         true
     }
 
@@ -1366,6 +1384,21 @@ impl Workbook {
                     self.sheets[s].set_style_id(r, c, old_sid);
                 }
             }
+            UndoAction::SetCellsFullBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for (r, c, old_val, _, old_sid, _, old_f, _) in changes.iter().rev() {
+                    self.sheets[s].set_cell_raw(*r, *c, old_val.clone(), &mut self.string_pool);
+                    self.sheets[s].set_style_id(*r, *c, *old_sid);
+                    if let Some(f) = old_f {
+                        self.sheets[s].formulas.insert((*r as u32, *c as u32), f.clone());
+                    } else {
+                        self.sheets[s].formulas.remove(&(*r as u32, *c as u32));
+                    }
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
             UndoAction::DeleteRows {
                 sheet_idx, storage, ..
             } => {
@@ -1418,6 +1451,21 @@ impl Workbook {
                 let s = *sheet_idx;
                 for &(r, c, _, new_sid) in changes.iter() {
                     self.sheets[s].set_style_id(r, c, new_sid);
+                }
+            }
+            UndoAction::SetCellsFullBatch { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for (r, c, _, new_val, _, new_sid, _, new_f) in changes.iter() {
+                    self.sheets[s].set_cell_raw(*r, *c, new_val.clone(), &mut self.string_pool);
+                    self.sheets[s].set_style_id(*r, *c, *new_sid);
+                    if let Some(f) = new_f {
+                        self.sheets[s].formulas.insert((*r as u32, *c as u32), f.clone());
+                    } else {
+                        self.sheets[s].formulas.remove(&(*r as u32, *c as u32));
+                    }
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
                 }
             }
             UndoAction::DeleteRows {

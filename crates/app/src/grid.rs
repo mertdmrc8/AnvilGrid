@@ -648,6 +648,56 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
+    // 1.9. Formül Düzenlerken Canlı Renkli Hücre/Aralık Vurgulaması (MS Excel Mavi/Kırmızı/Mor/Yeşil çerçeveler!)
+    if (state.editing || state.formula_bar_focused) && state.edit_buffer.trim_start().starts_with('=') {
+        const REF_COLORS: [Color32; 6] = [
+            Color32::from_rgb(0, 112, 192),   // Mavi
+            Color32::from_rgb(192, 0, 0),     // Kırmızı
+            Color32::from_rgb(112, 48, 160),  // Mor
+            Color32::from_rgb(0, 176, 80),    // Yeşil
+            Color32::from_rgb(227, 108, 9),   // Turuncu
+            Color32::from_rgb(0, 128, 128),   // Petrol
+        ];
+        let highlights = rustexcel_formula::extract_formula_ref_highlights(&state.edit_buffer);
+        let sheet_ref = state.wb.active_sheet();
+        for (idx, (pr0, c0, pr1, c1)) in highlights.into_iter().enumerate() {
+            let color = REF_COLORS[idx % REF_COLORS.len()];
+            // Fiziksel satırları görünür satır konumlarına eşle
+            let mut min_y: Option<f32> = None;
+            let mut max_y: Option<f32> = None;
+            for &(vr, sy) in &visible_rows_layout {
+                if let Some(pr) = sheet_ref.filter.physical_row(vr) {
+                    if pr >= pr0 && pr <= pr1 {
+                        min_y = Some(min_y.map_or(sy, |m| m.min(sy)));
+                        max_y = Some(max_y.map_or(sy + row_h, |m| m.max(sy + row_h)));
+                    }
+                }
+            }
+            let mut min_x: Option<f32> = None;
+            let mut max_x: Option<f32> = None;
+            for &(c, sx, cw) in &visible_cols {
+                if c >= c0 && c <= c1 {
+                    min_x = Some(min_x.map_or(sx, |m| m.min(sx)));
+                    max_x = Some(max_x.map_or(sx + cw, |m| m.max(sx + cw)));
+                }
+            }
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (min_x, max_x, min_y, max_y) {
+                let hrect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                cell_painter.rect_filled(
+                    hrect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
+                );
+                cell_painter.rect_stroke(
+                    hrect,
+                    0.0,
+                    Stroke::new(2.0_f32, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+
     // 2. Aktif Seçim Yeşil Çerçevesi ve Doldurma Tutamacı
     let sel_min_x = visible_cols.iter().find(|(c, _, _)| *c == sel_c0).map(|(_, x, _)| *x);
     let sel_max_x = visible_cols
@@ -960,12 +1010,77 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                             .margin(egui::Margin::symmetric(4, 1)),
                     );
                     resp.request_focus();
+
+                    // Hücre içi formül düzenlerken canlı otomatik tamamlama önerisi (Tab veya tıkla tamamlar!)
+                    let mut inline_ac_accepted = false;
+                    if state.edit_buffer.trim_start().starts_with('=') {
+                        if let Some((start_byte, prefix)) = inline_trailing_formula_ident(&state.edit_buffer) {
+                            let suggestions = rustexcel_formula::autocomplete_functions(
+                                prefix,
+                                state.turkish_formulas,
+                                6,
+                            );
+                            if !suggestions.is_empty() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                                    let top = suggestions[0];
+                                    let disp = if state.turkish_formulas { top.tr } else { top.en };
+                                    state.edit_buffer.truncate(start_byte);
+                                    state.edit_buffer.push_str(disp);
+                                    state.edit_buffer.push('(');
+                                    inline_ac_accepted = true;
+                                }
+                                let ac_pos = Pos2::new(edit_rect.min.x, edit_rect.max.y + 2.0);
+                                egui::Area::new(egui::Id::new("inline_formula_ac_popup"))
+                                    .order(egui::Order::Tooltip)
+                                    .fixed_pos(ac_pos)
+                                    .show(ui.ctx(), |ui| {
+                                        egui::Frame::new()
+                                            .fill(pal.ribbon_card_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::same(5))
+                                            .show(ui, |ui| {
+                                                ui.set_width(310.0);
+                                                for meta in suggestions {
+                                                    let disp = if state.turkish_formulas { meta.tr } else { meta.en };
+                                                    let syn = if state.turkish_formulas { meta.syntax_tr } else { meta.syntax_en };
+                                                    let (r, bresp) = ui.allocate_exact_size(Vec2::new(300.0, 22.0), Sense::click());
+                                                    if bresp.hovered() {
+                                                        ui.painter().rect_filled(r, 4.0, pal.btn_hover_bg);
+                                                    }
+                                                    ui.painter().text(
+                                                        Pos2::new(r.min.x + 5.0, r.center().y),
+                                                        Align2::LEFT_CENTER,
+                                                        disp,
+                                                        bold_font(11.0),
+                                                        pal.excel_green_bright,
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(r.min.x + 115.0, r.center().y),
+                                                        Align2::LEFT_CENTER,
+                                                        syn,
+                                                        regular_font(10.0),
+                                                        pal.text_muted,
+                                                    );
+                                                    if bresp.clicked() {
+                                                        state.edit_buffer.truncate(start_byte);
+                                                        state.edit_buffer.push_str(disp);
+                                                        state.edit_buffer.push('(');
+                                                        inline_ac_accepted = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                    }
+
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         state.commit_edit();
                         let next_r = (anchor.row + 1).min(vis_rows_total.saturating_sub(1));
                         state.selection.set_single(next_r, anchor.col);
                         state.sync_formula_bar_from_selection();
-                    } else if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                    } else if !inline_ac_accepted && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
                         state.commit_edit();
                         let next_c = (anchor.col + 1).min(col_count.saturating_sub(1));
                         state.selection.set_single(anchor.row, next_c);
@@ -1046,6 +1161,7 @@ fn handle_grid_pointer(
         || state.error_audit_dialog.open
         || state.delete_cells_dialog.open
         || state.insert_cells_dialog.open
+        || state.format_cells_dialog.open
     {
         return;
     }
@@ -1483,6 +1599,7 @@ fn handle_grid_keyboard(
         || state.error_audit_dialog.open
         || state.delete_cells_dialog.open
         || state.insert_cells_dialog.open
+        || state.format_cells_dialog.open
     {
         return;
     }
@@ -1497,6 +1614,12 @@ fn handle_grid_keyboard(
             i.modifiers.alt,
         )
     });
+
+    // Ctrl+1 : MS Excel Hücreleri Biçimlendir...
+    if ctrl && !shift && !alt && ui.input(|i| i.key_pressed(egui::Key::Num1)) {
+        state.open_format_cells_dialog();
+        return;
+    }
 
     // Alt+= : MS Excel Otomatik Toplam kısayolu!
     if alt && ui.input(|i| i.key_pressed(egui::Key::Equals)) {
@@ -1558,6 +1681,9 @@ fn handle_grid_keyboard(
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Z)) {
         if state.wb.undo() {
+            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+            }
             state.sync_formula_bar_from_selection();
             state.refresh_ram_usage();
             state.status_message = "Geri alındı".to_string();
@@ -1566,6 +1692,9 @@ fn handle_grid_keyboard(
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Y)) {
         if state.wb.redo() {
+            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+            }
             state.sync_formula_bar_from_selection();
             state.refresh_ram_usage();
             state.status_message = "Yinelendi".to_string();
@@ -1920,4 +2049,27 @@ fn paint_cell_border_side(
             painter.line_segment([a + off, b + off], Stroke::new(1.0_f32, color));
         }
     }
+}
+
+/// Hücre içi formül yazarken son yazılan fonksiyon önekini (`=TOPL` → `(1, "TOPL")`) bulur.
+fn inline_trailing_formula_ident(buf: &str) -> Option<(usize, &str)> {
+    if !buf.trim_start().starts_with('=') {
+        return None;
+    }
+    let bytes = buf.as_bytes();
+    let mut start = bytes.len();
+    for (idx, ch) in buf.char_indices().rev() {
+        if ch.is_alphabetic() || ch == '_' || ch == '.' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    if start < buf.len() {
+        let slice = &buf[start..];
+        if !slice.chars().all(|c| c.is_ascii_digit()) {
+            return Some((start, slice));
+        }
+    }
+    None
 }

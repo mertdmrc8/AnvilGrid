@@ -16,4 +16,10 @@ pub use locale::{
     normalize_to_canonical_en, resolve_canonical_func_name, FuncMeta, FUNCTION_CATALOG,
 };
 pub use parser::{collect_dependencies, parse_formula, CellRef, Expr, FormulaDeps, RangeRef};
-pub use shift::{shift_formula_references, toggle_last_ref_absolute};
+pub use shift::{
+    extract_formula_ref_highlights, rewrite_formula_on_cols_deleted,
+    rewrite_formula_on_cols_inserted, rewrite_formula_on_rows_deleted,
+    rewrite_formula_on_rows_inserted, rewrite_sheet_formulas_on_cols_deleted,
+    rewrite_sheet_formulas_on_cols_inserted, rewrite_sheet_formulas_on_rows_deleted,
+    rewrite_sheet_formulas_on_rows_inserted, shift_formula_references, toggle_last_ref_absolute,
+};

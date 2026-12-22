@@ -325,6 +325,16 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 8,
                             );
                             if !suggestions.is_empty() {
+                                // Tab tuşuna basılınca en üstteki formül önerisini hemen tamamla!
+                                if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                                    let top = suggestions[0];
+                                    let disp = if state.turkish_formulas { top.tr } else { top.en };
+                                    state.edit_buffer.truncate(start_byte);
+                                    state.edit_buffer.push_str(disp);
+                                    state.edit_buffer.push('(');
+                                    fb_resp.request_focus();
+                                    picked_autocomplete = true;
+                                }
                                 let ac_pos = Pos2::new(fb_resp.rect.min.x, fb_resp.rect.max.y + 3.0);
                                 egui::Area::new(Id::new("formula_autocomplete_popup"))
                                     .order(Order::Foreground)
@@ -2087,12 +2097,8 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             )
             .clicked()
             {
-                let s_idx = state.wb.active_sheet;
                 let col = state.selection.anchor.col;
-                state.wb.sheets[s_idx].insert_empty_col(col);
-                state.wb.dirty = true;
-                state.sync_formula_bar_from_selection();
-                state.status_message = "Yeni sütun eklendi".to_string();
+                state.insert_cols_at(col, 1);
             }
             if small_row_btn(
                 ui,
@@ -2106,13 +2112,8 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             )
             .clicked()
             {
-                let s_idx = state.wb.active_sheet;
                 let col = state.selection.anchor.col;
-                if state.wb.sheets[s_idx].delete_col(col) {
-                    state.wb.dirty = true;
-                    state.sync_formula_bar_from_selection();
-                    state.status_message = "Sütun silindi".to_string();
-                }
+                state.delete_cols_range(col, col);
             }
             if small_row_btn(
                 ui,
@@ -2321,12 +2322,8 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            let s_idx = state.wb.active_sheet;
             let col = state.selection.anchor.col;
-            state.wb.sheets[s_idx].insert_empty_col(col);
-            state.wb.dirty = true;
-            state.sync_formula_bar_from_selection();
-            state.status_message = "Yeni sütun eklendi".to_string();
+            state.insert_cols_at(col, 1);
         }
     });
 
@@ -3274,14 +3271,7 @@ fn insert_row_above_selection(state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
     let vr = state.selection.anchor.row;
     let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-    state.wb.sheets[s_idx].insert_empty_row(pr);
-    state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-        sheet_idx: s_idx,
-        at_row: pr,
-    });
-    state.wb.dirty = true;
-    state.sync_formula_bar_from_selection();
-    state.status_message = "Yeni boş satır eklendi".to_string();
+    state.insert_rows_at(pr, 1);
 }
 
 fn auto_fit_selected_columns(state: &mut AppState) {

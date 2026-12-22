@@ -452,6 +452,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             }
 
                             // Biçimlendirme & Veri Doğrulama & Aşağı Açılan Listeden Al
+                            if matches_q("Hücreleri Biçimlendir")
+                                && ctx_row(ui, &pal, Some(Icon::FormatPainter), "Hücreleri Biçimlendir...", "Ctrl+1", false, menu_w).clicked()
+                            {
+                                state.open_format_cells_dialog();
+                                close_now = true;
+                            }
                             if matches_q("Koşullu Biçimlendirme")
                                 && ctx_row(ui, &pal, Some(Icon::CondFormat), "Koşullu Biçimlendirme...", "", false, menu_w).clicked()
                             {
@@ -525,13 +531,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             if matches_q("Ekle")
                                 && ctx_row(ui, &pal, Some(Icon::InsertRow), "Ekle (Üste Satır)", "", false, menu_w).clicked()
                             {
-                                state.wb.sheets[s_idx].insert_empty_row(phys_row);
-                                state.wb.undo_stack.push(rustexcel_core::UndoAction::InsertRow {
-                                    sheet_idx: s_idx,
-                                    at_row: phys_row,
-                                });
-                                state.wb.dirty = true;
-                                state.sync_formula_bar_from_selection();
+                                state.insert_rows_at(phys_row, 1);
                                 close_now = true;
                             }
                             let del_lbl = if sel_rows > 1 {
@@ -552,6 +552,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 close_now = true;
                             }
                             ui.separator();
+                            if matches_q("Hücreleri Biçimlendir")
+                                && ctx_row(ui, &pal, Some(Icon::FormatPainter), "Hücreleri Biçimlendir...", "Ctrl+1", false, menu_w).clicked()
+                            {
+                                state.open_format_cells_dialog();
+                                close_now = true;
+                            }
                             if matches_q("Hücreleri Biçimlendir Koşullu")
                                 && ctx_row(ui, &pal, Some(Icon::CondFormat), "Koşullu Biçimlendirme...", "", false, menu_w).clicked()
                             {
@@ -608,18 +614,13 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             if matches_q("Sütun Ekle")
                                 && ctx_row(ui, &pal, Some(Icon::InsertCol), "Ekle (Sola Sütun)", "", false, menu_w).clicked()
                             {
-                                state.wb.sheets[s_idx].insert_empty_col(col);
-                                state.wb.dirty = true;
-                                state.sync_formula_bar_from_selection();
+                                state.insert_cols_at(col, 1);
                                 close_now = true;
                             }
                             if matches_q("Sütunu Sil")
                                 && ctx_row(ui, &pal, Some(Icon::DeleteCol), "Sütunu Sil", "", true, menu_w).clicked()
                             {
-                                if state.wb.sheets[s_idx].delete_col(col) {
-                                    state.wb.dirty = true;
-                                    state.sync_formula_bar_from_selection();
-                                }
+                                state.delete_cols_range(col, col);
                                 close_now = true;
                             }
                             if matches_q("İçeriği Temizle")

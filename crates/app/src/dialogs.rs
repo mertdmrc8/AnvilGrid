@@ -3,21 +3,26 @@
 
 use egui::{Color32, RichText};
 use rustexcel_core::{
-    col_index_to_letters, create_pivot_sheet, format_as_table, parse_a1_ref, CellValue, ChartKind,
-    ChartSpec, ColorRgb, CondFormatKind, CondFormatRule, DataValidation, PivotAgg, PivotSpec,
-    TablePreset, ValidationKind,
+    col_index_to_letters, create_pivot_sheet, format_as_table, parse_a1_ref, BorderLine,
+    CellBorders, CellValue, ChartKind, ChartSpec, ColorRgb, CondFormatKind, CondFormatRule,
+    DataValidation, HAlign, NumberFormat, PivotAgg, PivotSpec, TablePreset, ValidationKind,
 };
 
 use crate::state::{
-    AppState, DeleteCellsMode, InsertCellsMode, PasteSpecialMode, PendingDirtyAction,
+    AppState, DeleteCellsMode, FormatCellsTab, InsertCellsMode, PasteSpecialMode,
+    PendingDirtyAction,
 };
-use crate::theme::{bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn};
+use crate::theme::{
+    bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn, regular_font,
+    OFFICE_COLOR_PALETTE,
+};
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_close_dialog(ctx, state);
     draw_delete_cells_dialog(ctx, state);
     draw_insert_cells_dialog(ctx, state);
+    draw_format_cells_dialog(ctx, state);
     draw_command_palette(ctx, state);
     draw_pivot_dialog(ctx, state);
     draw_chart_dialog(ctx, state);
@@ -1509,6 +1514,328 @@ fn draw_insert_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
     } else if !open {
         state.insert_cells_dialog.open = false;
     }
+}
+
+/// MS Excel birleşik "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresi:
+/// 5 sekme (`Sayı`, `Hizalama`, `Yazı Tipi`, `Kenarlık`, `Dolgu`) + canlı önizleme + `Ctrl+Z` geri alma.
+fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.format_cells_dialog.open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.format_cells_dialog.open = false;
+        return;
+    }
+    let pal = state.palette();
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("format_cells_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(95));
+        });
+
+    let mut open = true;
+    let mut apply_now = false;
+    let available_fonts = state.fonts.family_names.clone();
+
+    egui::Window::new("Hücreleri Biçimlendir (Ctrl+1)")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(470.0);
+
+            // Sekme Şeridi (Sayı | Hizalama | Yazı Tipi | Kenarlık | Dolgu)
+            ui.horizontal(|ui| {
+                for (tab, label) in [
+                    (FormatCellsTab::Number, "Sayı"),
+                    (FormatCellsTab::Alignment, "Hizalama"),
+                    (FormatCellsTab::Font, "Yazı Tipi"),
+                    (FormatCellsTab::Border, "Kenarlık"),
+                    (FormatCellsTab::Fill, "Dolgu"),
+                ] {
+                    let active = state.format_cells_dialog.tab == tab;
+                    let text = if active {
+                        RichText::new(label).font(bold_font(12.0)).color(pal.excel_green_bright)
+                    } else {
+                        RichText::new(label).font(regular_font(12.0)).color(pal.text_muted)
+                    };
+                    if ui.selectable_label(active, text).clicked() {
+                        state.format_cells_dialog.tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+            ui.add_space(4.0);
+
+            match state.format_cells_dialog.tab {
+                FormatCellsTab::Number => {
+                    ui.label(RichText::new("Sayı Biçimi Kategorisi:").font(bold_font(12.0)));
+                    ui.add_space(4.0);
+                    let presets: &[(&str, NumberFormat, &str)] = &[
+                        ("Genel", NumberFormat::General, "12500.5"),
+                        ("Sayı (Tam)", NumberFormat::Integer, "12.501"),
+                        ("Ondalık (2 Basamak)", NumberFormat::Decimal2, "12.500,50"),
+                        ("Para Birimi (₺)", NumberFormat::CurrencyTry, "12.500,50 ₺"),
+                        ("Para Birimi ($)", NumberFormat::CurrencyUsd, "$12,500.50"),
+                        ("Yüzde (%)", NumberFormat::Percent, "45,5%"),
+                        ("Tarih (GG.AA.YYYY)", NumberFormat::DateTr, "22.12.2026"),
+                        ("Tarih (YYYY-AA-GG)", NumberFormat::DateIso, "2026-12-22"),
+                    ];
+                    for (lbl, fmt, sample) in presets {
+                        let sel = state.format_cells_dialog.draft.num_fmt == *fmt;
+                        ui.horizontal(|ui| {
+                            if ui.radio(sel, *lbl).clicked() {
+                                state.format_cells_dialog.draft.num_fmt = fmt.clone();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(*sample).color(pal.text_muted));
+                            });
+                        });
+                    }
+                    ui.add_space(4.0);
+                    let is_custom = matches!(state.format_cells_dialog.draft.num_fmt, NumberFormat::Custom(_));
+                    ui.horizontal(|ui| {
+                        if ui.radio(is_custom, "Özel Biçim:").clicked() {
+                            state.format_cells_dialog.draft.num_fmt =
+                                NumberFormat::Custom(state.format_cells_dialog.custom_fmt_text.clone());
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.format_cells_dialog.custom_fmt_text)
+                                .hint_text("#,##0.00 \"₺\" veya dd.mm.yyyy")
+                                .desired_width(240.0),
+                        );
+                        if resp.changed() {
+                            state.format_cells_dialog.draft.num_fmt =
+                                NumberFormat::Custom(state.format_cells_dialog.custom_fmt_text.clone());
+                        }
+                    });
+                }
+                FormatCellsTab::Alignment => {
+                    ui.label(RichText::new("Yatay Metin Hizalama:").font(bold_font(12.0)));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::General, "Genel");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Left, "Sola Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Center, "Ortala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Right, "Sağa Hizala");
+                    });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Metin Denetimi:").font(bold_font(12.0)));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut state.format_cells_dialog.draft.wrap_text, "Metni Kaydır (Wrap Text)");
+                }
+                FormatCellsTab::Font => {
+                    ui.horizontal(|ui| {
+                        ui.label("Ara:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.format_cells_dialog.font_search)
+                                .hint_text("Calibri, Aptos, Arial, Segoe UI...")
+                                .desired_width(220.0),
+                        );
+                        ui.label("Boyut:");
+                        let mut sz = state.format_cells_dialog.draft.font_size;
+                        egui::ComboBox::from_id_salt("fmt_cells_font_sz")
+                            .selected_text(format!("{} pt", sz))
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                for s in [8u8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48] {
+                                    ui.selectable_value(&mut sz, s, format!("{} pt", s));
+                                }
+                            });
+                        state.format_cells_dialog.draft.font_size = sz;
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut state.format_cells_dialog.draft.bold, "Kalın (K)");
+                        ui.checkbox(&mut state.format_cells_dialog.draft.italic, "İtalik (T)");
+                        ui.checkbox(&mut state.format_cells_dialog.draft.underline, "Altı Çizili (A)");
+                    });
+                    ui.add_space(4.0);
+                    let fq = state.format_cells_dialog.font_search.trim().to_lowercase();
+                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                        for fname in &available_fonts {
+                            if !fq.is_empty() && !fname.to_lowercase().contains(&fq) {
+                                continue;
+                            }
+                            let sel = state.format_cells_dialog.draft.font_name == *fname;
+                            if ui.selectable_label(sel, fname).clicked() {
+                                state.format_cells_dialog.draft.font_name = fname.clone();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Yazı Rengi:");
+                        if ui.small_button("Otomatik").clicked() {
+                            state.format_cells_dialog.draft.font_color = None;
+                        }
+                    });
+                    draw_office_swatch_grid(ui, &mut state.format_cells_dialog.draft.font_color, "fc_font_col");
+                }
+                FormatCellsTab::Border => {
+                    ui.horizontal(|ui| {
+                        ui.label("Çizgi Stili:");
+                        for (bl, lbl) in [
+                            (BorderLine::None, "Yok"),
+                            (BorderLine::Thin, "İnce"),
+                            (BorderLine::Medium, "Orta"),
+                            (BorderLine::Thick, "Kalın"),
+                            (BorderLine::Double, "Çift"),
+                        ] {
+                            ui.radio_value(&mut state.format_cells_dialog.border_line, bl, lbl);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let active_line = state.format_cells_dialog.border_line;
+                    let active_col = state.format_cells_dialog.border_color;
+                    ui.horizontal(|ui| {
+                        if fluent_secondary_btn(ui, &pal, "Yok").clicked() {
+                            state.format_cells_dialog.draft.borders = CellBorders::default();
+                        }
+                        if fluent_secondary_btn(ui, &pal, "Anahat (Tümü)").clicked() {
+                            state.format_cells_dialog.draft.borders = CellBorders::all(active_line, active_col);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let b = &mut state.format_cells_dialog.draft.borders;
+                        if ui.selectable_label(b.top.is_visible(), "Üst Kenar").clicked() {
+                            b.top = if b.top.is_visible() { BorderLine::None } else { active_line };
+                            b.color = active_col;
+                        }
+                        if ui.selectable_label(b.bottom.is_visible(), "Alt Kenar").clicked() {
+                            b.bottom = if b.bottom.is_visible() { BorderLine::None } else { active_line };
+                            b.color = active_col;
+                        }
+                        if ui.selectable_label(b.left.is_visible(), "Sol Kenar").clicked() {
+                            b.left = if b.left.is_visible() { BorderLine::None } else { active_line };
+                            b.color = active_col;
+                        }
+                        if ui.selectable_label(b.right.is_visible(), "Sağ Kenar").clicked() {
+                            b.right = if b.right.is_visible() { BorderLine::None } else { active_line };
+                            b.color = active_col;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Kenarlık Rengi:");
+                        if ui.small_button("Otomatik").clicked() {
+                            state.format_cells_dialog.border_color = None;
+                            state.format_cells_dialog.draft.borders.color = None;
+                        }
+                    });
+                    if draw_office_swatch_grid(ui, &mut state.format_cells_dialog.border_color, "fc_bdr_col") {
+                        state.format_cells_dialog.draft.borders.color = state.format_cells_dialog.border_color;
+                    }
+                }
+                FormatCellsTab::Fill => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Arka Plan Dolgu Rengi:").font(bold_font(12.0)));
+                        if ui.small_button("Dolgu Yok").clicked() {
+                            state.format_cells_dialog.draft.bg_color = None;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    draw_office_swatch_grid(ui, &mut state.format_cells_dialog.draft.bg_color, "fc_fill_col");
+                }
+            }
+
+            // Canlı Önizleme Kutusu
+            ui.add_space(8.0);
+            let draft = &state.format_cells_dialog.draft;
+            let preview_bg = draft
+                .bg_color
+                .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                .unwrap_or(pal.grid_bg);
+            let preview_fg = draft
+                .font_color
+                .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                .unwrap_or(pal.text_primary);
+            egui::Frame::new()
+                .fill(preview_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    let mut txt = RichText::new(format!(
+                        "Önizleme — {} {} pt | {}",
+                        draft.font_name,
+                        draft.font_size,
+                        draft.num_fmt.display_label()
+                    ))
+                    .color(preview_fg);
+                    if draft.bold {
+                        txt = txt.font(bold_font(12.5));
+                    }
+                    if draft.italic {
+                        txt = txt.italics();
+                    }
+                    if draft.underline {
+                        txt = txt.underline();
+                    }
+                    ui.label(txt);
+                });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        state.format_cells_dialog.open = false;
+                    }
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "Tamam").clicked() {
+                        apply_now = true;
+                    }
+                });
+            });
+        });
+
+    if apply_now {
+        let final_style = state.format_cells_dialog.draft.clone();
+        state.apply_style_to_selection(move |st| *st = final_style.clone());
+        state.format_cells_dialog.open = false;
+        state.status_message = "Hücre biçimi uygulandı (Ctrl+Z ile geri alınabilir)".to_string();
+    } else if !open {
+        state.format_cells_dialog.open = false;
+    }
+}
+
+fn draw_office_swatch_grid(
+    ui: &mut egui::Ui,
+    selected: &mut Option<ColorRgb>,
+    id_prefix: &str,
+) -> bool {
+    let mut changed = false;
+    for (ri, row) in OFFICE_COLOR_PALETTE.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (ci, &rgb) in row.iter().enumerate() {
+                let c32 = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+                let is_sel = *selected == Some(rgb);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 3.0, c32);
+                let border = if is_sel {
+                    egui::Stroke::new(2.0_f32, Color32::from_rgb(33, 150, 83))
+                } else {
+                    egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(128, 128, 128, 110))
+                };
+                ui.painter().rect_stroke(rect, 3.0, border, egui::StrokeKind::Inside);
+                let _ = (id_prefix, ri, ci);
+                if resp.clicked() {
+                    *selected = Some(rgb);
+                    changed = true;
+                }
+            }
+        });
+    }
+    changed
 }
 
 /// İşlev Ekle (`fx`) penceresi: 71 Türkçe/İngilizce Excel işlevinde kategori ve arama filtresi.

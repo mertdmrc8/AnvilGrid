@@ -156,6 +156,20 @@ pub enum UndoAction {
         sheet_idx: usize,
         changes: Vec<(usize, usize, StyleId, StyleId)>,
     },
+    /// Hücre kaydırarak Sil/Ekle (`ShiftLeft`, `ShiftUp`, `ShiftRight`, `ShiftDown`) için değer + stil + formül anlık görüntüsü.
+    SetCellsFullBatch {
+        sheet_idx: usize,
+        changes: Vec<(
+            usize,
+            usize,
+            CellValue,
+            CellValue,
+            StyleId,
+            StyleId,
+            Option<String>,
+            Option<String>,
+        )>,
+    },
     DeleteRows {
         sheet_idx: usize,
         deleted_indices: Vec<u32>,
@@ -227,6 +241,7 @@ impl UndoStack {
                 } => deleted_indices.capacity() * 4 + storage.heap_bytes(),
                 UndoAction::SetCellsBatch { changes, .. } => changes.capacity() * 64,
                 UndoAction::SetStylesBatch { changes, .. } => changes.capacity() * 24,
+                UndoAction::SetCellsFullBatch { changes, .. } => changes.capacity() * 128,
                 _ => 64,
             })
             .sum()

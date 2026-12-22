@@ -295,3 +295,54 @@ fn test_v4_financial_stats_date_text_and_defined_names() {
     FormulaEngine::set_formula_cell(&mut wb, 0, 14, 2, "=EFORMÜLSE(C1)");
     assert_eq!(wb.sheets[0].get_cell(14, 2, &wb.string_pool), CellValue::Bool(true));
 }
+
+#[test]
+fn test_v6_structural_formula_ref_shifting_and_highlights() {
+    use rustexcel_formula::{
+        extract_formula_ref_highlights, rewrite_formula_on_cols_deleted,
+        rewrite_formula_on_cols_inserted, rewrite_formula_on_rows_deleted,
+        rewrite_formula_on_rows_inserted,
+    };
+
+    // 1. Satır ekleme -> alt satırlar ve aralıklar otomatik kaymalı (mutlak $ dahil, diğer sayfa hariç!)
+    assert_eq!(
+        rewrite_formula_on_rows_inserted("=SUM(A1:A10)+$B$5+Sayfa2!A5", 2, 1),
+        "=SUM(A1:A11)+$B$6+Sayfa2!A5"
+    );
+    assert_eq!(
+        rewrite_formula_on_rows_inserted("=A3*B3", 0, 2),
+        "=A5*B5"
+    );
+
+    // 2. Satır silme -> aralık daralmalı, silinen tekil başvuru #REF! olmalı
+    assert_eq!(
+        rewrite_formula_on_rows_deleted("=SUM(A1:A10)+B12", &[3]),
+        "=SUM(A1:A9)+B11"
+    );
+    assert_eq!(
+        rewrite_formula_on_rows_deleted("=A2+B5", &[1]),
+        "=#REF!+B4"
+    );
+    assert_eq!(
+        rewrite_formula_on_rows_deleted("=SUM(A2:A3)", &[1, 2]),
+        "=SUM(#REF!)"
+    );
+
+    // 3. Sütun ekleme / silme
+    assert_eq!(
+        rewrite_formula_on_cols_inserted("=SUM(B1:D1)+A1", 1, 2),
+        "=SUM(D1:F1)+A1"
+    );
+    assert_eq!(
+        rewrite_formula_on_cols_deleted("=SUM(A1:D1)+E1", 1, 1),
+        "=SUM(A1:C1)+D1"
+    );
+    assert_eq!(
+        rewrite_formula_on_cols_deleted("=B2+C2", 1, 1),
+        "=#REF!+B2"
+    );
+
+    // 4. Canlı renkli hücre/aralık vurgulama ayrıştırıcısı (TR ve EN)
+    let hl = extract_formula_ref_highlights("=TOPLA(A1:B3; $D$5) + Sayfa2!Z9");
+    assert_eq!(hl, vec![(0, 0, 2, 1), (4, 3, 4, 3)]);
+}

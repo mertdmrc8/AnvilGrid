@@ -704,6 +704,90 @@ mod ui_smoke_tests {
     }
 
     #[test]
+    fn test_ui_v6_formula_shift_on_insert_delete_format_cells_and_shift_undo() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // A1=10, A2=20, A3=30, A4="=SUM(A1:A3)" (=60)
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut state.wb.string_pool);
+        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 0, "=SUM(A1:A3)");
+        state.wb.sheets[0].finalize_dimensions();
+        assert_eq!(state.wb.sheets[0].get_cell(3, 0, &state.wb.string_pool), CellValue::Int(60));
+
+        // 1. Satır 2'nin üstüne yeni boş satır ekle -> Formül A5'e taşınmalı, "=SUM(A1:A4)" olmalı ve 60 kalmalı!
+        state.insert_rows_at(1, 1);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(4, 0)).map(String::as_str),
+            Some("=SUM(A1:A4)")
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(4, 0, &state.wb.string_pool), CellValue::Int(60));
+
+        // 2. Eklenen boş satırı (row 1) sil -> Formül A4'e dönmeli, "=SUM(A1:A3)" olmalı!
+        state.selection.set_single(1, 0);
+        state.delete_selected_rows();
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(3, 0)).map(String::as_str),
+            Some("=SUM(A1:A3)")
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(3, 0, &state.wb.string_pool), CellValue::Int(60));
+
+        // 3. A sütununun soluna yeni sütun ekle -> Formül B4'e ve "=SUM(B1:B3)" olarak kaymalı!
+        state.insert_cols_at(0, 1);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(3, 1)).map(String::as_str),
+            Some("=SUM(B1:B3)")
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(60));
+
+        // Sütun 0'ı sil -> Formül tekrar A4'e ve "=SUM(A1:A3)" olarak dönmeli!
+        state.delete_cols_range(0, 0);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(3, 0)).map(String::as_str),
+            Some("=SUM(A1:A3)")
+        );
+
+        // 4. Hücre kaydırarak Sil (ShiftLeft) + Ctrl+Z / Ctrl+Y geri alma doğrulaması!
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(111), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 2, CellValue::Int(222), &mut state.wb.string_pool);
+        state.selection.set_single(0, 1);
+        state.execute_delete_cells_mode(state::DeleteCellsMode::ShiftLeft);
+        assert_eq!(state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool), CellValue::Int(222));
+        assert!(state.wb.undo(), "ShiftLeft için Ctrl+Z çalışmadı!");
+        assert_eq!(state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool), CellValue::Int(111));
+        assert_eq!(state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool), CellValue::Int(222));
+        assert!(state.wb.redo(), "ShiftLeft için Ctrl+Y çalışmadı!");
+        assert_eq!(state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool), CellValue::Int(222));
+
+        // 5. Canlı formül düzenleme renkli aralık vurgusu + hücre içi otomatik tamamlama
+        state.selection.set_single(3, 0);
+        state.editing = true;
+        state.edit_buffer = "=TOPLA(A1:A3)+B1".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.edit_buffer = "=TOPL".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.editing = false;
+
+        // 6. Ctrl+1 Hücreleri Biçimlendir (5 sekmenin tamamı + Koyu & Açık tema çizimi)
+        state.open_format_cells_dialog();
+        for tab in [
+            state::FormatCellsTab::Number,
+            state::FormatCellsTab::Alignment,
+            state::FormatCellsTab::Font,
+            state::FormatCellsTab::Border,
+            state::FormatCellsTab::Fill,
+        ] {
+            state.format_cells_dialog.tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+        }
+        state.toggle_theme();
+        run_frame(&ctx, &mut state, vec![]);
+        state.format_cells_dialog.open = false;
+    }
+
+    #[test]
     fn test_ui_click_font_button_and_all_ribbon_popups() {
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
