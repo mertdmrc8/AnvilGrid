@@ -240,3 +240,58 @@ fn test_subtotal_respects_autofilter_and_reference_shifting() {
     assert_eq!(toggle_last_ref_absolute("=SUM(A1:B$2)"), "=SUM(A1:$B2)");
     assert_eq!(toggle_last_ref_absolute("=SUM(A1:$B2)"), "=SUM(A1:B2)");
 }
+
+#[test]
+fn test_v4_financial_stats_date_text_and_defined_names() {
+    let mut wb = Workbook::new_empty();
+    for (r, v) in [10, 20, 30, 40, 50].iter().enumerate() {
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Int(*v), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(
+            r,
+            1,
+            CellValue::Text(if r % 2 == 0 { "A" } else { "B" }.into()),
+            &mut wb.string_pool,
+        );
+    }
+    wb.sheets[0].finalize_dimensions();
+
+    // Tanımlı Adlar (Defined Names): sabit + aralık
+    wb.set_defined_name("KDV_ORANI", "0.20");
+    wb.set_defined_name("FIYATLAR", "Sayfa1!$A$1:$A$5");
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 2, "=TOPLA(FIYATLAR)*(1+KDV_ORANI)");
+    assert!((num_val(&wb, 0, 0, 2) - 180.0).abs() < 1e-6);
+
+    // Finansal: PMT / FV / PV / NPV
+    FormulaEngine::set_formula_cell(&mut wb, 0, 1, 2, "=PMT(0.01, 12, -10000)");
+    assert!((num_val(&wb, 0, 1, 2) - 888.4878867834167).abs() < 1e-4);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 2, 2, "=NPV(0.1, 110, 121)");
+    assert!((num_val(&wb, 0, 2, 2) - 200.0).abs() < 1e-4);
+
+    // İstatistik: LARGE, SMALL, RANK, STDEV, PERCENTILE, AVERAGEIFS, MAXIFS, MINIFS
+    FormulaEngine::set_formula_cell(&mut wb, 0, 3, 2, "=BÜYÜK(A1:A5; 2)");
+    assert_eq!(num_val(&wb, 0, 3, 2), 40.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 4, 2, "=KÜÇÜK(A1:A5; 2)");
+    assert_eq!(num_val(&wb, 0, 4, 2), 20.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 5, 2, "=RANK(40; A1:A5)");
+    assert_eq!(num_val(&wb, 0, 5, 2), 2.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 6, 2, "=STDSAPMA(A1:A5)");
+    assert!((num_val(&wb, 0, 6, 2) - 15.811388300841896).abs() < 1e-5);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 7, 2, "=ÇOKORTALAMAEĞER(A1:A5; B1:B5; \"A\")");
+    assert_eq!(num_val(&wb, 0, 7, 2), 30.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 8, 2, "=ÇOKEĞERMAK(A1:A5; B1:B5; \"B\")");
+    assert_eq!(num_val(&wb, 0, 8, 2), 40.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 9, 2, "=ÇOKEĞERMİN(A1:A5; B1:B5; \"B\")");
+    assert_eq!(num_val(&wb, 0, 9, 2), 20.0);
+
+    // Matematik, Tarih, Metin & Bilgi
+    FormulaEngine::set_formula_cell(&mut wb, 0, 10, 2, "=TAVANAYUVARLA(23; 5) + TABANAYUVARLA(23; 5) + ÇARPINIM(5)");
+    assert_eq!(num_val(&wb, 0, 10, 2), 25.0 + 20.0 + 120.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 11, 2, "=TAMİŞGÜNÜ(TARİH(2025;1;1); TARİH(2025;1;10))");
+    assert_eq!(num_val(&wb, 0, 11, 2), 8.0);
+    FormulaEngine::set_formula_cell(&mut wb, 0, 12, 2, "=METNEÇEVİR(12345.67; \"$#,##0.00\")");
+    assert_eq!(wb.sheets[0].get_cell(12, 2, &wb.string_pool), CellValue::Text("$12,345.67".into()));
+    FormulaEngine::set_formula_cell(&mut wb, 0, 13, 2, "=ELEMAN(2; \"Elma\"; \"Armut\"; \"Muz\")");
+    assert_eq!(wb.sheets[0].get_cell(13, 2, &wb.string_pool), CellValue::Text("Armut".into()));
+    FormulaEngine::set_formula_cell(&mut wb, 0, 14, 2, "=EFORMÜLSE(C1)");
+    assert_eq!(wb.sheets[0].get_cell(14, 2, &wb.string_pool), CellValue::Bool(true));
+}

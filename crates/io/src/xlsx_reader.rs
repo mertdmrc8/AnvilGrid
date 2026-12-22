@@ -7,8 +7,8 @@ use quick_xml::Reader;
 use zip::ZipArchive;
 
 use rustexcel_core::{
-    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, HAlign, NumberFormat,
-    Sheet, StyleId, Workbook,
+    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, CondFormatKind,
+    CondFormatRule, DataValidation, HAlign, NumberFormat, Sheet, StyleId, ValidationKind, Workbook,
 };
 
 use crate::IoError;
@@ -18,6 +18,8 @@ struct ParsedStyles {
     xf_to_style: Vec<StyleId>,
     /// True if Excel `cellXfs` index represents a date/time format.
     xf_is_date: Vec<bool>,
+    /// Differential formats (`<dxfs>`) for Conditional Formatting `(fill_color, font_color)`.
+    dxfs: Vec<(Option<ColorRgb>, Option<ColorRgb>)>,
 }
 
 /// High-speed streaming `.xlsx` / `.xlsm` reader.
@@ -46,6 +48,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         ParsedStyles {
             xf_to_style: Vec::new(),
             xf_is_date: Vec::new(),
+            dxfs: Vec::new(),
         }
     };
 
@@ -59,7 +62,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
 
     let sheet_entries = if archive.by_name("xl/workbook.xml").is_ok() {
         let entry = archive.by_name("xl/workbook.xml")?;
-        parse_workbook_sheets(BufReader::new(entry), &rels)?
+        parse_workbook_sheets(BufReader::new(entry), &rels, &mut wb)?
     } else {
         vec![("Sayfa1".to_string(), "xl/worksheets/sheet1.xml".to_string())]
     };
@@ -183,6 +186,13 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     let mut borders: Vec<CellBorders> = Vec::new();
     let mut xf_to_style: Vec<StyleId> = Vec::new();
     let mut xf_is_date: Vec<bool> = Vec::new();
+    let mut dxfs: Vec<(Option<ColorRgb>, Option<ColorRgb>)> = Vec::new();
+    let mut in_dxfs = false;
+    let mut in_dxf = false;
+    let mut in_dxf_font = false;
+    let mut in_dxf_fill = false;
+    let mut cur_dxf_fill: Option<ColorRgb> = None;
+    let mut cur_dxf_font: Option<ColorRgb> = None;
 
     let mut in_fonts = false;
     let mut in_font = false;
@@ -254,6 +264,14 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     }
                 }
                 b"cellXfs" => in_cell_xfs = true,
+                b"dxfs" => in_dxfs = true,
+                b"dxf" if in_dxfs => {
+                    in_dxf = true;
+                    cur_dxf_fill = None;
+                    cur_dxf_font = None;
+                }
+                b"font" if in_dxf => in_dxf_font = true,
+                b"fill" if in_dxf => in_dxf_fill = true,
                 b"xf" if in_cell_xfs => {
                     in_xf = true;
                     cur_xf_font = attr_usize(e, b"fontId").unwrap_or(0);
@@ -279,6 +297,16 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                 b"sz" if in_font => {
                     if let Some(v) = attr_str(e, b"val").and_then(|s| s.parse::<f32>().ok()) {
                         cur_font.size = v.round().clamp(6.0, 72.0) as u8;
+                    }
+                }
+                b"color" if in_dxf_font => {
+                    if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
+                        cur_dxf_font = Some(rgb);
+                    }
+                }
+                b"bgColor" | b"fgColor" if in_dxf_fill => {
+                    if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
+                        cur_dxf_fill = Some(rgb);
                     }
                 }
                 b"color" if in_font => {
@@ -373,6 +401,13 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     borders.push(cur_border);
                 }
                 b"cellXfs" => in_cell_xfs = false,
+                b"dxfs" => in_dxfs = false,
+                b"dxf" if in_dxf => {
+                    in_dxf = false;
+                    dxfs.push((cur_dxf_fill, cur_dxf_font));
+                }
+                b"font" if in_dxf_font => in_dxf_font = false,
+                b"fill" if in_dxf_fill => in_dxf_fill = false,
                 b"xf" if in_xf => {
                     in_xf = false;
                     let (st, is_date) = build_cell_style(
@@ -399,6 +434,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     Ok(ParsedStyles {
         xf_to_style,
         xf_is_date,
+        dxfs,
     })
 }
 
@@ -499,10 +535,13 @@ fn parse_workbook_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<(String, Str
 fn parse_workbook_sheets<R: Read>(
     reader: BufReader<R>,
     rels: &[(String, String)],
+    wb: &mut Workbook,
 ) -> Result<Vec<(String, String)>, IoError> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::with_capacity(2048);
     let mut sheets = Vec::new();
+    let mut cur_def_name: Option<String> = None;
+    let mut cur_def_val = String::new();
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
@@ -514,6 +553,24 @@ fn parse_workbook_sheets<R: Read>(
                     .and_then(|r| rels.iter().find(|(k, _)| k == &r).map(|(_, v)| v.clone()))
                     .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", sheets.len() + 1));
                 sheets.push((name, target));
+            }
+            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"definedName" => {
+                cur_def_name = attr_str(e, b"name");
+                cur_def_val.clear();
+            }
+            Ok(Event::Text(ref e)) if cur_def_name.is_some() => {
+                if let Ok(t) = e.unescape() {
+                    cur_def_val.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"definedName" => {
+                if let Some(dn) = cur_def_name.take() {
+                    // Dahili Excel adlarını (_xlnm.Print_Area vb.) atla, kullanıcı adlarını yükle
+                    if !dn.starts_with("_xlnm.") && !cur_def_val.trim().is_empty() {
+                        wb.defined_names
+                            .insert(dn.trim().to_uppercase(), cur_def_val.trim().to_string());
+                    }
+                }
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(IoError::Xml(e.to_string())),
@@ -551,19 +608,66 @@ fn parse_worksheet<R: Read>(
     let mut text_buf = String::with_capacity(128);
     let mut formula_buf = String::with_capacity(64);
 
+    // v4.0 Koşullu Biçimlendirme & Veri Doğrulama okuma durumu
+    let mut cf_sqref: Option<(usize, usize, usize, usize)> = None;
+    let mut cur_cf_type = String::new();
+    let mut cur_cf_op = String::new();
+    let mut cur_cf_text = String::new();
+    let mut cur_cf_dxf: Option<usize> = None;
+    let mut cur_cf_formulas: Vec<String> = Vec::new();
+    let mut cur_cf_colors: Vec<ColorRgb> = Vec::new();
+    let mut in_cf_formula = false;
+    let mut in_cf_rule = false;
+
+    let mut in_dv = false;
+    let mut cur_dv_type = String::new();
+    let mut cur_dv_sqref: Option<(usize, usize, usize, usize)> = None;
+    let mut cur_dv_f1 = String::new();
+    let mut cur_dv_f2 = String::new();
+    let mut in_dv_f1 = false;
+    let mut in_dv_f2 = false;
+
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
                 b"col" => {
-                    if let (Some(min), Some(max), Some(w)) = (
-                        attr_usize(e, b"min"),
-                        attr_usize(e, b"max"),
-                        attr_str(e, b"width").and_then(|s| s.parse::<f32>().ok()),
-                    ) {
-                        let px = (w * 7.5 + 8.0).clamp(28.0, 500.0);
+                    if let (Some(min), Some(max)) =
+                        (attr_usize(e, b"min"), attr_usize(e, b"max"))
+                    {
                         let end = max.min(1024);
-                        for c in min.saturating_sub(1)..end {
-                            sheet.set_col_width(c, px);
+                        if let Some(w) = attr_str(e, b"width").and_then(|s| s.parse::<f32>().ok()) {
+                            let px = (w * 7.5 + 8.0).clamp(28.0, 500.0);
+                            for c in min.saturating_sub(1)..end {
+                                sheet.set_col_width(c, px);
+                            }
+                        }
+                        if attr_str(e, b"hidden").as_deref() == Some("1") {
+                            for c in min.saturating_sub(1)..end {
+                                sheet.hidden_cols.insert(c);
+                            }
+                        }
+                    }
+                }
+                b"color" if in_cf_rule => {
+                    if let Some(rgb) = attr_str(e, b"rgb").and_then(|s| ColorRgb::from_hex(&s)) {
+                        cur_cf_colors.push(rgb);
+                    }
+                }
+                b"cfRule" if cf_sqref.is_some() => {
+                    if attr_str(e, b"type").as_deref() == Some("duplicateValues") {
+                        if let Some((r0, c0, r1, c1)) = cf_sqref {
+                            let (fill_c, text_c) = attr_usize(e, b"dxfId")
+                                .and_then(|id| styles.dxfs.get(id).copied())
+                                .unwrap_or((Some(ColorRgb::new(255, 199, 206)), Some(ColorRgb::new(156, 0, 6))));
+                            sheet.cond_formats.push(CondFormatRule {
+                                r0,
+                                c0,
+                                r1,
+                                c1,
+                                kind: CondFormatKind::Duplicates,
+                                fill_color: fill_c,
+                                text_color: text_c,
+                            });
                         }
                     }
                 }
@@ -646,8 +750,39 @@ fn parse_worksheet<R: Read>(
                     if let Some(r_1based) = attr_usize(e, b"r") {
                         cur_row = r_1based.saturating_sub(1);
                     }
+                    if let Some(ht) = attr_str(e, b"ht").and_then(|s| s.parse::<f32>().ok()) {
+                        sheet.set_row_height(cur_row, (ht / 0.75).clamp(14.0, 320.0));
+                    }
+                    if attr_str(e, b"hidden").as_deref() == Some("1") {
+                        sheet.hidden_rows.insert(cur_row as u32);
+                    }
                     next_col = 0;
                 }
+                b"conditionalFormatting" => {
+                    cf_sqref = attr_str(e, b"sqref").and_then(|s| parse_sqref_first(&s));
+                }
+                b"cfRule" if cf_sqref.is_some() => {
+                    in_cf_rule = true;
+                    cur_cf_type = attr_str(e, b"type").unwrap_or_default();
+                    cur_cf_op = attr_str(e, b"operator").unwrap_or_default();
+                    cur_cf_text = attr_str(e, b"text").unwrap_or_default();
+                    cur_cf_dxf = attr_usize(e, b"dxfId");
+                    cur_cf_formulas.clear();
+                    cur_cf_colors.clear();
+                }
+                b"formula" if in_cf_rule => {
+                    in_cf_formula = true;
+                    cur_cf_formulas.push(String::new());
+                }
+                b"dataValidation" => {
+                    in_dv = true;
+                    cur_dv_type = attr_str(e, b"type").unwrap_or_default();
+                    cur_dv_sqref = attr_str(e, b"sqref").and_then(|s| parse_sqref_first(&s));
+                    cur_dv_f1.clear();
+                    cur_dv_f2.clear();
+                }
+                b"formula1" if in_dv => in_dv_f1 = true,
+                b"formula2" if in_dv => in_dv_f2 = true,
                 b"c" => {
                     in_c = true;
                     let (r, c) = resolve_cell_coords(e, cur_row, &mut next_col);
@@ -697,6 +832,18 @@ fn parse_worksheet<R: Read>(
                     if let Ok(txt) = e.unescape() {
                         formula_buf.push_str(&txt);
                     }
+                } else if in_cf_formula {
+                    if let (Ok(txt), Some(last)) = (e.unescape(), cur_cf_formulas.last_mut()) {
+                        last.push_str(&txt);
+                    }
+                } else if in_dv_f1 {
+                    if let Ok(txt) = e.unescape() {
+                        cur_dv_f1.push_str(&txt);
+                    }
+                } else if in_dv_f2 {
+                    if let Ok(txt) = e.unescape() {
+                        cur_dv_f2.push_str(&txt);
+                    }
                 }
             }
             Ok(Event::CData(ref e)) => {
@@ -709,6 +856,101 @@ fn parse_worksheet<R: Read>(
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                 b"row" => {
                     cur_row += 1;
+                }
+                b"conditionalFormatting" => cf_sqref = None,
+                b"formula" if in_cf_formula => in_cf_formula = false,
+                b"cfRule" if in_cf_rule => {
+                    in_cf_rule = false;
+                    if let Some((r0, c0, r1, c1)) = cf_sqref {
+                        let (fill_c, text_c) = cur_cf_dxf
+                            .and_then(|id| styles.dxfs.get(id).copied())
+                            .unwrap_or((Some(ColorRgb::new(255, 199, 206)), Some(ColorRgb::new(156, 0, 6))));
+                        let kind_opt = match cur_cf_type.as_str() {
+                            "cellIs" => match cur_cf_op.as_str() {
+                                "greaterThan" => cur_cf_formulas
+                                    .first()
+                                    .and_then(|s| s.trim().parse::<f64>().ok())
+                                    .map(CondFormatKind::GreaterThan),
+                                "lessThan" => cur_cf_formulas
+                                    .first()
+                                    .and_then(|s| s.trim().parse::<f64>().ok())
+                                    .map(CondFormatKind::LessThan),
+                                "between" => match (
+                                    cur_cf_formulas.first().and_then(|s| s.trim().parse::<f64>().ok()),
+                                    cur_cf_formulas.get(1).and_then(|s| s.trim().parse::<f64>().ok()),
+                                ) {
+                                    (Some(a), Some(b)) => Some(CondFormatKind::Between(a, b)),
+                                    _ => None,
+                                },
+                                "equal" => cur_cf_formulas
+                                    .first()
+                                    .map(|s| CondFormatKind::EqualsText(s.trim().trim_matches('"').to_string())),
+                                _ => None,
+                            },
+                            "containsText" => Some(CondFormatKind::ContainsText(cur_cf_text.clone())),
+                            "duplicateValues" => Some(CondFormatKind::Duplicates),
+                            "dataBar" => Some(CondFormatKind::DataBar {
+                                color: cur_cf_colors
+                                    .first()
+                                    .copied()
+                                    .unwrap_or(ColorRgb::new(68, 114, 196)),
+                            }),
+                            "colorScale" => Some(CondFormatKind::ColorScale3 {
+                                low: cur_cf_colors.first().copied().unwrap_or(ColorRgb::new(248, 105, 107)),
+                                mid: cur_cf_colors.get(1).copied().unwrap_or(ColorRgb::new(255, 235, 132)),
+                                high: cur_cf_colors.get(2).copied().unwrap_or(ColorRgb::new(99, 190, 123)),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind_opt {
+                            sheet.cond_formats.push(CondFormatRule {
+                                r0,
+                                c0,
+                                r1,
+                                c1,
+                                kind,
+                                fill_color: fill_c,
+                                text_color: text_c,
+                            });
+                        }
+                    }
+                }
+                b"formula1" => in_dv_f1 = false,
+                b"formula2" => in_dv_f2 = false,
+                b"dataValidation" if in_dv => {
+                    in_dv = false;
+                    if let Some((r0, c0, r1, c1)) = cur_dv_sqref {
+                        if cur_dv_type == "list" {
+                            let clean = cur_dv_f1.trim().trim_matches('"');
+                            let items: Vec<String> = clean
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if !items.is_empty() {
+                                sheet.validations.push(DataValidation {
+                                    r0,
+                                    c0,
+                                    r1,
+                                    c1,
+                                    kind: ValidationKind::List(items),
+                                });
+                            }
+                        } else if cur_dv_type == "decimal" || cur_dv_type == "whole" {
+                            if let (Ok(min), Ok(max)) = (
+                                cur_dv_f1.trim().parse::<f64>(),
+                                cur_dv_f2.trim().parse::<f64>(),
+                            ) {
+                                sheet.validations.push(DataValidation {
+                                    r0,
+                                    c0,
+                                    r1,
+                                    c1,
+                                    kind: ValidationKind::NumberRange { min, max },
+                                });
+                            }
+                        }
+                    }
                 }
                 b"v" => in_v = false,
                 b"f" => in_f = false,
@@ -854,4 +1096,16 @@ fn attr_str_local(e: &quick_xml::events::BytesStart<'_>, local_key: &[u8]) -> Op
 
 fn attr_usize(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<usize> {
     attr_str(e, key)?.parse::<usize>().ok()
+}
+
+fn parse_sqref_first(sqref: &str) -> Option<(usize, usize, usize, usize)> {
+    let first = sqref.split_whitespace().next()?;
+    if let Some((a, b)) = first.split_once(':') {
+        let (r0, c0) = parse_a1_ref(a)?;
+        let (r1, c1) = parse_a1_ref(b)?;
+        Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+    } else {
+        let (r, c) = parse_a1_ref(first)?;
+        Some((r, c, r, c))
+    }
 }

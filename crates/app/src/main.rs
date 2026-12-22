@@ -502,6 +502,59 @@ mod ui_smoke_tests {
     }
 
     #[test]
+    fn test_ui_v4_paste_special_transpose_name_manager_hide_and_row_height() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 2x2 blok: A1=10, B1=20 / A2=30, B2="=A1+B1"
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(20), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(30), &mut state.wb.string_pool);
+        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 1, "=A1+B1");
+        state.wb.sheets[0].finalize_dimensions();
+
+        // Kopyala + Özel Yapıştır (Yalnızca Değerler + Devrik Dönüşüm -> D1:E2)
+        state.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = state::CellCoord { row: 1, col: 1 };
+        state.copy_selection_to_clipboard();
+        state.selection.set_single(0, 3);
+        state.paste_special(state::PasteSpecialMode::ValuesOnly, true);
+        // Transpoze: D1=10, E1=30, D2=20, E2=30 (formülsüz ham değer!)
+        assert_eq!(state.wb.sheets[0].get_cell(0, 4, &state.wb.string_pool), CellValue::Int(30));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 3, &state.wb.string_pool), CellValue::Int(20));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Int(30));
+        assert!(!state.wb.sheets[0].formulas.contains_key(&(1, 4)));
+
+        // Satır/sütun gizle + göster + satır yüksekliği + diyalog çizimleri
+        state.selection.set_single(1, 0);
+        state.hide_selected_rows();
+        assert!(state.wb.sheets[0].is_row_hidden(1));
+        run_frame(&ctx, &mut state, vec![]);
+        state.unhide_all_rows();
+        assert!(!state.wb.sheets[0].is_row_hidden(1));
+
+        state.hide_selected_cols();
+        assert!(state.wb.sheets[0].is_col_hidden(0));
+        run_frame(&ctx, &mut state, vec![]);
+        state.unhide_all_cols();
+        assert!(!state.wb.sheets[0].is_col_hidden(0));
+
+        state.wb.sheets[0].set_row_height(0, 38.0);
+        state.open_name_manager_for_selection();
+        run_frame(&ctx, &mut state, vec![]);
+        state.name_manager_dialog.open = false;
+
+        state.row_height_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.row_height_dialog.open = false;
+
+        state.paste_special_open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.paste_special_open = false;
+    }
+
+    #[test]
     fn test_ui_click_font_button_and_all_ribbon_popups() {
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);

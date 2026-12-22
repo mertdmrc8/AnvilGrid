@@ -7,7 +7,7 @@ use rustexcel_core::{
     CondFormatRule, DataValidation, PivotAgg, PivotSpec, ValidationKind,
 };
 
-use crate::state::{AppState, PendingDirtyAction};
+use crate::state::{AppState, PasteSpecialMode, PendingDirtyAction};
 use crate::theme::bold_font;
 use crate::updater;
 
@@ -16,6 +16,9 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_command_palette(ctx, state);
     draw_pivot_dialog(ctx, state);
     draw_chart_dialog(ctx, state);
+    draw_name_manager_dialog(ctx, state);
+    draw_row_height_dialog(ctx, state);
+    draw_paste_special_dialog(ctx, state);
     draw_fx_dialog(ctx, state);
     draw_cond_fmt_dialog(ctx, state);
     draw_validation_dialog(ctx, state);
@@ -822,6 +825,8 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
         ("HTML / Yazdırılabilir PDF Raporu Dışa Aktar", "v3.0", 13),
         ("Koyu / Açık Tema Değiştir", "", 14),
         ("Güncellemeleri Denetle (GitHub)", "", 15),
+        ("Ad Yöneticisi / Ad Tanımla (Defined Names)", "v4.0", 16),
+        ("Özel Yapıştır (Değerler / Formüller / Devrik Dönüşüm)", "Ctrl+Alt+V", 17),
     ];
 
     let mut chosen: Option<u8> = None;
@@ -909,8 +914,218 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
                 state.update_modal_open = true;
                 updater::check_for_updates_async(state.update_tx.clone(), ctx.clone());
             }
+            16 => state.open_name_manager_for_selection(),
+            17 => state.paste_special_open = true,
             _ => {}
         }
+    }
+}
+
+/// Ad Yöneticisi / Ad Tanımla (`Formüller → Ad Yöneticisi` & Sağ Tık `Ad Tanımla...`).
+fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.name_manager_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Ad Yöneticisi — Tanımlı Adlar (Defined Names)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(450.0);
+            ui.label(
+                RichText::new("Formüllerde kullanılacak aralık veya sabit adları tanımlayın (ör. KDV_ORANI = 0.20, SATISLAR = Sayfa1!$B$2:$B$100).")
+                    .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Ad:       ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.name_manager_dialog.new_name)
+                        .hint_text("KDV_ORANI")
+                        .desired_width(140.0),
+                );
+                ui.label("Başvuru:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.name_manager_dialog.new_ref)
+                        .hint_text("Sayfa1!$B$2:$B$100")
+                        .desired_width(190.0),
+                );
+            });
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Adı Ekle / Güncelle")
+                            .font(bold_font(12.0))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(pal.excel_green),
+                )
+                .clicked()
+            {
+                let nm = state.name_manager_dialog.new_name.trim().to_string();
+                let rf = state.name_manager_dialog.new_ref.trim().to_string();
+                if !nm.is_empty() && !rf.is_empty() {
+                    state.wb.set_defined_name(nm.clone(), rf);
+                    rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                    state.name_manager_dialog.new_name.clear();
+                    state.status_message = format!("Tanımlı ad kaydedildi: {}", nm.to_uppercase());
+                }
+            }
+            ui.separator();
+            if state.wb.defined_names.is_empty() {
+                ui.label(RichText::new("Henüz tanımlı ad yok.").color(pal.text_muted));
+            } else {
+                let names: Vec<(String, String)> = state
+                    .wb
+                    .defined_names
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let mut to_remove: Option<String> = None;
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for (k, v) in names {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&k).font(bold_font(12.0)).color(pal.excel_green_bright));
+                            ui.label(format!("= {}", v));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Sil").clicked() {
+                                    to_remove = Some(k.clone());
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some(rm) = to_remove {
+                    state.wb.remove_defined_name(&rm);
+                    rustexcel_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                }
+            }
+        });
+    if !open {
+        state.name_manager_dialog.open = false;
+    }
+}
+
+/// Satır Yüksekliği ayarlama penceresi (Satır Başlığı Sağ Tık → `Satır Yüksekliği...`).
+fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.row_height_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Satır Yüksekliği")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(290.0);
+            ui.horizontal(|ui| {
+                ui.label("Satır yüksekliği (px, 14–320):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.row_height_dialog.height_str)
+                        .desired_width(70.0),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Uygula")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
+                    )
+                    .clicked()
+                {
+                    if let Ok(h) = state.row_height_dialog.height_str.trim().replace(',', ".").parse::<f32>() {
+                        let vis_rows = state.selected_visual_rows();
+                        let s_idx = state.wb.active_sheet;
+                        for vr in vis_rows {
+                            if let Some(pr) = state.wb.sheets[s_idx].filter.physical_row(vr) {
+                                state.wb.sheets[s_idx].set_row_height(pr, h);
+                            }
+                        }
+                        state.wb.dirty = true;
+                        state.row_height_dialog.open = false;
+                        state.status_message = format!("Satır yüksekliği {:.0} px yapıldı", h.clamp(14.0, 320.0));
+                    }
+                }
+                if ui.button("Varsayılan (22 px)").clicked() {
+                    let vis_rows = state.selected_visual_rows();
+                    let s_idx = state.wb.active_sheet;
+                    for vr in vis_rows {
+                        if let Some(pr) = state.wb.sheets[s_idx].filter.physical_row(vr) {
+                            state.wb.sheets[s_idx].set_row_height(pr, rustexcel_core::DEFAULT_ROW_HEIGHT);
+                        }
+                    }
+                    state.wb.dirty = true;
+                    state.row_height_dialog.open = false;
+                }
+                if ui.button("İptal").clicked() {
+                    state.row_height_dialog.open = false;
+                }
+            });
+        });
+    if !open {
+        state.row_height_dialog.open = false;
+    }
+}
+
+/// Özel Yapıştır (`Özel Yapıştır...` / `Ctrl+Alt+V`).
+fn draw_paste_special_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.paste_special_open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Özel Yapıştır")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(330.0);
+            ui.label(RichText::new("Yapıştırma Seçeneği:").font(bold_font(12.0)));
+            ui.radio_value(&mut state.paste_special_mode, PasteSpecialMode::All, "Tümü (Değer + Formül + Biçim)");
+            ui.radio_value(&mut state.paste_special_mode, PasteSpecialMode::ValuesOnly, "Yalnızca Değerler");
+            ui.radio_value(&mut state.paste_special_mode, PasteSpecialMode::FormulasOnly, "Yalnızca Formüller");
+            ui.radio_value(&mut state.paste_special_mode, PasteSpecialMode::FormatsOnly, "Yalnızca Biçimler");
+            ui.add_space(4.0);
+            ui.checkbox(&mut state.paste_special_transpose, "İşlemi Tersine Çevir (Devrik Dönüşüm: Satır ↔ Sütun)");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("İptal").clicked() {
+                        state.paste_special_open = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Yapıştır")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green),
+                        )
+                        .clicked()
+                    {
+                        let m = state.paste_special_mode;
+                        let tr = state.paste_special_transpose;
+                        state.paste_special(m, tr);
+                        state.paste_special_open = false;
+                    }
+                });
+            });
+        });
+    if !open {
+        state.paste_special_open = false;
     }
 }
 
@@ -923,6 +1138,7 @@ fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
     let mut open = true;
     let categories = [
         "Tümü",
+        "Finansal",
         "Matematik",
         "İstatistik",
         "Koşullu",

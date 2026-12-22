@@ -126,6 +126,9 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx<'_>) -> Val {
             };
             read_cell_ref(&cr, ctx)
         }
+        Expr::Name(name) => resolve_defined_name_expr(name, ctx)
+            .map(|e| eval_expr(&e, ctx))
+            .unwrap_or_else(|| Val::Error("#NAME?".to_string())),
         Expr::Unary(op, inner) => {
             let v = eval_expr(inner, ctx);
             if v.is_error() {
@@ -183,12 +186,27 @@ fn read_range_bounds(rr: &RangeRef, ctx: &EvalCtx<'_>) -> Result<(usize, usize, 
 }
 
 fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize) -> bool {
-    let f = &wb.sheets[s_idx].filter;
+    let sheet = &wb.sheets[s_idx];
+    if sheet.hidden_rows.contains(&(phys_row as u32)) {
+        return false;
+    }
+    let f = &sheet.filter;
     if !f.has_active_rules() {
         return true;
     }
     f.visible_rows.binary_search(&(phys_row as u32)).is_ok()
         || f.visible_rows.contains(&(phys_row as u32))
+}
+
+fn resolve_defined_name_expr(name: &str, ctx: &EvalCtx<'_>) -> Option<Expr> {
+    let key = name.trim().to_uppercase();
+    let target = ctx.wb.defined_names.get(&key)?;
+    let formula = if target.starts_with('=') {
+        target.clone()
+    } else {
+        format!("={}", target)
+    };
+    crate::parser::parse_formula(&formula).ok()
 }
 
 fn eval_binary(op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalCtx<'_>) -> Val {
@@ -296,6 +314,14 @@ fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Re
                     }
                 }
             }
+            Expr::Name(name) => {
+                if let Some(resolved) = resolve_defined_name_expr(name, ctx) {
+                    let sub = collect_arg_values(&[resolved], ctx, skip_hidden)?;
+                    out.extend(sub);
+                } else {
+                    out.push(Val::Error("#NAME?".to_string()));
+                }
+            }
             other => {
                 let v = eval_expr(other, ctx);
                 out.push(v);
@@ -326,6 +352,14 @@ fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Resul
                             return Err(e);
                         }
                     }
+                }
+            }
+            Expr::Name(name) => {
+                if let Some(resolved) = resolve_defined_name_expr(name, ctx) {
+                    let sub = collect_numbers(&[resolved], ctx, skip_hidden)?;
+                    nums.extend(sub);
+                } else {
+                    return Err("#NAME?".to_string());
                 }
             }
             other => {
@@ -689,6 +723,173 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             Some(Val::Error(e)) if e == "#N/A" => Val::Bool(true),
             _ => Val::Bool(false),
         },
+        "ISLOGICAL" => match args.first().map(|a| eval_expr(a, ctx)) {
+            Some(Val::Bool(_)) => Val::Bool(true),
+            _ => Val::Bool(false),
+        },
+        "ISFORMULA" => match args.first() {
+            Some(Expr::Cell(cr)) => {
+                if let Some(s_idx) = resolve_sheet_idx(cr.sheet.as_deref(), ctx) {
+                    Val::Bool(
+                        ctx.wb.sheets[s_idx]
+                            .formulas
+                            .contains_key(&(cr.row as u32, cr.col as u32)),
+                    )
+                } else {
+                    Val::Error("#REF!".to_string())
+                }
+            }
+            _ => Val::Bool(false),
+        },
+
+        // =================== FİNANSAL (v4.0) ===================
+        "PMT" => eval_pmt(args, ctx),
+        "FV" => eval_fv(args, ctx),
+        "PV" => eval_pv(args, ctx),
+        "NPV" => eval_npv(args, ctx),
+        "NPER" => eval_nper(args, ctx),
+
+        // =================== İLERİ MATEMATİK & TRİGONOMETRİ (v4.0) ===================
+        "CEILING" | "CEILING.MATH" => eval_two_nums(args, ctx, |n, sig| {
+            if sig == 0.0 {
+                Ok(0.0)
+            } else {
+                Ok((n / sig).ceil() * sig)
+            }
+        }),
+        "FLOOR" | "FLOOR.MATH" => eval_two_nums(args, ctx, |n, sig| {
+            if sig == 0.0 {
+                Err("#DIV/0!".to_string())
+            } else {
+                Ok((n / sig).floor() * sig)
+            }
+        }),
+        "SIGN" => eval_single_num(args, ctx, |n| {
+            Ok(if n > 0.0 {
+                1.0
+            } else if n < 0.0 {
+                -1.0
+            } else {
+                0.0
+            })
+        }),
+        "PI" => Val::Num(std::f64::consts::PI),
+        "LN" => eval_single_num(args, ctx, |n| {
+            if n <= 0.0 {
+                Err("#NUM!".to_string())
+            } else {
+                Ok(n.ln())
+            }
+        }),
+        "LOG10" => eval_single_num(args, ctx, |n| {
+            if n <= 0.0 {
+                Err("#NUM!".to_string())
+            } else {
+                Ok(n.log10())
+            }
+        }),
+        "LOG" => {
+            let Some(a0) = args.first() else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            let Ok(n) = eval_expr(a0, ctx).as_num() else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            let base = args
+                .get(1)
+                .and_then(|e| eval_expr(e, ctx).as_num().ok())
+                .unwrap_or(10.0);
+            if n <= 0.0 || base <= 0.0 || (base - 1.0).abs() < 1e-12 {
+                Val::Error("#NUM!".to_string())
+            } else {
+                Val::Num(n.log(base))
+            }
+        }
+        "EXP" => eval_single_num(args, ctx, |n| Ok(n.exp())),
+        "SIN" => eval_single_num(args, ctx, |n| Ok(n.sin())),
+        "COS" => eval_single_num(args, ctx, |n| Ok(n.cos())),
+        "TAN" => eval_single_num(args, ctx, |n| Ok(n.tan())),
+        "DEGREES" => eval_single_num(args, ctx, |n| Ok(n.to_degrees())),
+        "RADIANS" => eval_single_num(args, ctx, |n| Ok(n.to_radians())),
+        "FACT" => eval_single_num(args, ctx, |n| {
+            if n < 0.0 || n > 170.0 {
+                Err("#NUM!".to_string())
+            } else {
+                let mut acc = 1.0_f64;
+                for i in 2..=(n.floor() as u64) {
+                    acc *= i as f64;
+                }
+                Ok(acc)
+            }
+        }),
+        "RAND" => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(123456);
+            let mixed = nanos.wrapping_mul(2654435761) ^ ((ctx.cur_row as u32) << 13) ^ (ctx.cur_col as u32);
+            Val::Num((mixed as f64) / (u32::MAX as f64))
+        }
+        "RANDBETWEEN" => eval_two_nums(args, ctx, |lo, hi| {
+            let a = lo.ceil() as i64;
+            let b = hi.floor() as i64;
+            if a > b {
+                return Err("#NUM!".to_string());
+            }
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(42);
+            let span = (b - a + 1) as u64;
+            let mixed = nanos.wrapping_mul(6364136223846793005).wrapping_add(ctx.cur_row as u64 + 1);
+            Ok((a + (mixed % span) as i64) as f64)
+        }),
+
+        // =================== İLERİ İSTATİSTİK & KOŞULLU (v4.0) ===================
+        "LARGE" => eval_kth_extreme(args, ctx, true),
+        "SMALL" => eval_kth_extreme(args, ctx, false),
+        "RANK" | "RANK.EQ" => eval_rank(args, ctx),
+        "STDEV" | "STDEV.S" => eval_variance_or_stdev(args, ctx, true, true),
+        "STDEV.P" | "STDEVP" => eval_variance_or_stdev(args, ctx, false, true),
+        "VAR" | "VAR.S" => eval_variance_or_stdev(args, ctx, true, false),
+        "VAR.P" | "VARP" => eval_variance_or_stdev(args, ctx, false, false),
+        "PERCENTILE" | "PERCENTILE.INC" => eval_percentile(args, ctx),
+        "AVERAGEIFS" => eval_multi_cond_agg(args, ctx, 0),
+        "MAXIFS" => eval_multi_cond_agg(args, ctx, 1),
+        "MINIFS" => eval_multi_cond_agg(args, ctx, 2),
+
+        // =================== İLERİ TARİH, METİN & ARAMA (v4.0) ===================
+        "EOMONTH" => eval_edate_or_eomonth(args, ctx, true),
+        "EDATE" => eval_edate_or_eomonth(args, ctx, false),
+        "WEEKDAY" => eval_weekday(args, ctx),
+        "NETWORKDAYS" => eval_networkdays(args, ctx),
+        "TEXT" => eval_text_format(args, ctx),
+        "EXACT" => {
+            if args.len() < 2 {
+                return Val::Error("#VALUE!".to_string());
+            }
+            match (eval_expr(&args[0], ctx).as_text(), eval_expr(&args[1], ctx).as_text()) {
+                (Ok(a), Ok(b)) => Val::Bool(a == b),
+                (Err(e), _) | (_, Err(e)) => Val::Error(e),
+            }
+        }
+        "CLEAN" => eval_single_text(args, ctx, |s| {
+            Val::Text(s.chars().filter(|c| !c.is_control()).collect())
+        }),
+        "CHOOSE" => {
+            if args.len() < 2 {
+                return Val::Error("#VALUE!".to_string());
+            }
+            let Ok(idx_f) = eval_expr(&args[0], ctx).as_num() else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            let idx = idx_f.floor() as isize;
+            if idx < 1 || (idx as usize) >= args.len() {
+                Val::Error("#VALUE!".to_string())
+            } else {
+                eval_expr(&args[idx as usize], ctx)
+            }
+        }
         _ => Val::Error("#NAME?".to_string()),
     }
 }
@@ -1448,5 +1649,366 @@ fn eval_date_part(args: &[Expr], ctx: &EvalCtx<'_>, part: u8) -> Val {
         0 => Val::Num(dt.year() as f64),
         1 => Val::Num(dt.month() as f64),
         _ => Val::Num(dt.day() as f64),
+    }
+}
+
+// =================== v4.0 FİNANSAL, İSTATİSTİK & TARİH YARDIMCILARI ===================
+
+fn eval_pmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(nper), Ok(pv)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    if nper == 0.0 {
+        return Val::Error("#NUM!".to_string());
+    }
+    if rate.abs() < 1e-12 {
+        return Val::Num(-(pv + fv) / nper);
+    }
+    let pvif = (1.0 + rate).powf(nper);
+    let mut pmt = rate / (pvif - 1.0) * -(pv * pvif + fv);
+    if typ != 0.0 {
+        pmt /= 1.0 + rate;
+    }
+    Val::Num(pmt)
+}
+
+fn eval_fv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(nper), Ok(pmt)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let pv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    if rate.abs() < 1e-12 {
+        return Val::Num(-(pv + pmt * nper));
+    }
+    let factor = (1.0 + rate).powf(nper);
+    let mult = if typ != 0.0 { 1.0 + rate } else { 1.0 };
+    Val::Num(-(pv * factor + pmt * mult * (factor - 1.0) / rate))
+}
+
+fn eval_pv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(nper), Ok(pmt)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    if rate.abs() < 1e-12 {
+        return Val::Num(-(fv + pmt * nper));
+    }
+    let factor = (1.0 + rate).powf(nper);
+    let mult = if typ != 0.0 { 1.0 + rate } else { 1.0 };
+    Val::Num(-((fv + pmt * mult * (factor - 1.0) / rate) / factor))
+}
+
+fn eval_npv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let Ok(rate) = eval_expr(&args[0], ctx).as_num() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    if (1.0 + rate).abs() < 1e-12 {
+        return Val::Error("#DIV/0!".to_string());
+    }
+    match collect_numbers(&args[1..], ctx, false) {
+        Ok(cfs) => {
+            let mut sum = 0.0;
+            for (i, cf) in cfs.iter().enumerate() {
+                sum += cf / (1.0 + rate).powi((i + 1) as i32);
+            }
+            Val::Num(sum)
+        }
+        Err(e) => Val::Error(e),
+    }
+}
+
+fn eval_nper(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(pmt), Ok(pv)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    if rate.abs() < 1e-12 {
+        if pmt == 0.0 {
+            return Val::Error("#DIV/0!".to_string());
+        }
+        return Val::Num(-(pv + fv) / pmt);
+    }
+    let mult = if typ != 0.0 { 1.0 + rate } else { 1.0 };
+    let num = pmt * mult - fv * rate;
+    let den = pv * rate + pmt * mult;
+    if den == 0.0 || (num / den) <= 0.0 {
+        Val::Error("#NUM!".to_string())
+    } else {
+        Val::Num((num / den).ln() / (1.0 + rate).ln())
+    }
+}
+
+fn eval_kth_extreme(args: &[Expr], ctx: &EvalCtx<'_>, largest: bool) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let Ok(mut nums) = collect_numbers(&args[0..1], ctx, false) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let Ok(kf) = eval_expr(&args[1], ctx).as_num() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let k = kf.floor() as isize;
+    if k < 1 || (k as usize) > nums.len() {
+        return Val::Error("#NUM!".to_string());
+    }
+    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = if largest { nums.len() - k as usize } else { (k - 1) as usize };
+    Val::Num(nums[idx])
+}
+
+fn eval_rank(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let Ok(target) = eval_expr(&args[0], ctx).as_num() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let Ok(nums) = collect_numbers(&args[1..2], ctx, false) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let ascending = args
+        .get(2)
+        .and_then(|e| eval_expr(e, ctx).as_num().ok())
+        .unwrap_or(0.0)
+        != 0.0;
+    if !nums.iter().any(|&x| (x - target).abs() < 1e-12) {
+        return Val::Error("#N/A".to_string());
+    }
+    let better = nums
+        .iter()
+        .filter(|&&x| if ascending { x < target - 1e-12 } else { x > target + 1e-12 })
+        .count();
+    Val::Num((better + 1) as f64)
+}
+
+fn eval_variance_or_stdev(args: &[Expr], ctx: &EvalCtx<'_>, sample: bool, sqrt_out: bool) -> Val {
+    let Ok(nums) = collect_numbers(args, ctx, false) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let min_n = if sample { 2 } else { 1 };
+    if nums.len() < min_n {
+        return Val::Error("#DIV/0!".to_string());
+    }
+    let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+    let denom = if sample { (nums.len() - 1) as f64 } else { nums.len() as f64 };
+    let var = nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / denom;
+    Val::Num(if sqrt_out { var.sqrt() } else { var })
+}
+
+fn eval_percentile(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let Ok(mut nums) = collect_numbers(&args[0..1], ctx, false) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let Ok(k) = eval_expr(&args[1], ctx).as_num() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    if nums.is_empty() || !(0.0..=1.0).contains(&k) {
+        return Val::Error("#NUM!".to_string());
+    }
+    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pos = k * (nums.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    Val::Num(nums[lo] + (nums[hi] - nums[lo]) * frac)
+}
+
+/// `AVERAGEIFS` (mode 0), `MAXIFS` (mode 1), `MINIFS` (mode 2).
+fn eval_multi_cond_agg(args: &[Expr], ctx: &EvalCtx<'_>, mode: u8) -> Val {
+    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let Ok(target_vals) = collect_arg_values(&args[0..1], ctx, false) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let pair_count = (args.len() - 1) / 2;
+    let mut crit_ranges = Vec::with_capacity(pair_count);
+    let mut crits = Vec::with_capacity(pair_count);
+    for p in 0..pair_count {
+        let Ok(cr) = collect_arg_values(&args[1 + p * 2..2 + p * 2], ctx, false) else {
+            return Val::Error("#VALUE!".to_string());
+        };
+        if cr.len() != target_vals.len() {
+            return Val::Error("#VALUE!".to_string());
+        }
+        crit_ranges.push(cr);
+        crits.push(eval_expr(&args[2 + p * 2], ctx));
+    }
+
+    let mut matched = Vec::new();
+    for (i, tv) in target_vals.iter().enumerate() {
+        let ok = (0..pair_count).all(|p| matches_criteria(&crit_ranges[p][i], &crits[p]));
+        if ok {
+            if let Val::Num(n) = tv {
+                matched.push(*n);
+            }
+        }
+    }
+    match mode {
+        0 => {
+            if matched.is_empty() {
+                Val::Error("#DIV/0!".to_string())
+            } else {
+                Val::Num(matched.iter().sum::<f64>() / matched.len() as f64)
+            }
+        }
+        1 => {
+            if matched.is_empty() {
+                Val::Num(0.0)
+            } else {
+                Val::Num(matched.into_iter().fold(f64::NEG_INFINITY, f64::max))
+            }
+        }
+        _ => {
+            if matched.is_empty() {
+                Val::Num(0.0)
+            } else {
+                Val::Num(matched.into_iter().fold(f64::INFINITY, f64::min))
+            }
+        }
+    }
+}
+
+fn eval_edate_or_eomonth(args: &[Expr], ctx: &EvalCtx<'_>, end_of_month: bool) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(serial), Ok(months_f)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let Some(dt) = excel_to_naive_date(serial) else {
+        return Val::Error("#NUM!".to_string());
+    };
+    let total_m = dt.year() * 12 + (dt.month() as i32 - 1) + months_f.trunc() as i32;
+    let ny = total_m.div_euclid(12);
+    let nm = (total_m.rem_euclid(12) + 1) as u32;
+    let last_day = days_in_month(ny, nm);
+    let nd = if end_of_month { last_day } else { dt.day().min(last_day) };
+    match NaiveDate::from_ymd_opt(ny, nm, nd) {
+        Some(res) => Val::Num(naive_date_to_excel(res)),
+        None => Val::Error("#NUM!".to_string()),
+    }
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    let next_m = if m == 12 {
+        NaiveDate::from_ymd_opt(y + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(y, m + 1, 1)
+    };
+    next_m
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(28)
+}
+
+fn eval_weekday(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    let Some(a0) = args.first() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let Ok(serial) = eval_expr(a0, ctx).as_num() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let ret_type = args
+        .get(1)
+        .and_then(|e| eval_expr(e, ctx).as_num().ok())
+        .unwrap_or(1.0) as i32;
+    let Some(dt) = excel_to_naive_date(serial) else {
+        return Val::Error("#NUM!".to_string());
+    };
+    let num = match ret_type {
+        2 => dt.weekday().number_from_monday(),
+        3 => dt.weekday().num_days_from_monday(),
+        _ => dt.weekday().number_from_sunday(),
+    };
+    Val::Num(num as f64)
+}
+
+fn eval_networkdays(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(s1), Ok(s2)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let (Some(d1), Some(d2)) = (excel_to_naive_date(s1), excel_to_naive_date(s2)) else {
+        return Val::Error("#NUM!".to_string());
+    };
+    let sign = if d2 >= d1 { 1.0 } else { -1.0 };
+    let (mut cur, end) = if d2 >= d1 { (d1, d2) } else { (d2, d1) };
+    let mut workdays = 0i64;
+    let mut guard = 0usize;
+    while cur <= end && guard < 100_000 {
+        let wd = cur.weekday().number_from_monday();
+        if wd <= 5 {
+            workdays += 1;
+        }
+        let Some(next) = cur.succ_opt() else { break };
+        cur = next;
+        guard += 1;
+    }
+    Val::Num(workdays as f64 * sign)
+}
+
+fn eval_text_format(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let v = eval_expr(&args[0], ctx);
+    let Ok(pat) = eval_expr(&args[1], ctx).as_text() else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    match v {
+        Val::Num(n) => Val::Text(rustexcel_core::format_with_excel_pattern(n, &pat)),
+        Val::Text(s) => Val::Text(s),
+        Val::Empty => Val::Text(rustexcel_core::format_with_excel_pattern(0.0, &pat)),
+        Val::Error(e) => Val::Error(e),
+        Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
     }
 }

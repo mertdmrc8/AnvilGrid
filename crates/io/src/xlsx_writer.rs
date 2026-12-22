@@ -6,7 +6,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use rustexcel_core::{
-    col_index_to_letters, CellStyle, ColumnData, HAlign, NumberFormat, Sheet, Workbook,
+    col_index_to_letters, CellStyle, ColorRgb, ColumnData, CondFormatKind, HAlign, NumberFormat,
+    Sheet, ValidationKind, Workbook,
 };
 
 use crate::IoError;
@@ -89,7 +90,20 @@ fn write_xlsx_internal(
             "\n    <sheet name=\"{name}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>"
         )?;
     }
-    write!(zip, "\n  </sheets>\n</workbook>")?;
+    write!(zip, "\n  </sheets>")?;
+    if !wb.defined_names.is_empty() {
+        write!(zip, "\n  <definedNames>")?;
+        for (name, refers_to) in &wb.defined_names {
+            write!(
+                zip,
+                "\n    <definedName name=\"{}\">{}</definedName>",
+                escape_xml(name),
+                escape_xml(refers_to)
+            )?;
+        }
+        write!(zip, "\n  </definedNames>")?;
+    }
+    write!(zip, "\n</workbook>")?;
 
     // 4. xl/_rels/workbook.xml.rels
     zip.start_file("xl/_rels/workbook.xml.rels", opts)?;
@@ -116,9 +130,27 @@ fn write_xlsx_internal(
     )?;
     write!(zip, "\n</Relationships>")?;
 
-    // 5. xl/styles.xml
+    // 5. xl/styles.xml (özel sayı biçimleri + font/dolgu/kenarlık + koşullu biçimlendirme dxfs)
+    let mut dxf_list: Vec<(Option<ColorRgb>, Option<ColorRgb>)> = Vec::new();
+    let mut sheet_cf_dxf_ids: Vec<Vec<Option<usize>>> = Vec::with_capacity(sheet_indices.len());
+    for &s_idx in &sheet_indices {
+        let mut ids = Vec::new();
+        for rule in &wb.sheets[s_idx].cond_formats {
+            if matches!(
+                rule.kind,
+                CondFormatKind::DataBar { .. } | CondFormatKind::ColorScale3 { .. }
+            ) {
+                ids.push(None);
+            } else {
+                let id = dxf_list.len();
+                dxf_list.push((rule.fill_color, rule.text_color));
+                ids.push(Some(id));
+            }
+        }
+        sheet_cf_dxf_ids.push(ids);
+    }
     zip.start_file("xl/styles.xml", opts)?;
-    write_styles_xml(&mut zip, wb.style_table.all())?;
+    write_styles_xml(&mut zip, wb.style_table.all(), &dxf_list)?;
 
     // 6. xl/sharedStrings.xml (streamed directly from StringPool!)
     zip.start_file("xl/sharedStrings.xml", opts)?;
@@ -147,6 +179,7 @@ fn write_xlsx_internal(
             &wb.string_pool,
             visible_only,
             is_active,
+            &sheet_cf_dxf_ids[pos],
         )?;
     }
 
@@ -154,12 +187,49 @@ fn write_xlsx_internal(
     Ok(())
 }
 
-fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoError> {
+fn write_styles_xml<W: Write>(
+    w: &mut W,
+    styles: &[CellStyle],
+    dxfs: &[(Option<ColorRgb>, Option<ColorRgb>)],
+) -> Result<(), IoError> {
     write!(
         w,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#
     )?;
+
+    // Custom numFmts (id >= 164: CurrencyTry, CurrencyUsd, DateTr, DateIso, Custom)
+    let mut custom_fmts: Vec<(u32, String)> = Vec::new();
+    let mut style_nf_ids: Vec<u32> = Vec::with_capacity(styles.len());
+    for st in styles {
+        let id = match &st.num_fmt {
+            NumberFormat::General => 0,
+            NumberFormat::Integer => 3,      // #,##0
+            NumberFormat::Decimal2 => 4,     // #,##0.00
+            NumberFormat::Percent => 10,     // 0.00%
+            NumberFormat::CurrencyTry => {
+                intern_num_fmt(&mut custom_fmts, "#,##0.00\" ₺\"")
+            }
+            NumberFormat::CurrencyUsd => {
+                intern_num_fmt(&mut custom_fmts, "\"$\"#,##0.00")
+            }
+            NumberFormat::DateTr => intern_num_fmt(&mut custom_fmts, "dd.mm.yyyy"),
+            NumberFormat::DateIso => intern_num_fmt(&mut custom_fmts, "yyyy-mm-dd"),
+            NumberFormat::Custom(code) => intern_num_fmt(&mut custom_fmts, code),
+        };
+        style_nf_ids.push(id);
+    }
+    if !custom_fmts.is_empty() {
+        write!(w, "\n  <numFmts count=\"{}\">", custom_fmts.len())?;
+        for (id, code) in &custom_fmts {
+            write!(
+                w,
+                "\n    <numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>",
+                escape_xml(code)
+            )?;
+        }
+        write!(w, "\n  </numFmts>")?;
+    }
 
     // Fonts (1 per style for exact mapping)
     write!(w, "\n  <fonts count=\"{}\">", styles.len())?;
@@ -258,21 +328,14 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
     // cellXfs
     write!(w, "\n  <cellXfs count=\"{}\">", styles.len())?;
     for (idx, st) in styles.iter().enumerate() {
-        let nf = match st.num_fmt {
-            NumberFormat::General => 0,
-            NumberFormat::Integer => 1,
-            NumberFormat::Decimal2 => 2,
-            NumberFormat::Percent => 10,
-            NumberFormat::CurrencyTry | NumberFormat::CurrencyUsd => 4,
-            NumberFormat::DateIso | NumberFormat::DateTr => 14,
-            NumberFormat::Custom(_) => 0,
-        };
+        let nf = style_nf_ids[idx];
         let border_id = border_indices[idx];
         let fill_id = fill_indices[idx];
         let has_align = st.h_align != HAlign::General || st.wrap_text;
         write!(
             w,
-            "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
+            "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyNumberFormat=\"{}\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
+            if nf > 0 { 1 } else { 0 },
             if fill_id > 0 { 1 } else { 0 },
             if border_id > 0 { 1 } else { 0 },
             if has_align { 1 } else { 0 }
@@ -294,9 +357,37 @@ fn write_styles_xml<W: Write>(w: &mut W, styles: &[CellStyle]) -> Result<(), IoE
     }
     write!(
         w,
-        "\n  </cellXfs>\n  <cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\n</styleSheet>"
+        "\n  </cellXfs>\n  <cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
     )?;
+    if !dxfs.is_empty() {
+        write!(w, "\n  <dxfs count=\"{}\">", dxfs.len())?;
+        for &(fill_c, text_c) in dxfs {
+            write!(w, "\n    <dxf>")?;
+            if let Some(tc) = text_c {
+                write!(w, "<font><color rgb=\"{}\"/></font>", tc.to_argb_hex())?;
+            }
+            if let Some(fc) = fill_c {
+                write!(
+                    w,
+                    "<fill><patternFill><bgColor rgb=\"{}\"/></patternFill></fill>",
+                    fc.to_argb_hex()
+                )?;
+            }
+            write!(w, "</dxf>")?;
+        }
+        write!(w, "\n  </dxfs>")?;
+    }
+    write!(w, "\n</styleSheet>")?;
     Ok(())
+}
+
+fn intern_num_fmt(list: &mut Vec<(u32, String)>, code: &str) -> u32 {
+    if let Some((id, _)) = list.iter().find(|(_, c)| c == code) {
+        return *id;
+    }
+    let id = 164 + list.len() as u32;
+    list.push((id, code.to_string()));
+    id
 }
 
 fn write_sheet_xml<W: Write>(
@@ -305,6 +396,7 @@ fn write_sheet_xml<W: Write>(
     pool: &rustexcel_core::StringPool,
     visible_only: bool,
     is_active: bool,
+    cf_dxf_ids: &[Option<usize>],
 ) -> Result<(), IoError> {
     write!(
         w,
@@ -346,15 +438,20 @@ fn write_sheet_xml<W: Write>(
         )?;
     }
 
-    // Column widths
+    // Column widths & hidden columns
     if !sheet.col_widths.is_empty() {
         write!(w, "\n  <cols>")?;
         for (i, &px) in sheet.col_widths.iter().enumerate() {
             let excel_w = ((px - 8.0) / 7.5).max(4.0);
             let idx1 = i + 1;
+            let hidden_attr = if sheet.hidden_cols.contains(&i) {
+                " hidden=\"1\""
+            } else {
+                ""
+            };
             write!(
                 w,
-                "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"/>"
+                "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"{hidden_attr}/>"
             )?;
         }
         write!(w, "</cols>")?;
@@ -391,11 +488,24 @@ fn write_sheet_xml<W: Write>(
                 break;
             }
         }
-        if !has_any {
+        let has_row_meta = !visible_only
+            && (sheet.row_heights.contains_key(&(phys_row as u32))
+                || sheet.hidden_rows.contains(&(phys_row as u32)));
+        if !has_any && !has_row_meta {
             continue;
         }
 
-        write!(w, "<row r=\"{out_row_1based}\">")?;
+        let mut row_attrs = format!("r=\"{out_row_1based}\"");
+        if !visible_only {
+            if let Some(&px_h) = sheet.row_heights.get(&(phys_row as u32)) {
+                let pt = (px_h * 0.75).clamp(8.0, 409.0);
+                row_attrs.push_str(&format!(" ht=\"{pt:.1}\" customHeight=\"1\""));
+            }
+            if sheet.hidden_rows.contains(&(phys_row as u32)) {
+                row_attrs.push_str(" hidden=\"1\"");
+            }
+        }
+        write!(w, "<row {row_attrs}>")?;
         for c in 0..col_count {
             let col = &sheet.columns[c];
             let sid = sheet.get_style_id(phys_row, c);
@@ -558,6 +668,119 @@ fn write_sheet_xml<W: Write>(
             )?;
         }
         write!(w, "</mergeCells>")?;
+    }
+
+    // Conditional Formatting (OOXML XSD sırası: mergeCells -> conditionalFormatting -> dataValidations)
+    if !visible_only && !sheet.cond_formats.is_empty() {
+        for (idx, rule) in sheet.cond_formats.iter().enumerate() {
+            let sqref = format!(
+                "{}{}:{}{}",
+                col_index_to_letters(rule.c0),
+                rule.r0 + 1,
+                col_index_to_letters(rule.c1),
+                rule.r1 + 1
+            );
+            let priority = idx + 1;
+            let dxf_attr = cf_dxf_ids
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(|id| format!(" dxfId=\"{id}\""))
+                .unwrap_or_default();
+            write!(w, "\n  <conditionalFormatting sqref=\"{sqref}\">")?;
+            match &rule.kind {
+                CondFormatKind::GreaterThan(v) => {
+                    write!(
+                        w,
+                        "<cfRule type=\"cellIs\"{dxf_attr} priority=\"{priority}\" operator=\"greaterThan\"><formula>{v}</formula></cfRule>"
+                    )?;
+                }
+                CondFormatKind::LessThan(v) => {
+                    write!(
+                        w,
+                        "<cfRule type=\"cellIs\"{dxf_attr} priority=\"{priority}\" operator=\"lessThan\"><formula>{v}</formula></cfRule>"
+                    )?;
+                }
+                CondFormatKind::Between(a, b) => {
+                    write!(
+                        w,
+                        "<cfRule type=\"cellIs\"{dxf_attr} priority=\"{priority}\" operator=\"between\"><formula>{a}</formula><formula>{b}</formula></cfRule>"
+                    )?;
+                }
+                CondFormatKind::EqualsText(s) => {
+                    let esc = escape_xml(s);
+                    write!(
+                        w,
+                        "<cfRule type=\"cellIs\"{dxf_attr} priority=\"{priority}\" operator=\"equal\"><formula>&quot;{esc}&quot;</formula></cfRule>"
+                    )?;
+                }
+                CondFormatKind::ContainsText(s) => {
+                    let esc = escape_xml(s);
+                    let tl = format!("{}{}", col_index_to_letters(rule.c0), rule.r0 + 1);
+                    write!(
+                        w,
+                        "<cfRule type=\"containsText\"{dxf_attr} priority=\"{priority}\" operator=\"containsText\" text=\"{esc}\"><formula>NOT(ISERROR(SEARCH(&quot;{esc}&quot;,{tl})))</formula></cfRule>"
+                    )?;
+                }
+                CondFormatKind::Duplicates => {
+                    write!(
+                        w,
+                        "<cfRule type=\"duplicateValues\"{dxf_attr} priority=\"{priority}\"/>"
+                    )?;
+                }
+                CondFormatKind::DataBar { color } => {
+                    write!(
+                        w,
+                        "<cfRule type=\"dataBar\" priority=\"{priority}\"><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"{}\"/></dataBar></cfRule>",
+                        color.to_argb_hex()
+                    )?;
+                }
+                CondFormatKind::ColorScale3 { low, mid, high } => {
+                    write!(
+                        w,
+                        "<cfRule type=\"colorScale\" priority=\"{priority}\"><colorScale><cfvo type=\"min\"/><cfvo type=\"percentile\" val=\"50\"/><cfvo type=\"max\"/><color rgb=\"{}\"/><color rgb=\"{}\"/><color rgb=\"{}\"/></colorScale></cfRule>",
+                        low.to_argb_hex(),
+                        mid.to_argb_hex(),
+                        high.to_argb_hex()
+                    )?;
+                }
+            }
+            write!(w, "</conditionalFormatting>")?;
+        }
+    }
+
+    // Data Validations (Liste ve Sayı Aralığı — gerçek MS Excel'de doğrudan açılır ok gösterir!)
+    if !visible_only && !sheet.validations.is_empty() {
+        write!(
+            w,
+            "\n  <dataValidations count=\"{}\">",
+            sheet.validations.len()
+        )?;
+        for dv in &sheet.validations {
+            let sqref = format!(
+                "{}{}:{}{}",
+                col_index_to_letters(dv.c0),
+                dv.r0 + 1,
+                col_index_to_letters(dv.c1),
+                dv.r1 + 1
+            );
+            match &dv.kind {
+                ValidationKind::List(items) => {
+                    let joined = escape_xml(&items.join(","));
+                    write!(
+                        w,
+                        "<dataValidation type=\"list\" allowBlank=\"1\" sqref=\"{sqref}\"><formula1>&quot;{joined}&quot;</formula1></dataValidation>"
+                    )?;
+                }
+                ValidationKind::NumberRange { min, max } => {
+                    write!(
+                        w,
+                        "<dataValidation type=\"decimal\" operator=\"between\" allowBlank=\"1\" sqref=\"{sqref}\"><formula1>{min}</formula1><formula2>{max}</formula2></dataValidation>"
+                    )?;
+                }
+            }
+        }
+        write!(w, "</dataValidations>")?;
     }
 
     write!(w, "\n</worksheet>")?;

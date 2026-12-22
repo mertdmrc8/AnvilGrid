@@ -311,6 +311,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                         state.paste_from_clipboard();
                         close_now = true;
                     }
+                    if matches_q("Özel Yapıştır")
+                        && ctx_row(ui, &pal, Some(Icon::Paste), "Özel Yapıştır...", "Ctrl+Alt+V", false, menu_w).clicked()
+                    {
+                        state.paste_special_open = true;
+                        close_now = true;
+                    }
                     ui.separator();
 
                     match menu_snapshot.target {
@@ -471,6 +477,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 state.validation_dialog.open = true;
                                 close_now = true;
                             }
+                            if matches_q("Ad Tanımla")
+                                && ctx_row(ui, &pal, Some(Icon::FunctionFx), "Ad Tanımla...", "", false, menu_w).clicked()
+                            {
+                                state.open_name_manager_for_selection();
+                                close_now = true;
+                            }
                             if matches_q("Aşağı Açılan Listeden Al")
                                 && ctx_row(
                                     ui,
@@ -540,6 +552,26 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 state.apply_style_to_selection(|st| *st = CellStyle::default());
                                 close_now = true;
                             }
+                            if matches_q("Satır Yüksekliği")
+                                && ctx_row(ui, &pal, Some(Icon::AutoFit), "Satır Yüksekliği...", "", false, menu_w).clicked()
+                            {
+                                let h = state.wb.sheets[s_idx].row_height(phys_row);
+                                state.row_height_dialog.height_str = format!("{:.0}", h);
+                                state.row_height_dialog.open = true;
+                                close_now = true;
+                            }
+                            if matches_q("Gizle")
+                                && ctx_row(ui, &pal, None, "Gizle", "", false, menu_w).clicked()
+                            {
+                                state.hide_selected_rows();
+                                close_now = true;
+                            }
+                            if matches_q("Göster")
+                                && ctx_row(ui, &pal, None, "Göster", "", false, menu_w).clicked()
+                            {
+                                state.unhide_all_rows();
+                                close_now = true;
+                            }
                             if state.wb.sheets[s_idx].filter.has_active_rules() {
                                 ui.separator();
                                 if matches_q("Filtrelenen Satırları Sil")
@@ -593,6 +625,18 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                     &state.wb.string_pool,
                                     &state.wb.style_table,
                                 );
+                                close_now = true;
+                            }
+                            if matches_q("Gizle")
+                                && ctx_row(ui, &pal, None, "Gizle", "", false, menu_w).clicked()
+                            {
+                                state.hide_selected_cols();
+                                close_now = true;
+                            }
+                            if matches_q("Göster")
+                                && ctx_row(ui, &pal, None, "Göster", "", false, menu_w).clicked()
+                            {
+                                state.unhide_all_cols();
                                 close_now = true;
                             }
                             if matches_q("Sırala A'dan Z'ye")

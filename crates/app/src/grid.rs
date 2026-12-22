@@ -68,7 +68,10 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     let total_content_h = vis_rows_total as f64 * row_h as f64;
     let total_content_w: f64 = {
         let sheet = state.wb.active_sheet();
-        (0..col_count).map(|c| (sheet.col_width(c) * zoom).round() as f64).sum()
+        (0..col_count)
+            .filter(|&c| !sheet.is_col_hidden(c))
+            .map(|c| (sheet.col_width(c) * zoom).round() as f64)
+            .sum()
     };
 
     let max_scroll_y = (total_content_h - cells_rect.height() as f64).max(0.0);
@@ -98,12 +101,15 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Görünür sütunları hesapla
+    // Görünür sütunları hesapla (gizli sütunları atla!)
     let mut visible_cols: Vec<(usize, f32, f32)> = Vec::with_capacity(32);
     {
         let sheet = state.wb.active_sheet();
         let mut x_acc = 0.0f64;
         for c in 0..col_count {
+            if sheet.is_col_hidden(c) {
+                continue;
+            }
             let w = (sheet.col_width(c) * zoom).round();
             let x_end = x_acc + w as f64;
             if x_end >= state.scroll_x {
@@ -117,7 +123,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Görünür satırları hesapla
+    // Görünür satırları hesapla (manuel gizlenen satırları atlar, özel satır yüksekliğini uygular)
     let frozen_h = freeze_rows as f32 * row_h;
     let first_scroll_row = ((state.scroll_y / row_h as f64).floor() as usize).max(freeze_rows);
     let visible_row_slots = ((cells_rect.height() / row_h).ceil() as usize) + 2;
@@ -126,20 +132,41 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     for fr in 0..freeze_rows {
         visible_rows_layout.push((fr, (cells_rect.min.y + fr as f32 * row_h).round()));
     }
-    for i in 0..visible_row_slots {
-        let vr = first_scroll_row + i;
-        if vr >= vis_rows_total {
-            break;
+    let has_hidden_rows = !state.wb.active_sheet().hidden_rows.is_empty();
+    let has_custom_heights = !state.wb.active_sheet().row_heights.is_empty();
+    if !has_hidden_rows && !has_custom_heights {
+        for i in 0..visible_row_slots {
+            let vr = first_scroll_row + i;
+            if vr >= vis_rows_total {
+                break;
+            }
+            let sy = (cells_rect.min.y
+                + frozen_h
+                + ((vr - freeze_rows) as f64 * row_h as f64 - state.scroll_y) as f32)
+                .round();
+            if sy > cells_rect.max.y {
+                break;
+            }
+            if sy + row_h >= cells_rect.min.y + frozen_h {
+                visible_rows_layout.push((vr, sy));
+            }
         }
-        let sy = (cells_rect.min.y
-            + frozen_h
-            + ((vr - freeze_rows) as f64 * row_h as f64 - state.scroll_y) as f32)
-            .round();
-        if sy > cells_rect.max.y {
-            break;
-        }
-        if sy + row_h >= cells_rect.min.y + frozen_h {
-            visible_rows_layout.push((vr, sy));
+    } else {
+        let sheet = state.wb.active_sheet();
+        let mut cur_y = cells_rect.min.y + frozen_h - (state.scroll_y % row_h as f64) as f32;
+        let mut vr = first_scroll_row;
+        let mut emitted = 0usize;
+        while vr < vis_rows_total && cur_y <= cells_rect.max.y && emitted < visible_row_slots + 32 {
+            let pr = sheet.filter.physical_row(vr).unwrap_or(vr);
+            if !sheet.is_row_hidden(pr) {
+                let rh = (sheet.row_height(pr) * zoom).round();
+                if cur_y + rh >= cells_rect.min.y + frozen_h {
+                    visible_rows_layout.push((vr, cur_y.round()));
+                    emitted += 1;
+                }
+                cur_y += rh;
+            }
+            vr += 1;
         }
     }
 
@@ -965,6 +992,9 @@ fn handle_grid_pointer(
         || state.pivot_dialog.open
         || state.chart_dialog.open
         || state.command_palette_open
+        || state.name_manager_dialog.open
+        || state.row_height_dialog.open
+        || state.paste_special_open
     {
         return;
     }
@@ -1379,6 +1409,9 @@ fn handle_grid_keyboard(
         || state.pivot_dialog.open
         || state.chart_dialog.open
         || state.command_palette_open
+        || state.name_manager_dialog.open
+        || state.row_height_dialog.open
+        || state.paste_special_open
     {
         return;
     }
@@ -1464,6 +1497,11 @@ fn handle_grid_keyboard(
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) {
         state.copy_selection_to_clipboard();
+        return;
+    }
+    // Ctrl+Alt+V : Özel Yapıştır
+    if ctrl && alt && ui.input(|i| i.key_pressed(egui::Key::V)) {
+        state.paste_special_open = true;
         return;
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::V)) {

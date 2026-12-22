@@ -279,6 +279,52 @@ impl Default for ChartDialogState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteSpecialMode {
+    All,
+    ValuesOnly,
+    FormulasOnly,
+    FormatsOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct InternalClipboard {
+    pub rows: usize,
+    pub cols: usize,
+    /// `(value, formula, style_id)` satır-öncelikli ızgara
+    pub cells: Vec<(CellValue, Option<String>, rustexcel_core::StyleId)>,
+}
+
+pub struct NameManagerDialogState {
+    pub open: bool,
+    pub new_name: String,
+    pub new_ref: String,
+}
+
+impl Default for NameManagerDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            new_name: String::new(),
+            new_ref: String::new(),
+        }
+    }
+}
+
+pub struct RowHeightDialogState {
+    pub open: bool,
+    pub height_str: String,
+}
+
+impl Default for RowHeightDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            height_str: "22".to_string(),
+        }
+    }
+}
+
 pub struct TextToColsDialogState {
     pub open: bool,
     pub col: usize,
@@ -375,6 +421,12 @@ pub struct AppState {
     pub comment_dialog: CommentDialogState,
     pub pivot_dialog: PivotDialogState,
     pub chart_dialog: ChartDialogState,
+    pub name_manager_dialog: NameManagerDialogState,
+    pub row_height_dialog: RowHeightDialogState,
+    pub paste_special_open: bool,
+    pub paste_special_mode: PasteSpecialMode,
+    pub paste_special_transpose: bool,
+    pub internal_clipboard: Option<InternalClipboard>,
     pub charts_window_open: bool,
     pub active_chart_idx: usize,
     pub command_palette_open: bool,
@@ -465,6 +517,12 @@ impl AppState {
             comment_dialog: CommentDialogState::default(),
             pivot_dialog: PivotDialogState::default(),
             chart_dialog: ChartDialogState::default(),
+            name_manager_dialog: NameManagerDialogState::default(),
+            row_height_dialog: RowHeightDialogState::default(),
+            paste_special_open: false,
+            paste_special_mode: PasteSpecialMode::ValuesOnly,
+            paste_special_transpose: false,
+            internal_clipboard: None,
             charts_window_open: false,
             active_chart_idx: 0,
             command_palette_open: false,
@@ -1178,10 +1236,14 @@ impl AppState {
 
         let mut out = String::new();
         let mut cell_buf = String::with_capacity(64);
+        let mut internal_cells = Vec::new();
+        let mut copied_rows = 0usize;
+        let copied_cols = end_c.saturating_sub(c0) + 1;
         for vr in r0..=end_r {
             let Some(pr) = sheet.filter.physical_row(vr) else {
                 continue;
             };
+            copied_rows += 1;
             for c in c0..=end_c {
                 if c > c0 {
                     out.push('\t');
@@ -1194,19 +1256,167 @@ impl AppState {
                     &mut cell_buf,
                 );
                 out.push_str(&cell_buf);
+                if internal_cells.len() < 100_000 {
+                    internal_cells.push((
+                        sheet.get_cell(pr, c, &self.wb.string_pool),
+                        sheet.formulas.get(&(pr as u32, c as u32)).cloned(),
+                        sheet.get_style_id(pr, c),
+                    ));
+                }
             }
             if vr < end_r {
                 out.push('\n');
             }
+        }
+        if copied_rows > 0 && copied_cols > 0 && internal_cells.len() == copied_rows * copied_cols {
+            self.internal_clipboard = Some(InternalClipboard {
+                rows: copied_rows,
+                cols: copied_cols,
+                cells: internal_cells,
+            });
         }
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(out);
             self.status_message = format!(
                 "{} satır × {} sütun panoya kopyalandı",
                 end_r - r0 + 1,
-                end_c.saturating_sub(c0) + 1
+                copied_cols
             );
         }
+    }
+
+    /// Özel Yapıştır (`Özel Yapıştır...`): Tümü / Yalnızca Değerler / Formüller / Biçimler + Devrik Dönüşüm (Transpose).
+    pub fn paste_special(&mut self, mode: PasteSpecialMode, transpose: bool) {
+        let Some(clip) = self.internal_clipboard.clone() else {
+            self.paste_from_clipboard();
+            return;
+        };
+        let s_idx = self.wb.active_sheet;
+        let start_vr = self.selection.anchor.row;
+        let start_c = self.selection.anchor.col;
+        let mut pasted = 0usize;
+
+        for r in 0..clip.rows {
+            for c in 0..clip.cols {
+                let (val, formula, sid) = &clip.cells[r * clip.cols + c];
+                let (dr, dc) = if transpose { (c, r) } else { (r, c) };
+                let vr = start_vr + dr;
+                let tc = start_c + dc;
+                let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                match mode {
+                    PasteSpecialMode::All => {
+                        if let Some(f) = formula {
+                            self.wb.sheets[s_idx].formulas.insert((pr as u32, tc as u32), f.clone());
+                        } else {
+                            self.wb.sheets[s_idx].formulas.remove(&(pr as u32, tc as u32));
+                            self.wb.sheets[s_idx].set_cell_raw(pr, tc, val.clone(), &mut self.wb.string_pool);
+                        }
+                        self.wb.sheets[s_idx].set_style_id(pr, tc, *sid);
+                    }
+                    PasteSpecialMode::ValuesOnly => {
+                        self.wb.sheets[s_idx].formulas.remove(&(pr as u32, tc as u32));
+                        self.wb.sheets[s_idx].set_cell_raw(pr, tc, val.clone(), &mut self.wb.string_pool);
+                    }
+                    PasteSpecialMode::FormulasOnly => {
+                        if let Some(f) = formula {
+                            self.wb.sheets[s_idx].formulas.insert((pr as u32, tc as u32), f.clone());
+                        } else {
+                            self.wb.sheets[s_idx].formulas.remove(&(pr as u32, tc as u32));
+                            self.wb.sheets[s_idx].set_cell_raw(pr, tc, val.clone(), &mut self.wb.string_pool);
+                        }
+                    }
+                    PasteSpecialMode::FormatsOnly => {
+                        self.wb.sheets[s_idx].set_style_id(pr, tc, *sid);
+                    }
+                }
+                pasted += 1;
+            }
+        }
+        self.wb.sheets[s_idx].finalize_dimensions();
+        self.wb.dirty = true;
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        self.sync_formula_bar_from_selection();
+        self.status_message = format!("Özel Yapıştır tamamlandı ({} hücre)", pasted);
+    }
+
+    pub fn hide_selected_rows(&mut self) {
+        let vis_rows = self.selected_visual_rows();
+        let s_idx = self.wb.active_sheet;
+        let mut count = 0usize;
+        for vr in vis_rows {
+            if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
+                if self.wb.sheets[s_idx].hidden_rows.insert(pr as u32) {
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.wb.dirty = true;
+            rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
+            self.status_message = format!("{} satır gizlendi (Göster ile geri açabilirsiniz)", count);
+        }
+    }
+
+    pub fn unhide_all_rows(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let n = self.wb.sheets[s_idx].hidden_rows.len();
+        self.wb.sheets[s_idx].hidden_rows.clear();
+        if n > 0 {
+            self.wb.dirty = true;
+            rustexcel_formula::FormulaEngine::recalculate_subtotals(&mut self.wb, s_idx);
+            self.status_message = format!("Gizli {} satır tekrar gösterildi", n);
+        }
+    }
+
+    pub fn hide_selected_cols(&mut self) {
+        let (_, _, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let mut count = 0usize;
+        for c in c0..=c1 {
+            if self.wb.sheets[s_idx].hidden_cols.insert(c) {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.wb.dirty = true;
+            self.status_message = format!("{} sütun gizlendi", count);
+        }
+    }
+
+    pub fn unhide_all_cols(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let n = self.wb.sheets[s_idx].hidden_cols.len();
+        self.wb.sheets[s_idx].hidden_cols.clear();
+        if n > 0 {
+            self.wb.dirty = true;
+            self.status_message = format!("Gizli {} sütun tekrar gösterildi", n);
+        }
+    }
+
+    pub fn open_name_manager_for_selection(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let sheet = self.wb.active_sheet();
+        let pr0 = sheet.filter.physical_row(r0).unwrap_or(r0);
+        let pr1 = sheet.filter.physical_row(r1).unwrap_or(r1);
+        let sname = if sheet.name.contains(' ') {
+            format!("'{}'", sheet.name)
+        } else {
+            sheet.name.clone()
+        };
+        self.name_manager_dialog.new_ref = if pr0 == pr1 && c0 == c1 {
+            format!("{sname}!${}${}", col_index_to_letters(c0), pr0 + 1)
+        } else {
+            format!(
+                "{sname}!${}${}:${}${}",
+                col_index_to_letters(c0),
+                pr0 + 1,
+                col_index_to_letters(c1),
+                pr1 + 1
+            )
+        };
+        self.name_manager_dialog.open = true;
     }
 
     pub fn paste_from_clipboard(&mut self) {

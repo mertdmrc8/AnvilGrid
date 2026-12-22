@@ -99,6 +99,55 @@ pub const FUNCTION_CATALOG: &[FuncMeta] = &[
     FuncMeta { en: "ISTEXT", tr: "EMETİNSE", category: "Bilgi", syntax_tr: "EMETİNSE(değer)", syntax_en: "ISTEXT(value)", description_tr: "Değer metin ise DOĞRU döndürür." },
     FuncMeta { en: "ISERROR", tr: "EHATALIYSA", category: "Bilgi", syntax_tr: "EHATALIYSA(değer)", syntax_en: "ISERROR(value)", description_tr: "Değer herhangi bir Excel hatası ise DOĞRU döndürür." },
     FuncMeta { en: "ISNA", tr: "EYOKSA", category: "Bilgi", syntax_tr: "EYOKSA(değer)", syntax_en: "ISNA(value)", description_tr: "Değer #N/A ise DOĞRU döndürür." },
+    FuncMeta { en: "ISLOGICAL", tr: "EMANTIKSALSA", category: "Bilgi", syntax_tr: "EMANTIKSALSA(değer)", syntax_en: "ISLOGICAL(value)", description_tr: "Değer DOĞRU/YANLIŞ mantıksal türü ise DOĞRU döndürür." },
+    FuncMeta { en: "ISFORMULA", tr: "EFORMÜLSE", category: "Bilgi", syntax_tr: "EFORMÜLSE(başvuru)", syntax_en: "ISFORMULA(reference)", description_tr: "Hücrede canlı bir formül varsa DOĞRU döndürür." },
+
+    // Finansal (v4.0)
+    FuncMeta { en: "PMT", tr: "DEVRESEL_ÖDEME", category: "Finansal", syntax_tr: "DEVRESEL_ÖDEME(oran; dönem_sayısı; bd; [gd]; [tür])", syntax_en: "PMT(rate, nper, pv, [fv], [type])", description_tr: "Sabit faiz ve ödemeli kredi taksit tutarını hesaplar." },
+    FuncMeta { en: "FV", tr: "GD", category: "Finansal", syntax_tr: "GD(oran; dönem_sayısı; devresel_ödeme; [bd]; [tür])", syntax_en: "FV(rate, nper, pmt, [pv], [type])", description_tr: "Bir yatırımın gelecekteki değerini hesaplar." },
+    FuncMeta { en: "PV", tr: "BD", category: "Finansal", syntax_tr: "BD(oran; dönem_sayısı; devresel_ödeme; [gd]; [tür])", syntax_en: "PV(rate, nper, pmt, [fv], [type])", description_tr: "Bir yatırımın bugünkü değerini hesaplar." },
+    FuncMeta { en: "NPV", tr: "NBD", category: "Finansal", syntax_tr: "NBD(oran; değer1; [değer2]; ...)", syntax_en: "NPV(rate, value1, [value2], ...)", description_tr: "Nakit akışlarının net bugünkü değerini hesaplar." },
+    FuncMeta { en: "NPER", tr: "TAKSİT_SAYISI", category: "Finansal", syntax_tr: "TAKSİT_SAYISI(oran; ödeme; bd; [gd]; [tür])", syntax_en: "NPER(rate, pmt, pv, [fv], [type])", description_tr: "Bir yatırım veya kredi için toplam dönem sayısını hesaplar." },
+
+    // İleri Matematik & Trigonometri (v4.0)
+    FuncMeta { en: "CEILING", tr: "TAVANAYUVARLA", category: "Matematik", syntax_tr: "TAVANAYUVARLA(sayı; anlamlılık)", syntax_en: "CEILING(number, significance)", description_tr: "Sayıyı belirtilen katına yukarı yuvarlar." },
+    FuncMeta { en: "FLOOR", tr: "TABANAYUVARLA", category: "Matematik", syntax_tr: "TABANAYUVARLA(sayı; anlamlılık)", syntax_en: "FLOOR(number, significance)", description_tr: "Sayıyı belirtilen katına aşağı yuvarlar." },
+    FuncMeta { en: "SIGN", tr: "İŞARET", category: "Matematik", syntax_tr: "İŞARET(sayı)", syntax_en: "SIGN(number)", description_tr: "Pozitif için 1, sıfır için 0, negatif için -1 döndürür." },
+    FuncMeta { en: "PI", tr: "Pİ", category: "Matematik", syntax_tr: "Pİ()", syntax_en: "PI()", description_tr: "Pi sabitini (3.14159265358979) döndürür." },
+    FuncMeta { en: "LN", tr: "LN", category: "Matematik", syntax_tr: "LN(sayı)", syntax_en: "LN(number)", description_tr: "Sayının doğal logaritmasını döndürür." },
+    FuncMeta { en: "LOG", tr: "LOG", category: "Matematik", syntax_tr: "LOG(sayı; [taban])", syntax_en: "LOG(number, [base])", description_tr: "Sayının belirtilen tabandaki logaritmasını döndürür." },
+    FuncMeta { en: "LOG10", tr: "LOG10", category: "Matematik", syntax_tr: "LOG10(sayı)", syntax_en: "LOG10(number)", description_tr: "Sayının 10 tabanında logaritmasını döndürür." },
+    FuncMeta { en: "EXP", tr: "ÜS", category: "Matematik", syntax_tr: "ÜS(sayı)", syntax_en: "EXP(number)", description_tr: "e sayısının verilen üssünü döndürür." },
+    FuncMeta { en: "SIN", tr: "SİN", category: "Matematik", syntax_tr: "SİN(radyan)", syntax_en: "SIN(number)", description_tr: "Radyan cinsinden açının sinüsünü döndürür." },
+    FuncMeta { en: "COS", tr: "COS", category: "Matematik", syntax_tr: "COS(radyan)", syntax_en: "COS(number)", description_tr: "Radyan cinsinden açının kosinüsünü döndürür." },
+    FuncMeta { en: "TAN", tr: "TAN", category: "Matematik", syntax_tr: "TAN(radyan)", syntax_en: "TAN(number)", description_tr: "Radyan cinsinden açının tanjantını döndürür." },
+    FuncMeta { en: "DEGREES", tr: "DERECE", category: "Matematik", syntax_tr: "DERECE(radyan)", syntax_en: "DEGREES(angle)", description_tr: "Radyanı dereceye çevirir." },
+    FuncMeta { en: "RADIANS", tr: "RADYAN", category: "Matematik", syntax_tr: "RADYAN(derece)", syntax_en: "RADIANS(angle)", description_tr: "Dereceyi radyana çevirir." },
+    FuncMeta { en: "FACT", tr: "ÇARPINIM", category: "Matematik", syntax_tr: "ÇARPINIM(sayı)", syntax_en: "FACT(number)", description_tr: "Sayının faktöriyelini (n!) hesaplar." },
+    FuncMeta { en: "RAND", tr: "S_SAYI_ÜRET", category: "Matematik", syntax_tr: "S_SAYI_ÜRET()", syntax_en: "RAND()", description_tr: "0 ile 1 arasında rastgele ondalık sayı üretir." },
+    FuncMeta { en: "RANDBETWEEN", tr: "RASTGELEARADA", category: "Matematik", syntax_tr: "RASTGELEARADA(alt; üst)", syntax_en: "RANDBETWEEN(bottom, top)", description_tr: "İki tamsayı arasında rastgele tamsayı üretir." },
+
+    // İleri İstatistik & Koşullu (v4.0)
+    FuncMeta { en: "LARGE", tr: "BÜYÜK", category: "İstatistik", syntax_tr: "BÜYÜK(dizi; k)", syntax_en: "LARGE(array, k)", description_tr: "Aralıktaki k'ıncı en büyük sayıyı döndürür." },
+    FuncMeta { en: "SMALL", tr: "KÜÇÜK", category: "İstatistik", syntax_tr: "KÜÇÜK(dizi; k)", syntax_en: "SMALL(array, k)", description_tr: "Aralıktaki k'ıncı en küçük sayıyı döndürür." },
+    FuncMeta { en: "RANK", tr: "RANK", category: "İstatistik", syntax_tr: "RANK(sayı; başvuru; [düzen])", syntax_en: "RANK(number, ref, [order])", description_tr: "Sayının liste içindeki sıralamasını döndürür." },
+    FuncMeta { en: "STDEV", tr: "STDSAPMA", category: "İstatistik", syntax_tr: "STDSAPMA(sayı1; ...)", syntax_en: "STDEV(number1, ...)", description_tr: "Örneklem standart sapmasını hesaplar." },
+    FuncMeta { en: "STDEV.P", tr: "STDSAPMAP", category: "İstatistik", syntax_tr: "STDSAPMAP(sayı1; ...)", syntax_en: "STDEV.P(number1, ...)", description_tr: "Popülasyon standart sapmasını hesaplar." },
+    FuncMeta { en: "VAR", tr: "VAR", category: "İstatistik", syntax_tr: "VAR(sayı1; ...)", syntax_en: "VAR(number1, ...)", description_tr: "Örneklem varyansını hesaplar." },
+    FuncMeta { en: "PERCENTILE", tr: "YÜZDEBİRLİK", category: "İstatistik", syntax_tr: "YÜZDEBİRLİK(dizi; k)", syntax_en: "PERCENTILE(array, k)", description_tr: "Veri kümesinin k (0..1) yüzdebirlik değerini döndürür." },
+    FuncMeta { en: "AVERAGEIFS", tr: "ÇOKORTALAMAEĞER", category: "Koşullu", syntax_tr: "ÇOKORTALAMAEĞER(ort_aralığı; ölçüt_aralığı1; ölçüt1; ...)", syntax_en: "AVERAGEIFS(avg_range, crit_range1, crit1, ...)", description_tr: "Birden fazla koşula uyan satırların ortalamasını hesaplar." },
+    FuncMeta { en: "MAXIFS", tr: "ÇOKEĞERMAK", category: "Koşullu", syntax_tr: "ÇOKEĞERMAK(mak_aralığı; ölçüt_aralığı1; ölçüt1; ...)", syntax_en: "MAXIFS(max_range, crit_range1, crit1, ...)", description_tr: "Birden fazla koşula uyan satırlar içindeki en büyük değeri bulur." },
+    FuncMeta { en: "MINIFS", tr: "ÇOKEĞERMİN", category: "Koşullu", syntax_tr: "ÇOKEĞERMİN(min_aralığı; ölçüt_aralığı1; ölçüt1; ...)", syntax_en: "MINIFS(min_range, crit_range1, crit1, ...)", description_tr: "Birden fazla koşula uyan satırlar içindeki en küçük değeri bulur." },
+
+    // İleri Tarih, Metin & Arama (v4.0)
+    FuncMeta { en: "EOMONTH", tr: "SERİAY", category: "Tarih", syntax_tr: "SERİAY(başlangıç_tarihi; ay)", syntax_en: "EOMONTH(start_date, months)", description_tr: "Belirtilen ay öncesi/sonrasındaki ayın son gününü döndürür." },
+    FuncMeta { en: "EDATE", tr: "SERİTARİH", category: "Tarih", syntax_tr: "SERİTARİH(başlangıç_tarihi; ay)", syntax_en: "EDATE(start_date, months)", description_tr: "Başlangıç tarihine belirtilen sayıda ay ekler/çıkarır." },
+    FuncMeta { en: "WEEKDAY", tr: "HAFTANINGÜNÜ", category: "Tarih", syntax_tr: "HAFTANINGÜNÜ(seri_no; [dönüş_türü])", syntax_en: "WEEKDAY(serial_number, [return_type])", description_tr: "Tarihin haftanın kaçıncı günü olduğunu döndürür." },
+    FuncMeta { en: "NETWORKDAYS", tr: "TAMİŞGÜNÜ", category: "Tarih", syntax_tr: "TAMİŞGÜNÜ(başlangıç; bitiş)", syntax_en: "NETWORKDAYS(start_date, end_date)", description_tr: "İki tarih arasındaki hafta sonu hariç iş günü sayısını döndürür." },
+    FuncMeta { en: "TEXT", tr: "METNEÇEVİR", category: "Metin", syntax_tr: "METNEÇEVİR(değer; biçim_metni)", syntax_en: "TEXT(value, format_text)", description_tr: "Sayıyı veya tarihi özel Excel biçiminde metne dönüştürür." },
+    FuncMeta { en: "EXACT", tr: "ÖZDEŞ", category: "Metin", syntax_tr: "ÖZDEŞ(metin1; metin2)", syntax_en: "EXACT(text1, text2)", description_tr: "İki metin büyük/küçük harf duyarlı olarak birebir aynıysa DOĞRU döndürür." },
+    FuncMeta { en: "CLEAN", tr: "TEMİZ", category: "Metin", syntax_tr: "TEMİZ(metin)", syntax_en: "CLEAN(text)", description_tr: "Metinden yazdırılamayan kontrol karakterlerini kaldırır." },
+    FuncMeta { en: "CHOOSE", tr: "ELEMAN", category: "Arama", syntax_tr: "ELEMAN(dizin_sayısı; değer1; [değer2]; ...)", syntax_en: "CHOOSE(index_num, value1, [value2], ...)", description_tr: "Sıra numarasına göre verilen değerlerden ilgili olanı seçer." },
 ];
 
 /// Türkçe karakter duyarlı büyük harf dönüşümü (`i` -> `İ`, `ı` -> `I`).

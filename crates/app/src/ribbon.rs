@@ -2532,6 +2532,24 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
     });
 
+    ribbon_group(ui, pal, "Tanımlı Adlar", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Ad",
+            "Yöneticisi",
+            state.name_manager_dialog.open,
+            false,
+            true,
+            "Tanımlı Adlar (Defined Names): aralık ve sabit adları oluştur/yönet (ör. KDV_ORANI, SATISLAR)",
+        )
+        .clicked()
+        {
+            state.open_name_manager_for_selection();
+        }
+    });
+
     ribbon_group(ui, pal, "Denetleme & Hesaplama", |ui| {
         if big_btn(
             ui,

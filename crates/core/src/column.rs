@@ -844,24 +844,33 @@ fn compare_compact(a: CompactValue, b: CompactValue, pool: &StringPool) -> Order
 fn format_number(val: f64, exact_int: Option<i64>, fmt: Option<&NumberFormat>, out: &mut String) {
     match fmt.unwrap_or(&NumberFormat::General) {
         NumberFormat::Integer => {
-            let _ = write!(out, "{}", val.round() as i64);
+            format_grouped_number(val.round(), 0, '.', ',', out);
         }
         NumberFormat::Decimal2 => {
-            let _ = write!(out, "{:.2}", val);
+            format_grouped_number(val, 2, '.', ',', out);
         }
         NumberFormat::Percent => {
             let _ = write!(out, "{:.1}%", val * 100.0);
         }
         NumberFormat::CurrencyTry => {
-            let _ = write!(out, "{:.2} ₺", val);
+            format_grouped_number(val, 2, '.', ',', out);
+            out.push_str(" ₺");
         }
         NumberFormat::CurrencyUsd => {
-            let _ = write!(out, "${:.2}", val);
+            if val < 0.0 {
+                out.push('-');
+            }
+            out.push('$');
+            format_grouped_number(val.abs(), 2, ',', '.', out);
         }
         NumberFormat::DateIso | NumberFormat::DateTr => {
             format_excel_date(val, fmt, out);
         }
-        NumberFormat::General | NumberFormat::Custom(_) => {
+        NumberFormat::Custom(pattern) => {
+            let s = format_with_excel_pattern(val, pattern);
+            out.push_str(&s);
+        }
+        NumberFormat::General => {
             if let Some(i) = exact_int {
                 let _ = write!(out, "{}", i);
             } else if val.fract() == 0.0 && val.abs() < 1e15 {
@@ -871,6 +880,142 @@ fn format_number(val: f64, exact_int: Option<i64>, fmt: Option<&NumberFormat>, o
             }
         }
     }
+}
+
+/// Sayıyı binlik ayırıcı ve ondalık basamaklarla yazar (ör. `12.345,67` veya `12,345.67`).
+fn format_grouped_number(
+    val: f64,
+    decimals: usize,
+    thousands_sep: char,
+    decimal_sep: char,
+    out: &mut String,
+) {
+    if !val.is_finite() {
+        let _ = write!(out, "{}", val);
+        return;
+    }
+    let neg = val < 0.0;
+    let abs = val.abs();
+    let raw = format!("{:.*}", decimals, abs);
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    if neg {
+        out.push('-');
+    }
+    let len = int_part.len();
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(thousands_sep);
+        }
+        out.push(ch);
+    }
+    if let Some(f) = frac_part {
+        if decimals > 0 {
+            out.push(decimal_sep);
+            out.push_str(f);
+        }
+    }
+}
+
+/// MS Excel özel biçim kodlarını (`"$"#,##0.00`, `#,##0.00 "€"`, `0.0%`, `dd.mm.yyyy`, `yyyy-mm-dd`)
+/// gerçekçi biçimde biçimlendirir; hem hücre çizimi hem `TEXT()`/`METNEÇEVİR()` formülü tarafından kullanılır.
+pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
+    let section = pattern.split(';').next().unwrap_or(pattern).trim();
+    if section.is_empty() || section.eq_ignore_ascii_case("General") {
+        if val.fract() == 0.0 && val.abs() < 1e15 {
+            return format!("{}", val as i64);
+        }
+        return format!("{}", val);
+    }
+
+    let lower = section.to_lowercase();
+    // Tarih/saat deseni mi?
+    let has_date_tokens = (lower.contains("yy") || lower.contains("dd") || lower.contains("mm"))
+        && !lower.contains('#')
+        && !lower.contains('0');
+    if has_date_tokens {
+        let days = val.floor() as i64;
+        if days >= 1 {
+            let adjusted = if days >= 60 { days - 1 } else { days };
+            if let Some(base) = chrono::NaiveDate::from_ymd_opt(1899, 12, 31) {
+                if let Some(date) = base.checked_add_signed(chrono::Duration::days(adjusted)) {
+                    let frac_secs = ((val - val.floor()).max(0.0) * 86_400.0).round() as u32;
+                    let hh = (frac_secs / 3600) % 24;
+                    let mm = (frac_secs % 3600) / 60;
+                    let ss = frac_secs % 60;
+                    if lower.contains("yyyy-mm-dd") {
+                        return date.format("%Y-%m-%d").to_string();
+                    } else if lower.contains("mm/dd/yyyy") {
+                        return date.format("%m/%d/%Y").to_string();
+                    } else if lower.contains("dd/mm/yyyy") {
+                        return date.format("%d/%m/%Y").to_string();
+                    } else if lower.contains("hh:mm") {
+                        return format!("{} {:02}:{:02}:{:02}", date.format("%d.%m.%Y"), hh, mm, ss);
+                    }
+                    return date.format("%d.%m.%Y").to_string();
+                }
+            }
+        }
+    }
+
+    // Yüzde deseni
+    if section.contains('%') {
+        let dec = section
+            .split('.')
+            .nth(1)
+            .map(|p| p.chars().take_while(|c| *c == '0' || *c == '#').count())
+            .unwrap_or(0);
+        return format!("{:.*}%", dec, val * 100.0);
+    }
+
+    // Para birimi ve sayısal desen
+    let clean = section.replace('"', "").replace('\\', "");
+    let prefix_sym = if clean.contains('$') {
+        "$"
+    } else if clean.contains('€') && !clean.trim_end().ends_with('€') {
+        "€"
+    } else if clean.contains('£') {
+        "£"
+    } else {
+        ""
+    };
+    let suffix_sym = if clean.contains('₺') || clean.contains("TL") {
+        " ₺"
+    } else if clean.trim_end().ends_with('€') {
+        " €"
+    } else {
+        ""
+    };
+    let use_thousands = clean.contains(',');
+    let dec = clean
+        .split('.')
+        .nth(1)
+        .map(|p| p.chars().take_while(|c| *c == '0' || *c == '#').count())
+        .unwrap_or(0);
+
+    let mut out = String::with_capacity(24);
+    if !prefix_sym.is_empty() {
+        if val < 0.0 {
+            out.push('-');
+        }
+        out.push_str(prefix_sym);
+        if use_thousands {
+            format_grouped_number(val.abs(), dec, ',', '.', &mut out);
+        } else {
+            let _ = write!(out, "{:.*}", dec, val.abs());
+        }
+    } else {
+        if use_thousands {
+            let (tsep, dsep) = if suffix_sym.contains('₺') { ('.', ',') } else { (',', '.') };
+            format_grouped_number(val, dec, tsep, dsep, &mut out);
+        } else {
+            let _ = write!(out, "{:.*}", dec, val);
+        }
+        out.push_str(suffix_sym);
+    }
+    out
 }
 
 /// Converts Excel 1900 serial date (including Excel's 1900-02-29 bug) to `dd.MM.yyyy` or `yyyy-MM-dd`.

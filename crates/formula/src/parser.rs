@@ -53,6 +53,8 @@ pub enum Expr {
     Error(String),
     Cell(CellRef),
     Range(RangeRef),
+    /// Tanımlı Ad başvurusu (ör. `KDV_ORANI`, `SATISLAR`).
+    Name(String),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
     Call { name: String, args: Vec<Expr> },
@@ -273,7 +275,8 @@ impl Parser {
                     return Ok(Expr::Cell(cell_ref));
                 }
 
-                Ok(Expr::Error("#NAME?".to_string()))
+                // Tanımlı Ad (Ad Yöneticisi) olabilir — değerlendiricide çözülür (yoksa #NAME?)
+                Ok(Expr::Name(ident))
             }
             other => Err(format!("Beklenmeyen ifade: {:?}", other)),
         }

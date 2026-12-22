@@ -53,6 +53,12 @@ pub struct Sheet {
     /// Sparse formula map (`(row, col) -> "=SUM(A1:A10)"`) for Phase 1 preservation & Phase 2 engine.
     pub formulas: AHashMap<(u32, u32), String>,
     pub col_widths: Vec<f32>,
+    /// Özel satır yükseklikleri (piksel; yalnızca varsayılan 22px'den farklı satırlar saklanır).
+    pub row_heights: AHashMap<u32, f32>,
+    /// Kullanıcı tarafından manuel gizlenen satırlar (0-tabanlı fiziksel satır indeksleri).
+    pub hidden_rows: AHashSet<u32>,
+    /// Kullanıcı tarafından manuel gizlenen sütunlar (0-tabanlı sütun indeksleri).
+    pub hidden_cols: AHashSet<usize>,
     pub row_count: usize,
     pub filter: SheetFilter,
     pub freeze_rows: usize,
@@ -72,6 +78,9 @@ impl Sheet {
             styles: Vec::new(),
             formulas: AHashMap::new(),
             col_widths: Vec::new(),
+            row_heights: AHashMap::new(),
+            hidden_rows: AHashSet::new(),
+            hidden_cols: AHashSet::new(),
             row_count: 0,
             filter: SheetFilter::default(),
             freeze_rows: 0,
@@ -145,6 +154,32 @@ impl Sheet {
             self.col_widths.resize(col + 1, DEFAULT_COL_WIDTH);
         }
         self.col_widths[col] = clamped;
+    }
+
+    /// Belirtilen satırın piksel yüksekliğini döndürür (varsayılan `DEFAULT_ROW_HEIGHT`).
+    #[inline]
+    pub fn row_height(&self, row: usize) -> f32 {
+        self.row_heights
+            .get(&(row as u32))
+            .copied()
+            .unwrap_or(DEFAULT_ROW_HEIGHT)
+    }
+
+    pub fn set_row_height(&mut self, row: usize, height: f32) {
+        let clamped = height.clamp(14.0, 320.0);
+        if (clamped - DEFAULT_ROW_HEIGHT).abs() < 0.5 {
+            self.row_heights.remove(&(row as u32));
+        } else {
+            self.row_heights.insert(row as u32, clamped);
+        }
+    }
+
+    pub fn is_col_hidden(&self, col: usize) -> bool {
+        self.hidden_cols.contains(&col)
+    }
+
+    pub fn is_row_hidden(&self, row: usize) -> bool {
+        self.hidden_rows.contains(&(row as u32))
     }
 
     #[inline]
@@ -395,6 +430,8 @@ pub struct Workbook {
     pub file_path: Option<PathBuf>,
     pub dirty: bool,
     pub undo_stack: UndoStack,
+    /// Tanımlı Adlar (`Ad Yöneticisi` / `<definedNames>`): büyük harf ad -> formül veya aralık (`Sayfa1!$B$2:$B$100`, `0.20`).
+    pub defined_names: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Workbook {
@@ -415,7 +452,26 @@ impl Workbook {
             file_path: None,
             dirty: false,
             undo_stack: UndoStack::new(),
+            defined_names: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Yeni bir tanımlı ad (`Ad Tanımla`) ekler veya günceller.
+    pub fn set_defined_name(&mut self, name: impl Into<String>, refers_to: impl Into<String>) {
+        let key = name.into().trim().to_uppercase();
+        if !key.is_empty() {
+            let val = refers_to.into().trim().trim_start_matches('=').to_string();
+            self.defined_names.insert(key, val);
+            self.dirty = true;
+        }
+    }
+
+    pub fn remove_defined_name(&mut self, name: &str) -> bool {
+        let removed = self.defined_names.remove(&name.trim().to_uppercase()).is_some();
+        if removed {
+            self.dirty = true;
+        }
+        removed
     }
 
     pub fn active_sheet(&self) -> &Sheet {
