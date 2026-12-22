@@ -183,18 +183,35 @@ fn draw_central_grid_or_split(ui: &mut egui::Ui, state: &mut AppState) {
     std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
 }
 
+/// Gömülü 256×256 yüksek DPI AnvilGrid simgesini çalışma zamanı pencere/görev çubuğu ikonu olarak yükler.
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/anvilgrid_icon.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(format!(
+            "AnvilGrid v{} — Yüksek Performanslı Elektronik Tablo",
+            updater::CURRENT_VERSION
+        ))
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([920.0, 560.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!(
-                "AnvilGrid v{} — Yüksek Performanslı Elektronik Tablo",
-                updater::CURRENT_VERSION
-            ))
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([920.0, 560.0])
-            .with_drag_and_drop(true),
+        viewport,
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
@@ -2159,6 +2176,14 @@ mod ui_smoke_tests {
     /// Donmuş bölmeler, özel yüksek satırlar, aktif AutoFilter, 999.999. satıra kadar kaydırma,
     /// 1M satırda Filtre açılır penceresi, sürükle-seçimde sıfır imleç titremesi, Ctrl+Çoklu formül
     /// seçimi, Fill Handle + Ctrl+Z ve 100 ardışık karede p50/p95/max kare süresi ölçümü.
+    #[test]
+    fn test_app_icon_embedded_and_valid_rgba() {
+        let icon = load_app_icon().expect("Gömülü AnvilGrid simgesi yüklenebilmeli");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
     #[test]
     #[ignore]
     fn test_stress_1m_rows_ui_end_to_end() {
