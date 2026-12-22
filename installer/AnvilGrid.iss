@@ -56,9 +56,9 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "anvilgrid.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\AnvilGrid Kaldır"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
 ; "AnvilGrid ile Aç" sağ tık menüsü (mevcut MS Excel varsayılanını bozmadan!)
@@ -94,6 +94,8 @@ Root: HKLM; Subkey: "Software\Classes\.xlsx"; ValueType: string; ValueData: "Anv
 Root: HKLM; Subkey: "Software\Classes\.csv"; ValueType: string; ValueData: "AnvilGrid.Spreadsheet"; Tasks: assoc_xlsx
 
 [Run]
+; Windows Masaüstü ve Görev Çubuğu simge önbelleğini anında yenile (eski simge kalmasın!)
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını şimdi başlat"; Flags: nowait postinstall skipifsilent
 ; Otomatik sessiz güncelleme (/SILENT) tamamlandığında AnvilGrid'i normal kullanıcı olarak otomatik yeniden başlat
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser
