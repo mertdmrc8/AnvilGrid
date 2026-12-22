@@ -585,6 +585,19 @@ pub struct AppState {
     pub edit_buffer: String,
     pub name_box_buffer: String,
     pub formula_bar_focused: bool,
+    /// Formül otomatik tamamlama listesinde seçili öğe indeksi (`↑`/`↓` ile gezinme + `Tab` ile tamamlama).
+    pub formula_ac_index: usize,
+    pub formula_ac_last_prefix: String,
+    /// Otomatik tamamlama veya fareyle hücre seçimi sonrası imleci metnin en sonuna taşı.
+    pub formula_cursor_to_end: bool,
+    /// Formül düzenlerken fareyle seçilen canlı hücre/aralık başvurusu:
+    /// `(byte_start, byte_end, anchor_vr, anchor_col, focus_vr, focus_col)`.
+    pub formula_pick_range: Option<(usize, usize, usize, usize, usize, usize)>,
+    pub formula_picking_drag: bool,
+    /// Açık formül öneri/ipucu penceresinin ekran alanı (imleç çakışmasını ve yanlış kapanmayı önler).
+    pub formula_popup_rect: Option<egui::Rect>,
+    /// Son çizilen hücre ızgarasının ekran alanı (formül çubuğunda fareyle hücre seçimi için odak koruması).
+    pub last_cells_rect: Option<egui::Rect>,
 
     // Column & row resizing (with initial snapshot for multi-selection & Ctrl+Z Undo!)
     /// `(ana_sütun, başlangıç_x, Vec<(sütun, ilk_genişlik_px)>)`
@@ -722,6 +735,13 @@ impl AppState {
             edit_buffer: String::new(),
             name_box_buffer: "A1".to_string(),
             formula_bar_focused: false,
+            formula_ac_index: 0,
+            formula_ac_last_prefix: String::new(),
+            formula_cursor_to_end: false,
+            formula_pick_range: None,
+            formula_picking_drag: false,
+            formula_popup_rect: None,
+            last_cells_rect: None,
             resizing_col: None,
             resizing_row: None,
             cut_source_range: None,
@@ -1068,7 +1088,8 @@ impl AppState {
             }
         }
         if text.trim_start().starts_with('=') {
-            let new_canon = rustexcel_formula::normalize_to_canonical_en(&text);
+            let balanced = crate::formula_ui::auto_close_formula_parens(&text);
+            let new_canon = rustexcel_formula::normalize_to_canonical_en(&balanced);
             let existing_f = self.wb.sheets[s_idx]
                 .formulas
                 .get(&(phys_row as u32, c.col as u32))
@@ -1081,7 +1102,7 @@ impl AppState {
                     s_idx,
                     phys_row,
                     c.col,
-                    &text,
+                    &balanced,
                 );
                 self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
                     sheet_idx: s_idx,
@@ -1108,6 +1129,11 @@ impl AppState {
         }
         self.editing = false;
         self.formula_bar_focused = false;
+        self.formula_pick_range = None;
+        self.formula_picking_drag = false;
+        self.formula_ac_index = 0;
+        self.formula_ac_last_prefix.clear();
+        self.formula_popup_rect = None;
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
     }

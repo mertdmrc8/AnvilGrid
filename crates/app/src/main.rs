@@ -10,6 +10,7 @@ mod context_menu;
 mod dialogs;
 mod filter_popup;
 mod fonts;
+mod formula_ui;
 mod grid;
 mod icons;
 mod persistence;
@@ -1634,5 +1635,240 @@ mod ui_smoke_tests {
             state.wb.active_sheet().charts.is_empty(),
             "Seçili yüzen grafik Delete tuşuyla silinmedi!"
         );
+    }
+
+    #[test]
+    fn test_ui_v8_1_0_formula_arrows_tab_mouse_pick_autoclose_and_cursor_stability() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // Kullanıcının ekran görüntüsündeki birebir tablo: A3:A7 = 1, 2, 3, 4, 5; B3'e =TOPLA(A3:A7) yaz!
+        for (i, v) in [1_i64, 2, 3, 4, 5].iter().enumerate() {
+            state.wb.set_cell_with_undo(0, 2 + i, 0, CellValue::Int(*v));
+        }
+        state.selection.set_single(2, 1); // B3
+        run_frame(&ctx, &mut state, vec![]);
+        let cells_rect = state.last_cells_rect.expect("cells_rect kaydedilmedi!");
+
+        // 1. Formül çubuğunda `=topla` yaz → ↓ ile TOPLA.ÇARPIM'a in, ↑ ile TOPLA'ya dön, Tab ile `=TOPLA(` tamamla!
+        let fb_id = egui::Id::new("excel_formula_bar_input");
+        state.formula_bar_focused = true;
+        state.edit_buffer = "=topla".to_string();
+        ctx.memory_mut(|m| m.request_focus(fb_id));
+        run_frame(&ctx, &mut state, vec![]);
+        assert_eq!(state.formula_ac_index, 0);
+
+        // ↓ tuşu → 2. öneri (TOPLA.ÇARPIM) seçilmeli!
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.formula_ac_index, 1,
+            "Aşağı ok tuşu formül öneri listesinde ilerlemedi!"
+        );
+
+        // ↑ tuşu → tekrar 1. öneri (TOPLA) seçilmeli!
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.formula_ac_index, 0,
+            "Yukarı ok tuşu formül öneri listesinde geri dönmedi!"
+        );
+
+        // Tab tuşu → odak kaybolmadan `=TOPLA(` tamamlanmalı!
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.edit_buffer, "=TOPLA(", "Tab ile otomatik tamamlama çalışmadı!");
+        assert!(
+            state.formula_bar_focused,
+            "Tab sonrasında formül çubuğu odağını kaybetti!"
+        );
+
+        // Canlı parametre ipucu kontrolü (`=TOPLA(` → arg 0, `=TOPLA(A3:A7; ` → arg 1)
+        let (meta0, arg0) = formula_ui::active_function_call(&state.edit_buffer)
+            .expect("Aktif TOPLA işlev ipucu bulunamadı!");
+        assert_eq!(meta0.en, "SUM");
+        assert_eq!(arg0, 0);
+        let (_, arg1) = formula_ui::active_function_call("=TOPLA(A3:A7; ")
+            .expect("2. parametre ipucu bulunamadı!");
+        assert_eq!(arg1, 1);
+
+        // 2. Fareyle A3'e basıp A7'ye sürükle → canlı olarak `=TOPLA(A3:A7` olmalı ve kararlı Crosshair göstermeli!
+        let a3_pos = Pos2::new(cells_rect.min.x + 40.0, cells_rect.min.y + 2.0 * 22.0 + 11.0);
+        let a7_pos = Pos2::new(cells_rect.min.x + 40.0, cells_rect.min.y + 6.0 * 22.0 + 11.0);
+        let hover_out = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::PointerMoved(a3_pos)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            hover_out.platform_output.cursor_icon,
+            egui::CursorIcon::Crosshair,
+            "Formül hücre seçim modunda imleç kararlı Crosshair olmalı!"
+        );
+
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: a3_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.edit_buffer, "=TOPLA(A3", "A3 tıklaması formüle eklenmedi!");
+        assert!(state.formula_bar_focused, "Hücre tıklaması formül düzenlemeyi bozdu!");
+
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(a7_pos)]);
+        assert_eq!(state.edit_buffer, "=TOPLA(A3:A7", "A3:A7 sürüklemesi aralığı güncellemedi!");
+
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: a7_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.edit_buffer, "=TOPLA(A3:A7");
+        assert!(state.formula_bar_focused);
+
+        // 3. Parantezi kapatmadan doğrudan Enter'a bas → otomatik `)` kapatıp B3 = 15 hesaplamalı!
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(
+                state.wb.active_sheet().get_cell(2, 1, &state.wb.string_pool),
+                CellValue::Int(15) | CellValue::Float(15.0)
+            ),
+            "Otomatik parantez kapama sonrası B3 = 15 olmalıydı!"
+        );
+
+        // 4. Hücre içi düzenlemede (inline) aynı akış: B4'te `=ort` + Tab + fareyle A3:A7 + Enter → 3.0!
+        state.selection.set_single(3, 1); // B4
+        state.editing = true;
+        state.edit_buffer = "=ort".to_string();
+        let inline_id = egui::Id::new("inline_cell_editor_input");
+        ctx.memory_mut(|m| m.request_focus(inline_id));
+        run_frame(&ctx, &mut state, vec![]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.edit_buffer, "=ORTALAMA(");
+        // Fareyle A3..A7 seç
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(a3_pos)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: a3_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(a7_pos)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: a7_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.edit_buffer, "=ORTALAMA(A3:A7");
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(
+                state.wb.active_sheet().get_cell(3, 1, &state.wb.string_pool),
+                CellValue::Int(3) | CellValue::Float(3.0)
+            ),
+            "Hücre içi =ORTALAMA(A3:A7) sonucu 3 olmalıydı!"
+        );
+
+        // 5. İmleç Kararlılığı Kontrolü: Normal seçili hücrenin iç kısmında imleç titreyip Grab'e dönmemeli!
+        state.selection.set_single(2, 1); // B3 (100px x 22px)
+        run_frame(&ctx, &mut state, vec![]);
+        let b3_center = Pos2::new(cells_rect.min.x + 150.0, cells_rect.min.y + 2.0 * 22.0 + 11.0);
+        for dx in [-15.0_f32, -5.0, 0.0, 5.0, 15.0] {
+            let p = Pos2::new(b3_center.x + dx, b3_center.y);
+            let o = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    events: vec![Event::PointerMoved(p)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                o.platform_output.cursor_icon,
+                egui::CursorIcon::Default,
+                "Hücre içinde imleç kararsızca değişti (dx={}): {:?}",
+                dx,
+                o.platform_output.cursor_icon
+            );
+        }
     }
 }
