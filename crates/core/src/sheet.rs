@@ -140,6 +140,30 @@ impl Default for PageSetup {
     }
 }
 
+/// Gerçek MS Excel Tablo tanımı (`xl/tables/table{N}.xml` / `<tableParts>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSpec {
+    pub name: String,
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+    pub style_name: String,
+    pub has_filter: bool,
+}
+
+/// Sayfa içi gömülü görsel (`xl/media/image{N}.png|jpg` + `xl/drawings/drawing{N}.xml`).
+#[derive(Clone, Debug)]
+pub struct EmbeddedImage {
+    pub name: String,
+    pub ext: String,
+    pub anchor_row: usize,
+    pub anchor_col: usize,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -171,6 +195,16 @@ pub struct Sheet {
     pub page_setup: PageSetup,
     /// Ana Hat satır grupları: `(başlangıç_satırı, bitiş_satırı, daraltıldı_mı)`.
     pub row_groups: Vec<(usize, usize, bool)>,
+    /// Sayfa Koruması (`Gözden Geçir → Sayfayı Koru` / OOXML `<sheetProtection>`).
+    pub protected: bool,
+    /// Yalnızca formül hücrelerini kilitle (diğer hücreler düzenlenebilir kalsın).
+    pub protect_formulas_only: bool,
+    /// İsteğe bağlı sayfa koruma parolası (düz metin veya doğrulama amaçlı).
+    pub protect_password: Option<String>,
+    /// Gerçek Excel Tabloları (`xl/tables/table*.xml`).
+    pub tables: Vec<TableSpec>,
+    /// Sayfa içi gömülü görseller (`xl/media/*`).
+    pub images: Vec<EmbeddedImage>,
 }
 
 impl Sheet {
@@ -197,6 +231,23 @@ impl Sheet {
             charts: Vec::new(),
             page_setup: PageSetup::default(),
             row_groups: Vec::new(),
+            protected: false,
+            protect_formulas_only: false,
+            protect_password: None,
+            tables: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    /// Belirtilen hücrenin aktif sayfa koruması nedeniyle kilitli olup olmadığını döndürür.
+    pub fn is_cell_locked(&self, phys_row: usize, col: usize) -> bool {
+        if !self.protected {
+            return false;
+        }
+        if self.protect_formulas_only {
+            self.formulas.contains_key(&(phys_row as u32, col as u32))
+        } else {
+            true
         }
     }
 
@@ -213,6 +264,9 @@ impl Sheet {
             || !self.hidden_rows.is_empty()
             || !self.hidden_cols.is_empty()
             || !self.row_groups.is_empty()
+            || !self.tables.is_empty()
+            || !self.images.is_empty()
+            || self.protected
             || self.tab_color.is_some()
             || self.freeze_rows > 0
             || self.freeze_cols > 0

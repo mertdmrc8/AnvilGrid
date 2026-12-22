@@ -791,6 +791,27 @@ pub fn format_as_table(
         wb.sheets[sheet_idx].filter.enabled = true;
         wb.sheets[sheet_idx].filter.header_row = r0;
     }
+    let style_name = match preset {
+        TablePreset::OfficeBlue => "TableStyleMedium2",
+        TablePreset::ExcelGreen => "TableStyleMedium7",
+        TablePreset::WarmOrange => "TableStyleMedium3",
+        TablePreset::SlateGray => "TableStyleMedium1",
+        TablePreset::MidnightDark => "TableStyleDark1",
+    };
+    let next_id = wb.sheets[sheet_idx].tables.len() + 1;
+    let tbl_name = format!("Tablo{}_{}", sheet_idx + 1, next_id);
+    wb.sheets[sheet_idx]
+        .tables
+        .retain(|t| t.r1 < r0 || t.r0 > max_r || t.c1 < c0 || t.c0 > c1);
+    wb.sheets[sheet_idx].tables.push(crate::TableSpec {
+        name: tbl_name,
+        r0,
+        c0,
+        r1: max_r,
+        c1,
+        style_name: style_name.to_string(),
+        has_filter: enable_filter,
+    });
     wb.dirty = true;
     max_r - r0 + 1
 }

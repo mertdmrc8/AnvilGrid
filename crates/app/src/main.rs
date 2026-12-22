@@ -12,6 +12,7 @@ mod filter_popup;
 mod fonts;
 mod grid;
 mod icons;
+mod persistence;
 mod ribbon;
 mod state;
 mod status_bar;
@@ -34,6 +35,10 @@ impl RustExcelApp {
         updater::cleanup_old_binary();
 
         let mut state = AppState::new(font_mgr);
+        state.recent_files = persistence::load_recent_files();
+        if initial_file.is_none() {
+            state.autorecover_prompt = persistence::check_autorecover_available();
+        }
         theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
         state.theme_dirty = false;
         updater::check_for_updates_async(state.update_tx.clone(), cc.egui_ctx.clone());
@@ -58,7 +63,11 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             state.pending_dirty_action = state::PendingDirtyAction::CloseApp;
             state.confirm_close_open = true;
+        } else {
+            persistence::clear_autorecover();
         }
+    } else if ctx.input(|i| i.viewport().close_requested()) && state.allow_close_confirmed {
+        persistence::clear_autorecover();
     }
 }
 
@@ -90,11 +99,11 @@ impl eframe::App for RustExcelApp {
         // Alt Sayfa Sekmeleri + Durum Çubuğu
         status_bar::draw_bottom_bars(ctx, &mut self.state);
 
-        // 64-bit Sanal Elektronik Tablo Izgarası
+        // 64-bit Sanal Elektronik Tablo Izgarası (+ Bölünmüş Görünüm / Split View desteği!)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                grid::draw_spreadsheet_grid(ui, &mut self.state);
+                draw_central_grid_or_split(ui, &mut self.state);
             });
 
         // AutoFilter Açılır Penceresi, Şerit Seçicileri, Sağ Tık Menüleri, Canlı Grafikler ve Diyaloglar
@@ -111,6 +120,66 @@ impl eframe::App for RustExcelApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// Ana ızgara veya Bölünmüş Görünüm (`Görünüm → Böl / Split View`) çizer.
+/// İki bölme aynı canlı veri motorunu paylaşır (0 ekstra RAM) ve bağımsız dikey kaydırma sunar!
+fn draw_central_grid_or_split(ui: &mut egui::Ui, state: &mut AppState) {
+    if !state.split_view_enabled {
+        grid::draw_spreadsheet_grid(ui, state);
+        return;
+    }
+    let full = ui.available_rect_before_wrap();
+    let div_h = 6.0_f32;
+    let ratio = state.split_ratio.clamp(0.2, 0.8);
+    let top_h = ((full.height() - div_h) * ratio).max(80.0);
+    let top_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), top_h));
+    let div_rect = egui::Rect::from_min_size(
+        egui::pos2(full.min.x, top_rect.max.y),
+        egui::vec2(full.width(), div_h),
+    );
+    let bot_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, div_rect.max.y), full.max);
+
+    // Üst Bölme (`state.scroll_y`)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+        ui.push_id("split_top_pane", |ui| {
+            grid::draw_spreadsheet_grid(ui, state);
+        });
+    });
+
+    // Sürüklenebilir Fluent Bölme Ayırıcısı
+    let pal = state.palette();
+    let div_resp = ui.interact(div_rect, ui.id().with("split_divider"), egui::Sense::drag());
+    if div_resp.hovered() || div_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if div_resp.dragged() {
+        if let Some(pos) = div_resp.interact_pointer_pos() {
+            let rel = (pos.y - full.min.y) / full.height().max(1.0);
+            state.split_ratio = rel.clamp(0.2, 0.8);
+        }
+    }
+    ui.painter().rect_filled(
+        div_rect,
+        0.0,
+        if div_resp.hovered() || div_resp.dragged() {
+            pal.excel_green_bright
+        } else {
+            pal.ribbon_border
+        },
+    );
+    let grip = egui::Rect::from_center_size(div_rect.center(), egui::vec2(44.0, 2.0));
+    ui.painter()
+        .rect_filled(grip, 1.0, pal.text_muted);
+
+    // Alt Bölme (`state.split_scroll_y` bağımsız kaydırma)
+    std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
+        ui.push_id("split_bottom_pane", |ui| {
+            grid::draw_spreadsheet_grid(ui, state);
+        });
+    });
+    std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
 }
 
 fn main() -> eframe::Result<()> {
@@ -162,7 +231,7 @@ mod ui_smoke_tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    grid::draw_spreadsheet_grid(ui, state);
+                    draw_central_grid_or_split(ui, state);
                 });
             ribbon::draw_ribbon_popups(ctx, state);
             filter_popup::draw_filter_popup(ctx, state);
@@ -823,6 +892,68 @@ mod ui_smoke_tests {
         state.active_tab = RibbonTab::PageLayout;
         run_frame(&ctx, &mut state, vec![]);
         state.active_tab = RibbonTab::Data;
+        run_frame(&ctx, &mut state, vec![]);
+    }
+
+    #[test]
+    fn test_ui_v7_split_view_protect_sheet_recent_and_autorecover() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(100), &mut state.wb.string_pool);
+        rustexcel_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 0, "=A1*2");
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 1. Sayfa Koruması (yalnızca formüller) -> A2 (formül) kilitli, A1 düzenlenebilir olmalı!
+        state.wb.sheets[0].protected = true;
+        state.wb.sheets[0].protect_formulas_only = true;
+        assert!(!state.wb.sheets[0].is_cell_locked(0, 0));
+        assert!(state.wb.sheets[0].is_cell_locked(1, 0));
+        state.selection.set_single(1, 0);
+        state.editing = true;
+        state.edit_buffer = "999".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool),
+            CellValue::Int(200),
+            "Korumalı formül hücresi yanlışlıkla değiştirildi!"
+        );
+
+        // Tam sayfa koruması -> A1 de silinememeli!
+        state.wb.sheets[0].protect_formulas_only = false;
+        state.selection.set_single(0, 0);
+        state.clear_selected_cells();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool),
+            CellValue::Int(100)
+        );
+        state.wb.sheets[0].protected = false;
+
+        // 2. Bölünmüş Görünüm (Split View) çizimi
+        state.split_view_enabled = true;
+        state.split_scroll_y = 220.0;
+        run_frame(&ctx, &mut state, vec![]);
+        state.split_view_enabled = false;
+
+        // 3. Koruma & Otomatik Kurtarma diyalogları + Dosya Son Kullanılanlar
+        state.protect_sheet_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.protect_sheet_dialog.open = false;
+
+        state.autorecover_prompt = Some(persistence::AutoRecoverInfo {
+            backup_path: std::env::temp_dir().join("dummy_ar.xlsx"),
+            original_name: "Kitap1".to_string(),
+            saved_at: "22.12.2026 13:45:00".to_string(),
+        });
+        run_frame(&ctx, &mut state, vec![]);
+        state.autorecover_prompt = None;
+
+        state.active_tab = RibbonTab::File;
+        run_frame(&ctx, &mut state, vec![]);
+        state.active_tab = RibbonTab::Review;
+        run_frame(&ctx, &mut state, vec![]);
+        state.active_tab = RibbonTab::View;
         run_frame(&ctx, &mut state, vec![]);
     }
 

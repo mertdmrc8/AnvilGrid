@@ -1480,7 +1480,73 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
     });
 
+    ribbon_group(ui, pal, "Son Kullanılanlar", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if state.recent_files.is_empty() {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("Henüz açılan dosya yok")
+                        .font(regular_font(11.0))
+                        .color(pal.text_muted),
+                );
+            } else {
+                let mut open_recent: Option<std::path::PathBuf> = None;
+                for p in state.recent_files.iter().take(3) {
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("dosya");
+                    let short = truncate_label(fname, 24);
+                    if small_row_btn(
+                        ui,
+                        pal,
+                        Icon::OpenFolder,
+                        &short,
+                        false,
+                        true,
+                        180.0,
+                        &p.display().to_string(),
+                    )
+                    .clicked()
+                    {
+                        open_recent = Some(p.clone());
+                    }
+                }
+                if let Some(p) = open_recent {
+                    if p.exists() {
+                        state.open_path_async(p);
+                    } else {
+                        state.status_message = "Dosya konumunda bulunamadı".to_string();
+                    }
+                }
+            }
+        });
+    });
+
     ribbon_group(ui, pal, "Uygulama", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::Save,
+            "Kurtarma",
+            "Yedeği Al",
+            false,
+            false,
+            true,
+            "Anında Otomatik Kurtarma yedeği oluştur (ani kapanmada geri getirilebilir)",
+        )
+        .clicked()
+        {
+            match crate::persistence::save_autorecover_snapshot(&state.wb) {
+                Ok(info) => {
+                    state.status_message = format!("Kurtarma yedeği alındı ({})", info.saved_at);
+                }
+                Err(e) => {
+                    state.status_message = format!("Kurtarma yedeği hatası: {}", e);
+                }
+            }
+        }
         if big_btn(
             ui,
             pal,
@@ -3407,6 +3473,29 @@ fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
     });
 
+    ribbon_group(ui, pal, "Koruma", |ui| {
+        let is_prot = state.wb.sheets[s_idx].protected;
+        if big_btn(
+            ui,
+            pal,
+            Icon::DataValidation,
+            if is_prot { "Korumayı" } else { "Sayfayı" },
+            if is_prot { "Kaldır" } else { "Koru" },
+            is_prot,
+            false,
+            true,
+            "Aktif sayfayı (veya yalnızca formül hücrelerini) yanlışlıkla düzenlenmeye karşı kilitle / aç",
+        )
+        .clicked()
+        {
+            state.protect_sheet_dialog.formulas_only =
+                state.wb.sheets[s_idx].protect_formulas_only;
+            state.protect_sheet_dialog.password_input.clear();
+            state.protect_sheet_dialog.error_msg.clear();
+            state.protect_sheet_dialog.open = true;
+        }
+    });
+
     ribbon_group(ui, pal, "Çalışma Kitabı", |ui| {
         if big_btn(
             ui,
@@ -3541,6 +3630,29 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.toggle_freeze_panes_smart();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::BorderGrid,
+            "Böl",
+            "(Split)",
+            state.split_view_enabled,
+            false,
+            true,
+            "Ekranı bağımsız kaydırılabilir üst ve alt iki bölmeye ayır (büyük tablolarda karşılaştırma için)",
+        )
+        .clicked()
+        {
+            state.split_view_enabled = !state.split_view_enabled;
+            if state.split_view_enabled {
+                state.split_scroll_y = state.scroll_y;
+                state.status_message =
+                    "Bölünmüş Görünüm (Split View) açıldı — üst ve alt bölmeyi bağımsız kaydırabilirsiniz"
+                        .to_string();
+            } else {
+                state.status_message = "Bölünmüş Görünüm kapatıldı".to_string();
+            }
         }
     });
 }

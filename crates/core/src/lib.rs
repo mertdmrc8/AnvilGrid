@@ -32,8 +32,8 @@ pub use filter::{
     UniqueColumnValues,
 };
 pub use sheet::{
-    ColumnSummary, FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats, Sheet, Workbook,
-    DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
+    ColumnSummary, EmbeddedImage, FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats,
+    Sheet, TableSpec, Workbook, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
 };
 pub use string_pool::StringPool;
 pub use style::{

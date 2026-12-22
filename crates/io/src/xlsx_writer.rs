@@ -6,8 +6,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use rustexcel_core::{
-    col_index_to_letters, CellStyle, ColorRgb, ColumnData, CondFormatKind, HAlign, NumberFormat,
-    Sheet, ValidationKind, Workbook,
+    col_index_to_letters, CellStyle, ChartKind, ChartSpec, ColorRgb, ColumnData, CondFormatKind,
+    EmbeddedImage, HAlign, NumberFormat, Sheet, TableSpec, ValidationKind, Workbook,
 };
 
 use crate::IoError;
@@ -37,6 +37,63 @@ fn write_xlsx_internal(
         None => (0..wb.sheets.len()).collect(),
     };
 
+    let visible_only = only_visible_sheet.is_some();
+
+    // Grafik, gömülü görsel ve Excel Tablo parçalarının global kimliklerini önceden planla
+    struct SheetExtraPlan {
+        drawing_id: Option<usize>,
+        chart_ids: Vec<usize>,
+        image_ids: Vec<(usize, String)>, // (global_img_id, ext)
+        table_ids: Vec<usize>,
+    }
+    let mut plans: Vec<SheetExtraPlan> = Vec::with_capacity(sheet_indices.len());
+    let mut next_drawing_id = 1usize;
+    let mut next_chart_id = 1usize;
+    let mut next_image_id = 1usize;
+    let mut next_table_id = 1usize;
+    let mut has_png = false;
+    let mut has_jpg = false;
+
+    for &s_idx in &sheet_indices {
+        let sh = &wb.sheets[s_idx];
+        let mut chart_ids = Vec::new();
+        let mut image_ids = Vec::new();
+        let mut table_ids = Vec::new();
+        if !visible_only {
+            for _ in &sh.charts {
+                chart_ids.push(next_chart_id);
+                next_chart_id += 1;
+            }
+            for img in &sh.images {
+                let ext = img.ext.to_lowercase();
+                if ext == "png" {
+                    has_png = true;
+                } else {
+                    has_jpg = true;
+                }
+                image_ids.push((next_image_id, ext));
+                next_image_id += 1;
+            }
+            for _ in &sh.tables {
+                table_ids.push(next_table_id);
+                next_table_id += 1;
+            }
+        }
+        let drawing_id = if !chart_ids.is_empty() || !image_ids.is_empty() {
+            let d = next_drawing_id;
+            next_drawing_id += 1;
+            Some(d)
+        } else {
+            None
+        };
+        plans.push(SheetExtraPlan {
+            drawing_id,
+            chart_ids,
+            image_ids,
+            table_ids,
+        });
+    }
+
     // 1. [Content_Types].xml
     zip.start_file("[Content_Types].xml", opts)?;
     write!(
@@ -44,7 +101,18 @@ fn write_xlsx_internal(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>"#
+    )?;
+    if has_png {
+        write!(zip, "\n  <Default Extension=\"png\" ContentType=\"image/png\"/>")?;
+    }
+    if has_jpg {
+        write!(zip, "\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>")?;
+        write!(zip, "\n  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>")?;
+    }
+    write!(
+        zip,
+        r#"
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
   <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#
@@ -55,6 +123,26 @@ fn write_xlsx_internal(
             r#"
   <Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
         )?;
+    }
+    for p in &plans {
+        if let Some(d) = p.drawing_id {
+            write!(
+                zip,
+                "\n  <Override PartName=\"/xl/drawings/drawing{d}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>"
+            )?;
+        }
+        for &c in &p.chart_ids {
+            write!(
+                zip,
+                "\n  <Override PartName=\"/xl/charts/chart{c}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>"
+            )?;
+        }
+        for &t in &p.table_ids {
+            write!(
+                zip,
+                "\n  <Override PartName=\"/xl/tables/table{t}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
+            )?;
+        }
     }
     write!(zip, "\n</Types>")?;
 
@@ -167,21 +255,26 @@ fn write_xlsx_internal(
     }
     write!(zip, "</sst>")?;
 
-    // 7. xl/worksheets/sheet{i}.xml (+ varsa harici köprüler için _rels/sheet{i}.xml.rels)
+    // 7. xl/worksheets/sheet{i}.xml (+ _rels, grafikler, görseller ve Excel tabloları)
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
+        let plan = &plans[pos];
+        let sh = &wb.sheets[s_idx];
         let entry_name = format!("xl/worksheets/sheet{}.xml", pos + 1);
         zip.start_file(&entry_name, opts)?;
-        let visible_only = only_visible_sheet.is_some();
         let is_active = pos == active_tab;
+        let has_drawing = plan.drawing_id.is_some();
+        let table_count = plan.table_ids.len();
         let ext_rels = write_sheet_xml(
             &mut zip,
-            &wb.sheets[s_idx],
+            sh,
             &wb.string_pool,
             visible_only,
             is_active,
             &sheet_cf_dxf_ids[pos],
+            has_drawing,
+            table_count,
         )?;
-        if !ext_rels.is_empty() {
+        if !ext_rels.is_empty() || has_drawing || table_count > 0 {
             let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", pos + 1);
             zip.start_file(&rels_name, opts)?;
             write!(
@@ -193,6 +286,66 @@ fn write_xlsx_internal(
                     zip,
                     "\n  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
                     escape_xml(&url)
+                )?;
+            }
+            if let Some(d_id) = plan.drawing_id {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"rIdD1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{d_id}.xml\"/>"
+                )?;
+            }
+            for (ti, &t_id) in plan.table_ids.iter().enumerate() {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"rIdT{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{t_id}.xml\"/>",
+                    ti + 1
+                )?;
+            }
+            write!(zip, "\n</Relationships>")?;
+        }
+
+        // Gerçek Excel Tablo XML dosyaları (xl/tables/table{id}.xml)
+        for (ti, &t_id) in plan.table_ids.iter().enumerate() {
+            let tbl = &sh.tables[ti];
+            let tbl_path = format!("xl/tables/table{t_id}.xml");
+            zip.start_file(&tbl_path, opts)?;
+            write_table_xml(&mut zip, t_id, tbl, sh, &wb.string_pool, &wb.style_table)?;
+        }
+
+        // Gerçek Excel Grafikleri & Gömülü Görseller (xl/drawings/drawing{d}.xml + xl/charts/ + xl/media/)
+        if let Some(d_id) = plan.drawing_id {
+            for (ci, &c_id) in plan.chart_ids.iter().enumerate() {
+                let chart_path = format!("xl/charts/chart{c_id}.xml");
+                zip.start_file(&chart_path, opts)?;
+                write_chart_xml(&mut zip, &sh.name, &sh.charts[ci])?;
+            }
+            for (ii, (img_id, ext)) in plan.image_ids.iter().enumerate() {
+                let media_path = format!("xl/media/image{img_id}.{ext}");
+                zip.start_file(&media_path, opts)?;
+                zip.write_all(&sh.images[ii].bytes)?;
+            }
+            let draw_path = format!("xl/drawings/drawing{d_id}.xml");
+            zip.start_file(&draw_path, opts)?;
+            write_drawing_xml(&mut zip, &sh.charts, &sh.images)?;
+
+            let draw_rels = format!("xl/drawings/_rels/drawing{d_id}.xml.rels");
+            zip.start_file(&draw_rels, opts)?;
+            write!(
+                zip,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            )?;
+            for (ci, &c_id) in plan.chart_ids.iter().enumerate() {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"rIdC{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{c_id}.xml\"/>",
+                    ci + 1
+                )?;
+            }
+            for (ii, (img_id, ext)) in plan.image_ids.iter().enumerate() {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"rIdImg{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image{img_id}.{ext}\"/>",
+                    ii + 1
                 )?;
             }
             write!(zip, "\n</Relationships>")?;
@@ -406,6 +559,7 @@ fn intern_num_fmt(list: &mut Vec<(u32, String)>, code: &str) -> u32 {
     id
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_sheet_xml<W: Write>(
     w: &mut W,
     sheet: &Sheet,
@@ -413,6 +567,8 @@ fn write_sheet_xml<W: Write>(
     visible_only: bool,
     is_active: bool,
     cf_dxf_ids: &[Option<usize>],
+    has_drawing: bool,
+    table_count: usize,
 ) -> Result<Vec<(String, String)>, IoError> {
     write!(
         w,
@@ -671,7 +827,16 @@ fn write_sheet_xml<W: Write>(
 
     write!(w, "</sheetData>")?;
 
-    if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 {
+    // Sayfa Koruması (OOXML XSD sırası: sheetData -> sheetProtection -> autoFilter)
+    if !visible_only && sheet.protected {
+        write!(
+            w,
+            "\n  <sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\"/>"
+        )?;
+    }
+
+    if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 && (visible_only || table_count == 0)
+    {
         let last_col = &col_letters[col_count - 1];
         write!(
             w,
@@ -850,8 +1015,261 @@ fn write_sheet_xml<W: Write>(
         )?;
     }
 
+    // Çizim / Grafik / Görsel bağlantısı (OOXML XSD sırası: pageSetup -> drawing -> tableParts)
+    if !visible_only && has_drawing {
+        write!(w, "\n  <drawing r:id=\"rIdD1\"/>")?;
+    }
+
+    // Gerçek Excel Tablo bağlantıları (OOXML XSD sırası: drawing -> tableParts)
+    if !visible_only && table_count > 0 {
+        write!(w, "\n  <tableParts count=\"{table_count}\">")?;
+        for ti in 1..=table_count {
+            write!(w, "<tablePart r:id=\"rIdT{ti}\"/>")?;
+        }
+        write!(w, "</tableParts>")?;
+    }
+
     write!(w, "\n</worksheet>")?;
     Ok(ext_rels)
+}
+
+/// Gerçek MS Excel Tablo XML dosyası (`xl/tables/table{id}.xml`).
+fn write_table_xml<W: Write>(
+    w: &mut W,
+    table_id: usize,
+    tbl: &TableSpec,
+    sheet: &Sheet,
+    pool: &rustexcel_core::StringPool,
+    style_table: &rustexcel_core::StyleTable,
+) -> Result<(), IoError> {
+    let ref_str = format!(
+        "{}{}:{}{}",
+        col_index_to_letters(tbl.c0),
+        tbl.r0 + 1,
+        col_index_to_letters(tbl.c1),
+        tbl.r1 + 1
+    );
+    let safe_name: String = tbl
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let final_name = if safe_name.is_empty() || safe_name.chars().next().unwrap().is_ascii_digit() {
+        format!("Table{table_id}")
+    } else {
+        safe_name
+    };
+    let col_cnt = tbl.c1.saturating_sub(tbl.c0) + 1;
+    write!(
+        w,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{table_id}\" name=\"{final_name}\" displayName=\"{final_name}\" ref=\"{ref_str}\" totalsRowShown=\"0\">"
+    )?;
+    if tbl.has_filter {
+        write!(w, "\n  <autoFilter ref=\"{ref_str}\"/>")?;
+    }
+    write!(w, "\n  <tableColumns count=\"{col_cnt}\">")?;
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut buf = String::new();
+    for (offset, c) in (tbl.c0..=tbl.c1).enumerate() {
+        buf.clear();
+        if tbl.r0 < sheet.row_count && c < sheet.col_count() {
+            sheet.format_cell_into(tbl.r0, c, pool, style_table, &mut buf);
+        }
+        let base = if buf.trim().is_empty() {
+            format!("Sutun{}", offset + 1)
+        } else {
+            buf.trim().to_string()
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while !used_names.insert(candidate.to_lowercase()) {
+            candidate = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        write!(
+            w,
+            "\n    <tableColumn id=\"{}\" name=\"{}\"/>",
+            offset + 1,
+            escape_xml(&candidate)
+        )?;
+    }
+    write!(w, "\n  </tableColumns>")?;
+    let style_name = if tbl.style_name.is_empty() {
+        "TableStyleMedium2"
+    } else {
+        tbl.style_name.as_str()
+    };
+    write!(
+        w,
+        "\n  <tableStyleInfo name=\"{}\" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"1\" showColumnStripes=\"0\"/>\n</table>",
+        escape_xml(style_name)
+    )?;
+    Ok(())
+}
+
+/// Gerçek MS Excel DrawingML grafikleri ve gömülü görselleri yerleştiren `xl/drawings/drawing{id}.xml`.
+fn write_drawing_xml<W: Write>(
+    w: &mut W,
+    charts: &[ChartSpec],
+    images: &[EmbeddedImage],
+) -> Result<(), IoError> {
+    write!(
+        w,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+    )?;
+    for (i, ch) in charts.iter().enumerate() {
+        let from_col = 6 + (i % 2) * 8;
+        let from_row = 1 + (i / 2) * 16;
+        let to_col = from_col + 7;
+        let to_row = from_row + 14;
+        let rid = format!("rIdC{}", i + 1);
+        let obj_id = i + 2;
+        let title = escape_xml(&ch.title);
+        write!(
+            w,
+            r#"
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>{from_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{from_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>{to_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{to_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:graphicFrame macro="">
+      <xdr:nvGraphicFramePr>
+        <xdr:cNvPr id="{obj_id}" name="Grafik {obj_id} — {title}"/>
+        <xdr:cNvGraphicFramePr/>
+      </xdr:nvGraphicFramePr>
+      <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+      <a:graphic>
+        <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+          <c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="{rid}"/>
+        </a:graphicData>
+      </a:graphic>
+    </xdr:graphicFrame>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>"#
+        )?;
+    }
+    for (i, img) in images.iter().enumerate() {
+        let from_col = img.anchor_col;
+        let from_row = img.anchor_row;
+        let to_col = from_col + ((img.width_px.max(96) / 96) as usize).max(2);
+        let to_row = from_row + ((img.height_px.max(66) / 22) as usize).max(4);
+        let rid = format!("rIdImg{}", i + 1);
+        let obj_id = charts.len() + i + 100;
+        let name = escape_xml(&img.name);
+        write!(
+            w,
+            r#"
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>{from_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{from_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>{to_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{to_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:pic>
+      <xdr:nvPicPr>
+        <xdr:cNvPr id="{obj_id}" name="{name}"/>
+        <xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr>
+      </xdr:nvPicPr>
+      <xdr:blipFill>
+        <a:blip r:embed="{rid}"/>
+        <a:stretch><a:fillRect/></a:stretch>
+      </xdr:blipFill>
+      <xdr:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </xdr:spPr>
+    </xdr:pic>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>"#
+        )?;
+    }
+    write!(w, "\n</xdr:wsDr>")?;
+    Ok(())
+}
+
+/// Gerçek MS Excel ChartML dosyası (`xl/charts/chart{id}.xml` — Bar / Line / Pie).
+fn write_chart_xml<W: Write>(
+    w: &mut W,
+    sheet_name: &str,
+    spec: &ChartSpec,
+) -> Result<(), IoError> {
+    let q_sheet = format!("'{}'", sheet_name.replace('\'', "''"));
+    let lbl_col = col_index_to_letters(spec.label_col);
+    let val_col = col_index_to_letters(spec.value_col);
+    let r0 = spec.r0 + 1;
+    let r1 = spec.r1.max(spec.r0) + 1;
+    let cat_ref = escape_xml(&format!("{q_sheet}!${lbl_col}${r0}:${lbl_col}${r1}"));
+    let val_ref = escape_xml(&format!("{q_sheet}!${val_col}${r0}:${val_col}${r1}"));
+    let title = escape_xml(if spec.title.trim().is_empty() {
+        "Grafik"
+    } else {
+        spec.title.trim()
+    });
+
+    write!(
+        w,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart>
+    <c:title>
+      <c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{title}</a:t></a:r></a:p></c:rich></c:tx>
+      <c:overlay val="0"/>
+    </c:title>
+    <c:plotArea>
+      <c:layout/>"#
+    )?;
+
+    let ser_xml = format!(
+        "<c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:tx><c:v>{title}</c:v></c:tx><c:cat><c:strRef><c:f>{cat_ref}</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>{val_ref}</c:f></c:numRef></c:val></c:ser>"
+    );
+
+    match spec.kind {
+        ChartKind::Bar => {
+            write!(
+                w,
+                r#"
+      <c:barChart>
+        <c:barDir val="col"/>
+        <c:grouping val="clustered"/>
+        {ser_xml}
+        <c:axId val="100"/>
+        <c:axId val="200"/>
+      </c:barChart>
+      <c:catAx><c:axId val="100"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:tickLblPos val="nextTo"/><c:crossAx val="200"/><c:crosses val="autoZero"/></c:catAx>
+      <c:valAx><c:axId val="200"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:tickLblPos val="nextTo"/><c:crossAx val="100"/><c:crosses val="autoZero"/></c:valAx>"#
+            )?;
+        }
+        ChartKind::Line => {
+            write!(
+                w,
+                r#"
+      <c:lineChart>
+        <c:grouping val="standard"/>
+        {ser_xml}
+        <c:axId val="100"/>
+        <c:axId val="200"/>
+      </c:lineChart>
+      <c:catAx><c:axId val="100"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:tickLblPos val="nextTo"/><c:crossAx val="200"/><c:crosses val="autoZero"/></c:catAx>
+      <c:valAx><c:axId val="200"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:tickLblPos val="nextTo"/><c:crossAx val="100"/><c:crosses val="autoZero"/></c:valAx>"#
+            )?;
+        }
+        ChartKind::Pie => {
+            write!(
+                w,
+                r#"
+      <c:pieChart>
+        {ser_xml}
+      </c:pieChart>"#
+            )?;
+        }
+    }
+
+    write!(
+        w,
+        r#"
+    </c:plotArea>
+    <c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>
+    <c:plotVisOnly val="1"/>
+  </c:chart>
+</c:chartSpace>"#
+    )?;
+    Ok(())
 }
 
 fn escape_xml(s: &str) -> String {

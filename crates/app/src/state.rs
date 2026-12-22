@@ -270,6 +270,24 @@ impl Default for FormatCellsDialogState {
     }
 }
 
+pub struct ProtectSheetDialogState {
+    pub open: bool,
+    pub formulas_only: bool,
+    pub password_input: String,
+    pub error_msg: String,
+}
+
+impl Default for ProtectSheetDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            formulas_only: false,
+            password_input: String::new(),
+            error_msg: String::new(),
+        }
+    }
+}
+
 pub struct PivotDialogState {
     pub open: bool,
     pub row_col: usize,
@@ -581,6 +599,16 @@ pub struct AppState {
     pub delete_cells_dialog: DeleteCellsDialogState,
     pub insert_cells_dialog: InsertCellsDialogState,
     pub format_cells_dialog: FormatCellsDialogState,
+    pub protect_sheet_dialog: ProtectSheetDialogState,
+    /// Son açılan/kaydedilen dosyalar listesi (`Dosya → Son Kullanılanlar`).
+    pub recent_files: Vec<PathBuf>,
+    /// Çökme / ani kapanma sonrası algılanan Otomatik Kurtarma yedeği.
+    pub autorecover_prompt: Option<crate::persistence::AutoRecoverInfo>,
+    pub last_autorecover_save: Instant,
+    /// Bölünmüş Görünüm (`Görünüm → Böl / Split View`).
+    pub split_view_enabled: bool,
+    pub split_scroll_y: f64,
+    pub split_ratio: f32,
     /// Formül denetleme okları: `(from_phys_r, from_c), (to_phys_r, to_c), is_dependent`
     pub audit_arrows: Vec<((usize, usize), (usize, usize), bool)>,
     pub paste_special_open: bool,
@@ -686,6 +714,13 @@ impl AppState {
             delete_cells_dialog: DeleteCellsDialogState::default(),
             insert_cells_dialog: InsertCellsDialogState::default(),
             format_cells_dialog: FormatCellsDialogState::default(),
+            protect_sheet_dialog: ProtectSheetDialogState::default(),
+            recent_files: Vec::new(),
+            autorecover_prompt: None,
+            last_autorecover_save: Instant::now(),
+            split_view_enabled: false,
+            split_scroll_y: 0.0,
+            split_ratio: 0.5,
             audit_arrows: Vec::new(),
             paste_special_open: false,
             paste_special_mode: PasteSpecialMode::ValuesOnly,
@@ -975,6 +1010,15 @@ impl AppState {
             .filter
             .physical_row(c.row)
             .unwrap_or(c.row);
+        if self.wb.sheets[s_idx].is_cell_locked(phys_row, c.col) {
+            self.editing = false;
+            self.formula_bar_focused = false;
+            self.sync_formula_bar_from_selection();
+            self.status_message =
+                "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
         let text = self.edit_buffer.clone();
         // Veri Doğrulama kontrolü (Liste / Sayı Aralığı kuralı ihlal edilirse reddet!)
         if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys_row, c.col) {
@@ -1271,6 +1315,9 @@ impl AppState {
             .and_then(|s| s.to_str())
             .unwrap_or("dosya")
             .to_string();
+        if !path.to_string_lossy().ends_with("autorecover.xlsx") {
+            crate::persistence::record_recent_file(&mut self.recent_files, &path);
+        }
         self.busy_label = Some(format!("Açılıyor: {} ...", fname));
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
@@ -1320,6 +1367,8 @@ impl AppState {
             Ok(()) => {
                 self.wb.file_path = Some(path.clone());
                 self.wb.mark_clean();
+                crate::persistence::record_recent_file(&mut self.recent_files, &path);
+                crate::persistence::clear_autorecover();
                 self.status_message = format!(
                     "Kaydedildi: {} ({} ms)",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
@@ -1976,6 +2025,12 @@ impl AppState {
 
     /// MS Excel "Sil" diyaloğundaki seçimi uygular (`Hücreleri sola/yukarı sürükle`, `Tüm satır`, `Tüm sütun`).
     pub fn execute_delete_cells_mode(&mut self, mode: DeleteCellsMode) {
+        if self.wb.active_sheet().protected {
+            self.status_message =
+                "Sayfa korumalı! Silme işlemi için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
         match mode {
@@ -2030,6 +2085,12 @@ impl AppState {
 
     /// MS Excel "Ekle" diyaloğundaki seçimi uygular (`Hücreleri sağa/aşağı sürükle`, `Tüm satır`, `Tüm sütun`).
     pub fn execute_insert_cells_mode(&mut self, mode: InsertCellsMode) {
+        if self.wb.active_sheet().protected {
+            self.status_message =
+                "Sayfa korumalı! Ekleme işlemi için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
         match mode {
@@ -2133,6 +2194,16 @@ impl AppState {
     pub fn clear_selected_cells(&mut self) {
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
+        let anchor_pr = self.wb.sheets[s_idx]
+            .filter
+            .physical_row(r0)
+            .unwrap_or(r0);
+        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, c0) {
+            self.status_message =
+                "Sayfa korumalı! Temizlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
         let vis_total = self.wb.sheets[s_idx]
             .filter
             .visible_row_count(self.wb.sheets[s_idx].row_count);
@@ -2203,6 +2274,12 @@ impl AppState {
 
     /// Fareyle seçilen görünür satırları siler — filtreli satırlar arasındaki GİZLİ satırlara dokunmaz!
     pub fn delete_selected_rows(&mut self) {
+        if self.wb.active_sheet().protected {
+            self.status_message =
+                "Sayfa korumalı! Satır silmek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
         let vis_rows = self.selected_visual_rows();
         if vis_rows.is_empty() {
             return;
@@ -2388,6 +2465,14 @@ impl AppState {
 
         if self.last_ram_check.elapsed().as_secs() >= 2 {
             self.refresh_ram_usage();
+        }
+        // 45 saniyede bir kaydedilmemiş küçük/orta dosyalar için Otomatik Kurtarma yedeği al
+        if self.wb.has_unsaved_changes()
+            && self.last_autorecover_save.elapsed().as_secs() >= 45
+            && self.wb.active_sheet().row_count <= 200_000
+        {
+            self.last_autorecover_save = Instant::now();
+            let _ = crate::persistence::save_autorecover_snapshot(&self.wb);
         }
     }
 }

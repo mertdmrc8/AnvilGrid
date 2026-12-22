@@ -94,7 +94,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
             Vec::new()
         };
         let entry = archive.by_name(&actual_path)?;
-        let sheet = parse_worksheet(
+        let mut sheet = parse_worksheet(
             name,
             BufReader::with_capacity(512 * 1024, entry),
             &sst_map,
@@ -102,6 +102,8 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
             &sheet_rels,
             &mut wb,
         )?;
+        // Varsa sayfanın gerçek Excel Tablolarını (`xl/tables/table*.xml`) ve gömülü görsellerini (`xl/media/*`) yükle!
+        load_sheet_tables_and_images(&mut archive, &sheet_rels, &mut sheet);
         wb.sheets.push(sheet);
     }
 
@@ -111,7 +113,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         wb.sheets.push(s);
     }
     wb.active_sheet = 0;
-    wb.dirty = false;
+    wb.mark_clean();
     Ok(wb)
 }
 
@@ -728,6 +730,11 @@ fn parse_worksheet<R: Read>(
                         }
                     }
                 }
+                b"sheetProtection" => {
+                    if attr_str(e, b"sheet").as_deref() == Some("1") {
+                        sheet.protected = true;
+                    }
+                }
                 b"pane" => {
                     if let Some(ys) = attr_str(e, b"ySplit").and_then(|s| s.parse::<f32>().ok()) {
                         sheet.freeze_rows = ys.round().max(0.0) as usize;
@@ -1165,4 +1172,128 @@ fn parse_sqref_first(sqref: &str) -> Option<(usize, usize, usize, usize)> {
         let (r, c) = parse_a1_ref(first)?;
         Some((r, c, r, c))
     }
+}
+
+/// Sayfa ilişkilerinden (`sheet*.xml.rels`) gerçek Excel Tablolarını (`xl/tables/*.xml`)
+/// ve DrawingML gömülü görsellerini (`xl/media/*`) okur.
+fn load_sheet_tables_and_images(
+    archive: &mut ZipArchive<BufReader<File>>,
+    sheet_rels: &[(String, String)],
+    sheet: &mut Sheet,
+) {
+    for (_rid, target) in sheet_rels {
+        let clean_target = target.trim_start_matches('/').replace('\\', "/");
+        let resolved_xl = if let Some(rest) = clean_target.strip_prefix("../") {
+            format!("xl/{rest}")
+        } else if clean_target.starts_with("xl/") {
+            clean_target.clone()
+        } else {
+            format!("xl/worksheets/{clean_target}")
+        };
+
+        if resolved_xl.contains("/tables/") && resolved_xl.ends_with(".xml") {
+            if let Ok(entry) = archive.by_name(&resolved_xl) {
+                if let Some(tbl) = parse_table_xml(BufReader::new(entry)) {
+                    if tbl.has_filter && !sheet.filter.enabled {
+                        sheet.filter.enabled = true;
+                        sheet.filter.header_row = tbl.r0;
+                    }
+                    sheet.tables.push(tbl);
+                }
+            }
+        } else if resolved_xl.contains("/drawings/") && resolved_xl.ends_with(".xml") {
+            let draw_rels_path = if let Some((dir, fname)) = resolved_xl.rsplit_once('/') {
+                format!("{dir}/_rels/{fname}.rels")
+            } else {
+                continue;
+            };
+            let draw_rels = if let Ok(re) = archive.by_name(&draw_rels_path) {
+                parse_sheet_rels(BufReader::new(re)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for (_drid, dtarget) in draw_rels {
+                let low = dtarget.to_lowercase();
+                if low.contains("media/") && (low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")) {
+                    let media_path = if let Some(rest) = dtarget.strip_prefix("../") {
+                        format!("xl/{rest}")
+                    } else if dtarget.starts_with("xl/") {
+                        dtarget.clone()
+                    } else {
+                        format!("xl/drawings/{dtarget}")
+                    };
+                    if let Ok(mut me) = archive.by_name(&media_path) {
+                        let mut bytes = Vec::new();
+                        if me.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
+                            let ext = media_path
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or("png")
+                                .to_lowercase();
+                            let name = media_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("image.png")
+                                .to_string();
+                            sheet.images.push(rustexcel_core::EmbeddedImage {
+                                name,
+                                ext,
+                                anchor_row: 1,
+                                anchor_col: 1,
+                                width_px: 240,
+                                height_px: 160,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<rustexcel_core::TableSpec> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::new();
+    let mut name = String::new();
+    let mut range: Option<(usize, usize, usize, usize)> = None;
+    let mut style_name = "TableStyleMedium2".to_string();
+    let mut has_filter = false;
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"table" => {
+                    name = attr_str(e, b"displayName")
+                        .or_else(|| attr_str(e, b"name"))
+                        .unwrap_or_else(|| "Tablo1".to_string());
+                    if let Some(rstr) = attr_str(e, b"ref") {
+                        range = parse_sqref_first(&rstr);
+                    }
+                }
+                b"autoFilter" => {
+                    has_filter = true;
+                }
+                b"tableStyleInfo" => {
+                    if let Some(sn) = attr_str(e, b"name") {
+                        style_name = sn;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let (r0, c0, r1, c1) = range?;
+    Some(rustexcel_core::TableSpec {
+        name,
+        r0,
+        c0,
+        r1,
+        c1,
+        style_name,
+        has_filter,
+    })
 }

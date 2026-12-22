@@ -1162,6 +1162,8 @@ fn handle_grid_pointer(
         || state.delete_cells_dialog.open
         || state.insert_cells_dialog.open
         || state.format_cells_dialog.open
+        || state.protect_sheet_dialog.open
+        || state.autorecover_prompt.is_some()
     {
         return;
     }
@@ -1483,7 +1485,17 @@ fn handle_grid_pointer(
                     state.selection.set_single(vr, c);
                     state.sync_formula_bar_from_selection();
                     if response.double_clicked() {
-                        state.editing = true;
+                        if let Some(pr) = phys_row {
+                            if state.wb.active_sheet().is_cell_locked(pr, c) {
+                                state.status_message =
+                                    "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                                        .to_string();
+                            } else {
+                                state.editing = true;
+                            }
+                        } else {
+                            state.editing = true;
+                        }
                     } else if response.drag_started() {
                         state.is_dragging_selection = true;
                     }
@@ -1600,6 +1612,8 @@ fn handle_grid_keyboard(
         || state.delete_cells_dialog.open
         || state.insert_cells_dialog.open
         || state.format_cells_dialog.open
+        || state.protect_sheet_dialog.open
+        || state.autorecover_prompt.is_some()
     {
         return;
     }
@@ -1743,7 +1757,15 @@ fn handle_grid_keyboard(
     }
 
     if ui.input(|i| i.key_pressed(egui::Key::F2)) {
-        state.editing = true;
+        let s_idx = state.wb.active_sheet;
+        let anchor = state.selection.anchor;
+        let pr = state.wb.sheets[s_idx].filter.physical_row(anchor.row).unwrap_or(anchor.row);
+        if state.wb.sheets[s_idx].is_cell_locked(pr, anchor.col) {
+            state.status_message =
+                "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
+        } else {
+            state.editing = true;
+        }
         return;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Delete)) {

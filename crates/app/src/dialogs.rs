@@ -19,7 +19,9 @@ use crate::theme::{
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
+    draw_autorecover_dialog(ctx, state);
     draw_confirm_close_dialog(ctx, state);
+    draw_protect_sheet_dialog(ctx, state);
     draw_delete_cells_dialog(ctx, state);
     draw_insert_cells_dialog(ctx, state);
     draw_format_cells_dialog(ctx, state);
@@ -46,6 +48,165 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
     draw_update_dialog(ctx, state);
+}
+
+/// Çökme / ani kapanma sonrası algılanan Otomatik Kurtarma penceresi.
+fn draw_autorecover_dialog(ctx: &egui::Context, state: &mut AppState) {
+    let Some(info) = state.autorecover_prompt.clone() else {
+        return;
+    };
+    let pal = state.palette();
+    let mut keep = true;
+    egui::Window::new("RustExcel — Otomatik Kurtarma")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new("Önceki oturumdan kurtarılabilir bir çalışma kitabı bulundu!")
+                    .font(bold_font(13.0)),
+            );
+            ui.add_space(6.0);
+            ui.label(format!("Dosya: {}", info.original_name));
+            ui.label(RichText::new(format!("Yedek Zamanı: {}", info.saved_at)).color(pal.text_muted));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "Yedeği Sil").clicked() {
+                        crate::persistence::clear_autorecover();
+                        keep = false;
+                    }
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "Kurtar ve Aç").clicked() {
+                        state.open_path_async(info.backup_path.clone());
+                        keep = false;
+                    }
+                });
+            });
+        });
+    if !keep {
+        state.autorecover_prompt = None;
+    }
+}
+
+/// Sayfayı Koru / Korumayı Kaldır penceresi (`Gözden Geçir → Sayfayı Koru`).
+fn draw_protect_sheet_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.protect_sheet_dialog.open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.protect_sheet_dialog.open = false;
+        return;
+    }
+    let pal = state.palette();
+    let s_idx = state.wb.active_sheet;
+    let is_prot = state.wb.sheets[s_idx].protected;
+    let title = if is_prot {
+        "Sayfa Korumasını Kaldır"
+    } else {
+        "Sayfayı Koru"
+    };
+
+    let mut open = true;
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            if is_prot {
+                ui.label("Aktif sayfa şu an korumalı. Korumayı kaldırmak için onaylayın.");
+                if state.wb.sheets[s_idx].protect_password.is_some() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Parola:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.protect_sheet_dialog.password_input)
+                                .password(true)
+                                .desired_width(220.0),
+                        );
+                    });
+                }
+                if !state.protect_sheet_dialog.error_msg.is_empty() {
+                    ui.label(
+                        RichText::new(&state.protect_sheet_dialog.error_msg)
+                            .color(pal.danger_red),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                            state.protect_sheet_dialog.open = false;
+                        }
+                        ui.add_space(6.0);
+                        if fluent_danger_btn(ui, &pal, "Korumayı Kaldır").clicked() {
+                            let expected = state.wb.sheets[s_idx].protect_password.as_deref();
+                            let entered = state.protect_sheet_dialog.password_input.as_str();
+                            if expected.is_none() || expected == Some(entered) {
+                                state.wb.sheets[s_idx].protected = false;
+                                state.wb.sheets[s_idx].protect_password = None;
+                                state.wb.dirty = true;
+                                state.protect_sheet_dialog.open = false;
+                                state.status_message = "Sayfa koruması kaldırıldı".to_string();
+                            } else {
+                                state.protect_sheet_dialog.error_msg =
+                                    "Parola hatalı! Lütfen tekrar deneyin.".to_string();
+                            }
+                        }
+                    });
+                });
+            } else {
+                ui.radio_value(
+                    &mut state.protect_sheet_dialog.formulas_only,
+                    false,
+                    "Tüm hücreleri kilitle (salt okunur sayfa)",
+                );
+                ui.radio_value(
+                    &mut state.protect_sheet_dialog.formulas_only,
+                    true,
+                    "Yalnızca formül içeren hücreleri kilitle",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Parola (isteğe bağlı):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.protect_sheet_dialog.password_input)
+                            .password(true)
+                            .desired_width(180.0),
+                    );
+                });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                            state.protect_sheet_dialog.open = false;
+                        }
+                        ui.add_space(6.0);
+                        if fluent_primary_btn(ui, &pal, "Sayfayı Koru").clicked() {
+                            let pw = state.protect_sheet_dialog.password_input.trim().to_string();
+                            state.wb.sheets[s_idx].protected = true;
+                            state.wb.sheets[s_idx].protect_formulas_only =
+                                state.protect_sheet_dialog.formulas_only;
+                            state.wb.sheets[s_idx].protect_password =
+                                if pw.is_empty() { None } else { Some(pw) };
+                            state.wb.dirty = true;
+                            state.protect_sheet_dialog.open = false;
+                            state.status_message = if state.wb.sheets[s_idx].protect_formulas_only {
+                                "Sayfa koruması aktif (formül hücreleri kilitlendi)".to_string()
+                            } else {
+                                "Sayfa koruması aktif (tüm hücreler kilitlendi)".to_string()
+                            };
+                        }
+                    });
+                });
+            }
+        });
+    if !open {
+        state.protect_sheet_dialog.open = false;
+    }
 }
 
 /// Kaydedilmemiş değişiklik varken pencere kapatılırsa MS Excel gibi onay sorar.
@@ -2523,6 +2684,13 @@ fn draw_stats_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.label(format!("Sütun Sayısı: {}", sheet.col_count()));
             ui.label(format!("Benzersiz Metin Havuzu: {}", state.wb.string_pool.len()));
             ui.label(format!("Benzersiz Stil Sayısı: {}", state.wb.style_table.all().len()));
+            ui.label(format!(
+                "Tablo: {}  |  Grafik: {}  |  Görsel: {}  |  Koruma: {}",
+                sheet.tables.len(),
+                sheet.charts.len(),
+                sheet.images.len(),
+                if sheet.protected { "Aktif" } else { "Yok" }
+            ));
             ui.separator();
             ui.label(format!("Veri Motoru Belleği: {:.2} MB", heap_mb));
             ui.label(format!("Toplam Süreç RAM: {:.1} MB", state.last_ram_mb));
