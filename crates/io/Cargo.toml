@@ -19,5 +19,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 ahash = "0.8"
+memory-stats = "1.2"
 rustexcel-formula = { path = "../formula" }
 tempfile = "3"

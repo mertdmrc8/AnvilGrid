@@ -1838,83 +1838,99 @@ impl Workbook {
         true
     }
 
-    /// Rebuilds the sheet rows in O(N) when undoing a bulk deletion.
-    fn restore_deleted_rows(&mut self, sheet_idx: usize, deleted: Vec<DeletedRowSnapshot>) {
+    /// Toplu satır silme işlemini geri alırken (Ctrl+Z) tüm sütunları paralel ve kesin O(N)
+    /// tek geçişte yeniden kurar. `RleStyleColumn::push_at` kesin artan satır sırasıyla
+    /// çağrıldığı için 1M stilli satırda `O(K²)` vektör kaydırması oluşmaz.
+    fn restore_deleted_rows(&mut self, sheet_idx: usize, mut deleted: Vec<DeletedRowSnapshot>) {
         if deleted.is_empty() {
             return;
         }
+        deleted.sort_unstable_by_key(|d| d.row_index);
+
         let sheet = &mut self.sheets[sheet_idx];
         let restored_total = sheet.row_count + deleted.len();
-        let col_count = sheet.col_count();
+        let mut final_col_count = sheet.col_count();
 
         let mut is_deleted = BitMask::new_all_false(restored_total);
         for d in &deleted {
-            if (d.row_index as usize) < restored_total {
-                is_deleted.set(d.row_index as usize, true);
+            let r = d.row_index as usize;
+            if r < restored_total {
+                is_deleted.set(r, true);
+            }
+            for &(c, _, _) in &d.cells {
+                if (c as usize) + 1 > final_col_count {
+                    final_col_count = (c as usize) + 1;
+                }
             }
         }
 
-        // Rebuild each column by interleaving surviving rows and deleted snapshots
-        let mut del_map: AHashMap<usize, &DeletedRowSnapshot> =
-            AHashMap::with_capacity(deleted.len());
-        for d in &deleted {
-            del_map.insert(d.row_index as usize, d);
+        // Silinen hücreleri sütun bazında zaten sıralı dizilere dağıt (hash araması yok, sıfır O(K²)!)
+        let mut per_col_deleted: Vec<Vec<(usize, Option<CompactUndoCell>, StyleId)>> =
+            vec![Vec::new(); final_col_count];
+        for d in deleted {
+            let r = d.row_index as usize;
+            if r >= restored_total {
+                continue;
+            }
+            for (c, uc, sid) in d.cells {
+                per_col_deleted[c as usize].push((r, uc, sid));
+            }
         }
 
         let old_cols = std::mem::take(&mut sheet.columns);
         let old_styles = std::mem::take(&mut sheet.styles);
-        let mut new_cols = Vec::with_capacity(col_count);
-        let mut new_styles = Vec::with_capacity(col_count);
 
-        for c in 0..col_count {
-            let mut nc = ColumnData::new_empty(restored_total);
-            let mut ns = RleStyleColumn::new();
-            let oc = &old_cols[c];
-            let os = &old_styles[c];
-            let mut old_r = 0usize;
-            for r in 0..restored_total {
-                if !is_deleted.get(r) {
-                    let cv = oc.get_compact(old_r);
-                    if !matches!(cv, CompactValue::Empty) {
-                        nc.set_compact(r, cv);
+        // Sütunları paralel olarak tek O(N) geçişte yeniden oluştur
+        let rebuilt: Vec<(ColumnData, RleStyleColumn)> = (0..final_col_count)
+            .into_par_iter()
+            .map(|c| {
+                let mut nc = ColumnData::new_empty(restored_total);
+                let mut ns = RleStyleColumn::new();
+                let oc = old_cols.get(c);
+                let os = old_styles.get(c);
+                let col_del = &per_col_deleted[c];
+                let mut old_r = 0usize;
+                let mut del_i = 0usize;
+
+                for r in 0..restored_total {
+                    if !is_deleted.get(r) {
+                        if let Some(oc_ref) = oc {
+                            let cv = oc_ref.get_compact(old_r);
+                            if !matches!(cv, CompactValue::Empty) {
+                                nc.set_compact(r, cv);
+                            }
+                        }
+                        if let Some(os_ref) = os {
+                            let sid = os_ref.get(old_r);
+                            if sid != 0 {
+                                ns.push_at(r, sid);
+                            }
+                        }
+                        old_r += 1;
+                    } else if del_i < col_del.len() && col_del[del_i].0 == r {
+                        let (_, uc, sid) = col_del[del_i];
+                        if let Some(uc) = uc {
+                            let cv = match uc {
+                                CompactUndoCell::Int(x) => CompactValue::Int(x),
+                                CompactUndoCell::Float(x) => CompactValue::Float(x),
+                                CompactUndoCell::Date(x) => CompactValue::Date(x),
+                                CompactUndoCell::Bool(x) => CompactValue::Bool(x),
+                                CompactUndoCell::TextId(id) => CompactValue::Text(id),
+                                CompactUndoCell::ErrorId(id) => CompactValue::Error(id),
+                            };
+                            nc.set_compact(r, cv);
+                        }
+                        if sid != 0 {
+                            ns.push_at(r, sid);
+                        }
+                        del_i += 1;
                     }
-                    let sid = os.get(old_r);
-                    if sid != 0 {
-                        ns.push_at(r, sid);
-                    }
-                    old_r += 1;
                 }
-            }
-            new_cols.push(nc);
-            new_styles.push(ns);
-        }
+                (nc, ns)
+            })
+            .collect();
 
-        // Write restored deleted cells
-        for d in &deleted {
-            let r = d.row_index as usize;
-            for (c, undo_cell, sid) in &d.cells {
-                let ci = *c as usize;
-                while new_cols.len() <= ci {
-                    new_cols.push(ColumnData::new_empty(restored_total));
-                    new_styles.push(RleStyleColumn::new());
-                }
-                if let Some(uc) = undo_cell {
-                    let cv = match *uc {
-                        CompactUndoCell::Int(x) => CompactValue::Int(x),
-                        CompactUndoCell::Float(x) => CompactValue::Float(x),
-                        CompactUndoCell::Date(x) => CompactValue::Date(x),
-                        CompactUndoCell::Bool(x) => CompactValue::Bool(x),
-                        CompactUndoCell::TextId(id) => CompactValue::Text(id),
-                        CompactUndoCell::ErrorId(id) => CompactValue::Error(id),
-                    };
-                    new_cols[ci].set_compact(r, cv);
-                }
-                if *sid != 0 {
-                    new_styles[ci].set(r, *sid);
-                }
-            }
-        }
-
+        let (new_cols, new_styles): (Vec<_>, Vec<_>) = rebuilt.into_iter().unzip();
         sheet.columns = new_cols;
         sheet.styles = new_styles;
         sheet.row_count = restored_total;

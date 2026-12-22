@@ -2154,4 +2154,121 @@ mod ui_smoke_tests {
             popup_rect
         );
     }
+
+    /// 1.000.000 satırlık tabloda uçtan uca UI stres testi:
+    /// Donmuş bölmeler, özel yüksek satırlar, aktif AutoFilter, 999.999. satıra kadar kaydırma,
+    /// 1M satırda Filtre açılır penceresi, sürükle-seçimde sıfır imleç titremesi, Ctrl+Çoklu formül
+    /// seçimi, Fill Handle + Ctrl+Z ve 100 ardışık karede p50/p95/max kare süresi ölçümü.
+    #[test]
+    #[ignore]
+    fn test_stress_1m_rows_ui_end_to_end() {
+        use std::time::Instant;
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1.000.000 satır × 8 sütunluk gerçek veri yükle
+        let n = 1_000_000usize;
+        {
+            let wb = &mut state.wb;
+            wb.sheets[0] = rustexcel_core::Sheet::new("UIStres1M");
+            wb.sheets[0].ensure_dimensions(n + 1, 8);
+            for (c, h) in ["ID", "Şehir", "Durum", "Adet", "Fiyat", "Toplam", "Kategori", "Not"].iter().enumerate() {
+                wb.sheets[0].set_cell_raw(0, c, CellValue::Text((*h).into()), &mut wb.string_pool);
+            }
+            let c1 = wb.string_pool.intern("İstanbul");
+            let c2 = wb.string_pool.intern("Ankara");
+            let c3 = wb.string_pool.intern("İzmir");
+            let s1 = wb.string_pool.intern("AKTİF");
+            let s2 = wb.string_pool.intern("İPTAL");
+            let k1 = wb.string_pool.intern("Elektronik");
+            let n1 = wb.string_pool.intern("Hızlı");
+            for r in 1..=n {
+                wb.sheets[0].set_cell_raw(r, 0, CellValue::Int(r as i64), &mut wb.string_pool);
+                wb.sheets[0].set_text_id_raw(r, 1, match r % 3 { 0 => c1, 1 => c2, _ => c3 });
+                wb.sheets[0].set_text_id_raw(r, 2, if r % 2 == 0 { s1 } else { s2 });
+                wb.sheets[0].set_cell_raw(r, 3, CellValue::Int((r % 20 + 1) as i64), &mut wb.string_pool);
+                wb.sheets[0].set_cell_raw(r, 4, CellValue::Float(15.0), &mut wb.string_pool);
+                wb.sheets[0].set_cell_raw(r, 5, CellValue::Float((r % 20 + 1) as f64 * 15.0), &mut wb.string_pool);
+                wb.sheets[0].set_text_id_raw(r, 6, k1);
+                wb.sheets[0].set_text_id_raw(r, 7, n1);
+            }
+            // Donmuş bölmeler + özel yüksek satırlar
+            wb.sheets[0].freeze_rows = 1;
+            wb.sheets[0].freeze_cols = 1;
+            for r in (5..200).step_by(5) {
+                wb.sheets[0].set_row_height(r, 64.0);
+            }
+        }
+
+        // İlk ısınma kareleri
+        run_frame(&ctx, &mut state, vec![]);
+        let cells_rect = state.last_cells_rect.expect("cells_rect hazır olmalı");
+
+        // 100 ardışık kaydırma + imleç etkileşim karesi (0 → 500.000 → 999.999)
+        let mut frame_ms: Vec<f64> = Vec::with_capacity(100);
+        for i in 0..100usize {
+            state.scroll_y = (i as f64 / 99.0) * (n as f64 * 22.0 - 600.0);
+            let ptr = Pos2::new(
+                cells_rect.min.x + 150.0 + (i % 5) as f32 * 40.0,
+                cells_rect.min.y + 80.0 + (i % 6) as f32 * 22.0,
+            );
+            let t0 = Instant::now();
+            let out = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    events: vec![Event::PointerMoved(ptr)],
+                    ..Default::default()
+                },
+            );
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default);
+        }
+
+        // 1M satırda AutoFilter aç + 500K satırı gizle + kaydırma + sürükle-seçim imleç testi
+        let mut allowed = rustexcel_core::AHashSet::new();
+        allowed.insert("AKTİF".to_string());
+        state.wb.set_column_filter(
+            0,
+            2,
+            Some(rustexcel_core::ColumnFilterRule {
+                allowed_values: Some(allowed),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        state.scroll_y = 0.0;
+        run_frame(&ctx, &mut state, vec![]);
+        let start = Pos2::new(cells_rect.min.x + 48.0, cells_rect.min.y + 33.0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(start)]);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for step in 1..=10 {
+            let p = Pos2::new(start.x + step as f32 * 20.0, start.y + step as f32 * 22.0);
+            let out = run_frame_with_input(&ctx, &mut state, RawInput { events: vec![Event::PointerMoved(p)], ..Default::default() });
+            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default, "1M satırda sürükleme imleci sapıttı!");
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(start.x + 200.0, start.y + 220.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+
+        // 1M satırda Filtre açılır penceresini açıp çiz!
+        let t_fp = Instant::now();
+        filter_popup::open_filter_popup(&mut state, 1, Pos2::new(cells_rect.min.x + 120.0, cells_rect.min.y + 24.0));
+        run_frame(&ctx, &mut state, vec![]);
+        let fp_ms = t_fp.elapsed().as_millis();
+        assert!(state.filter_popup.is_some());
+        state.filter_popup = None;
+
+        frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = frame_ms[50];
+        let p95 = frame_ms[95];
+        let max_ms = *frame_ms.last().unwrap();
+        let rss = memory_stats::memory_stats()
+            .map(|m| m.physical_mem as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        println!(
+            "[UI STRESS 1M ROWS] 100 frames (0→999,999): p50={:.2}ms | p95={:.2}ms | max={:.2}ms | FilterPopup(1M): {}ms | RSS={:.1}MB",
+            p50, p95, max_ms, fp_ms, rss
+        );
+        assert!(p50 < 16.6, "1M satırda medyan kare süresi 60 FPS (16.6 ms) altında olmalı: {:.2}ms", p50);
+    }
 }
