@@ -21,7 +21,6 @@ use crate::updater;
 
 const RIBBON_CARD_HEIGHT: f32 = 92.0;
 const RIBBON_CONTENT_HEIGHT: f32 = 64.0;
-const POPUP_OPEN_FRAME_KEY: &str = "rustexcel_ribbon_popup_open_frame";
 
 const FONT_SIZES: &[u8] = &[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48];
 
@@ -313,7 +312,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
 
 // ======================= AÇILIR ŞERİT SEÇİCİLERİ (FONT / RENK / KENARLIK) =======================
 
-fn toggle_ribbon_popup(ctx: &egui::Context, state: &mut AppState, popup: RibbonPopup) {
+fn toggle_ribbon_popup(state: &mut AppState, popup: RibbonPopup, trigger_rect: Rect) {
     let same_kind = match (&state.active_ribbon_popup, &popup) {
         (Some(RibbonPopup::FontPicker(_)), RibbonPopup::FontPicker(_))
         | (Some(RibbonPopup::FillColor(_)), RibbonPopup::FillColor(_))
@@ -323,11 +322,12 @@ fn toggle_ribbon_popup(ctx: &egui::Context, state: &mut AppState, popup: RibbonP
     };
     if same_kind {
         state.active_ribbon_popup = None;
+        state.ribbon_popup_just_opened = false;
+        state.ribbon_popup_trigger_rect = None;
     } else {
         state.active_ribbon_popup = Some(popup);
-        ctx.data_mut(|d| {
-            d.insert_temp(Id::new(POPUP_OPEN_FRAME_KEY), ctx.cumulative_pass_nr())
-        });
+        state.ribbon_popup_just_opened = true;
+        state.ribbon_popup_trigger_rect = Some(trigger_rect);
     }
 }
 
@@ -386,16 +386,21 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
         });
 
     // Açıldığı karede kapanmasını önle; sonraki karede dış tıklamada kapat
-    let opened_frame: u64 = ctx
-        .data(|d| d.get_temp(Id::new(POPUP_OPEN_FRAME_KEY)))
-        .unwrap_or(0);
-    if !close_now && opened_frame != ctx.cumulative_pass_nr() {
+    // (Kendi açma butonuna tekrar tıklandığında toggle_ribbon_popup kapatır!)
+    if state.ribbon_popup_just_opened {
+        state.ribbon_popup_just_opened = false;
+    } else if !close_now {
+        let trig = state.ribbon_popup_trigger_rect;
         let clicked_outside = ctx.input(|i| {
             if !i.pointer.any_pressed() {
                 return false;
             }
             match i.pointer.interact_pos() {
-                Some(pos) => !area_resp.response.rect.contains(pos),
+                Some(pos) => {
+                    let in_popup = area_resp.response.rect.contains(pos);
+                    let in_trigger = trig.map(|r| r.contains(pos)).unwrap_or(false);
+                    !in_popup && !in_trigger
+                }
                 None => false,
             }
         });
@@ -406,6 +411,7 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
 
     if close_now {
         state.active_ribbon_popup = None;
+        state.ribbon_popup_trigger_rect = None;
     }
 }
 
@@ -1101,8 +1107,8 @@ fn split_icon_dropdown_btn(
     active: bool,
     main_tip: &str,
     drop_tip: &str,
-) -> (bool, bool, Pos2) {
-    let (total_rect, _) = ui.allocate_exact_size(Vec2::new(37.0, 24.0), Sense::hover());
+) -> (bool, bool, Pos2, Rect) {
+    let (total_rect, _) = ui.allocate_exact_size(Vec2::new(37.0, 24.0), Sense::empty());
     let left_rect = Rect::from_min_max(
         total_rect.min,
         Pos2::new(total_rect.min.x + 24.0, total_rect.max.y),
@@ -1165,6 +1171,7 @@ fn split_icon_dropdown_btn(
         l_clicked,
         r_clicked,
         Pos2::new(total_rect.min.x, total_rect.max.y + 4.0),
+        right_rect,
     )
 }
 
@@ -1436,9 +1443,9 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 {
                     state.font_search_query.clear();
                     toggle_ribbon_popup(
-                        ui.ctx(),
                         state,
                         RibbonPopup::FontPicker(Pos2::new(frect.min.x, frect.max.y + 4.0)),
+                        frect,
                     );
                 }
 
@@ -1513,7 +1520,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 // Kenarlık (Sol: Tüm kenarlık aç/kapat | Sağ ▾: 9 kenarlık + renk menüsü)
                 let border_open =
                     matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_)));
-                let (b_main, b_drop, b_pos) = split_icon_dropdown_btn(
+                let (b_main, b_drop, b_pos, b_trig) = split_icon_dropdown_btn(
                     ui,
                     pal,
                     Icon::BorderGrid,
@@ -1533,7 +1540,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     });
                 }
                 if b_drop {
-                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::BorderMenu(b_pos));
+                    toggle_ribbon_popup(state, RibbonPopup::BorderMenu(b_pos), b_trig);
                 }
 
                 // Dolgu Rengi (Sol: Son seçili rengi uygula | Sağ ▾: 40 renkli Office paleti)
@@ -1544,7 +1551,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     state.last_fill_color.g,
                     state.last_fill_color.b,
                 );
-                let (f_main, f_drop, f_pos) = split_icon_dropdown_btn(
+                let (f_main, f_drop, f_pos, f_trig) = split_icon_dropdown_btn(
                     ui,
                     pal,
                     Icon::FillBucket(fill_preview),
@@ -1557,7 +1564,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     state.apply_style_to_selection(|st| st.bg_color = Some(c));
                 }
                 if f_drop {
-                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::FillColor(f_pos));
+                    toggle_ribbon_popup(state, RibbonPopup::FillColor(f_pos), f_trig);
                 }
 
                 // Yazı Tipi Rengi (Sol: Son yazı rengini uygula | Sağ ▾: 40 renkli Office paleti)
@@ -1568,7 +1575,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     state.last_font_color.g,
                     state.last_font_color.b,
                 );
-                let (fc_main, fc_drop, fc_pos) = split_icon_dropdown_btn(
+                let (fc_main, fc_drop, fc_pos, fc_trig) = split_icon_dropdown_btn(
                     ui,
                     pal,
                     Icon::FontColor(fc_preview),
@@ -1581,7 +1588,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     state.apply_style_to_selection(|st| st.font_color = Some(c));
                 }
                 if fc_drop {
-                    toggle_ribbon_popup(ui.ctx(), state, RibbonPopup::FontColor(fc_pos));
+                    toggle_ribbon_popup(state, RibbonPopup::FontColor(fc_pos), fc_trig);
                 }
             });
         });

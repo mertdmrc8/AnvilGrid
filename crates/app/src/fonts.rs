@@ -50,8 +50,10 @@ pub struct SystemFontManager {
     pub family_names: Vec<String>,
     /// `egui`'ye şu ana kadar yüklenmiş font tanımları.
     font_defs: FontDefinitions,
-    /// Yüklenmiş varyant anahtarları (`"calibri::b"` vb.).
-    loaded_keys: HashSet<String>,
+    /// Diskten okunup `font_defs`'e eklenmiş varyant anahtarları (`"calibri::b"` vb.).
+    staged_keys: HashSet<String>,
+    /// `ctx.set_fonts(...)` ile GPU atlasına gerçekten aktarılmış, güvenle çizilebilir anahtarlar.
+    uploaded_keys: HashSet<String>,
     /// Yeni font yüklendiğinde bir sonraki karede `ctx.set_fonts` çağrılması gerekir.
     needs_upload: bool,
 }
@@ -87,7 +89,8 @@ impl SystemFontManager {
             families,
             family_names,
             font_defs,
-            loaded_keys: HashSet::new(),
+            staged_keys: HashSet::new(),
+            uploaded_keys: HashSet::new(),
             needs_upload: false,
         }
     }
@@ -137,7 +140,7 @@ impl SystemFontManager {
         };
         let key = format!("{}::{}", real_name, suffix);
 
-        if !self.loaded_keys.contains(&key) {
+        if !self.staged_keys.contains(&key) {
             if let Some(path) = self
                 .families
                 .get(&real_name)
@@ -158,24 +161,30 @@ impl SystemFontManager {
                     if self.font_defs.font_data.contains_key("ui_regular") {
                         fam.push("ui_regular".to_owned());
                     }
-                    self.loaded_keys.insert(key.clone());
+                    self.staged_keys.insert(key.clone());
                     self.needs_upload = true;
-                } else {
-                    return FontId::new(sz, FontFamily::Proportional);
                 }
-            } else {
-                return FontId::new(sz, FontFamily::Proportional);
             }
         }
 
-        FontId::new(sz, FontFamily::Name(key.into()))
+        // `ctx.set_fonts` henüz bu fontu GPU atlasına aktarmadıysa aynı karede panic olmaması için
+        // güvenli yerleşik fontla çiz; `flush_if_dirty` hemen bir sonraki karede gerçek fontu boyar!
+        if self.uploaded_keys.contains(&key) {
+            FontId::new(sz, FontFamily::Name(key.into()))
+        } else if bold {
+            FontId::new(sz, FontFamily::Name("semibold".into()))
+        } else {
+            FontId::new(sz, FontFamily::Proportional)
+        }
     }
 
     /// Yeni lazy-load font yüklendiyse kare sonunda `egui::Context`'e tek seferde aktarır.
     pub fn flush_if_dirty(&mut self, ctx: &egui::Context) {
         if self.needs_upload {
             ctx.set_fonts(self.font_defs.clone());
+            self.uploaded_keys.extend(self.staged_keys.iter().cloned());
             self.needs_upload = false;
+            ctx.request_repaint();
         }
     }
 }

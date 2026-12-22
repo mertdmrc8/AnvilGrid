@@ -280,6 +280,8 @@ pub struct AppState {
     pub font_search_query: String,
     pub format_painter_style: Option<CellStyle>,
     pub active_ribbon_popup: Option<RibbonPopup>,
+    pub ribbon_popup_just_opened: bool,
+    pub ribbon_popup_trigger_rect: Option<egui::Rect>,
 }
 
 impl AppState {
@@ -338,6 +340,8 @@ impl AppState {
             font_search_query: String::new(),
             format_painter_style: None,
             active_ribbon_popup: None,
+            ribbon_popup_just_opened: false,
+            ribbon_popup_trigger_rect: None,
         };
         s.refresh_ram_usage();
         s

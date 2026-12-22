@@ -744,6 +744,9 @@ fn handle_grid_pointer(
     col_count: usize,
     max_scroll_y: f64,
 ) {
+    if state.active_ribbon_popup.is_some() || state.filter_popup.is_some() {
+        return;
+    }
     if let Some((col, start_x, start_w)) = state.resizing_col {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         if ui.input(|i| i.pointer.primary_down()) {
@@ -1025,6 +1028,7 @@ fn handle_grid_keyboard(
     if state.editing
         || state.formula_bar_focused
         || state.filter_popup.is_some()
+        || state.active_ribbon_popup.is_some()
         || state.find_dialog.open
     {
         return;

@@ -116,3 +116,203 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(RustExcelApp::new(cc, initial_file)))),
     )
 }
+
+#[cfg(test)]
+mod ui_smoke_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use rustexcel_core::{BorderLine, CellBorders, CellValue, ColorRgb};
+    use state::{RibbonPopup, RibbonTab};
+
+    fn run_frame(ctx: &egui::Context, state: &mut AppState, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 820.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            if state.theme_dirty {
+                theme::apply_excel_theme(ctx, state.theme_mode);
+                state.theme_dirty = false;
+            }
+            ribbon::draw_top_chrome(ctx, state);
+            status_bar::draw_bottom_bars(ctx, state);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    grid::draw_spreadsheet_grid(ui, state);
+                });
+            ribbon::draw_ribbon_popups(ctx, state);
+            filter_popup::draw_filter_popup(ctx, state);
+            dialogs::draw_dialogs(ctx, state);
+            state.fonts.flush_if_dirty(ctx);
+        });
+        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+    }
+
+    #[test]
+    fn test_ui_click_font_button_and_all_ribbon_popups() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        assert!(
+            !font_mgr.family_names.is_empty(),
+            "Sistem fontları bulunamadı!"
+        );
+        let mut state = AppState::new(font_mgr);
+        // Hücreye metin koy ki font değişikliği gerçekten çizilsin
+        state.wb.sheets[0].set_cell_raw(
+            0,
+            0,
+            CellValue::Text("Merhaba Dünya 123".into()),
+            &mut state.wb.string_pool,
+        );
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 1. İlk kare
+        run_frame(&ctx, &mut state, vec![]);
+
+        // 2. Font seçici butonuna gerçek fare tıklaması gönder (Segoe UI kutusu ~x=240, y=58)
+        let click_at = |ctx: &egui::Context, state: &mut AppState, pos: Pos2| {
+            run_frame(
+                ctx,
+                state,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                ctx,
+                state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        };
+
+        // Font seçiciyi gerçek tıklamayla aç ve açık kaldığını doğrula
+        click_at(&ctx, &mut state, Pos2::new(240.0, 58.0));
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::FontPicker(_))),
+            "Font seçici tıklamayla açılmadı!"
+        );
+        // Bir sonraki karede hala açık olmalı (kendi tıklamasıyla kapanmamalı!)
+        run_frame(&ctx, &mut state, vec![]);
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::FontPicker(_))),
+            "Font seçici açıldıktan hemen sonra kapandı!"
+        );
+
+        // Arama kutusunu test et
+        state.font_search_query = "Arial".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.font_search_query.clear();
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Aynı Font butonuna 2. kez tıklayınca temizce kapanmalı!
+        click_at(&ctx, &mut state, Pos2::new(240.0, 58.0));
+        assert!(
+            state.active_ribbon_popup.is_none(),
+            "Font seçici kendi butonuna tekrar tıklayınca kapanmadı!"
+        );
+
+        // Tekrar aç, içinden bir font satırına tıkla ve alttaki A1 seçiminin değişmediğini doğrula!
+        click_at(&ctx, &mut state, Pos2::new(240.0, 58.0));
+        assert!(matches!(state.active_ribbon_popup, Some(RibbonPopup::FontPicker(_))));
+        let anchor_before = state.selection.anchor;
+        if let Some(RibbonPopup::FontPicker(pos)) = state.active_ribbon_popup {
+            // Popup içi ilk font satırına tıkla
+            click_at(&ctx, &mut state, Pos2::new(pos.x + 80.0, pos.y + 72.0));
+        }
+        assert!(
+            state.active_ribbon_popup.is_none(),
+            "Font seçildikten sonra açılır pencere kapanmadı!"
+        );
+        assert_eq!(
+            state.selection.anchor, anchor_before,
+            "Popup içine tıklamak alttaki hücre seçimini bozdu!"
+        );
+
+        // 3. Sistemde bulunan TÜM fontları (177+ Windows & Office fontunun TAMAMI) tek tek uygula ve çiz!
+        let test_fonts: Vec<String> = state.fonts.family_names.clone();
+        println!("Test edilen font sayısı: {} (TAMAMI)", test_fonts.len());
+        for fname in test_fonts {
+            state.apply_style_to_selection(|st| {
+                st.font_name = fname.clone();
+                st.bold = true;
+                st.italic = true;
+                st.underline = true;
+                st.font_size = 14;
+                st.bg_color = Some(ColorRgb::new(255, 242, 204));
+                st.font_color = Some(ColorRgb::new(0, 112, 192));
+                st.borders = CellBorders::all(BorderLine::Thick, Some(ColorRgb::new(192, 0, 0)));
+            });
+            // 1. kare: lazy load başlatır (güvenli fallback ile çizer), 2. kare: gerçek fontla çizer
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+        }
+
+        // 4. Kenarlık ▾, Dolgu ▾, Yazı Rengi ▾ butonlarına gerçek tıklama + popup içi tıklama!
+        for (drop_x, expected_name) in [
+            (305.0_f32, "BorderMenu"),
+            (345.0_f32, "FillColor"),
+            (385.0_f32, "FontColor"),
+        ] {
+            click_at(&ctx, &mut state, Pos2::new(drop_x, 88.0));
+            assert!(
+                state.active_ribbon_popup.is_some(),
+                "{} açılır oku tıklamayla açılmadı (x={})!",
+                expected_name,
+                drop_x
+            );
+            run_frame(&ctx, &mut state, vec![]);
+            assert!(
+                state.active_ribbon_popup.is_some(),
+                "{} açıldıktan hemen sonra kapandı!",
+                expected_name
+            );
+            // Popup'ın içindeki ilk seçeneğe gerçek tıklama yap!
+            if let Some(p) = state.active_ribbon_popup {
+                let anchor = match p {
+                    RibbonPopup::BorderMenu(pos)
+                    | RibbonPopup::FillColor(pos)
+                    | RibbonPopup::FontColor(pos)
+                    | RibbonPopup::FontPicker(pos) => pos,
+                };
+                // Başlığın hemen altındaki ilk seçenek/renk kutusuna tıkla
+                click_at(&ctx, &mut state, Pos2::new(anchor.x + 22.0, anchor.y + 42.0));
+            }
+            assert!(
+                state.active_ribbon_popup.is_none(),
+                "{} içinde seçim yapıldıktan sonra kapanmadı!",
+                expected_name
+            );
+        }
+
+        // 5. Tüm 8 şerit sekmesini tek tek çizdir (Koyu ve Açık modda)
+        for tab in [
+            RibbonTab::File,
+            RibbonTab::Home,
+            RibbonTab::Insert,
+            RibbonTab::PageLayout,
+            RibbonTab::Formulas,
+            RibbonTab::Data,
+            RibbonTab::Review,
+            RibbonTab::View,
+        ] {
+            state.active_tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+        }
+        state.toggle_theme();
+        state.active_tab = RibbonTab::Home;
+        run_frame(&ctx, &mut state, vec![]);
+    }
+}
