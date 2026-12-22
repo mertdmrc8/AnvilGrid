@@ -685,6 +685,10 @@ impl AppState {
                 UpdateEvent::Error(e) => {
                     self.update_status = e;
                 }
+                UpdateEvent::InstallerLaunched => {
+                    self.updating_now = false;
+                    std::process::exit(0);
+                }
                 UpdateEvent::DownloadFinished(new_exe) => {
                     self.updating_now = false;
                     // Relaunch new binary and exit cleanly

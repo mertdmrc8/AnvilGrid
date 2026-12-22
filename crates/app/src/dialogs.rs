@@ -282,7 +282,11 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                         .clicked()
                     {
                         state.updating_now = true;
-                        updater::download_and_install_async(url.clone(), state.update_tx.clone());
+                        updater::download_and_install_async(
+                            url.clone(),
+                            rel.is_setup_installer,
+                            state.update_tx.clone(),
+                        );
                     }
                 } else {
                     ui.hyperlink_to("GitHub Release Sayfasını Aç", &rel.html_url);

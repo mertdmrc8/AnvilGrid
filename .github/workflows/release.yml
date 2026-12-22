@@ -1,4 +1,4 @@
-name: Release Build (Windows)
+name: Release Build (Windows Setup + Portable)
 
 on:
   push:
@@ -29,15 +29,18 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
-      - name: Run unit tests
-        run: cargo test --workspace --lib
+      - name: Run unit and integration tests
+        run: cargo test --workspace --release
 
       - name: Build release binary
         run: cargo build --release -p rustexcel-app
 
-      - name: Prepare release asset
+      - name: Build Windows Setup installer (Inno Setup)
         shell: pwsh
         run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.3.1" }
+          iscc "/DMyAppVersion=$ver" installer/RustExcel.iss
           Copy-Item target/release/RustExcel.exe RustExcel-windows-x86_64.exe
 
       - name: Publish GitHub Release
@@ -46,4 +49,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            dist/RustExcel-Setup-*.exe
             RustExcel-windows-x86_64.exe

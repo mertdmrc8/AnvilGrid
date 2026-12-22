@@ -1,6 +1,8 @@
 //! GitHub Releases API tabanlı Windows otomatik güncelleme modülü.
-//! Çalışan `.exe` dosyasını `.old.exe` olarak yeniden adlandırıp yeni sürümü yerine koyar
-//! ve uygulamayı açık dosyayı koruyarak yeniden başlatır.
+//! - Kurulum paketi (`RustExcel-Setup-*.exe`) mevcutsa `%TEMP%` klasörüne indirip
+//!   `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` parametreleriyle çalıştırır
+//!   (`C:\Program Files\RustExcel` içinde UAC ile sorunsuz güncellenir).
+//! - Yalnızca taşınabilir `.exe` varsa mevcut dosyayı `.old.exe` olarak yeniden adlandırıp değiştirir.
 
 use semver::Version;
 use serde::Deserialize;
@@ -19,6 +21,7 @@ pub struct ReleaseInfo {
     pub notes: String,
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
+    pub is_setup_installer: bool,
 }
 
 #[derive(Debug)]
@@ -26,6 +29,9 @@ pub enum UpdateEvent {
     UpToDate,
     Available(ReleaseInfo),
     Error(String),
+    /// Kurulum sihirbazı başlatıldı — uygulama kapanıp güncellemeye izin vermeli.
+    InstallerLaunched,
+    /// Taşınabilir `.exe` güncellendi — yeni binary yeniden başlatılabilir.
     DownloadFinished(PathBuf),
     DownloadError(String),
 }
@@ -44,7 +50,7 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-/// Removes leftover `RustExcel.old.exe` created during a previous self-update.
+/// Önceki taşınabilir güncellemeden kalan `RustExcel.old.exe` dosyasını temizler.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("old.exe");
@@ -54,7 +60,7 @@ pub fn cleanup_old_binary() {
     }
 }
 
-/// Checks GitHub Releases API in a background thread for newer versions.
+/// Arka plan iş parçacığında GitHub Releases API üzerinden yeni sürüm kontrolü yapar.
 pub fn check_for_updates_async(tx: Sender<UpdateEvent>) {
     std::thread::spawn(move || {
         let url = format!(
@@ -74,20 +80,31 @@ pub fn check_for_updates_async(tx: Sender<UpdateEvent>) {
                     let latest = Version::parse(clean_tag).ok();
                     if let (Some(c), Some(l)) = (cur, latest) {
                         if l > c {
-                            let exe_asset = rel.assets.iter().find(|a| {
+                            // Önce Setup kurulum paketini tercih et (Program Files ile uyumlu!)
+                            let setup_asset = rel.assets.iter().find(|a| {
                                 let low = a.name.to_lowercase();
-                                low.ends_with(".exe") && low.contains("rustexcel")
-                            }).or_else(|| {
-                                rel.assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe"))
+                                low.ends_with(".exe") && low.contains("setup")
                             });
+                            let (chosen, is_setup) = if let Some(s) = setup_asset {
+                                (Some(s), true)
+                            } else {
+                                let portable = rel.assets.iter().find(|a| {
+                                    let low = a.name.to_lowercase();
+                                    low.ends_with(".exe") && low.contains("rustexcel")
+                                }).or_else(|| {
+                                    rel.assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe"))
+                                });
+                                (portable, false)
+                            };
 
                             let _ = tx.send(UpdateEvent::Available(ReleaseInfo {
                                 version: l.to_string(),
                                 tag_name: rel.tag_name,
                                 html_url: rel.html_url,
                                 notes: rel.body.unwrap_or_default(),
-                                download_url: exe_asset.map(|a| a.browser_download_url.clone()),
-                                asset_name: exe_asset.map(|a| a.name.clone()),
+                                download_url: chosen.map(|a| a.browser_download_url.clone()),
+                                asset_name: chosen.map(|a| a.name.clone()),
+                                is_setup_installer: is_setup,
                             }));
                             return;
                         }
@@ -95,32 +112,32 @@ pub fn check_for_updates_async(tx: Sender<UpdateEvent>) {
                     let _ = tx.send(UpdateEvent::UpToDate);
                 }
                 Err(e) => {
-                    let _ = tx.send(UpdateEvent::Error(format!("Sürüm bilgisi okunamadı: {}", e)));
+                    let _ = tx.send(UpdateEvent::Error(format!(
+                        "Sürüm bilgisi okunamadı: {}",
+                        e
+                    )));
                 }
             },
             Err(ureq::Error::Status(404, _)) => {
-                // No release published yet
                 let _ = tx.send(UpdateEvent::UpToDate);
             }
             Err(e) => {
-                let _ = tx.send(UpdateEvent::Error(format!("Güncelleme kontrolü başarısız: {}", e)));
+                let _ = tx.send(UpdateEvent::Error(format!(
+                    "Güncelleme kontrolü başarısız: {}",
+                    e
+                )));
             }
         }
     });
 }
 
-/// Downloads the new `.exe` release asset and hot-swaps it on Windows.
-pub fn download_and_install_async(download_url: String, tx: Sender<UpdateEvent>) {
+/// Yeni sürümü indirir ve kurulum tipine göre Setup'ı başlatır veya `.exe` dosyasını günceller.
+pub fn download_and_install_async(
+    download_url: String,
+    is_setup_installer: bool,
+    tx: Sender<UpdateEvent>,
+) {
     std::thread::spawn(move || {
-        let exe_path = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
-                return;
-            }
-        };
-
-        let new_path = exe_path.with_extension("new.exe");
         let resp = ureq::get(&download_url)
             .set("User-Agent", &format!("RustExcel/{}", CURRENT_VERSION))
             .call();
@@ -133,6 +150,53 @@ pub fn download_and_install_async(download_url: String, tx: Sender<UpdateEvent>)
             }
         };
 
+        if is_setup_installer {
+            // Setup dosyasını geçici klasöre indirip sessiz güncelleme modunda başlat
+            let setup_path = std::env::temp_dir().join("RustExcel-Setup-Update.exe");
+            let mut reader = resp.into_reader();
+            let mut out_file = match std::fs::File::create(&setup_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::DownloadError(format!(
+                        "Kurulum dosyası yazılamadı: {}",
+                        e
+                    )));
+                    return;
+                }
+            };
+            if let Err(e) = std::io::copy(&mut reader, &mut out_file) {
+                let _ = std::fs::remove_file(&setup_path);
+                let _ = tx.send(UpdateEvent::DownloadError(format!("İndirme kesildi: {}", e)));
+                return;
+            }
+            drop(out_file);
+
+            let launch = std::process::Command::new(&setup_path)
+                .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                .spawn();
+            match launch {
+                Ok(_) => {
+                    let _ = tx.send(UpdateEvent::InstallerLaunched);
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::DownloadError(format!(
+                        "Kurulum başlatılamadı: {}",
+                        e
+                    )));
+                }
+            }
+            return;
+        }
+
+        // Taşınabilir `.exe` hot-swap güncelleme
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
+                return;
+            }
+        };
+        let new_path = exe_path.with_extension("new.exe");
         let mut reader = resp.into_reader();
         let mut out_file = match std::fs::File::create(&new_path) {
             Ok(f) => f,
@@ -141,7 +205,6 @@ pub fn download_and_install_async(download_url: String, tx: Sender<UpdateEvent>)
                 return;
             }
         };
-
         if let Err(e) = std::io::copy(&mut reader, &mut out_file) {
             let _ = std::fs::remove_file(&new_path);
             let _ = tx.send(UpdateEvent::DownloadError(format!("İndirme kesildi: {}", e)));
@@ -149,7 +212,6 @@ pub fn download_and_install_async(download_url: String, tx: Sender<UpdateEvent>)
         }
         drop(out_file);
 
-        // Windows allows renaming a currently running executable!
         let old_path = exe_path.with_extension("old.exe");
         let _ = std::fs::remove_file(&old_path);
         if let Err(e) = std::fs::rename(&exe_path, &old_path) {
