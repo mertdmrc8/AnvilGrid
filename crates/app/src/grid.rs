@@ -2240,6 +2240,8 @@ fn handle_grid_pointer(
                         just_opened: true,
                         pick_from_list_open: false,
                         col_unique_preview: Vec::new(),
+                        last_mini_rect: None,
+                        last_menu_rect: None,
                     });
                     return;
                 }
@@ -2268,6 +2270,8 @@ fn handle_grid_pointer(
                         just_opened: true,
                         pick_from_list_open: false,
                         col_unique_preview: Vec::new(),
+                        last_mini_rect: None,
+                        last_menu_rect: None,
                     });
                     return;
                 } else if let Some(&(c, _, _)) = visible_cols
@@ -2294,6 +2298,8 @@ fn handle_grid_pointer(
                         just_opened: true,
                         pick_from_list_open: false,
                         col_unique_preview: unique_list,
+                        last_mini_rect: None,
+                        last_menu_rect: None,
                     });
                     return;
                 }

@@ -569,6 +569,8 @@ mod ui_smoke_tests {
                 just_opened: true,
                 pick_from_list_open: true,
                 col_unique_preview: vec!["Elektronik".into(), "Gıda".into()],
+                last_mini_rect: None,
+                last_menu_rect: None,
             });
             run_frame(&ctx, &mut state, vec![]);
             assert!(state.context_menu.is_some());
@@ -2182,6 +2184,141 @@ mod ui_smoke_tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    /// Tüm açılır menüler ve sağ tık menüsü + Mini Biçimlendirme Çubuğu için
+    /// üst üste binmeme (zero-overlap) ve ekran sınırı (zero-clip) regresyon testi.
+    #[test]
+    fn test_ui_v8_2_3_zero_menu_overlap_and_screen_bounds() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // Standart (1360×820) ve minimum pencere boyutlarında (920×560) tüm köşeleri test et!
+        for screen_size in [Vec2::new(1360.0, 820.0), Vec2::new(920.0, 560.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, screen_size);
+            let test_positions = [
+                Pos2::new(10.0, 10.0),
+                Pos2::new(screen_size.x - 15.0, 18.0),
+                Pos2::new(screen_size.x * 0.5, screen_size.y * 0.5),
+                Pos2::new(16.0, screen_size.y - 16.0),
+                Pos2::new(screen_size.x - 16.0, screen_size.y - 16.0),
+            ];
+            for target in [
+                context_menu::ContextMenuTarget::Cell { phys_row: 0, col: 0 },
+                context_menu::ContextMenuTarget::RowHeader { phys_row: 0 },
+                context_menu::ContextMenuTarget::ColHeader { col: 0 },
+            ] {
+                for &pos in &test_positions {
+                    state.context_menu = Some(context_menu::ContextMenuState {
+                        target,
+                        pos,
+                        search_query: String::new(),
+                        just_opened: true,
+                        pick_from_list_open: true,
+                        col_unique_preview: vec!["A".into(), "B".into(), "C".into()],
+                        last_mini_rect: None,
+                        last_menu_rect: None,
+                    });
+                    // 2 kare çalıştır ki egui Area constrain_to tam yerleşsin
+                    for _ in 0..2 {
+                        let input = RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(input, |ctx| {
+                            if state.theme_dirty {
+                                theme::apply_excel_theme(ctx, state.theme_mode);
+                                state.theme_dirty = false;
+                            }
+                            ribbon::draw_top_chrome(ctx, &mut state);
+                            status_bar::draw_bottom_bars(ctx, &mut state);
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| draw_central_grid_or_split(ui, &mut state));
+                            context_menu::draw_context_menu(ctx, &mut state);
+                        });
+                    }
+                    let cm = state.context_menu.as_ref().expect("Sağ tık menüsü açık olmalı");
+                    let mini_r = cm.last_mini_rect.expect("Mini toolbar rect kaydedilmeli");
+                    let menu_r = cm.last_menu_rect.expect("Context menu rect kaydedilmeli");
+                    assert!(
+                        !mini_r.intersects(menu_r),
+                        "Mini Toolbar ile Ana Menü üst üste bindi! screen={:?} pos={:?} target={:?} mini={:?} menu={:?}",
+                        screen_size,
+                        pos,
+                        target,
+                        mini_r,
+                        menu_r
+                    );
+                    assert!(
+                        mini_r.max.y + 4.0 <= menu_r.min.y,
+                        "Mini Toolbar ile Ana Menü arasında en az 4px boşluk olmalı: mini_max_y={} menu_min_y={}",
+                        mini_r.max.y,
+                        menu_r.min.y
+                    );
+                    assert!(
+                        mini_r.min.x >= 0.0
+                            && mini_r.min.y >= 0.0
+                            && mini_r.max.x <= screen.max.x + 1.0
+                            && menu_r.max.x <= screen.max.x + 1.0
+                            && menu_r.max.y <= screen.max.y + 1.0,
+                        "Sağ tık menüsü ekran dışına taştı! screen={:?} pos={:?} mini={:?} menu={:?}",
+                        screen_size,
+                        pos,
+                        mini_r,
+                        menu_r
+                    );
+                }
+            }
+        }
+
+        // Tek aktif açılır menü kuralı: Filtre açılınca sağ tık menüsü otomatik kapanmalı!
+        assert!(state.context_menu.is_some());
+        filter_popup::open_filter_popup(&mut state, 0, Pos2::new(200.0, 200.0));
+        assert!(state.context_menu.is_none(), "Filtre açılınca sağ tık menüsü kapanmalıydı!");
+        assert!(state.filter_popup.is_some());
+        state.filter_popup = None;
+
+        // Duyarlı (Responsive) Dar Pencere Sıfır-Çakışma Testi (920px → 1360px):
+        // Üst sekme çubuğu (`Gözden Geçir`, `Görünüm` vs sağ taraftaki `Kitap1 | AnvilGrid`, RAM, Güncelle)
+        // ve Alt durum çubuğu (sol durum mesajı vs sağdaki istatistik/RAM/yakınlaştırma) ASLA üst üste binmemeli!
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(100));
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Int(250));
+        state.selection.anchor = crate::state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = crate::state::CellCoord { row: 1, col: 0 };
+        state.stats_dirty = true;
+        state.wb.file_path = Some(PathBuf::from("C:\\Veri\\Uzun_Tedarik_Zinciri_Raporu_2026.xlsx"));
+        for &w in &[920.0_f32, 1000.0, 1080.0, 1200.0, 1360.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 640.0));
+            let input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ribbon::draw_top_chrome(ctx, &mut state);
+                status_bar::draw_bottom_bars(ctx, &mut state);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| draw_central_grid_or_split(ui, &mut state));
+            });
+            let (top_l, top_r) = state.last_top_bar_bounds;
+            assert!(
+                top_l <= top_r,
+                "Üst çubuk genişlik={}px iken üst üste bindi! sol_bitis={} > sag_baslangic={}",
+                w,
+                top_l,
+                top_r
+            );
+            let (st_l, st_r) = state.last_status_bar_bounds;
+            assert!(
+                st_l <= st_r,
+                "Alt durum çubuğu genişlik={}px iken üst üste bindi! sol_bitis={} > sag_baslangic={}",
+                w,
+                st_l,
+                st_r
+            );
+        }
     }
 
     #[test]

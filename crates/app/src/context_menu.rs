@@ -29,13 +29,21 @@ pub struct ContextMenuState {
     pub just_opened: bool,
     pub pick_from_list_open: bool,
     pub col_unique_preview: Vec<String>,
+    /// Son karede çizilen Mini Toolbar ve Ana Menü dikdörtgenleri (sıfır çakışma doğrulaması için).
+    pub last_mini_rect: Option<Rect>,
+    pub last_menu_rect: Option<Rect>,
 }
 
-/// Sağ tık menüsünü ve üstündeki Mini Biçimlendirme Çubuğunu çizer.
+/// Sağ tık menüsünü ve üstündeki Mini Biçimlendirme Çubuğunu TEK dikey konteyner içinde çizer.
+/// Bu mimari sayesinde Mini Toolbar ile Ana Menü hiçbir DPI, tema veya ekran kenarında ASLA üst üste binmez!
 pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
     let Some(menu_snapshot) = state.context_menu.clone() else {
         return;
     };
+
+    // Başka bir açılır pencereyle üst üste binmesini önle (tek aktif açılır menü kuralı)
+    state.active_ribbon_popup = None;
+    state.filter_popup = None;
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.context_menu = None;
@@ -44,48 +52,62 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
 
     let pal = state.palette();
     let screen = ctx.screen_rect();
-    let menu_w = 246.0_f32;
+    let menu_w = 248.0_f32;
     let mini_w = 286.0_f32;
-    let mini_h = 62.0_f32;
-
-    // Ekran taşmalarını önle
-    let menu_x = menu_snapshot.pos.x.min(screen.max.x - mini_w - 8.0).max(8.0);
+    let est_mini_h = 74.0_f32;
+    let max_scroll_h = (screen.height() - 148.0).clamp(150.0, 560.0);
     let est_menu_h = match menu_snapshot.target {
-        ContextMenuTarget::Cell { .. } => 450.0,
-        ContextMenuTarget::RowHeader { .. } => 310.0,
-        ContextMenuTarget::ColHeader { .. } => 320.0,
+        ContextMenuTarget::Cell { .. } => (530.0_f32).min(max_scroll_h + 52.0),
+        ContextMenuTarget::RowHeader { .. } => 330.0,
+        ContextMenuTarget::ColHeader { .. } => 340.0,
     };
-    let menu_y = menu_snapshot
+    let est_total_h = est_mini_h + 6.0 + est_menu_h;
+
+    // İlk karede bile ekran içinde kalacak şekilde güvenli başlangıç konumu hesapla
+    let safe_bounds = screen.shrink(6.0);
+    let stack_x = menu_snapshot
         .pos
-        .y
-        .min(screen.max.y - est_menu_h - 8.0)
-        .max(mini_h + 12.0);
-    let mini_pos = Pos2::new(menu_x, (menu_y - mini_h - 6.0).max(6.0));
-    let menu_pos = Pos2::new(menu_x, menu_y);
+        .x
+        .min(safe_bounds.max.x - mini_w)
+        .max(safe_bounds.min.x);
+    let desired_stack_y = menu_snapshot.pos.y - est_mini_h - 6.0;
+    let stack_y = desired_stack_y
+        .min(safe_bounds.max.y - est_total_h)
+        .max(safe_bounds.min.y);
+    let stack_pos = Pos2::new(stack_x.round(), stack_y.round());
 
     let mut close_now = false;
     let active_st = state.active_cell_style();
+    let mut query = menu_snapshot.search_query.clone();
+    let mut toggle_pick_list = false;
+    let mut pick_value: Option<String> = None;
+    let mut mini_rect_out = Rect::NOTHING;
+    let mut menu_rect_out = Rect::NOTHING;
 
-    // 1. ÜST MİNİ BİÇİMLENDİRME ÇUBUĞU (MS Excel 365 Floating Mini Toolbar)
-    let mini_area = egui::Area::new(Id::new("excel_mini_toolbar"))
+    let stack_area = egui::Area::new(Id::new("excel_context_menu_stack"))
         .order(Order::Foreground)
-        .fixed_pos(mini_pos)
+        .fixed_pos(stack_pos)
+        .constrain_to(safe_bounds)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.ribbon_card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(7, 5))
-                .shadow(egui::Shadow {
-                    offset: [0, 3],
-                    blur: 10,
-                    spread: 0,
-                    color: Color32::from_black_alpha(120),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(mini_w - 14.0);
-                    // Satır 1: Font adı, Boyut, A↑, A↓, Para Birimi, %, Ondalık, Birleştir
-                    ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+
+                // 1. ÜST MİNİ BİÇİMLENDİRME ÇUBUĞU (MS Excel 365 Floating Mini Toolbar)
+                let mini_frame = Frame::new()
+                    .fill(pal.ribbon_card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 5))
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 10,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(mini_w - 14.0);
+                        // Satır 1: Font adı, Boyut, A↑, A↓, Para Birimi, %, Ondalık, Birleştir
+                        ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                         let font_lbl = truncate_str(&active_st.font_name, 10);
                         let (fr, _) = ui.allocate_exact_size(Vec2::new(76.0, 22.0), Sense::hover());
@@ -253,40 +275,43 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                         }
                     });
                 });
-        });
+                mini_rect_out = mini_frame.response.rect;
 
-    // 2. ANA BAĞLAM MENÜSÜ (Hücre / Satır Başlığı / Sütun Başlığı)
-    let mut query = menu_snapshot.search_query.clone();
-    let mut toggle_pick_list = false;
-    let mut pick_value: Option<String> = None;
+                // Mini Toolbar ile Ana Menü arasında kesin 6px boşluk (ASLA üst üste binmez!)
+                ui.add_space(6.0);
 
-    let menu_area = egui::Area::new(Id::new("excel_context_menu"))
-        .order(Order::Foreground)
-        .fixed_pos(menu_pos)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.ribbon_card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(6, 6))
-                .shadow(egui::Shadow {
-                    offset: [0, 6],
-                    blur: 16,
-                    spread: 0,
-                    color: Color32::from_black_alpha(140),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(menu_w);
-                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                // 2. ANA BAĞLAM MENÜSÜ (Hücre / Satır Başlığı / Sütun Başlığı)
+                let menu_frame = Frame::new()
+                    .fill(pal.ribbon_card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
 
-                    // "Menülerde ara" kutusu (MS Excel 365!)
-                    ui.add(
-                        egui::TextEdit::singleline(&mut query)
-                            .hint_text("Menülerde ara")
-                            .desired_width(menu_w - 4.0)
-                            .font(regular_font(12.0)),
-                    );
-                    ui.add_space(4.0);
+                        // "Menülerde ara" kutusu (MS Excel 365!)
+                        ui.add(
+                            egui::TextEdit::singleline(&mut query)
+                                .hint_text("Menülerde ara")
+                                .desired_width(menu_w - 4.0)
+                                .font(regular_font(12.0)),
+                        );
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("excel_ctx_menu_scroll")
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(menu_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
 
                     let q = query.trim().to_lowercase();
                     let matches_q = |lbl: &str| q.is_empty() || lbl.to_lowercase().contains(&q);
@@ -504,9 +529,9 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                                 && ctx_row(
                                     ui,
                                     &pal,
-                                    None,
+                                    Some(Icon::DataValidation),
                                     "Aşağı Açılan Listeden Al...",
-                                    if menu_snapshot.pick_from_list_open { "▾" } else { "▸" },
+                                    if menu_snapshot.pick_from_list_open { "v" } else { ">" },
                                     false,
                                     menu_w,
                                 )
@@ -675,8 +700,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             }
                         }
                     }
-                });
+                            });
+                    });
+                menu_rect_out = menu_frame.response.rect;
+            });
         });
+    let _ = stack_area;
 
     if let Some(val) = pick_value {
         if let ContextMenuTarget::Cell { phys_row, col } = menu_snapshot.target {
@@ -692,6 +721,8 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
 
     if let Some(ref mut cm) = state.context_menu {
         cm.search_query = query;
+        cm.last_mini_rect = Some(mini_rect_out);
+        cm.last_menu_rect = Some(menu_rect_out);
         if toggle_pick_list {
             cm.pick_from_list_open = !cm.pick_from_list_open;
         }
@@ -703,10 +734,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                     return false;
                 }
                 match i.pointer.interact_pos() {
-                    Some(pos) => {
-                        !menu_area.response.rect.contains(pos)
-                            && !mini_area.response.rect.contains(pos)
-                    }
+                    Some(pos) => !menu_rect_out.contains(pos) && !mini_rect_out.contains(pos),
                     None => false,
                 }
             });

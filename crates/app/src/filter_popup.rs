@@ -92,6 +92,8 @@ pub fn open_filter_popup(state: &mut AppState, col: usize, anchor_pos: egui::Pos
         }
     }
 
+    state.context_menu = None;
+    state.active_ribbon_popup = None;
     state.filter_popup = Some(FilterPopupState {
         col,
         anchor_pos,
@@ -127,6 +129,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
     egui::Area::new(egui::Id::new("excel_autofilter_popup"))
         .fixed_pos(egui::pos2(x.round(), y.round()))
+        .constrain_to(screen.shrink(6.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()

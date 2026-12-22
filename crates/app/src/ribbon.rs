@@ -85,53 +85,66 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     }
                 }
 
-                // Sağ taraf: Tema Değiştir, Güncelleme, RAM ve Dosya Adı + Sürüm
+                let left_end_x = ui.cursor().min.x;
+                let mut right_min_x = ui.max_rect().max.x;
+
+                // Sağ taraf: Pencere daraldığında asla sol sekmelerin (`Görünüm`) üstüne binmez!
+                // Öğeler öncelik sırasıyla sığdığı kadar çizilir (daralırken sırayla Dosya Adı → RAM → uzun buton kısaltılır).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mode_icon = match state.theme_mode {
                         ThemeMode::Dark => Icon::ThemeSun,
                         ThemeMode::Light => Icon::ThemeMoon,
                     };
-                    if top_icon_btn(
+                    let r_theme = top_icon_btn(
                         ui,
                         mode_icon,
                         top_icon_col,
                         top_acc,
                         "Koyu / Açık Mod Değiştir",
-                    )
-                    .clicked()
-                    {
+                    );
+                    right_min_x = right_min_x.min(r_theme.rect.min.x);
+                    if r_theme.clicked() {
                         state.toggle_theme();
                     }
-                    if top_icon_btn(
+                    let r_cmd = top_icon_btn(
                         ui,
                         Icon::CommandPalette,
                         top_icon_col,
                         top_acc,
                         "Hızlı Komut Paleti (Ctrl+K)",
-                    )
-                    .clicked()
-                    {
+                    );
+                    right_min_x = right_min_x.min(r_cmd.rect.min.x);
+                    if r_cmd.clicked() {
                         state.command_palette_open = !state.command_palette_open;
                     }
 
+                    let rem_after_icons = (right_min_x - left_end_x - 10.0).max(0.0);
                     if let Some(ref rel) = state.available_update {
-                        ui.add_space(4.0);
-                        let btn = egui::Button::new(
-                            egui::RichText::new(format!("v{} Güncelle!", rel.version))
-                                .font(bold_font(11.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(pal.excel_green)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
-                        .corner_radius(CornerRadius::same(12));
-                        let r = ui.add(btn);
-                        if r.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if rem_after_icons >= 82.0 {
+                            ui.add_space(4.0);
+                            let upd_lbl = if rem_after_icons >= 120.0 {
+                                format!("v{} Güncelle!", rel.version)
+                            } else {
+                                "Güncelle!".to_string()
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(upd_lbl)
+                                    .font(bold_font(11.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
+                            .corner_radius(CornerRadius::same(12));
+                            let r = ui.add(btn);
+                            right_min_x = right_min_x.min(r.rect.min.x);
+                            if r.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if r.clicked() {
+                                state.update_modal_open = true;
+                            }
                         }
-                        if r.clicked() {
-                            state.update_modal_open = true;
-                        }
-                    } else {
+                    } else if rem_after_icons >= 74.0 {
                         ui.add_space(4.0);
                         let lbl_col = if pal.dark {
                             pal.text_primary
@@ -148,8 +161,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 42)
                         };
+                        let upd_text = if rem_after_icons >= 164.0 {
+                            "Güncellemeleri Denetle"
+                        } else {
+                            "Güncelle"
+                        };
                         let btn = egui::Button::new(
-                            egui::RichText::new("Güncellemeleri Denetle")
+                            egui::RichText::new(upd_text)
                                 .font(regular_font(11.0))
                                 .color(lbl_col),
                         )
@@ -160,6 +178,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             "Mevcut sürüm v{} — GitHub'dan yeni sürüm kontrol et",
                             updater::CURRENT_VERSION
                         ));
+                        right_min_x = right_min_x.min(r.rect.min.x);
                         if r.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -173,68 +192,82 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         }
                     }
 
-                    ui.add_space(8.0);
-                    // Modern RAM durum kapsülü (canlı yeşil gösterge noktası ile)
-                    let ram_pill_bg = if pal.dark {
-                        Color32::from_rgb(24, 52, 37)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-                    };
-                    let ram_col = if pal.dark {
-                        pal.excel_green_bright
-                    } else {
-                        Color32::from_rgb(225, 252, 234)
-                    };
-                    Frame::new()
-                        .fill(ram_pill_bg)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if pal.dark {
-                                Color32::from_rgb(42, 92, 64)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
-                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.0, ram_col);
-                                ui.label(
-                                    egui::RichText::new(format!("RAM: {:.0} MB", state.last_ram_mb))
-                                        .font(bold_font(11.0))
-                                        .color(ram_col),
-                                );
+                    // RAM kapsülü (en az 104px boşluk varsa göster — dar pencerede alt durum çubuğunda zaten görünür!)
+                    let rem_for_ram = right_min_x - left_end_x - 10.0;
+                    if rem_for_ram >= 104.0 {
+                        ui.add_space(8.0);
+                        let ram_pill_bg = if pal.dark {
+                            Color32::from_rgb(24, 52, 37)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                        };
+                        let ram_col = if pal.dark {
+                            pal.excel_green_bright
+                        } else {
+                            Color32::from_rgb(225, 252, 234)
+                        };
+                        let ram_resp = Frame::new()
+                            .fill(ram_pill_bg)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if pal.dark {
+                                    Color32::from_rgb(42, 92, 64)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 3.0, ram_col);
+                                    ui.label(
+                                        egui::RichText::new(format!("RAM: {:.0} MB", state.last_ram_mb))
+                                            .font(bold_font(11.0))
+                                            .color(ram_col),
+                                    );
+                                });
                             });
-                        });
+                        right_min_x = right_min_x.min(ram_resp.response.rect.min.x);
+                    }
 
-                    ui.add_space(12.0);
-                    let fname = state
-                        .wb
-                        .file_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Kitap1");
-                    let dirty_mark = if state.wb.has_unsaved_changes() { " *" } else { "" };
-                    let title_col = if pal.dark {
-                        pal.text_muted
-                    } else {
-                        Color32::from_rgb(236, 246, 240)
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}{}  |  AnvilGrid v{}",
-                            fname,
-                            dirty_mark,
-                            updater::CURRENT_VERSION
-                        ))
-                        .font(regular_font(12.0))
-                        .color(title_col),
-                    );
+                    // Dosya adı + sürüm etiketi: yalnızca yeterli boşluk varsa ve kırpılarak göster (asla çakışmaz!)
+                    let rem_for_title = right_min_x - left_end_x - 18.0;
+                    if rem_for_title >= 90.0 {
+                        ui.add_space(10.0);
+                        let fname = state
+                            .wb
+                            .file_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Kitap1");
+                        let dirty_mark = if state.wb.has_unsaved_changes() { " *" } else { "" };
+                        let title_col = if pal.dark {
+                            pal.text_muted
+                        } else {
+                            Color32::from_rgb(236, 246, 240)
+                        };
+                        let full_title = if rem_for_title >= 195.0 {
+                            format!("{}{}  |  AnvilGrid v{}", fname, dirty_mark, updater::CURRENT_VERSION)
+                        } else {
+                            let max_c = ((rem_for_title / 7.5) as usize).clamp(8, 24);
+                            format!("{}{}", truncate_label(fname, max_c), dirty_mark)
+                        };
+                        let tr = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(full_title)
+                                    .font(regular_font(12.0))
+                                    .color(title_col),
+                            )
+                            .truncate(),
+                        );
+                        right_min_x = right_min_x.min(tr.rect.min.x);
+                    }
                 });
+                state.last_top_bar_bounds = (left_end_x, right_min_x);
             });
         });
 
@@ -262,19 +295,27 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.set_max_height(RIBBON_CARD_HEIGHT - 8.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                        match state.active_tab {
-                            RibbonTab::File => draw_file_ribbon(ui, &pal, state),
-                            RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
-                            RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
-                            RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
-                            RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
-                            RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
-                            RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
-                            RibbonTab::View => draw_view_ribbon(ui, &pal, state),
-                        }
-                    });
+                    // Geniş ekranda kaydırma çubuğu SIFIR görünür; yalnızca pencere daralınca yatay kaydırılabilir!
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("excel_ribbon_scroll", state.active_tab))
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                                match state.active_tab {
+                                    RibbonTab::File => draw_file_ribbon(ui, &pal, state),
+                                    RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
+                                    RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
+                                    RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
+                                    RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
+                                    RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
+                                    RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
+                                    RibbonTab::View => draw_view_ribbon(ui, &pal, state),
+                                }
+                            });
+                        });
                 });
         });
 
@@ -470,6 +511,8 @@ fn toggle_ribbon_popup(state: &mut AppState, popup: RibbonPopup, trigger_rect: R
         state.active_ribbon_popup = Some(popup);
         state.ribbon_popup_just_opened = true;
         state.ribbon_popup_trigger_rect = Some(trigger_rect);
+        state.context_menu = None;
+        state.filter_popup = None;
     }
 }
 
@@ -499,6 +542,7 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
     let area_resp = egui::Area::new(Id::new("ribbon_floating_popup"))
         .order(Order::Foreground)
         .fixed_pos(area_pos)
+        .constrain_to(screen.shrink(6.0))
         .show(ctx, |ui| {
             Frame::new()
                 .fill(pal.ribbon_card_bg)

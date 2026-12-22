@@ -387,6 +387,7 @@ pub fn draw_formula_assist_popup(
             let area = egui::Area::new(Id::new(area_id_salt))
                 .order(Order::Foreground)
                 .fixed_pos(pos)
+                .constrain_to(screen.shrink(6.0))
                 .show(ctx, |ui| {
                     Frame::new()
                         .fill(pal.ribbon_card_bg)
@@ -526,6 +527,7 @@ pub fn draw_formula_assist_popup(
             .order(Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos)
+            .constrain_to(screen.shrink(6.0))
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(pal.ribbon_card_bg)

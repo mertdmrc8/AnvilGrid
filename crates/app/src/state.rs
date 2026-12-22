@@ -24,7 +24,7 @@ pub enum RibbonPopup {
     BorderMenu(egui::Pos2),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RibbonTab {
     File,
     Home,
@@ -676,6 +676,9 @@ pub struct AppState {
     pub status_message: String,
     pub last_ram_mb: f64,
     pub last_ram_check: Instant,
+    /// Duyarlı yerleşim (responsive) sıfır-çakışma doğrulama ölçümleri: `(sol_bitis_x, sag_baslangic_x)`.
+    pub last_top_bar_bounds: (f32, f32),
+    pub last_status_bar_bounds: (f32, f32),
 
     // Background I/O channel
     pub busy_label: Option<String>,
@@ -800,6 +803,8 @@ impl AppState {
             status_message: "Hazır — Dosya açmak için Ctrl+O veya sürükleyip bırakın".to_string(),
             last_ram_mb: 0.0,
             last_ram_check: Instant::now(),
+            last_top_bar_bounds: (0.0, 9999.0),
+            last_status_bar_bounds: (0.0, 9999.0),
             busy_label: None,
             bg_tx,
             bg_rx,
