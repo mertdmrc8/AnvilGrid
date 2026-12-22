@@ -45,8 +45,24 @@ impl RustExcelApp {
     }
 }
 
+/// Pencere kapatma isteğini (`X` / `Alt+F4`) yakalar; kaydedilmemiş değişiklik varsa
+/// kapatmayı iptal edip MS Excel tarzı "Kaydedilsin mi?" diyaloğunu açar.
+fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
+    if ctx.input(|i| i.viewport().close_requested()) && !state.allow_close_confirmed {
+        if state.editing || state.formula_bar_focused {
+            state.commit_edit();
+        }
+        if state.wb.dirty {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            state.confirm_close_open = true;
+        }
+    }
+}
+
 impl eframe::App for RustExcelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        handle_close_request(ctx, &mut self.state);
+
         if self.state.theme_dirty {
             theme::apply_excel_theme(ctx, self.state.theme_mode);
             self.state.theme_dirty = false;
@@ -124,13 +140,14 @@ mod ui_smoke_tests {
     use rustexcel_core::{BorderLine, CellBorders, CellValue, ColorRgb};
     use state::{RibbonPopup, RibbonTab};
 
-    fn run_frame(ctx: &egui::Context, state: &mut AppState, events: Vec<Event>) {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 820.0))),
-            events,
-            ..Default::default()
-        };
+    fn run_frame_with_input(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        mut input: RawInput,
+    ) -> egui::FullOutput {
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 820.0)));
         let out = ctx.run(input, |ctx| {
+            handle_close_request(ctx, state);
             if state.theme_dirty {
                 theme::apply_excel_theme(ctx, state.theme_mode);
                 state.theme_dirty = false;
@@ -147,7 +164,85 @@ mod ui_smoke_tests {
             dialogs::draw_dialogs(ctx, state);
             state.fonts.flush_if_dirty(ctx);
         });
-        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let _ = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        out
+    }
+
+    fn run_frame(ctx: &egui::Context, state: &mut AppState, events: Vec<Event>) {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = run_frame_with_input(ctx, state, input);
+    }
+
+    #[test]
+    fn test_close_confirmation_on_dirty_workbook() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        let close_input = || {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            input
+        };
+
+        // 1. Temiz (değişiklik yapılmamış) çalışma kitabında kapatma isteği engellenmemeli
+        let out_clean = run_frame_with_input(&ctx, &mut state, close_input());
+        assert!(!state.confirm_close_open);
+        let cancelled_clean = out_clean
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vo| vo.commands.contains(&egui::ViewportCommand::CancelClose))
+            .unwrap_or(false);
+        assert!(!cancelled_clean);
+
+        // 2. Düzenleme devam ederken (henüz Enter'a basılmamışken bile) X'e basılınca
+        //    düzenleme onaylanıp dirty olmalı ve "Kaydedilsin mi?" diyaloğu açılmalı!
+        state.editing = true;
+        state.edit_buffer = "Kaydedilmemiş Veri".to_string();
+        let out_dirty = run_frame_with_input(&ctx, &mut state, close_input());
+        assert!(state.wb.dirty, "Kapatırken aktif hücre düzenlemesi commit edilmedi!");
+        assert!(
+            state.confirm_close_open,
+            "Kaydedilmemiş değişiklik varken kapatma onay diyaloğu açılmadı!"
+        );
+        let cancelled_dirty = out_dirty
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vo| vo.commands.contains(&egui::ViewportCommand::CancelClose))
+            .unwrap_or(false);
+        assert!(
+            cancelled_dirty,
+            "ViewportCommand::CancelClose gönderilmedi!"
+        );
+
+        // 3. Diyalog çizilmeli ve Escape ile iptal edildiğinde kapanmadan çalışmaya devam etmeli
+        run_frame(&ctx, &mut state, vec![]);
+        assert!(state.confirm_close_open);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.confirm_close_open);
+        assert!(!state.allow_close_confirmed);
+
+        // 4. Tekrar X'e basılınca yeniden sormalı
+        let _ = run_frame_with_input(&ctx, &mut state, close_input());
+        assert!(state.confirm_close_open);
     }
 
     #[test]

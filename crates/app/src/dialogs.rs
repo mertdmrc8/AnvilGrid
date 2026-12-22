@@ -9,6 +9,7 @@ use crate::theme::bold_font;
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
+    draw_confirm_close_dialog(ctx, state);
     draw_confirm_delete_filtered(ctx, state);
     draw_find_replace_dialog(ctx, state);
     draw_sort_dialog(ctx, state);
@@ -18,6 +19,109 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
     draw_update_dialog(ctx, state);
+}
+
+/// Kaydedilmemiş değişiklik varken pencere kapatılırsa MS Excel gibi onay sorar.
+fn draw_confirm_close_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.confirm_close_open {
+        return;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.confirm_close_open = false;
+        return;
+    }
+
+    let pal = state.palette();
+    let fname = state
+        .wb
+        .file_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("Kitap1")
+        .to_string();
+
+    // Arkayı hafifçe karartarak modal odağı belirginleştir
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("confirm_close_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+        });
+
+    let mut open = true;
+    egui::Window::new("RustExcel — Değişiklikleri Kaydet")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "\"{}\" dosyasındaki değişiklikleri kaydetmek istiyor musunuz?",
+                    fname
+                ))
+                .font(bold_font(13.0)),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Kaydetmezseniz son yaptığınız düzenlemeler kaybolacaktır.")
+                    .color(pal.text_muted),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("İptal").clicked() {
+                        state.confirm_close_open = false;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Kaydetme")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.danger_red),
+                        )
+                        .clicked()
+                    {
+                        state.confirm_close_open = false;
+                        state.allow_close_confirmed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Kaydet")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.excel_green),
+                        )
+                        .clicked()
+                    {
+                        if state.save_current_or_prompt(false) {
+                            state.confirm_close_open = false;
+                            state.allow_close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.confirm_close_open = false;
+    }
 }
 
 fn draw_confirm_delete_filtered(ctx: &egui::Context, state: &mut AppState) {

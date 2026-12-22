@@ -244,6 +244,8 @@ pub struct AppState {
     pub remove_dups_dialog: RemoveDupsDialogState,
     pub col_summary_dialog: ColSummaryDialogState,
     pub confirm_delete_filtered_open: bool,
+    pub confirm_close_open: bool,
+    pub allow_close_confirmed: bool,
     pub rename_sheet_modal: Option<(usize, String)>,
 
     // Cached Status Bar stats
@@ -312,6 +314,8 @@ impl AppState {
             remove_dups_dialog: RemoveDupsDialogState::default(),
             col_summary_dialog: ColSummaryDialogState::default(),
             confirm_delete_filtered_open: false,
+            confirm_close_open: false,
+            allow_close_confirmed: false,
             rename_sheet_modal: None,
             cached_stats: SelectionStats::default(),
             stats_dirty: true,
@@ -563,9 +567,10 @@ impl AppState {
         });
     }
 
-    pub fn save_current_or_prompt(&mut self, save_as: bool) {
+    /// Dosyayı kaydeder; kullanıcı dosya diyaloğunu iptal ederse veya hata olursa `false` döner.
+    pub fn save_current_or_prompt(&mut self, save_as: bool) -> bool {
         if self.busy_label.is_some() {
-            return;
+            return false;
         }
         let target = if !save_as {
             self.wb.file_path.clone()
@@ -590,7 +595,7 @@ impl AppState {
                 .save_file()
             {
                 Some(p) => p,
-                None => return,
+                None => return false,
             },
         };
 
@@ -604,9 +609,11 @@ impl AppState {
                     path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
                     t0.elapsed().as_millis()
                 );
+                true
             }
             Err(e) => {
                 self.status_message = format!("Kaydetme hatası: {}", e);
+                false
             }
         }
     }
