@@ -1,13 +1,11 @@
-//! MS Excel AutoFilter açılır penceresi.
-//! Sıralama, metin/sayı koşul filtreleri ve 1M satırda dahi akıcı çalışan
-//! sanallaştırılmış arama kutulu benzersiz değer listesini içerir.
+//! MS Excel AutoFilter açılır penceresi (Koyu ve Açık tema uyumlu, emoji olmadan temiz metin/simge).
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use rustexcel_core::{col_index_to_letters, AHashSet, ColumnFilterRule, FilterCondition};
 
 use crate::state::{AppState, ConditionKind, FilterPopupState};
-use crate::theme::{EXCEL_GREEN, EXCEL_GREEN_DARK, EXCEL_RIBBON_BORDER};
+use crate::theme::{bold_font, regular_font};
 
 const MAX_CHECKLIST_ITEMS: usize = 5_000;
 
@@ -111,6 +109,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         return;
     };
 
+    let pal = state.palette();
     let col = popup.col;
     let col_letter = col_index_to_letters(col);
     let mut keep_open = true;
@@ -119,48 +118,45 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
     let mut sort_req: Option<bool> = None;
 
     let screen = ctx.screen_rect();
-    let popup_w = 310.0;
+    let popup_w = 316.0;
     let x = popup.anchor_pos.x.min(screen.right() - popup_w - 12.0).max(8.0);
-    let y = popup.anchor_pos.y.min(screen.bottom() - 460.0).max(40.0);
+    let y = popup.anchor_pos.y.min(screen.bottom() - 470.0).max(40.0);
 
     egui::Area::new(egui::Id::new("excel_autofilter_popup"))
-        .fixed_pos(egui::pos2(x, y))
+        .fixed_pos(egui::pos2(x.round(), y.round()))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::WHITE)
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 160)))
-                .corner_radius(CornerRadius::same(4))
+                .fill(pal.ribbon_card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(10))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 4],
                     blur: 14,
                     spread: 0,
-                    color: Color32::from_black_alpha(45),
+                    color: Color32::from_black_alpha(70),
                 })
                 .show(ui, |ui| {
                     ui.set_width(popup_w - 20.0);
 
-                    // Header
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Filtre — Sütun {}", col_letter))
-                                .strong()
-                                .color(EXCEL_GREEN_DARK)
-                                .size(13.0),
+                            RichText::new(format!("Sütun {} Filtresi", col_letter))
+                                .font(bold_font(13.0))
+                                .color(pal.excel_green_bright),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").clicked() {
+                            if ui.small_button("Kapat").clicked() {
                                 keep_open = false;
                             }
                         });
                     });
                     ui.separator();
 
-                    // Sort buttons (exact MS Excel AutoFilter top options)
                     if ui
                         .add(
-                            egui::Button::new("⬆  A'dan Z'ye / Küçükten Büyüğe Sırala")
+                            egui::Button::new("A'dan Z'ye / Küçükten Büyüğe Sırala")
                                 .min_size(egui::vec2(ui.available_width(), 24.0)),
                         )
                         .clicked()
@@ -170,7 +166,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                     }
                     if ui
                         .add(
-                            egui::Button::new("⬇  Z'den A'ya / Büyükten Küçüğe Sırala")
+                            egui::Button::new("Z'den A'ya / Büyükten Küçüğe Sırala")
                                 .min_size(egui::vec2(ui.available_width(), 24.0)),
                         )
                         .clicked()
@@ -180,7 +176,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                     }
                     if ui
                         .add(
-                            egui::Button::new(format!("🧹  '{}' Sütunundan Filtreyi Temizle", col_letter))
+                            egui::Button::new(format!("'{}' Sütunu Filtresini Temizle", col_letter))
                                 .min_size(egui::vec2(ui.available_width(), 24.0)),
                         )
                         .clicked()
@@ -191,12 +187,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
                     ui.separator();
 
-                    // Condition Filter (Metin / Sayı Filtreleri)
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Koşul:").strong().size(12.0));
+                        ui.label(RichText::new("Koşul:").font(bold_font(12.0)));
                         egui::ComboBox::from_id_salt("filter_cond_combo")
                             .selected_text(cond_label(popup.cond_kind))
-                            .width(195.0)
+                            .width(205.0)
                             .show_ui(ui, |ui| {
                                 for kind in ALL_CONDS {
                                     ui.selectable_value(&mut popup.cond_kind, kind, cond_label(kind));
@@ -211,19 +206,19 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut popup.cond_val1)
-                                    .hint_text("Değer...")
+                                    .hint_text("Değer girin...")
                                     .desired_width(if popup.cond_kind == ConditionKind::Between {
-                                        115.0
+                                        122.0
                                     } else {
-                                        250.0
+                                        268.0
                                     }),
                             );
                             if popup.cond_kind == ConditionKind::Between {
-                                ui.label("—");
+                                ui.label("-");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut popup.cond_val2)
                                         .hint_text("Üst değer...")
-                                        .desired_width(115.0),
+                                        .desired_width(122.0),
                                 );
                             }
                         });
@@ -231,15 +226,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
                     ui.separator();
 
-                    // Search box (Excel-style live search in unique values)
-                    ui.horizontal(|ui| {
-                        ui.label("🔍");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut popup.search_query)
-                                .hint_text("Değerlerde ara...")
-                                .desired_width(ui.available_width()),
-                        );
-                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut popup.search_query)
+                            .hint_text("Değerlerde ara...")
+                            .desired_width(ui.available_width()),
+                    );
 
                     let query_low = popup.search_query.to_lowercase();
                     let filtered_indices: Vec<usize> = popup
@@ -253,7 +244,6 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                         .map(|(i, _)| i)
                         .collect();
 
-                    // Select All checkbox
                     ui.horizontal(|ui| {
                         let all_checked = filtered_indices
                             .iter()
@@ -284,20 +274,20 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                         if popup.unique.truncated {
                             ui.label(
                                 RichText::new(format!("(İlk {} / {})", MAX_CHECKLIST_ITEMS, popup.unique.total_unique))
-                                    .size(10.5)
-                                    .color(Color32::from_gray(120)),
+                                    .font(regular_font(11.0))
+                                    .color(pal.text_muted),
                             );
                         }
                     });
 
-                    // Virtualized checklist (renders only visible rows in ScrollArea!)
                     Frame::new()
-                        .fill(Color32::from_rgb(250, 250, 250))
-                        .stroke(Stroke::new(1.0_f32, EXCEL_RIBBON_BORDER))
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.input_border))
                         .inner_margin(Margin::same(4))
                         .show(ui, |ui| {
                             let row_h = 20.0;
-                            let extra_blank = usize::from(popup.unique.blank_count > 0 && query_low.is_empty());
+                            let extra_blank =
+                                usize::from(popup.unique.blank_count > 0 && query_low.is_empty());
                             let total_rows = filtered_indices.len() + extra_blank;
 
                             egui::ScrollArea::vertical()
@@ -318,8 +308,9 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                                         } else if let Some(&item_idx) = filtered_indices.get(idx) {
                                             let (ref val, count) = popup.unique.items[item_idx];
                                             let mut checked = popup.selected_values.contains(val);
-                                            let label = if val.len() > 28 {
-                                                format!("{}…  [{}]", &val[..28], count)
+                                            let label = if val.chars().count() > 28 {
+                                                let cut: String = val.chars().take(28).collect();
+                                                format!("{}...  [{}]", cut, count)
                                             } else {
                                                 format!("{}  [{}]", val, count)
                                             };
@@ -345,9 +336,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Tamam").color(Color32::WHITE).strong(),
+                                        RichText::new("Tamam")
+                                            .font(bold_font(12.0))
+                                            .color(Color32::WHITE),
                                     )
-                                    .fill(EXCEL_GREEN),
+                                    .fill(pal.excel_green),
                                 )
                                 .clicked()
                             {
@@ -359,7 +352,6 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                 });
         });
 
-    // Apply actions after Area closes
     let s_idx = state.wb.active_sheet;
     if let Some(asc) = sort_req {
         let t0 = std::time::Instant::now();
@@ -377,26 +369,27 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         state.status_message = format!("Sütun {} filtresi temizlendi", col_letter);
     } else if apply_now {
         let t0 = std::time::Instant::now();
-        let all_vals_checked = popup.unique.items.iter().all(|(v, _)| popup.selected_values.contains(v))
+        let all_vals_checked = popup
+            .unique
+            .items
+            .iter()
+            .all(|(v, _)| popup.selected_values.contains(v))
             && (popup.unique.blank_count == 0 || popup.include_blanks);
 
         let allowed_values = if all_vals_checked && popup.search_query.is_empty() {
             None
+        } else if !popup.search_query.is_empty() && all_vals_checked {
+            let q = popup.search_query.to_lowercase();
+            let set: AHashSet<String> = popup
+                .unique
+                .items
+                .iter()
+                .filter(|(v, _)| v.to_lowercase().contains(&q))
+                .map(|(v, _)| v.clone())
+                .collect();
+            Some(set)
         } else {
-            // If user searched something and clicked OK without unchecking, apply search matches!
-            if !popup.search_query.is_empty() && all_vals_checked {
-                let q = popup.search_query.to_lowercase();
-                let set: AHashSet<String> = popup
-                    .unique
-                    .items
-                    .iter()
-                    .filter(|(v, _)| v.to_lowercase().contains(&q))
-                    .map(|(v, _)| v.clone())
-                    .collect();
-                Some(set)
-            } else {
-                Some(popup.selected_values.clone())
-            }
+            Some(popup.selected_values.clone())
         };
 
         let condition = build_condition(popup.cond_kind, &popup.cond_val1, &popup.cond_val2);
@@ -418,7 +411,11 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
 
         let sheet = state.wb.active_sheet();
         if sheet.filter.has_active_rules() {
-            let found = sheet.filter.visible_rows.len().saturating_sub(sheet.filter.header_row + 1);
+            let found = sheet
+                .filter
+                .visible_rows
+                .len()
+                .saturating_sub(sheet.filter.header_row + 1);
             let total = sheet.row_count.saturating_sub(sheet.filter.header_row + 1);
             state.status_message = format!(
                 "{} kayıttan {} tanesi bulundu ({} ms)",

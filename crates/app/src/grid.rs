@@ -1,31 +1,38 @@
-use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+//! GPU hızlandırmalı 64-bit sanal elektronik tablo ızgarası.
+//! Yalnızca ekranda görünür hücreleri tam piksel hizalı keskin fontlarla çizer;
+//! Koyu ve Açık tema paletine tam uyumludur.
+
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use rustexcel_core::{col_index_to_letters, HAlign, DEFAULT_ROW_HEIGHT};
 
 use crate::filter_popup::open_filter_popup;
 use crate::state::{AppState, CellCoord};
-use crate::theme::{
-    EXCEL_CELL_TEXT, EXCEL_FILTER_ACTIVE_ROW_TEXT, EXCEL_GREEN, EXCEL_GREEN_DARK,
-    EXCEL_GRID_LINE, EXCEL_HEADER_ACTIVE_BG, EXCEL_HEADER_BG, EXCEL_HEADER_TEXT,
-    EXCEL_SELECTION_FILL,
-};
+use crate::theme::{bold_font, regular_font, ExcelPalette};
 
-const ROW_HEADER_W: f32 = 58.0;
+const ROW_HEADER_W: f32 = 56.0;
 const COL_HEADER_H: f32 = 24.0;
-const SCROLLBAR_THICKNESS: f32 = 14.0;
+const SCROLLBAR_THICKNESS: f32 = 13.0;
 
-/// GPU-painted 64-bit virtualized MS Excel Grid.
-/// Only visible viewport cells (~40 rows × 20 cols) are ever formatted or painted each frame.
 pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     let avail = ui.available_rect_before_wrap();
     if avail.width() < 60.0 || avail.height() < 60.0 {
         return;
     }
 
+    let pal = state.palette();
     let zoom = state.zoom;
     let row_h = (DEFAULT_ROW_HEIGHT * zoom).round();
-    let row_header_w = (ROW_HEADER_W * zoom).round();
-    let col_header_h = (COL_HEADER_H * zoom).round();
+    let row_header_w = if state.show_headers {
+        (ROW_HEADER_W * zoom).round()
+    } else {
+        0.0
+    };
+    let col_header_h = if state.show_headers {
+        (COL_HEADER_H * zoom).round()
+    } else {
+        0.0
+    };
 
     let grid_outer = Rect::from_min_max(
         avail.min,
@@ -53,11 +60,11 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         )
     };
 
-    // Total virtual dimensions in f64 (handles 1,048,576+ rows cleanly!)
+    // 64-bit sanal kaydırma sınırları (1.048.576+ satırda hassasiyet kaybı olmaz)
     let total_content_h = vis_rows_total as f64 * row_h as f64;
     let total_content_w: f64 = {
         let sheet = state.wb.active_sheet();
-        (0..col_count).map(|c| (sheet.col_width(c) * zoom) as f64).sum()
+        (0..col_count).map(|c| (sheet.col_width(c) * zoom).round() as f64).sum()
     };
 
     let max_scroll_y = (total_content_h - cells_rect.height() as f64).max(0.0);
@@ -65,10 +72,9 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
     state.scroll_x = state.scroll_x.clamp(0.0, max_scroll_x);
 
-    // Allocate interactive area for the grid
     let response = ui.allocate_rect(grid_outer, Sense::click_and_drag());
 
-    // Mouse wheel scrolling (Shift = horizontal, Ctrl = zoom, normal = vertical)
+    // Fare tekerleği ile kaydırma / Ctrl+Tekerlek yakınlaştırma
     if response.hovered() {
         let (scroll_delta, modifiers) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers));
         if modifiers.ctrl && scroll_delta.y.abs() > 0.1 {
@@ -88,8 +94,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Compute visible columns slice
-    let mut visible_cols: Vec<(usize, f32, f32)> = Vec::with_capacity(32); // (col_idx, x_screen, width)
+    // Görünür sütunları hesapla
+    let mut visible_cols: Vec<(usize, f32, f32)> = Vec::with_capacity(32);
     {
         let sheet = state.wb.active_sheet();
         let mut x_acc = 0.0f64;
@@ -97,7 +103,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             let w = (sheet.col_width(c) * zoom).round();
             let x_end = x_acc + w as f64;
             if x_end >= state.scroll_x {
-                let sx = cells_rect.min.x + (x_acc - state.scroll_x) as f32;
+                let sx = (cells_rect.min.x + (x_acc - state.scroll_x) as f32).round();
                 if sx > cells_rect.max.x {
                     break;
                 }
@@ -107,23 +113,24 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Compute visible rows slice (accounting for frozen top row if enabled)
+    // Görünür satırları hesapla
     let frozen_h = freeze_rows as f32 * row_h;
     let first_scroll_row = ((state.scroll_y / row_h as f64).floor() as usize).max(freeze_rows);
     let visible_row_slots = ((cells_rect.height() / row_h).ceil() as usize) + 2;
 
     let mut visible_rows_layout: Vec<(usize, f32)> = Vec::with_capacity(visible_row_slots + 2);
     for fr in 0..freeze_rows {
-        visible_rows_layout.push((fr, cells_rect.min.y + fr as f32 * row_h));
+        visible_rows_layout.push((fr, (cells_rect.min.y + fr as f32 * row_h).round()));
     }
     for i in 0..visible_row_slots {
         let vr = first_scroll_row + i;
         if vr >= vis_rows_total {
             break;
         }
-        let sy = cells_rect.min.y
+        let sy = (cells_rect.min.y
             + frozen_h
-            + ((vr - freeze_rows) as f64 * row_h as f64 - state.scroll_y) as f32;
+            + ((vr - freeze_rows) as f64 * row_h as f64 - state.scroll_y) as f32)
+            .round();
         if sy > cells_rect.max.y {
             break;
         }
@@ -132,7 +139,6 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Handle column resize hover/drag + grid mouse interactions
     handle_grid_pointer(
         ui,
         &response,
@@ -151,7 +157,6 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         col_count,
     );
 
-    // Handle Excel keyboard navigation (when not typing in a text box)
     handle_grid_keyboard(
         ui,
         state,
@@ -162,16 +167,19 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         max_scroll_y,
     );
 
-    // ===================== PAINTING =====================
+    // ===================== ÇİZİM (KESKİN TAM PİKSEL) =====================
     let painter = ui.painter_at(grid_outer);
-    painter.rect_filled(grid_outer, 0.0, Color32::WHITE);
+    painter.rect_filled(grid_outer, 0.0, pal.grid_bg);
 
     let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
-    let font_normal = FontId::proportional(12.5 * zoom);
-    let font_bold = FontId::proportional(12.5 * zoom);
-    let font_header = FontId::proportional(11.5 * zoom);
+    let cell_font_px = (12.0 * zoom).round().max(9.0);
+    let hdr_font_px = (11.0 * zoom).round().max(9.0);
+    let font_normal = regular_font(cell_font_px);
+    let font_bold = bold_font(cell_font_px);
+    let font_header = regular_font(hdr_font_px);
+    let font_header_bold = bold_font(hdr_font_px);
 
-    // 1. Paint Cells
+    // 1. Hücreleri çiz
     let cell_painter = ui.painter_at(cells_rect);
     let mut text_buf = String::with_capacity(64);
     let sheet = state.wb.active_sheet();
@@ -182,8 +190,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
 
         for &(c, sx, cw) in &visible_cols {
             let rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(cw, row_h));
-            let mut bg = Color32::WHITE;
-            let mut fg = EXCEL_CELL_TEXT;
+            let mut bg = pal.grid_bg;
+            let mut fg = pal.text_primary;
             let mut h_align = HAlign::General;
             let mut is_bold = false;
 
@@ -193,6 +201,13 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     let st = state.wb.style_table.get(sid);
                     if let Some(bgc) = st.bg_color {
                         bg = Color32::from_rgb(bgc.r, bgc.g, bgc.b);
+                        // Açık dolgu rengi üstünde koyu metin kontrastını koru
+                        let lum = 0.299 * bgc.r as f32 + 0.587 * bgc.g as f32 + 0.114 * bgc.b as f32;
+                        fg = if lum > 140.0 {
+                            Color32::from_rgb(24, 24, 24)
+                        } else {
+                            Color32::WHITE
+                        };
                     }
                     if let Some(fgc) = st.font_color {
                         fg = Color32::from_rgb(fgc.r, fgc.g, fgc.b);
@@ -202,30 +217,27 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 }
             }
 
-            if bg != Color32::WHITE {
+            if bg != pal.grid_bg {
                 cell_painter.rect_filled(rect, 0.0, bg);
             }
 
-            // Selection highlight
             if vr >= sel_r0 && vr <= sel_r1 && c >= sel_c0 && c <= sel_c1 {
                 if !(vr == state.selection.anchor.row && c == state.selection.anchor.col) {
-                    cell_painter.rect_filled(rect, 0.0, EXCEL_SELECTION_FILL);
+                    cell_painter.rect_filled(rect, 0.0, pal.selection_fill);
                 }
             }
 
-            // Gridlines
             if state.show_gridlines {
                 cell_painter.line_segment(
                     [rect.right_top(), rect.right_bottom()],
-                    Stroke::new(1.0_f32, EXCEL_GRID_LINE),
+                    Stroke::new(1.0_f32, pal.grid_line),
                 );
                 cell_painter.line_segment(
                     [rect.left_bottom(), rect.right_bottom()],
-                    Stroke::new(1.0_f32, EXCEL_GRID_LINE),
+                    Stroke::new(1.0_f32, pal.grid_line),
                 );
             }
 
-            // Cell text
             if let Some(pr) = phys_row {
                 if c < sheet.col_count() && pr < sheet.row_count {
                     sheet.format_cell_into(
@@ -237,27 +249,31 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     );
                     if !text_buf.is_empty() {
                         let is_num = sheet.columns[c].get_numeric(pr).is_some();
-                        let right_pad = if is_header_row { 20.0 } else { 5.0 };
+                        let right_pad = if is_header_row { 20.0 } else { 6.0 };
+                        let cy = rect.center().y.round();
                         let (align, pos) = match h_align {
                             HAlign::Right => (
                                 Align2::RIGHT_CENTER,
-                                Pos2::new(rect.max.x - right_pad, rect.center().y),
+                                Pos2::new((rect.max.x - right_pad).round(), cy),
                             ),
-                            HAlign::Center => (Align2::CENTER_CENTER, rect.center()),
+                            HAlign::Center => (
+                                Align2::CENTER_CENTER,
+                                Pos2::new(rect.center().x.round(), cy),
+                            ),
                             HAlign::Left => (
                                 Align2::LEFT_CENTER,
-                                Pos2::new(rect.min.x + 5.0, rect.center().y),
+                                Pos2::new((rect.min.x + 6.0).round(), cy),
                             ),
                             HAlign::General => {
                                 if is_num {
                                     (
                                         Align2::RIGHT_CENTER,
-                                        Pos2::new(rect.max.x - right_pad, rect.center().y),
+                                        Pos2::new((rect.max.x - right_pad).round(), cy),
                                     )
                                 } else {
                                     (
                                         Align2::LEFT_CENTER,
-                                        Pos2::new(rect.min.x + 5.0, rect.center().y),
+                                        Pos2::new((rect.min.x + 6.0).round(), cy),
                                     )
                                 }
                             }
@@ -279,64 +295,61 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 }
             }
 
-            // AutoFilter dropdown arrow button on header row!
+            // AutoFilter başlık ok simgesi (vektörel üçgen!)
             if is_header_row {
                 let btn_size = (16.0 * zoom).round();
                 let btn_rect = Rect::from_min_size(
-                    Pos2::new(rect.max.x - btn_size - 2.0, rect.center().y - btn_size * 0.5),
+                    Pos2::new(
+                        (rect.max.x - btn_size - 2.0).round(),
+                        (rect.center().y - btn_size * 0.5).round(),
+                    ),
                     Vec2::splat(btn_size),
                 );
                 let col_filtered = sheet.filter.is_col_filtered(c);
                 let btn_bg = if col_filtered {
-                    EXCEL_GREEN
+                    pal.excel_green
                 } else {
-                    Color32::from_rgb(240, 240, 240)
+                    pal.header_bg
                 };
                 let arrow_col = if col_filtered {
                     Color32::WHITE
                 } else {
-                    Color32::from_rgb(80, 80, 80)
+                    pal.header_text
                 };
                 cell_painter.rect_filled(btn_rect, 2.0, btn_bg);
                 cell_painter.rect_stroke(
                     btn_rect,
                     2.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(185, 185, 185)),
+                    Stroke::new(1.0_f32, pal.header_border),
                     egui::StrokeKind::Inside,
                 );
-                cell_painter.text(
-                    btn_rect.center(),
-                    Align2::CENTER_CENTER,
-                    if col_filtered { "⧩" } else { "▾" },
-                    FontId::proportional(11.0 * zoom),
-                    arrow_col,
-                );
+                // Keskin küçük aşağı üçgen
+                let bc = btn_rect.center();
+                let tri = vec![
+                    Pos2::new((bc.x - 3.5).round(), (bc.y - 1.5).round()),
+                    Pos2::new((bc.x + 3.5).round(), (bc.y - 1.5).round()),
+                    Pos2::new(bc.x.round(), (bc.y + 2.5).round()),
+                ];
+                cell_painter.add(egui::Shape::convex_polygon(tri, arrow_col, Stroke::NONE));
             }
         }
     }
 
-    // Frozen row divider line
     if freeze_rows > 0 {
-        let fy = cells_rect.min.y + frozen_h;
+        let fy = (cells_rect.min.y + frozen_h).round();
         cell_painter.line_segment(
             [Pos2::new(cells_rect.min.x, fy), Pos2::new(cells_rect.max.x, fy)],
-            Stroke::new(1.5_f32, Color32::from_rgb(120, 120, 120)),
+            Stroke::new(1.5_f32, pal.excel_green_bright),
         );
     }
 
-    // 2. Paint Active Selection Green Border + Fill Handle (classic MS Excel look!)
-    let sel_min_x = visible_cols
-        .iter()
-        .find(|(c, _, _)| *c == sel_c0)
-        .map(|(_, x, _)| *x);
+    // 2. Aktif Seçim Yeşil Çerçevesi ve Doldurma Tutamacı
+    let sel_min_x = visible_cols.iter().find(|(c, _, _)| *c == sel_c0).map(|(_, x, _)| *x);
     let sel_max_x = visible_cols
         .iter()
         .find(|(c, _, _)| *c == sel_c1)
         .map(|(_, x, w)| *x + *w);
-    let sel_min_y = visible_rows_layout
-        .iter()
-        .find(|(r, _)| *r == sel_r0)
-        .map(|(_, y)| *y);
+    let sel_min_y = visible_rows_layout.iter().find(|(r, _)| *r == sel_r0).map(|(_, y)| *y);
     let sel_max_y = visible_rows_layout
         .iter()
         .find(|(r, _)| *r == sel_r1)
@@ -347,133 +360,140 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         cell_painter.rect_stroke(
             srect,
             0.0,
-            Stroke::new(2.0_f32, EXCEL_GREEN),
+            Stroke::new(2.0_f32, pal.excel_green_bright),
             egui::StrokeKind::Inside,
         );
-        // Bottom-right fill handle square
         let handle = Rect::from_center_size(srect.right_bottom(), Vec2::splat(6.0));
-        cell_painter.rect_filled(handle, 0.0, EXCEL_GREEN);
+        cell_painter.rect_filled(handle, 0.0, pal.excel_green_bright);
         cell_painter.rect_stroke(
             handle,
             0.0,
-            Stroke::new(1.0_f32, Color32::WHITE),
+            Stroke::new(1.0_f32, pal.grid_bg),
             egui::StrokeKind::Outside,
         );
     }
 
-    // 3. Paint Column Headers (A, B, C...)
-    let col_hdr_rect = Rect::from_min_max(
-        Pos2::new(cells_rect.min.x, grid_outer.min.y),
-        Pos2::new(grid_outer.max.x, cells_rect.min.y),
-    );
-    let col_hdr_painter = ui.painter_at(col_hdr_rect);
-    col_hdr_painter.rect_filled(col_hdr_rect, 0.0, EXCEL_HEADER_BG);
-
-    for &(c, sx, cw) in &visible_cols {
-        let rect = Rect::from_min_size(Pos2::new(sx, grid_outer.min.y), Vec2::new(cw, col_header_h));
-        let in_sel = c >= sel_c0 && c <= sel_c1;
-        if in_sel {
-            col_hdr_painter.rect_filled(rect, 0.0, EXCEL_HEADER_ACTIVE_BG);
-            col_hdr_painter.line_segment(
-                [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(2.0_f32, EXCEL_GREEN),
-            );
-        } else {
-            col_hdr_painter.line_segment(
-                [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(1.0_f32, Color32::from_rgb(198, 198, 198)),
-            );
-        }
-        col_hdr_painter.line_segment(
-            [rect.right_top(), rect.right_bottom()],
-            Stroke::new(1.0_f32, Color32::from_rgb(198, 198, 198)),
+    // 3. Sütun ve Satır Başlıkları
+    if state.show_headers {
+        let col_hdr_rect = Rect::from_min_max(
+            Pos2::new(cells_rect.min.x, grid_outer.min.y),
+            Pos2::new(grid_outer.max.x, cells_rect.min.y),
         );
-        col_hdr_painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            col_index_to_letters(c),
-            font_header.clone(),
+        let col_hdr_painter = ui.painter_at(col_hdr_rect);
+        col_hdr_painter.rect_filled(col_hdr_rect, 0.0, pal.header_bg);
+
+        for &(c, sx, cw) in &visible_cols {
+            let rect = Rect::from_min_size(Pos2::new(sx, grid_outer.min.y), Vec2::new(cw, col_header_h));
+            let in_sel = c >= sel_c0 && c <= sel_c1;
             if in_sel {
-                EXCEL_GREEN_DARK
+                col_hdr_painter.rect_filled(rect, 0.0, pal.header_active_bg);
+                col_hdr_painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(2.0_f32, pal.excel_green_bright),
+                );
             } else {
-                EXCEL_HEADER_TEXT
-            },
-        );
-    }
-
-    // 4. Paint Row Headers (1, 2, 3... — blue text when filtered just like MS Excel!)
-    let row_hdr_rect = Rect::from_min_max(
-        Pos2::new(grid_outer.min.x, cells_rect.min.y),
-        Pos2::new(cells_rect.min.x, grid_outer.max.y),
-    );
-    let row_hdr_painter = ui.painter_at(row_hdr_rect);
-    row_hdr_painter.rect_filled(row_hdr_rect, 0.0, EXCEL_HEADER_BG);
-
-    for &(vr, sy) in &visible_rows_layout {
-        let rect = Rect::from_min_size(Pos2::new(grid_outer.min.x, sy), Vec2::new(row_header_w, row_h));
-        let in_sel = vr >= sel_r0 && vr <= sel_r1;
-        if in_sel {
-            row_hdr_painter.rect_filled(rect, 0.0, EXCEL_HEADER_ACTIVE_BG);
-            row_hdr_painter.line_segment(
+                col_hdr_painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0_f32, pal.header_border),
+                );
+            }
+            col_hdr_painter.line_segment(
                 [rect.right_top(), rect.right_bottom()],
-                Stroke::new(2.0_f32, EXCEL_GREEN),
+                Stroke::new(1.0_f32, pal.header_border),
             );
-        } else {
-            row_hdr_painter.line_segment(
-                [rect.right_top(), rect.right_bottom()],
-                Stroke::new(1.0_f32, Color32::from_rgb(198, 198, 198)),
+            col_hdr_painter.text(
+                Pos2::new(rect.center().x.round(), rect.center().y.round()),
+                Align2::CENTER_CENTER,
+                col_index_to_letters(c),
+                if in_sel {
+                    font_header_bold.clone()
+                } else {
+                    font_header.clone()
+                },
+                if in_sel {
+                    pal.header_active_text
+                } else {
+                    pal.header_text
+                },
             );
         }
-        row_hdr_painter.line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0_f32, Color32::from_rgb(198, 198, 198)),
-        );
 
-        let phys_num = sheet.filter.physical_row(vr).unwrap_or(vr) + 1;
-        let text_col = if has_active_filter && vr > header_row {
-            EXCEL_FILTER_ACTIVE_ROW_TEXT
-        } else if in_sel {
-            EXCEL_GREEN_DARK
-        } else {
-            EXCEL_HEADER_TEXT
-        };
-        row_hdr_painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            phys_num.to_string(),
-            font_header.clone(),
-            text_col,
+        let row_hdr_rect = Rect::from_min_max(
+            Pos2::new(grid_outer.min.x, cells_rect.min.y),
+            Pos2::new(cells_rect.min.x, grid_outer.max.y),
         );
+        let row_hdr_painter = ui.painter_at(row_hdr_rect);
+        row_hdr_painter.rect_filled(row_hdr_rect, 0.0, pal.header_bg);
+
+        for &(vr, sy) in &visible_rows_layout {
+            let rect = Rect::from_min_size(Pos2::new(grid_outer.min.x, sy), Vec2::new(row_header_w, row_h));
+            let in_sel = vr >= sel_r0 && vr <= sel_r1;
+            if in_sel {
+                row_hdr_painter.rect_filled(rect, 0.0, pal.header_active_bg);
+                row_hdr_painter.line_segment(
+                    [rect.right_top(), rect.right_bottom()],
+                    Stroke::new(2.0_f32, pal.excel_green_bright),
+                );
+            } else {
+                row_hdr_painter.line_segment(
+                    [rect.right_top(), rect.right_bottom()],
+                    Stroke::new(1.0_f32, pal.header_border),
+                );
+            }
+            row_hdr_painter.line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(1.0_f32, pal.header_border),
+            );
+
+            let phys_num = sheet.filter.physical_row(vr).unwrap_or(vr) + 1;
+            let text_col = if has_active_filter && vr > header_row {
+                pal.filter_row_blue
+            } else if in_sel {
+                pal.header_active_text
+            } else {
+                pal.header_text
+            };
+            row_hdr_painter.text(
+                Pos2::new(rect.center().x.round(), rect.center().y.round()),
+                Align2::CENTER_CENTER,
+                phys_num.to_string(),
+                if in_sel {
+                    font_header_bold.clone()
+                } else {
+                    font_header.clone()
+                },
+                text_col,
+            );
+        }
+
+        // Sol üst Tümünü Seç köşesi
+        let corner_rect = Rect::from_min_size(grid_outer.min, Vec2::new(row_header_w, col_header_h));
+        painter.rect_filled(corner_rect, 0.0, pal.header_bg);
+        painter.rect_stroke(
+            corner_rect,
+            0.0,
+            Stroke::new(1.0_f32, pal.header_border),
+            egui::StrokeKind::Inside,
+        );
+        let tri = vec![
+            Pos2::new(corner_rect.max.x - 4.0, corner_rect.max.y - 4.0),
+            Pos2::new(corner_rect.max.x - 13.0, corner_rect.max.y - 4.0),
+            Pos2::new(corner_rect.max.x - 4.0, corner_rect.max.y - 13.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(tri, pal.header_border, Stroke::NONE));
     }
 
-    // 5. Top-left Select-All Corner Triangle
-    let corner_rect = Rect::from_min_size(grid_outer.min, Vec2::new(row_header_w, col_header_h));
-    painter.rect_filled(corner_rect, 0.0, EXCEL_HEADER_BG);
-    painter.rect_stroke(
-        corner_rect,
-        0.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(198, 198, 198)),
-        egui::StrokeKind::Inside,
-    );
-    let tri = vec![
-        Pos2::new(corner_rect.max.x - 4.0, corner_rect.max.y - 4.0),
-        Pos2::new(corner_rect.max.x - 14.0, corner_rect.max.y - 4.0),
-        Pos2::new(corner_rect.max.x - 4.0, corner_rect.max.y - 14.0),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        tri,
-        Color32::from_rgb(180, 180, 180),
-        Stroke::NONE,
-    ));
-
-    // 6. Inline Cell Editor overlay when editing
+    // 4. Hücre İçi Canlı Düzenleme
     if state.editing {
         let anchor = state.selection.anchor;
         if let (Some(&(_, sx, cw)), Some(&(_, sy))) = (
             visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
             visible_rows_layout.iter().find(|(r, _)| *r == anchor.row),
         ) {
-            let edit_rect = Rect::from_min_size(Pos2::new(sx + 1.0, sy + 1.0), Vec2::new((cw - 2.0).max(80.0), row_h - 2.0));
+            let edit_rect = Rect::from_min_size(
+                Pos2::new(sx + 1.0, sy + 1.0),
+                Vec2::new((cw - 2.0).max(90.0), row_h - 2.0),
+            );
             egui::Area::new(egui::Id::new("inline_cell_editor"))
                 .fixed_pos(edit_rect.min)
                 .order(egui::Order::Foreground)
@@ -481,8 +501,9 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     let resp = ui.add_sized(
                         edit_rect.size(),
                         egui::TextEdit::singleline(&mut state.edit_buffer)
+                            .font(regular_font(cell_font_px))
                             .frame(true)
-                            .margin(egui::Margin::symmetric(3, 1)),
+                            .margin(egui::Margin::symmetric(4, 1)),
                     );
                     resp.request_focus();
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -503,22 +524,22 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // 7. Right-Click Excel Context Menu
+    // 5. Sağ Tık Bağlam Menüsü
     response.context_menu(|ui| {
-        if ui.button("📋 Kopyala (Ctrl+C)").clicked() {
+        if ui.button("Kopyala (Ctrl+C)").clicked() {
             state.copy_selection_to_clipboard();
             ui.close_menu();
         }
-        if ui.button("📥 Yapıştır (Ctrl+V)").clicked() {
+        if ui.button("Yapıştır (Ctrl+V)").clicked() {
             state.paste_from_clipboard();
             ui.close_menu();
         }
-        if ui.button("🧹 Hücre İçeriğini Temizle (Del)").clicked() {
+        if ui.button("İçeriği Temizle (Del)").clicked() {
             state.clear_selected_cells();
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("➕ Üste Satır Ekle").clicked() {
+        if ui.button("Üste Satır Ekle").clicked() {
             let s_idx = state.wb.active_sheet;
             let vr = state.selection.anchor.row;
             let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
@@ -531,7 +552,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             state.sync_formula_bar_from_selection();
             ui.close_menu();
         }
-        if ui.button("🗑 Seçili Satır(lar)ı Sil").clicked() {
+        if ui.button("Seçili Satır(lar)ı Sil").clicked() {
             state.delete_selected_rows();
             ui.close_menu();
         }
@@ -539,25 +560,26 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             ui.separator();
             if ui
                 .button(
-                    egui::RichText::new("🔥 Filtrelenen TÜM Görünür Satırları Sil")
-                        .color(crate::theme::EXCEL_DANGER_RED)
-                        .strong(),
+                    egui::RichText::new("Filtrelenen TÜM Görünür Satırları Sil")
+                        .font(bold_font(12.0))
+                        .color(pal.danger_red),
                 )
                 .clicked()
             {
                 state.confirm_delete_filtered_open = true;
                 ui.close_menu();
             }
-            if ui.button("✂ Sadece Filtrelenen Satırları Tut").clicked() {
+            if ui.button("Sadece Filtrelenen Satırları Tut").clicked() {
                 state.execute_keep_only_filtered_rows();
                 ui.close_menu();
             }
         }
     });
 
-    // 8. Custom Smooth 64-bit Vertical & Horizontal Scrollbars
+    // 6. 64-bit Kaydırma Çubukları
     draw_vertical_scrollbar(
         ui,
+        &pal,
         Rect::from_min_max(
             Pos2::new(grid_outer.max.x, cells_rect.min.y),
             Pos2::new(avail.max.x, grid_outer.max.y),
@@ -569,6 +591,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     );
     draw_horizontal_scrollbar(
         ui,
+        &pal,
         Rect::from_min_max(
             Pos2::new(cells_rect.min.x, grid_outer.max.y),
             Pos2::new(grid_outer.max.x, avail.max.y),
@@ -598,7 +621,6 @@ fn handle_grid_pointer(
     vis_rows_total: usize,
     col_count: usize,
 ) {
-    // Handle active column drag resize
     if let Some((col, start_x, start_w)) = state.resizing_col {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         if ui.input(|i| i.pointer.primary_down()) {
@@ -612,10 +634,7 @@ fn handle_grid_pointer(
         return;
     }
 
-    let hover_pos = ui.input(|i| i.pointer.hover_pos());
-
-    // Detect hover over column resize border in header
-    if let Some(pos) = hover_pos {
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
         if pos.y >= grid_outer.min.y && pos.y <= cells_rect.min.y && pos.x >= cells_rect.min.x {
             for &(c, sx, cw) in visible_cols {
                 if (pos.x - (sx + cw)).abs() <= 4.0 {
@@ -630,7 +649,6 @@ fn handle_grid_pointer(
         }
     }
 
-    // Handle click / double-click / drag selection
     if response.clicked() || response.double_clicked() || response.drag_started() {
         let Some(pos) = response.interact_pointer_pos() else {
             return;
@@ -640,8 +658,11 @@ fn handle_grid_pointer(
             state.commit_edit();
         }
 
-        // Top-left corner: Select All
-        if pos.x < grid_outer.min.x + row_header_w && pos.y < grid_outer.min.y + col_header_h {
+        if row_header_w > 0.0
+            && col_header_h > 0.0
+            && pos.x < grid_outer.min.x + row_header_w
+            && pos.y < grid_outer.min.y + col_header_h
+        {
             state.selection.anchor = CellCoord { row: 0, col: 0 };
             state.selection.focus = CellCoord {
                 row: vis_rows_total.saturating_sub(1),
@@ -651,7 +672,6 @@ fn handle_grid_pointer(
             return;
         }
 
-        // Column header click: Select entire column
         if pos.y < cells_rect.min.y && pos.x >= cells_rect.min.x {
             if let Some(&(c, _, _)) = visible_cols
                 .iter()
@@ -667,7 +687,6 @@ fn handle_grid_pointer(
             return;
         }
 
-        // Row header click: Select entire row
         if pos.x < cells_rect.min.x && pos.y >= cells_rect.min.y {
             if let Some(&(vr, _)) = visible_rows_layout
                 .iter()
@@ -691,7 +710,6 @@ fn handle_grid_pointer(
             return;
         }
 
-        // Inside cells area
         if cells_rect.contains(pos) {
             let hit_col = visible_cols
                 .iter()
@@ -703,7 +721,6 @@ fn handle_grid_pointer(
                 .copied();
 
             if let (Some((c, sx, cw)), Some((vr, sy))) = (hit_col, hit_row) {
-                // Check AutoFilter dropdown button click
                 let phys_row = state.wb.active_sheet().filter.physical_row(vr);
                 if filter_enabled && phys_row == Some(header_row) {
                     let btn_size = (16.0 * zoom).round();
@@ -734,7 +751,6 @@ fn handle_grid_pointer(
         }
     }
 
-    // Continue drag selection
     if state.is_dragging_selection {
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -768,7 +784,11 @@ fn handle_grid_keyboard(
     col_count: usize,
     max_scroll_y: f64,
 ) {
-    if state.editing || state.formula_bar_focused || state.filter_popup.is_some() || state.find_dialog.open {
+    if state.editing
+        || state.formula_bar_focused
+        || state.filter_popup.is_some()
+        || state.find_dialog.open
+    {
         return;
     }
     if ui.ctx().wants_keyboard_input() {
@@ -777,7 +797,6 @@ fn handle_grid_keyboard(
 
     let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
 
-    // Global Excel shortcuts
     if ctrl && shift && ui.input(|i| i.key_pressed(egui::Key::L)) {
         let s = state.wb.active_sheet;
         state.wb.toggle_autofilter(s);
@@ -844,7 +863,6 @@ fn handle_grid_keyboard(
         return;
     }
 
-    // Navigation keys
     let mut moved = false;
     let cur = if shift {
         state.selection.focus
@@ -852,7 +870,6 @@ fn handle_grid_keyboard(
         state.selection.anchor
     };
     let mut next = cur;
-
     let page_rows = (cells_rect.height() / row_h).floor().max(1.0) as usize;
 
     if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
@@ -894,7 +911,6 @@ fn handle_grid_keyboard(
             state.selection.set_single(next.row, next.col);
             state.sync_formula_bar_from_selection();
         }
-        // Keep active row in viewport
         let target_y = next.row as f64 * row_h as f64;
         let view_h = cells_rect.height() as f64;
         if target_y < state.scroll_y {
@@ -905,7 +921,6 @@ fn handle_grid_keyboard(
         return;
     }
 
-    // Typing any printable character directly starts editing the active cell (exact MS Excel behavior!)
     let typed_text: Option<String> = ui.input(|i| {
         for ev in &i.events {
             if let egui::Event::Text(t) = ev {
@@ -924,6 +939,7 @@ fn handle_grid_keyboard(
 
 fn draw_vertical_scrollbar(
     ui: &mut Ui,
+    pal: &ExcelPalette,
     track: Rect,
     scroll_y: &mut f64,
     max_scroll: f64,
@@ -932,7 +948,7 @@ fn draw_vertical_scrollbar(
 ) {
     let resp = ui.allocate_rect(track, Sense::click_and_drag());
     let painter = ui.painter();
-    painter.rect_filled(track, 0.0, Color32::from_rgb(240, 240, 240));
+    painter.rect_filled(track, 0.0, pal.scrollbar_track);
     if max_scroll <= 0.0 || content_h <= 0.0 {
         return;
     }
@@ -950,9 +966,9 @@ fn draw_vertical_scrollbar(
         thumb,
         3.0,
         if hovered {
-            Color32::from_rgb(145, 145, 145)
+            pal.scrollbar_thumb_hover
         } else {
-            Color32::from_rgb(190, 190, 190)
+            pal.scrollbar_thumb
         },
     );
 
@@ -969,6 +985,7 @@ fn draw_vertical_scrollbar(
 
 fn draw_horizontal_scrollbar(
     ui: &mut Ui,
+    pal: &ExcelPalette,
     track: Rect,
     scroll_x: &mut f64,
     max_scroll: f64,
@@ -977,7 +994,7 @@ fn draw_horizontal_scrollbar(
 ) {
     let resp = ui.allocate_rect(track, Sense::click_and_drag());
     let painter = ui.painter();
-    painter.rect_filled(track, 0.0, Color32::from_rgb(240, 240, 240));
+    painter.rect_filled(track, 0.0, pal.scrollbar_track);
     if max_scroll <= 0.0 || content_w <= 0.0 {
         return;
     }
@@ -995,9 +1012,9 @@ fn draw_horizontal_scrollbar(
         thumb,
         3.0,
         if hovered {
-            Color32::from_rgb(145, 145, 145)
+            pal.scrollbar_thumb_hover
         } else {
-            Color32::from_rgb(190, 190, 190)
+            pal.scrollbar_thumb
         },
     );
 

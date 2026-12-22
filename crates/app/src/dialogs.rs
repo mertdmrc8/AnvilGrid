@@ -1,16 +1,17 @@
 //! Uygulama içi modal pencereler: filtrelenen satır silme onayı, Bul & Değiştir,
-//! sayfa yeniden adlandırma ve GitHub otomatik güncelleme diyaloğu.
+//! sayfa yeniden adlandırma, çalışma kitabı istatistikleri ve GitHub otomatik güncelleme diyaloğu.
 
 use egui::{Color32, RichText};
 
 use crate::state::AppState;
-use crate::theme::{EXCEL_DANGER_RED, EXCEL_GREEN, EXCEL_GREEN_DARK};
+use crate::theme::bold_font;
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_confirm_delete_filtered(ctx, state);
     draw_find_replace_dialog(ctx, state);
     draw_rename_sheet_dialog(ctx, state);
+    draw_stats_dialog(ctx, state);
     draw_update_dialog(ctx, state);
 }
 
@@ -18,6 +19,7 @@ fn draw_confirm_delete_filtered(ctx: &egui::Context, state: &mut AppState) {
     if !state.confirm_delete_filtered_open {
         return;
     }
+    let pal = state.palette();
     let sheet = state.wb.active_sheet();
     let count = sheet
         .filter
@@ -35,16 +37,15 @@ fn draw_confirm_delete_filtered(ctx: &egui::Context, state: &mut AppState) {
             ui.set_width(380.0);
             ui.label(
                 RichText::new(format!(
-                    "Aktif filtrede eşleşen {} veri satırı kalıcı olarak tablodan silinecek.",
+                    "Aktif filtrede eşleşen {} veri satırı tablodan silinecek.",
                     count
                 ))
-                .strong()
-                .size(13.5),
+                .font(bold_font(13.0)),
             );
             ui.add_space(4.0);
-            ui.label("• Başlık satırı korunur.");
-            ui.label("• Sütunlar yerinde sıkıştırılır — RAM artışı yaşanmaz.");
-            ui.label("• Ctrl+Z ile geri alabilirsiniz.");
+            ui.label("- Başlık satırı korunur.");
+            ui.label("- Sütunlar yerinde sıkıştırılır, RAM artışı yaşanmaz.");
+            ui.label("- Ctrl+Z ile geri alabilirsiniz.");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -54,11 +55,11 @@ fn draw_confirm_delete_filtered(ctx: &egui::Context, state: &mut AppState) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("🗑 {} Satırı Sil", count))
-                                    .color(Color32::WHITE)
-                                    .strong(),
+                                RichText::new(format!("{} Satırı Sil", count))
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
                             )
-                            .fill(EXCEL_DANGER_RED),
+                            .fill(pal.danger_red),
                         )
                         .clicked()
                     {
@@ -78,6 +79,7 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
     if !state.find_dialog.open {
         return;
     }
+    let pal = state.palette();
     let mut open = true;
     let title = if state.find_dialog.replace_mode {
         "Bul ve Değiştir (Ctrl+H)"
@@ -105,8 +107,12 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Tümünü Bul").color(Color32::WHITE))
-                            .fill(EXCEL_GREEN),
+                        egui::Button::new(
+                            RichText::new("Tümünü Bul")
+                                .font(bold_font(12.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.excel_green),
                     )
                     .clicked()
                 {
@@ -123,7 +129,7 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
                     jump_to_current_match(state);
                 }
 
-                if !state.find_dialog.matches.is_empty() && ui.button("Sonraki ▶").clicked() {
+                if !state.find_dialog.matches.is_empty() && ui.button("Sonraki").clicked() {
                     state.find_dialog.current_match =
                         (state.find_dialog.current_match + 1) % state.find_dialog.matches.len();
                     jump_to_current_match(state);
@@ -142,9 +148,7 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
             if !state.find_dialog.status.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(&state.find_dialog.status)
-                        .color(EXCEL_GREEN_DARK)
-                        .size(12.0),
+                    RichText::new(&state.find_dialog.status).color(pal.excel_green_bright),
                 );
             }
         });
@@ -154,7 +158,12 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
 }
 
 fn jump_to_current_match(state: &mut AppState) {
-    if let Some(m) = state.find_dialog.matches.get(state.find_dialog.current_match).cloned() {
+    if let Some(m) = state
+        .find_dialog
+        .matches
+        .get(state.find_dialog.current_match)
+        .cloned()
+    {
         state.selection.set_single(m.row, m.col);
         state.scroll_y = (m.row as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
         state.sync_formula_bar_from_selection();
@@ -190,10 +199,40 @@ fn draw_rename_sheet_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+fn draw_stats_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.stats_modal_open {
+        return;
+    }
+    let mut open = true;
+    let sheet = state.wb.active_sheet();
+    let heap_mb = state.wb.estimated_heap_bytes() as f64 / (1024.0 * 1024.0);
+    egui::Window::new("Çalışma Kitabı İstatistikleri")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(format!("Aktif Sayfa: {}", sheet.name));
+            ui.label(format!("Toplam Sayfa: {}", state.wb.sheets.len()));
+            ui.label(format!("Satır Sayısı: {}", sheet.row_count));
+            ui.label(format!("Sütun Sayısı: {}", sheet.col_count()));
+            ui.label(format!("Benzersiz Metin Havuzu: {}", state.wb.string_pool.len()));
+            ui.label(format!("Benzersiz Stil Sayısı: {}", state.wb.style_table.all().len()));
+            ui.separator();
+            ui.label(format!("Veri Motoru Belleği: {:.2} MB", heap_mb));
+            ui.label(format!("Toplam Süreç RAM: {:.1} MB", state.last_ram_mb));
+        });
+    if !open {
+        state.stats_modal_open = false;
+    }
+}
+
 fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
     if !state.update_modal_open {
         return;
     }
+    let pal = state.palette();
     let mut open = true;
     egui::Window::new("RustExcel Otomatik Güncelleme")
         .open(&mut open)
@@ -202,10 +241,7 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(format!(
-                "Mevcut Sürüm: v{}",
-                updater::CURRENT_VERSION
-            ));
+            ui.label(format!("Mevcut Sürüm: v{}", updater::CURRENT_VERSION));
             ui.label(format!(
                 "GitHub Deposu: github.com/{}/{}",
                 updater::GITHUB_OWNER,
@@ -216,12 +252,11 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
             if let Some(ref rel) = state.available_update.clone() {
                 ui.label(
                     RichText::new(format!("Yeni Sürüm Hazır: {} (v{})", rel.tag_name, rel.version))
-                        .color(EXCEL_GREEN_DARK)
-                        .strong()
-                        .size(14.0),
+                        .font(bold_font(14.0))
+                        .color(pal.excel_green_bright),
                 );
                 if let Some(ref asset) = rel.asset_name {
-                    ui.label(RichText::new(format!("Paket: {}", asset)).size(11.5).color(Color32::from_gray(90)));
+                    ui.label(RichText::new(format!("Paket: {}", asset)).color(pal.text_muted));
                 }
                 if !rel.notes.is_empty() {
                     egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
@@ -238,11 +273,11 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("⬇ İndir ve Otomatik Güncelle")
-                                    .color(Color32::WHITE)
-                                    .strong(),
+                                RichText::new("İndir ve Otomatik Güncelle")
+                                    .font(bold_font(12.0))
+                                    .color(Color32::WHITE),
                             )
-                            .fill(EXCEL_GREEN),
+                            .fill(pal.excel_green),
                         )
                         .clicked()
                     {

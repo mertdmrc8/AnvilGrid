@@ -1,13 +1,14 @@
-//! `RustExcel`: Saf Native Rust (`egui` / `wgpu`) MS Excel arayüzlü elektronik tablo uygulaması.
+//! `RustExcel`: Saf Native Rust (`egui` / `glow`) MS Excel 365 arayüzlü, ultra düşük RAM elektronik tablo uygulaması.
 //!
-//! WebView veya ağır çalışma zamanı kullanmadan, GPU hızlandırmalı 64-bit sanal ızgara ile
-//! yalnızca ekranda görünen hücreleri çizer ve GitHub Releases üzerinden otomatik güncellenir.
+//! WebView veya ağır DX12/Vulkan sürücü yığını olmadan hafif OpenGL (`glow`) arka ucu ile
+//! yalnızca ekranda görünür hücreleri keskin sistem fontlarıyla çizer ve GitHub Releases üzerinden güncellenir.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dialogs;
 mod filter_popup;
 mod grid;
+mod icons;
 mod ribbon;
 mod state;
 mod status_bar;
@@ -26,10 +27,12 @@ struct RustExcelApp {
 
 impl RustExcelApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
-        theme::apply_excel_theme(&cc.egui_ctx);
+        theme::setup_crisp_fonts(&cc.egui_ctx);
         updater::cleanup_old_binary();
 
         let mut state = AppState::new();
+        theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
+        state.theme_dirty = false;
         updater::check_for_updates_async(state.update_tx.clone());
 
         if let Some(path) = initial_file {
@@ -43,9 +46,14 @@ impl RustExcelApp {
 
 impl eframe::App for RustExcelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.state.theme_dirty {
+            theme::apply_excel_theme(ctx, self.state.theme_mode);
+            self.state.theme_dirty = false;
+        }
+
         self.state.poll_background_events(ctx);
 
-        // Support drag-and-drop of Excel/CSV files directly onto the window
+        // Sürükle-bırak dosya açma
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -56,24 +64,23 @@ impl eframe::App for RustExcelApp {
             self.state.open_path_async(path);
         }
 
-        // Top MS Excel Chrome: Green Title/Tabs + Ribbon + Name Box + Formula Bar
+        // Üst MS Excel 365 Şerit Menü + Formül Çubuğu
         ribbon::draw_top_chrome(ctx, &mut self.state);
 
-        // Bottom Bars: Sheet Tabs + Excel Status Bar
+        // Alt Sayfa Sekmeleri + Durum Çubuğu
         status_bar::draw_bottom_bars(ctx, &mut self.state);
 
-        // Central 64-bit Virtual Spreadsheet Grid
+        // 64-bit Sanal Elektronik Tablo Izgarası
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 grid::draw_spreadsheet_grid(ui, &mut self.state);
             });
 
-        // Floating AutoFilter Popup & Modal Dialogs
+        // AutoFilter Açılır Penceresi ve Diyaloglar
         filter_popup::draw_filter_popup(ctx, &mut self.state);
         dialogs::draw_dialogs(ctx, &mut self.state);
 
-        // Keep UI repainting smoothly while background I/O or update is running
         if self.state.busy_label.is_some() || self.state.updating_now {
             ctx.request_repaint();
         }
@@ -87,8 +94,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustExcel — Yüksek Performanslı Elektronik Tablo")
             .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_min_inner_size([920.0, 560.0])
             .with_drag_and_drop(true),
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
 

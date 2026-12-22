@@ -10,14 +10,18 @@ use rustexcel_core::{
     Workbook,
 };
 
+use crate::theme::{ExcelPalette, ThemeMode};
 use crate::updater::{ReleaseInfo, UpdateEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RibbonTab {
     File,
     Home,
-    Data,
+    Insert,
+    PageLayout,
     Formulas,
+    Data,
+    Review,
     View,
 }
 
@@ -172,8 +176,13 @@ pub struct AppState {
     pub update_status: String,
     pub updating_now: bool,
 
-    // Formula language preference (for Phase 2 preview / Ribbon toggle)
+    // Görünüm ve tema tercihleri
+    pub theme_mode: ThemeMode,
+    pub theme_dirty: bool,
+    pub show_formula_bar: bool,
+    pub show_headers: bool,
     pub turkish_formulas: bool,
+    pub stats_modal_open: bool,
 }
 
 impl AppState {
@@ -212,10 +221,27 @@ impl AppState {
             update_modal_open: false,
             update_status: String::new(),
             updating_now: false,
+            theme_mode: ThemeMode::Dark,
+            theme_dirty: true,
+            show_formula_bar: true,
+            show_headers: true,
             turkish_formulas: true,
+            stats_modal_open: false,
         };
         s.refresh_ram_usage();
         s
+    }
+
+    pub fn palette(&self) -> ExcelPalette {
+        ExcelPalette::for_mode(self.theme_mode)
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme_mode = match self.theme_mode {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.theme_dirty = true;
     }
 
     pub fn refresh_ram_usage(&mut self) {

@@ -1,17 +1,18 @@
 # RustExcel
 
-**Saf Native Rust (`egui` / `wgpu`)** ile geliştirilen, MS Excel arayüzüne ve çalışma mantığına sadık, **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
+**Saf Native Rust (`egui` / `glow`)** ile geliştirilen, MS Excel 365 arayüzüne ve çalışma mantığına sadık, **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
 
-> MS Excel'de 1 milyon satırlık bir dosyada filtreleyip satır silmek **10–12 GB RAM** tüketebilirken, RustExcel sütun bazlı bellek motoru, bitmask filtreleme ve yerinde (in-place) sıkıştırma sayesinde aynı işlemi **~150–350 MB RAM** bandında ve milisaniyeler içinde tamamlar.
+> MS Excel'de 1 milyon satırlık bir dosyada filtreleyip satır silmek **10–12 GB RAM** tüketebilirken, RustExcel boş sayfada yalnızca **~82 MB RAM** (tek dosya `6.37 MB .exe`), 1 milyon satır × 8 sütunda ise yalnızca **~77 MB veri belleği** kullanır ve 500.000 filtrelenmiş satırı **< 1 saniyede** silerek belleği **40 MB**'ye düşürür.
 
-## Öne Çıkan Özellikler (Faz 1)
+## Öne Çıkan Özellikler (v0.2.0)
 - **Çoklu Format Desteği:**
   - `.xlsx` / `.xlsm` — Özel akışlı (streaming) `zip` + `quick-xml` okuyucu ve yazıcı
   - `.csv` / `.tsv` — `memmap2` tabanlı yüksek hızlı okuma, otomatik ayırıcı (`,`, `;`, `\t`, `|`) ve Türkçe `UTF-8` / `Windows-1254` kodlama algılama
   - `.xls` / `.xlsb` / `.ods` — `calamine` entegrasyonu ile eski Excel ve LibreOffice uyumluluğu
-- **MS Excel Arayüzü (WebView'suz Saf Native):**
-  - Excel Yeşili (`#217346`) şerit menü (`Dosya`, `Giriş`, `Veri`, `Formüller`, `Görünüm`)
-  - Ad Kutusu (`A500000` yazıp atlama), Formül Çubuğu (`fx`), Sayfa Sekmeleri ve Durum Çubuğu (`Ortalama`, `Sayı`, `Toplam`, canlı **RAM MB** göstergesi)
+- **MS Excel 365 Arayüzü (WebView'suz Saf Native — Koyu ve Açık Mod):**
+  - MS Excel 365 sekmeleri (`Dosya`, `Giriş`, `Ekle`, `Sayfa Düzeni`, `Formüller`, `Veri`, `Gözden Geçir`, `Görünüm`), vektörel çizgi simgeleri ve alt grup başlıkları (`Pano`, `Yazı Tipi`, `Hizalama`, `Sayı`, `Hücreler`, `Düzenleme`, `Sırala ve Filtre Uygula`, `Veri Araçları`, `Koyu Mod`)
+  - Keskin piksel hizalı Windows `Segoe UI` + `Segoe UI Semibold` yazı tipleri (MSAA bulanıklığı olmadan)
+  - Ad Kutusu (`A500000` yazıp atlama), `× / ✓ / fx` Formül Çubuğu, Sayfa Sekmeleri ve Durum Çubuğu (`Ortalama`, `Sayı`, `Toplam`, canlı **RAM MB** göstergesi)
   - 64-bit sanal kaydırmalı GPU ızgara (ekranda yalnızca görünür hücreler çizilir)
 - **Excel AutoFilter & Sıfır-Şişme Toplu Silme:**
   - Sütun başlığından arama kutulu benzersiz değer listesi, metin/sayı/boşluk koşul filtreleri, A→Z / Z→A paralel sıralama

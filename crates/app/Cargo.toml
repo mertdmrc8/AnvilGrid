@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 arboard = "3"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
 egui = "0.31"
 memory-stats = "1.2"
 rfd = "0.15"
