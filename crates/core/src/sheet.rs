@@ -30,6 +30,20 @@ pub struct FindMatch {
     pub col: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ColumnSummary {
+    pub total_rows: usize,
+    pub non_empty: usize,
+    pub blanks: usize,
+    pub unique_count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+    pub top_values: Vec<(String, usize)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -594,6 +608,249 @@ impl Workbook {
             }
         }
         self.delete_rows_by_indices(sheet_idx, &dup_rows, true)
+    }
+
+    /// Excel "Metni Sütunlara Dönüştür": seçili sütunu ayırıcıya göre bölerek sağa yeni sütunlar açar.
+    /// Oluşturulan ek sütun sayısını döndürür.
+    pub fn split_column_by_delimiter(
+        &mut self,
+        sheet_idx: usize,
+        col: usize,
+        delimiter: &str,
+        has_header: bool,
+    ) -> usize {
+        if delimiter.is_empty() || col >= self.sheets[sheet_idx].col_count() {
+            return 0;
+        }
+        let row_count = self.sheets[sheet_idx].row_count;
+        let start_row = if has_header { 1 } else { 0 };
+        let mut buf = String::with_capacity(128);
+
+        // 1. Maksimum parça sayısını bul
+        let mut max_parts = 1usize;
+        for r in start_row..row_count {
+            if self.sheets[sheet_idx].columns[col].is_cell_empty(r) {
+                continue;
+            }
+            self.sheets[sheet_idx].format_cell_into(
+                r,
+                col,
+                &self.string_pool,
+                &self.style_table,
+                &mut buf,
+            );
+            let parts = buf.split(delimiter).count();
+            if parts > max_parts {
+                max_parts = parts;
+            }
+        }
+        if max_parts <= 1 {
+            return 0;
+        }
+        let extra_cols = (max_parts - 1).min(64);
+        let insert_at = col + 1;
+
+        // 2. Sağa `extra_cols` adet yeni boş sütun ekle
+        for offset in 0..extra_cols {
+            self.sheets[sheet_idx]
+                .columns
+                .insert(insert_at + offset, ColumnData::new_empty(row_count));
+            self.sheets[sheet_idx]
+                .styles
+                .insert(insert_at + offset, RleStyleColumn::new());
+            self.sheets[sheet_idx]
+                .col_widths
+                .insert(insert_at + offset, DEFAULT_COL_WIDTH);
+        }
+
+        // Başlık varsa yeni sütunlara anlamlı başlık adları yaz
+        if has_header && row_count > 0 {
+            self.sheets[sheet_idx].format_cell_into(
+                0,
+                col,
+                &self.string_pool,
+                &self.style_table,
+                &mut buf,
+            );
+            let base = if buf.is_empty() {
+                "Sütun".to_string()
+            } else {
+                buf.clone()
+            };
+            for offset in 0..extra_cols {
+                let hdr = format!("{}_{}", base, offset + 2);
+                self.sheets[sheet_idx].set_cell_raw(
+                    0,
+                    insert_at + offset,
+                    CellValue::Text(hdr),
+                    &mut self.string_pool,
+                );
+            }
+        }
+
+        // 3. Satırları ayırıp hedef sütunlara yaz
+        let mut parts_buf: Vec<String> = Vec::with_capacity(extra_cols + 1);
+        for r in start_row..row_count {
+            if self.sheets[sheet_idx].columns[col].is_cell_empty(r) {
+                continue;
+            }
+            self.sheets[sheet_idx].format_cell_into(
+                r,
+                col,
+                &self.string_pool,
+                &self.style_table,
+                &mut buf,
+            );
+            parts_buf.clear();
+            for p in buf.split(delimiter).take(extra_cols + 1) {
+                parts_buf.push(p.trim().to_string());
+            }
+            if parts_buf.len() > 1 {
+                for (i, part) in parts_buf.iter().enumerate() {
+                    let val = CellValue::parse_user_input(part);
+                    self.sheets[sheet_idx].set_cell_raw(
+                        r,
+                        col + i,
+                        val,
+                        &mut self.string_pool,
+                    );
+                }
+            }
+        }
+
+        self.dirty = true;
+        if self.sheets[sheet_idx].filter.has_active_rules() {
+            self.recompute_filter(sheet_idx);
+        }
+        extra_cols
+    }
+
+    /// Tamamen boş satırları yerinde sıkıştırarak siler (Undo destekli).
+    pub fn delete_empty_rows(&mut self, sheet_idx: usize) -> usize {
+        let sheet = &self.sheets[sheet_idx];
+        let col_count = sheet.col_count();
+        let mut empty_rows = Vec::new();
+        for r in 0..sheet.row_count {
+            let mut all_empty = true;
+            for c in 0..col_count {
+                if !sheet.columns[c].is_cell_empty(r) {
+                    all_empty = false;
+                    break;
+                }
+            }
+            if all_empty {
+                empty_rows.push(r as u32);
+            }
+        }
+        self.delete_rows_by_indices(sheet_idx, &empty_rows, true)
+    }
+
+    /// Seçili sütun(lar)daki metinlerin baş/son ve fazla iç boşluklarını temizler (Excel KIRP / TRIM).
+    pub fn trim_columns_whitespace(&mut self, sheet_idx: usize, cols: &[usize]) -> usize {
+        let row_count = self.sheets[sheet_idx].row_count;
+        let mut changed = 0usize;
+        let mut buf = String::with_capacity(64);
+        let mut changes = Vec::new();
+
+        for &c in cols {
+            if c >= self.sheets[sheet_idx].col_count() {
+                continue;
+            }
+            for r in 0..row_count {
+                if self.sheets[sheet_idx].columns[c].get_text_id(r).is_none() {
+                    continue;
+                }
+                self.sheets[sheet_idx].format_cell_into(
+                    r,
+                    c,
+                    &self.string_pool,
+                    &self.style_table,
+                    &mut buf,
+                );
+                let cleaned: String = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                if cleaned != buf {
+                    let old_val = self.sheets[sheet_idx].get_cell(r, c, &self.string_pool);
+                    let new_val = if cleaned.is_empty() {
+                        CellValue::Empty
+                    } else {
+                        CellValue::Text(cleaned)
+                    };
+                    self.sheets[sheet_idx].set_cell_raw(
+                        r,
+                        c,
+                        new_val.clone(),
+                        &mut self.string_pool,
+                    );
+                    if changes.len() < 50_000 {
+                        changes.push((r, c, old_val, new_val));
+                    }
+                    changed += 1;
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.undo_stack
+                .push(UndoAction::SetCellsBatch { sheet_idx, changes });
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Seçili sütun için hızlı özet analiz (benzersiz, boş, toplam, ortalama, min, max, ilk 15 değer).
+    pub fn column_summary(&self, sheet_idx: usize, col: usize, has_header: bool) -> ColumnSummary {
+        let sheet = &self.sheets[sheet_idx];
+        let mut out = ColumnSummary {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            ..Default::default()
+        };
+        if col >= sheet.col_count() || sheet.row_count == 0 {
+            out.min = 0.0;
+            out.max = 0.0;
+            return out;
+        }
+        let start = if has_header && sheet.row_count > 1 { 1 } else { 0 };
+        let col_data = &sheet.columns[col];
+        let mut freq: AHashMap<String, usize> = AHashMap::new();
+        let mut buf = String::with_capacity(64);
+
+        for r in start..sheet.row_count {
+            out.total_rows += 1;
+            if col_data.is_cell_empty(r) {
+                out.blanks += 1;
+                continue;
+            }
+            out.non_empty += 1;
+            if let Some(num) = col_data.get_numeric(r) {
+                out.numeric_count += 1;
+                out.sum += num;
+                if num < out.min {
+                    out.min = num;
+                }
+                if num > out.max {
+                    out.max = num;
+                }
+            }
+            sheet.format_cell_into(r, col, &self.string_pool, &self.style_table, &mut buf);
+            if let Some(c) = freq.get_mut(buf.as_str()) {
+                *c += 1;
+            } else if freq.len() < 100_000 {
+                freq.insert(buf.clone(), 1);
+            }
+        }
+
+        out.unique_count = freq.len();
+        if out.numeric_count > 0 {
+            out.avg = out.sum / out.numeric_count as f64;
+        } else {
+            out.min = 0.0;
+            out.max = 0.0;
+        }
+        let mut top: Vec<(String, usize)> = freq.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(15);
+        out.top_values = top;
+        out
     }
 
     pub fn undo(&mut self) -> bool {

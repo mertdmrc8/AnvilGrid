@@ -12,7 +12,7 @@ use crate::theme::{bold_font, regular_font, ExcelPalette, ThemeMode};
 use crate::updater;
 
 const RIBBON_CARD_HEIGHT: f32 = 88.0;
-const RIBBON_CONTENT_HEIGHT: f32 = 62.0;
+const RIBBON_CONTENT_HEIGHT: f32 = 60.0;
 
 pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     let pal = state.palette();
@@ -142,9 +142,9 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
             });
         });
 
-    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı
+    // 2. Yükseltilmiş MS Excel 365 Şerit (Ribbon) Kartı — gereksiz kaydırma çubuğu olmadan!
     egui::TopBottomPanel::top("excel_ribbon")
-        .exact_height(RIBBON_CARD_HEIGHT + 10.0)
+        .exact_height(RIBBON_CARD_HEIGHT + 12.0)
         .frame(
             Frame::new()
                 .fill(pal.ribbon_outer_bg)
@@ -155,23 +155,20 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 .fill(pal.ribbon_card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 4))
+                .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.set_min_height(RIBBON_CARD_HEIGHT - 8.0);
-                    egui::ScrollArea::horizontal()
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| match state.active_tab {
-                                RibbonTab::File => draw_file_ribbon(ui, &pal, state),
-                                RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
-                                RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
-                                RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
-                                RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
-                                RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
-                                RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
-                                RibbonTab::View => draw_view_ribbon(ui, &pal, state),
-                            });
-                        });
+                    ui.set_min_width(ui.available_width());
+                    ui.set_height(RIBBON_CARD_HEIGHT - 8.0);
+                    ui.horizontal(|ui| match state.active_tab {
+                        RibbonTab::File => draw_file_ribbon(ui, &pal, state),
+                        RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
+                        RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
+                        RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
+                        RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
+                        RibbonTab::Data => draw_data_ribbon(ui, &pal, state),
+                        RibbonTab::Review => draw_review_ribbon(ui, &pal, state),
+                        RibbonTab::View => draw_view_ribbon(ui, &pal, state),
+                    });
                 });
         });
 
@@ -909,37 +906,109 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     let active_col = state.selection.anchor.col;
     let filter_on = state.wb.active_sheet().filter.enabled;
     let has_rules = state.wb.active_sheet().filter.has_active_rules();
+    let has_file = state.wb.file_path.is_some();
 
-    ribbon_group(ui, pal, "Verileri Al", |ui| {
-        if big_btn(ui, pal, Icon::OpenFolder, "Dosya", "Aç", false, false, true, "XLSX, XLSM, XLSB, XLS, CSV, TSV, ODS aç").clicked() {
+    // 1. Verileri Al ve Dönüştür
+    ribbon_group(ui, pal, "Verileri Al ve Dönüştür", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::OpenFolder,
+            "Verileri",
+            "Al",
+            false,
+            false,
+            true,
+            "XLSX, XLSM, XLSB, XLS, ODS çalışma kitabı aç (Ctrl+O)",
+        )
+        .clicked()
+        {
             state.start_open_file_dialog();
         }
-        if big_btn(ui, pal, Icon::Export, "Görünürleri", "Kaydet", false, false, true, "Aktif filtredeki görünür satırları dışa aktar").clicked() {
+        if big_btn(
+            ui,
+            pal,
+            Icon::CsvImport,
+            "Metin /",
+            "CSV'den",
+            false,
+            false,
+            true,
+            "Büyük CSV / TSV / TXT dosyasını otomatik ayırıcı ve Türkçe kodlamayla aç",
+        )
+        .clicked()
+        {
+            state.start_open_csv_dialog();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::Export,
+            "Görünürleri",
+            "Aktar",
+            false,
+            false,
+            true,
+            "Yalnızca aktif filtrede görünen satırları yeni XLSX veya CSV olarak kaydet",
+        )
+        .clicked()
+        {
             state.export_visible_dialog();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::UpdateSync,
+            "Tümünü",
+            "Yenile",
+            false,
+            false,
+            has_file,
+            "Açık dosyayı diskten yeniden yükle",
+        )
+        .clicked()
+        {
+            if let Some(p) = state.wb.file_path.clone() {
+                state.open_path_async(p);
+            }
         }
     });
 
+    // 2. Sırala ve Filtre Uygula (MS Excel Veri sekmesi ile birebir düzen!)
     ribbon_group(ui, pal, "Sırala ve Filtre Uygula", |ui| {
         ui.vertical(|ui| {
-            if small_row_btn(ui, pal, Icon::SortAsc, "A'dan Z'ye Sırala", true, "Seçili sütunu artan sırala").clicked() {
+            ui.add_space(4.0);
+            if mini_icon_btn(ui, pal, Icon::SortAsc, false, "Seçili sütunu A'dan Z'ye sırala").clicked() {
                 let t0 = std::time::Instant::now();
                 state.wb.sort_sheet(s_idx, active_col, true);
                 state.sync_formula_bar_from_selection();
                 state.status_message = format!("A'dan Z'ye sıralandı ({} ms)", t0.elapsed().as_millis());
             }
-            if small_row_btn(ui, pal, Icon::SortDesc, "Z'den A'ya Sırala", true, "Seçili sütunu azalan sırala").clicked() {
+            ui.add_space(4.0);
+            if mini_icon_btn(ui, pal, Icon::SortDesc, false, "Seçili sütunu Z'den A'ya sırala").clicked() {
                 let t0 = std::time::Instant::now();
                 state.wb.sort_sheet(s_idx, active_col, false);
                 state.sync_formula_bar_from_selection();
                 state.status_message = format!("Z'den A'ya sıralandı ({} ms)", t0.elapsed().as_millis());
             }
-            if small_row_btn(ui, pal, Icon::FilterClear, "Filtreyi Temizle", has_rules, "Tüm aktif sütun filtrelerini temizle").clicked() {
-                state.wb.clear_all_filters(s_idx);
-                state.scroll_y = 0.0;
-                state.sync_formula_bar_from_selection();
-                state.status_message = "Tüm filtreler temizlendi".to_string();
-            }
         });
+
+        if big_btn(
+            ui,
+            pal,
+            Icon::SortCustom,
+            "Sırala",
+            "",
+            state.sort_dialog.open,
+            false,
+            true,
+            "Özel Sıralama: sütun, yön ve başlık satırı seç",
+        )
+        .clicked()
+        {
+            state.sort_dialog.col = active_col;
+            state.sort_dialog.open = true;
+        }
 
         if big_btn(
             ui,
@@ -957,6 +1026,24 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.wb.toggle_autofilter(s_idx);
         }
 
+        ui.vertical(|ui| {
+            if small_row_btn(ui, pal, Icon::FilterClear, "Temizle", has_rules, "Tüm aktif sütun filtrelerini temizle").clicked() {
+                state.wb.clear_all_filters(s_idx);
+                state.scroll_y = 0.0;
+                state.sync_formula_bar_from_selection();
+                state.status_message = "Tüm filtreler temizlendi".to_string();
+            }
+            if small_row_btn(ui, pal, Icon::ReapplyFilter, "Yeniden Uygula", has_rules, "Aktif filtre kurallarını veriye yeniden uygula").clicked() {
+                let t0 = std::time::Instant::now();
+                state.wb.recompute_filter(s_idx);
+                state.sync_formula_bar_from_selection();
+                state.status_message = format!("Filtre yeniden uygulandı ({} ms)", t0.elapsed().as_millis());
+            }
+            if small_row_btn(ui, pal, Icon::FilterKeep, "Sadece Tut", has_rules, "Gizli satırları sil, yalnızca filtrelenenleri tut").clicked() {
+                state.execute_keep_only_filtered_rows();
+            }
+        });
+
         if big_btn(
             ui,
             pal,
@@ -966,58 +1053,143 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             false,
             true,
             has_rules,
-            "Aktif filtrede görünen satırları düşük RAM ile yerinde sıkıştırarak siler",
+            "Aktif filtrede görünen satırları düşük RAM ile anında siler (başlık korunur)",
         )
         .clicked()
         {
             state.confirm_delete_filtered_open = true;
         }
+    });
 
+    // 3. Veri Araçları
+    ribbon_group(ui, pal, "Veri Araçları", |ui| {
         if big_btn(
             ui,
             pal,
-            Icon::FilterKeep,
-            "Sadece",
-            "Filtreli Tut",
+            Icon::TextToColumns,
+            "Metni Sütuna",
+            "Dönüştür",
+            state.text_to_cols_dialog.open,
             false,
-            false,
-            has_rules,
-            "Gizli satırları siler, yalnızca filtrelenen satırları bırakır",
+            true,
+            "Seçili sütunu ayırıcıya (; , Tab |) göre yeni sütunlara böl",
         )
         .clicked()
         {
-            state.execute_keep_only_filtered_rows();
+            state.text_to_cols_dialog.col = active_col;
+            state.text_to_cols_dialog.open = true;
         }
-    });
 
-    ribbon_group(ui, pal, "Veri Araçları", |ui| {
         if big_btn(
             ui,
             pal,
             Icon::RemoveDuplicates,
             "Yinelenenleri",
             "Kaldır",
-            false,
+            state.remove_dups_dialog.open,
             false,
             true,
-            "Seçili sütun(lar)daki tekrar eden satırları kaldırır",
+            "Seçtiğin sütunlara göre tekrar eden satırları kaldır",
         )
         .clicked()
         {
+            let cc = state.wb.active_sheet().col_count();
             let (_, _, c0, c1) = state.selection.normalized();
-            let cols: Vec<usize> = (c0..=c1).collect();
-            let t0 = std::time::Instant::now();
-            let removed = state.wb.remove_duplicates(s_idx, &cols, true);
-            state.sync_formula_bar_from_selection();
-            state.refresh_ram_usage();
-            state.status_message = format!(
-                "{} yinelenen satır kaldırıldı ({} ms) — RAM: {:.0} MB",
-                removed,
-                t0.elapsed().as_millis(),
-                state.last_ram_mb
-            );
+            state.remove_dups_dialog.selected_cols =
+                (0..cc).map(|c| c >= c0 && c <= c1).collect();
+            state.remove_dups_dialog.open = true;
         }
-        if big_btn(ui, pal, Icon::Search, "Bul ve", "Değiştir", false, false, true, "Bul ve Değiştir (Ctrl+H)").clicked() {
+
+        ui.vertical(|ui| {
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::TrimClean,
+                "Boşlukları Temizle",
+                true,
+                "Seçili sütun(lar)daki baş/son ve fazla boşlukları temizler (KIRP)",
+            )
+            .clicked()
+            {
+                let (_, _, c0, c1) = state.selection.normalized();
+                let cols: Vec<usize> = (c0..=c1).collect();
+                let t0 = std::time::Instant::now();
+                let n = state.wb.trim_columns_whitespace(s_idx, &cols);
+                state.sync_formula_bar_from_selection();
+                state.status_message = format!(
+                    "{} hücrede fazla boşluk temizlendi ({} ms)",
+                    n,
+                    t0.elapsed().as_millis()
+                );
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::DeleteEmptyRows,
+                "Boş Satırları Sil",
+                true,
+                "Sayfadaki tamamen boş satırları tek tıkla siler (Ctrl+Z ile geri alınabilir)",
+            )
+            .clicked()
+            {
+                let t0 = std::time::Instant::now();
+                let n = state.wb.delete_empty_rows(s_idx);
+                state.sync_formula_bar_from_selection();
+                state.refresh_ram_usage();
+                state.status_message = format!(
+                    "{} boş satır silindi ({} ms) — RAM: {:.0} MB",
+                    n,
+                    t0.elapsed().as_millis(),
+                    state.last_ram_mb
+                );
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::DeleteRow,
+                "Seçili Satırı Sil",
+                true,
+                "Fareyle seçili görünür satır(lar)ı siler (Ctrl+-)",
+            )
+            .clicked()
+            {
+                state.delete_selected_rows();
+            }
+        });
+    });
+
+    // 4. Analiz ve Arama
+    ribbon_group(ui, pal, "Analiz", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::InfoStats,
+            "Sütun",
+            "Özeti",
+            state.col_summary_dialog.open,
+            false,
+            true,
+            "Seçili sütunun benzersiz sayısı, boş sayısı, toplam/ortalama ve en sık değerlerini göster",
+        )
+        .clicked()
+        {
+            state.col_summary_dialog.col = active_col;
+            state.col_summary_dialog.summary = state.wb.column_summary(s_idx, active_col, true);
+            state.col_summary_dialog.open = true;
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::Search,
+            "Bul ve",
+            "Değiştir",
+            state.find_dialog.open,
+            false,
+            true,
+            "Bul ve Değiştir (Ctrl+H)",
+        )
+        .clicked()
+        {
             state.find_dialog.open = true;
             state.find_dialog.replace_mode = true;
         }

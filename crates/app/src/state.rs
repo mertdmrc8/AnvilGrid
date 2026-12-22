@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use rustexcel_core::{
-    col_index_to_letters, AHashSet, CellValue, FindMatch, SelectionStats, UniqueColumnValues,
-    Workbook,
+    col_index_to_letters, AHashSet, CellValue, ColumnSummary, FindMatch, SelectionStats,
+    UniqueColumnValues, Workbook,
 };
 
 use crate::theme::{ExcelPalette, ThemeMode};
@@ -125,6 +125,76 @@ impl Default for FindDialogState {
     }
 }
 
+pub struct SortDialogState {
+    pub open: bool,
+    pub col: usize,
+    pub ascending: bool,
+    pub has_header: bool,
+}
+
+impl Default for SortDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            col: 0,
+            ascending: true,
+            has_header: true,
+        }
+    }
+}
+
+pub struct TextToColsDialogState {
+    pub open: bool,
+    pub col: usize,
+    pub delimiter_preset: usize, // 0=;, 1=,, 2=Tab, 3=Space, 4=|, 5=Custom
+    pub custom_delim: String,
+    pub has_header: bool,
+}
+
+impl Default for TextToColsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            col: 0,
+            delimiter_preset: 0,
+            custom_delim: "-".to_string(),
+            has_header: true,
+        }
+    }
+}
+
+pub struct RemoveDupsDialogState {
+    pub open: bool,
+    pub selected_cols: Vec<bool>,
+    pub has_header: bool,
+}
+
+impl Default for RemoveDupsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_cols: Vec::new(),
+            has_header: true,
+        }
+    }
+}
+
+pub struct ColSummaryDialogState {
+    pub open: bool,
+    pub col: usize,
+    pub summary: ColumnSummary,
+}
+
+impl Default for ColSummaryDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            col: 0,
+            summary: ColumnSummary::default(),
+        }
+    }
+}
+
 pub enum BgTaskResult {
     OpenedWorkbook {
         result: Result<Workbook, String>,
@@ -160,6 +230,10 @@ pub struct AppState {
     // Popups & Dialogs
     pub filter_popup: Option<FilterPopupState>,
     pub find_dialog: FindDialogState,
+    pub sort_dialog: SortDialogState,
+    pub text_to_cols_dialog: TextToColsDialogState,
+    pub remove_dups_dialog: RemoveDupsDialogState,
+    pub col_summary_dialog: ColSummaryDialogState,
     pub confirm_delete_filtered_open: bool,
     pub rename_sheet_modal: Option<(usize, String)>,
 
@@ -215,6 +289,10 @@ impl AppState {
             resizing_col: None,
             filter_popup: None,
             find_dialog: FindDialogState::default(),
+            sort_dialog: SortDialogState::default(),
+            text_to_cols_dialog: TextToColsDialogState::default(),
+            remove_dups_dialog: RemoveDupsDialogState::default(),
+            col_summary_dialog: ColSummaryDialogState::default(),
             confirm_delete_filtered_open: false,
             rename_sheet_modal: None,
             cached_stats: SelectionStats::default(),
@@ -318,6 +396,16 @@ impl AppState {
                 "Excel & Tablo Dosyaları",
                 &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
             )
+            .add_filter("Tüm Dosyalar", &["*"])
+            .pick_file()
+        {
+            self.open_path_async(path);
+        }
+    }
+
+    pub fn start_open_csv_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Metin / CSV Dosyaları", &["csv", "tsv", "txt"])
             .add_filter("Tüm Dosyalar", &["*"])
             .pick_file()
         {

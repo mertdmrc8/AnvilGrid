@@ -437,3 +437,45 @@ fn test_excel_workflow_filter_sort_mouse_select_delete_preserves_hidden_rows() {
     assert!(wb.undo());
     assert_eq!(wb.sheets[0].row_count, 40_001);
 }
+
+#[test]
+fn test_data_tools_text_to_columns_trim_empty_rows_and_summary() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Araclar");
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("AdSoyad".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("  Ali  ;  Yılmaz ".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(100), &mut wb.string_pool);
+    // Row 2 completely blank!
+    wb.sheets[0].set_cell_raw(3, 0, CellValue::Text("Ayşe;Demir".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 1, CellValue::Int(300), &mut wb.string_pool);
+    wb.sheets[0].finalize_dimensions();
+
+    // 1. Delete empty rows -> removes row 2
+    assert_eq!(wb.delete_empty_rows(0), 1);
+    assert_eq!(wb.sheets[0].row_count, 3);
+
+    // 2. Trim whitespace -> cleans "  Ali  ;  Yılmaz " -> "Ali ; Yılmaz"
+    assert_eq!(wb.trim_columns_whitespace(0, &[0]), 1);
+
+    // 3. Text to Columns by ";" -> adds 1 new column at index 1 (pushing Tutar to col 2)
+    let added = wb.split_column_by_delimiter(0, 0, ";", true);
+    assert_eq!(added, 1);
+    assert_eq!(wb.sheets[0].col_count(), 3);
+    let mut buf = String::new();
+    wb.sheets[0].format_cell_into(1, 0, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "Ali");
+    wb.sheets[0].format_cell_into(1, 1, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "Yılmaz");
+    wb.sheets[0].format_cell_into(1, 2, &wb.string_pool, &wb.style_table, &mut buf);
+    assert_eq!(buf, "100");
+
+    // 4. Column Summary on Tutar (now col 2)
+    let sum = wb.column_summary(0, 2, true);
+    assert_eq!(sum.numeric_count, 2);
+    assert!((sum.sum - 400.0).abs() < 1e-6);
+    assert!((sum.avg - 200.0).abs() < 1e-6);
+    assert!((sum.min - 100.0).abs() < 1e-6);
+    assert!((sum.max - 300.0).abs() < 1e-6);
+}

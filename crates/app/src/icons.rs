@@ -47,6 +47,12 @@ pub enum Icon {
     FilterKeep,
     Search,
     RemoveDuplicates,
+    TextToColumns,
+    SortCustom,
+    ReapplyFilter,
+    TrimClean,
+    DeleteEmptyRows,
+    CsvImport,
     // Formüller & Görünüm
     FunctionFx,
     GlobeLang,
@@ -352,6 +358,62 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, acc
             let red = Stroke::new((1.5 * u).clamp(1.2, 1.8), Color32::from_rgb(235, 85, 85));
             painter.line_segment([p(4.5, -1.0), p(8.0, 3.0)], red);
             painter.line_segment([p(8.0, -1.0), p(4.5, 3.0)], red);
+        }
+        Icon::TextToColumns => {
+            // Sol metin satırları -> sağda bölünmüş sütunlar (Excel Metni Sütunlara Dönüştür)
+            painter.line_segment([p(-7.5, -5.0), p(-1.5, -5.0)], st);
+            painter.line_segment([p(-7.5, -1.5), p(-2.5, -1.5)], st);
+            painter.line_segment([p(-7.5, 2.0), p(-1.5, 2.0)], st);
+            painter.line_segment([p(-4.0, 5.5), p(0.5, 5.5)], st_acc);
+            painter.line_segment([p(-1.5, 3.5), p(0.5, 5.5)], st_acc);
+            painter.line_segment([p(-1.5, 7.5), p(0.5, 5.5)], st_acc);
+            let col_r = Rect::from_min_max(p(2.0, -6.5), p(7.5, 6.5));
+            painter.rect_stroke(col_r, 0.0, st_acc, egui::StrokeKind::Inside);
+            painter.line_segment([p(2.0, -2.0), p(7.5, -2.0)], st);
+            painter.line_segment([p(2.0, 2.5), p(7.5, 2.5)], st);
+        }
+        Icon::SortCustom => {
+            let l = Rect::from_min_max(p(-7.5, -6.5), p(-0.5, 6.5));
+            let r = Rect::from_min_max(p(0.5, -6.5), p(7.5, 6.5));
+            painter.rect_stroke(l, 1.0, st, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, 1.0, st_acc, egui::StrokeKind::Inside);
+            painter.text(p(-4.0, -2.5), Align2::CENTER_CENTER, "Z", bold_font(s * 0.36), color);
+            painter.text(p(-4.0, 3.0), Align2::CENTER_CENTER, "A", bold_font(s * 0.36), color);
+            painter.text(p(4.0, -2.5), Align2::CENTER_CENTER, "A", bold_font(s * 0.36), accent);
+            painter.text(p(4.0, 3.0), Align2::CENTER_CENTER, "Z", bold_font(s * 0.36), accent);
+        }
+        Icon::ReapplyFilter => {
+            let funnel = vec![
+                p(-7.5, -6.5),
+                p(4.5, -6.5),
+                p(0.0, 0.0),
+                p(0.0, 6.0),
+                p(-3.0, 4.5),
+                p(-3.0, 0.0),
+            ];
+            painter.add(Shape::closed_line(funnel, st));
+            painter.circle_stroke(p(4.5, 4.0), 3.0 * u, st_acc);
+        }
+        Icon::TrimClean => {
+            painter.line_segment([p(-6.5, -5.0), p(6.5, -5.0)], st);
+            painter.line_segment([p(-4.0, 0.0), p(4.0, 0.0)], st_acc);
+            painter.line_segment([p(-6.5, 5.0), p(6.5, 5.0)], st);
+            painter.line_segment([p(-7.5, 0.0), p(-5.0, 0.0)], st_acc);
+            painter.line_segment([p(5.0, 0.0), p(7.5, 0.0)], st_acc);
+        }
+        Icon::DeleteEmptyRows => {
+            let r1 = Rect::from_min_max(p(-7.0, -6.5), p(7.0, -2.5));
+            let r2 = Rect::from_min_max(p(-7.0, -1.0), p(7.0, 3.0));
+            let r3 = Rect::from_min_max(p(-7.0, 4.0), p(7.0, 7.5));
+            painter.rect_stroke(r1, 0.0, st, egui::StrokeKind::Inside);
+            painter.rect_stroke(r2, 0.0, Stroke::new(1.1_f32, Color32::from_rgb(230, 80, 80)), egui::StrokeKind::Inside);
+            painter.rect_stroke(r3, 0.0, st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-3.0, 1.0), p(3.0, 1.0)], Stroke::new(1.5_f32, Color32::from_rgb(230, 80, 80)));
+        }
+        Icon::CsvImport => {
+            let r = Rect::from_min_max(p(-6.5, -7.5), p(6.5, 7.5));
+            painter.rect_stroke(r, 1.0, st, egui::StrokeKind::Inside);
+            painter.text(p(0.0, 1.0), Align2::CENTER_CENTER, "CSV", bold_font(s * 0.36), accent);
         }
         Icon::FunctionFx => {
             painter.text(c, Align2::CENTER_CENTER, "fx", bold_font(s * 0.66), accent);

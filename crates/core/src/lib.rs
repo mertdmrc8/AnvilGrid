@@ -25,7 +25,10 @@ pub use filter::{
     extract_unique_values_cascading, ColumnFilterRule, FilterCondition, SheetFilter,
     UniqueColumnValues,
 };
-pub use sheet::{FindMatch, SelectionStats, Sheet, Workbook, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT};
+pub use sheet::{
+    ColumnSummary, FindMatch, SelectionStats, Sheet, Workbook, DEFAULT_COL_WIDTH,
+    DEFAULT_ROW_HEIGHT,
+};
 pub use string_pool::StringPool;
 pub use style::{CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId, StyleTable};
 pub use undo::{UndoAction, UndoStack};
