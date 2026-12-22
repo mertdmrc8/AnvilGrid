@@ -1122,4 +1122,296 @@ mod ui_smoke_tests {
         state.active_tab = RibbonTab::Home;
         run_frame(&ctx, &mut state, vec![]);
     }
+
+    /// Çizilen egui şekil ağacı içinden belirli renkteki tüm dikdörtgenleri toplar.
+    fn collect_filled_rects_with_color(
+        shapes: &[egui::epaint::ClippedShape],
+        target: egui::Color32,
+        out: &mut Vec<Rect>,
+    ) {
+        fn walk(shape: &egui::Shape, target: egui::Color32, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == target => out.push(r.rect),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, target, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            walk(&cs.shape, target, out);
+        }
+    }
+
+    #[test]
+    fn test_ui_v7_0_1_tall_row_rendering_and_hit_testing() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // Kullanıcının bildirdiği birebir senaryo: Satır 15 (indeks 14) yüksekliği 150 px ve tam satır seçili!
+        state.wb.active_sheet_mut().set_row_height(14, 150.0);
+        state.wb.set_cell_with_undo(0, 14, 0, CellValue::Text("Uzun Satır 15".into()));
+        state.wb.set_cell_with_undo(0, 15, 0, CellValue::Text("Satır 16".into()));
+        state.selection.anchor = state::CellCoord { row: 14, col: 0 };
+        state.selection.focus = state::CellCoord { row: 14, col: 25 };
+        state.is_full_row_selection = true;
+
+        // İlk kare ile yerleşimi oturt, ikinci karede üretilen gerçek çizim şekillerini denetle!
+        run_frame(&ctx, &mut state, vec![]);
+        let out = run_frame_with_input(&ctx, &mut state, RawInput::default());
+        let pal = state.palette();
+
+        let mut sel_rects = Vec::new();
+        collect_filled_rects_with_color(&out.shapes, pal.selection_fill, &mut sel_rects);
+        assert!(
+            !sel_rects.is_empty(),
+            "Satır 15 için seçim dolgu dikdörtgeni çizilmedi!"
+        );
+        let max_sel_h = sel_rects
+            .iter()
+            .map(|r| r.height())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_sel_h >= 149.0,
+            "Satır 15 seçim dolgusu tam 150px yüksekliğinde çizilmedi (bulunan: {:.1}px) — siyah boşluk hatası!",
+            max_sel_h
+        );
+
+        let mut hdr_rects = Vec::new();
+        collect_filled_rects_with_color(&out.shapes, pal.header_active_bg, &mut hdr_rects);
+        let row15_hdr = hdr_rects
+            .iter()
+            .find(|r| r.width() <= 60.0 && r.height() >= 149.0)
+            .copied()
+            .expect("Satır 15 başlığı tam 150px yüksekliğinde çizilmedi!");
+
+        // Satır 15'in ALT YARISINA (üstten +120px aşağıya, 22px'nin çok ötesine!) tıkla → Satır 15 (indeks 14) seçilmeli!
+        let click_lower_half = Pos2::new(120.0, row15_hdr.min.y + 120.0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(click_lower_half)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: click_lower_half,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: click_lower_half,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.selection.anchor.row, 14,
+            "150px satırın alt yarısına tıklamak satır 15'i (indeks 14) seçmedi!"
+        );
+
+        // Satır 15'in hemen altına (+156px) tıkla → kesintisiz şekilde Satır 16 (indeks 15) seçilmeli!
+        let click_row16 = Pos2::new(120.0, row15_hdr.min.y + 156.0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(click_row16)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: click_row16,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: click_row16,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.selection.anchor.row, 15,
+            "Satır 15'in hemen altındaki tık Satır 16'yı (indeks 15) seçmedi!"
+        );
+
+        // Dondurulmuş özel yüksek satır + kaydırma testi (0 panik, 0 üst üste binme)
+        state.wb.active_sheet_mut().freeze_rows = 1;
+        state.wb.active_sheet_mut().set_row_height(0, 48.0);
+        for sy in [0.0, 120.0, 280.0, 360.0, 520.0, 0.0] {
+            state.scroll_y = sy;
+            run_frame(&ctx, &mut state, vec![]);
+        }
+    }
+
+    #[test]
+    fn test_ui_v7_0_1_row_drag_resize_multi_select_and_autofit() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        state.wb.mark_clean();
+
+        // Satır 1 (indeks 0) seçili olsun ki başlık kutusunun tam ekran Y koordinatını okuyalım
+        state.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = state::CellCoord { row: 0, col: 0 };
+        run_frame(&ctx, &mut state, vec![]);
+        let out = run_frame_with_input(&ctx, &mut state, RawInput::default());
+        let pal = state.palette();
+
+        let mut hdr_rects = Vec::new();
+        collect_filled_rects_with_color(&out.shapes, pal.header_active_bg, &mut hdr_rects);
+        let row0_hdr = hdr_rects
+            .iter()
+            .find(|r| r.width() <= 60.0 && (r.height() - 22.0).abs() <= 2.0)
+            .copied()
+            .expect("Satır 1 başlık dikdörtgeni bulunamadı!");
+
+        // 1. Satır 1 alt kenarına fareyi getir → ResizeVertical imleci çıkmalı!
+        let border_pos = Pos2::new(row0_hdr.center().x, row0_hdr.max.y);
+        let hover_out = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::PointerMoved(border_pos)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            hover_out.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeVertical,
+            "Satır başlığı alt kenarında dikey boyutlandırma imleci görünmedi!"
+        );
+
+        // 2. Basılı tutup +68px aşağı sürükle (22px → 90px)
+        let drag_target = Pos2::new(border_pos.x, border_pos.y + 68.0);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(border_pos),
+                Event::PointerButton {
+                    pos: border_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(state.resizing_row.is_some(), "Satır sürükleme başlamadı!");
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(drag_target)]);
+        let h_after_drag = state.wb.active_sheet().row_height(0);
+        assert!(
+            (h_after_drag - 90.0).abs() <= 2.0,
+            "Sürüklenen satır yüksekliği ~90px olmalıydı, bulunan: {:.1}px",
+            h_after_drag
+        );
+        assert!(state.wb.dirty, "Satır yüksekliği değişince dirty işaretlenmedi!");
+
+        // Bırak → sürükleme bitmeli
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: drag_target,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(state.resizing_row.is_none(), "Fare bırakılınca sürükleme bitmedi!");
+
+        // 3. Çoklu satır seçimi (Satır 2..=4) ile tek sürüklemede tüm seçili satırları uzat!
+        state.selection.anchor = state::CellCoord { row: 1, col: 0 };
+        state.selection.focus = state::CellCoord { row: 3, col: 25 };
+        state.is_full_row_selection = true;
+        run_frame(&ctx, &mut state, vec![]);
+        let row1_bottom_y = row0_hdr.min.y + h_after_drag.round() + 22.0;
+        let r1_border = Pos2::new(row0_hdr.center().x, row1_bottom_y);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(r1_border)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: r1_border,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let r1_drag = Pos2::new(r1_border.x, r1_border.y + 40.0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(r1_drag)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: r1_drag,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        for r in 1..=3 {
+            let rh = state.wb.active_sheet().row_height(r);
+            assert!(
+                (rh - 62.0).abs() <= 2.0,
+                "Çoklu seçili satır {} ~62px olmalıydı, bulunan: {:.1}px",
+                r + 1,
+                rh
+            );
+        }
+
+        // 4. Satır otomatik sığdırma (auto_fit_row): çok satırlı 16pt metin → genişler, boş satır → 22px'e döner
+        state.wb.set_cell_with_undo(
+            0,
+            4,
+            0,
+            CellValue::Text("Birinci satır\nİkinci satır\nÜçüncü satır".into()),
+        );
+        state.wb.apply_style_to_range(0, 4, 4, 0, 0, |st| {
+            st.font_size = 16;
+            st.wrap_text = true;
+        });
+        state.wb.active_sheet_mut().set_row_height(4, 18.0);
+        let fitted = {
+            let pool = &state.wb.string_pool;
+            let st = &state.wb.style_table;
+            state.wb.sheets[0].auto_fit_row(4, pool, st)
+        };
+        assert!(
+            fitted >= 65.0,
+            "3 satırlı 16pt hücre için auto_fit_row >= 65px olmalıydı, bulunan: {:.1}px",
+            fitted
+        );
+
+        // Boş ama 140px uzatılmış satırda auto_fit_row varsayılan 22px'e geri döndürmeli
+        state.wb.active_sheet_mut().set_row_height(8, 140.0);
+        let reset_h = {
+            let pool = &state.wb.string_pool;
+            let st = &state.wb.style_table;
+            state.wb.sheets[0].auto_fit_row(8, pool, st)
+        };
+        assert!((reset_h - 22.0).abs() < 0.5);
+
+        // 5. XLSX kayıt & geri yükleme doğrulaması (özel satır yükseklikleri dosyaya yazılıp okunmalı)
+        let tmp = std::env::temp_dir().join("rustexcel_v701_row_heights.xlsx");
+        rustexcel_io::save_workbook(&state.wb, &tmp).expect("XLSX kaydı başarısız!");
+        let loaded = rustexcel_io::open_workbook(&tmp).expect("XLSX yükleme başarısız!");
+        let _ = std::fs::remove_file(&tmp);
+        let loaded_h0 = loaded.sheets[0].row_height(0);
+        assert!(
+            (loaded_h0 - h_after_drag).abs() <= 2.5,
+            "XLSX geri yüklemede satır 1 yüksekliği korunmadı (beklenen {:.1}, okunan {:.1})",
+            h_after_drag,
+            loaded_h0
+        );
+    }
 }

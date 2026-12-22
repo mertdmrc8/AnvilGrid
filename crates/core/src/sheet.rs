@@ -830,6 +830,52 @@ impl Sheet {
         self.set_col_width(col, max_px.clamp(48.0, 420.0));
     }
 
+    /// Belirtilen satırın yüksekliğini içerdiği en büyük fonta, satır sonlarına (`\n`)
+    /// ve metin kaydırmaya (`wrap_text`) göre otomatik ayarlar; yeni yüksekliği döndürür.
+    pub fn auto_fit_row(
+        &mut self,
+        row: usize,
+        pool: &StringPool,
+        style_table: &StyleTable,
+    ) -> f32 {
+        let mut max_px = DEFAULT_ROW_HEIGHT;
+        let mut buf = String::with_capacity(64);
+        if row < self.row_count {
+            for c in 0..self.columns.len() {
+                if self.columns[c].is_cell_empty(row) {
+                    continue;
+                }
+                self.format_cell_into(row, c, pool, style_table, &mut buf);
+                if buf.is_empty() {
+                    continue;
+                }
+                let sid = self.get_style_id(row, c);
+                let st = style_table.get(sid);
+                let fsize = (st.font_size as f32).max(8.0);
+                let line_h = fsize * 1.45;
+                let col_w = (self.col_width(c) - 12.0).max(24.0);
+                let char_w = (fsize * 0.62).max(4.0);
+                let chars_per_line = (col_w / char_w).floor().max(1.0) as usize;
+                let mut lines = 0usize;
+                for part in buf.split('\n') {
+                    if st.wrap_text {
+                        let len = part.chars().count();
+                        lines += len.max(1).div_ceil(chars_per_line);
+                    } else {
+                        lines += 1;
+                    }
+                }
+                let est = (lines.max(1) as f32 * line_h) + 8.0;
+                if est > max_px {
+                    max_px = est;
+                }
+            }
+        }
+        let final_h = max_px.clamp(DEFAULT_ROW_HEIGHT, 320.0);
+        self.set_row_height(row, final_h);
+        final_h
+    }
+
     pub fn heap_bytes(&self) -> usize {
         let cols: usize = self.columns.iter().map(|c| c.heap_bytes()).sum();
         let styles: usize = self.styles.iter().map(|s| s.heap_bytes()).sum();

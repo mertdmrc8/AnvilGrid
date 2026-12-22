@@ -575,8 +575,10 @@ pub struct AppState {
     pub name_box_buffer: String,
     pub formula_bar_focused: bool,
 
-    // Column resizing
+    // Column & row resizing
     pub resizing_col: Option<(usize, f32, f32)>,
+    /// Aktif satır yüksekliği sürükleme durumu: `(görsel_satır, fiziksel_satır, başlangıç_y, başlangıç_yükseklik_px)`.
+    pub resizing_row: Option<(usize, usize, f32, f32)>,
 
     // Popups & Dialogs
     pub filter_popup: Option<FilterPopupState>,
@@ -694,6 +696,7 @@ impl AppState {
             name_box_buffer: "A1".to_string(),
             formula_bar_focused: false,
             resizing_col: None,
+            resizing_row: None,
             filter_popup: None,
             find_dialog: FindDialogState::default(),
             sort_dialog: SortDialogState::default(),

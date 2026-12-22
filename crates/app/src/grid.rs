@@ -5,9 +5,169 @@
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use rustexcel_core::{
-    col_index_to_letters, BorderLine, CellBorders, CellValue, CondFormatCache, HAlign,
+    col_index_to_letters, BorderLine, CellBorders, CellValue, CondFormatCache, HAlign, Sheet,
     ValidationKind, DEFAULT_ROW_HEIGHT,
 };
+
+/// Özel satır yükseklikleri ve gizli satırlar için O(K) hassas dikey konum hesaplayıcısı
+/// (`K = özel yüklü + gizli satır sayısı`; 1.048.576+ satırda bile mikrosaniye hızında çalışır).
+struct RowMetrics {
+    freeze_rows: usize,
+    vis_rows_total: usize,
+    default_row_h: f32,
+    /// Sabitlenmiş (dondurulmuş) satırlar: `(görsel_satır, cells_rect.min.y'den_ofset, yükseklik_px)`.
+    frozen_rows: Vec<(usize, f32, f32)>,
+    frozen_h: f32,
+    /// Kaydırılabilir alandaki varsayılan dışı yüksekliğe sahip satırlar (gizli=0.0 veya özel yükseklik), `vr` artan sıralı.
+    special_scroll_rows: Vec<(usize, f32)>,
+    total_scrollable_h: f64,
+}
+
+impl RowMetrics {
+    #[inline]
+    fn row_pixel_height(sheet: &Sheet, phys_row: usize, zoom: f32, default_row_h: f32) -> f32 {
+        if sheet.is_row_hidden(phys_row) {
+            0.0
+        } else if let Some(&h) = sheet.row_heights.get(&(phys_row as u32)) {
+            (h * zoom).round().max(1.0)
+        } else {
+            default_row_h
+        }
+    }
+
+    fn build(sheet: &Sheet, vis_rows_total: usize, freeze_rows: usize, zoom: f32, default_row_h: f32) -> Self {
+        let mut frozen_rows = Vec::with_capacity(freeze_rows);
+        let mut frozen_h = 0.0_f32;
+        for fr in 0..freeze_rows.min(vis_rows_total) {
+            let pr = sheet.filter.physical_row(fr).unwrap_or(fr);
+            let rh = Self::row_pixel_height(sheet, pr, zoom, default_row_h);
+            if rh > 0.0 {
+                frozen_rows.push((fr, frozen_h, rh));
+                frozen_h += rh;
+            }
+        }
+
+        let mut special_scroll_rows: Vec<(usize, f32)> = Vec::new();
+        let has_specials = !sheet.row_heights.is_empty() || !sheet.hidden_rows.is_empty();
+        if has_specials {
+            if !sheet.filter.has_active_rules() {
+                // Filtre yok: görsel satır == fiziksel satır → O(K log K) tarama!
+                let mut indices: Vec<usize> = Vec::with_capacity(
+                    sheet.row_heights.len() + sheet.hidden_rows.len(),
+                );
+                for &pr in sheet.row_heights.keys() {
+                    let vr = pr as usize;
+                    if vr >= freeze_rows && vr < vis_rows_total {
+                        indices.push(vr);
+                    }
+                }
+                for &pr in &sheet.hidden_rows {
+                    let vr = pr as usize;
+                    if vr >= freeze_rows && vr < vis_rows_total {
+                        indices.push(vr);
+                    }
+                }
+                indices.sort_unstable();
+                indices.dedup();
+                for vr in indices {
+                    let rh = Self::row_pixel_height(sheet, vr, zoom, default_row_h);
+                    if (rh - default_row_h).abs() > 0.01 {
+                        special_scroll_rows.push((vr, rh));
+                    }
+                }
+            } else {
+                // Aktif filtrede görünür fiziksel satırları tara
+                for (vr, &pr_u32) in sheet.filter.visible_rows.iter().enumerate() {
+                    if vr < freeze_rows || vr >= vis_rows_total {
+                        continue;
+                    }
+                    if sheet.row_heights.contains_key(&pr_u32) || sheet.hidden_rows.contains(&pr_u32) {
+                        let rh = Self::row_pixel_height(sheet, pr_u32 as usize, zoom, default_row_h);
+                        if (rh - default_row_h).abs() > 0.01 {
+                            special_scroll_rows.push((vr, rh));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut total_scrollable_h =
+            vis_rows_total.saturating_sub(freeze_rows) as f64 * default_row_h as f64;
+        for &(_, rh) in &special_scroll_rows {
+            total_scrollable_h += rh as f64 - default_row_h as f64;
+        }
+        total_scrollable_h = total_scrollable_h.max(0.0);
+
+        Self {
+            freeze_rows,
+            vis_rows_total,
+            default_row_h,
+            frozen_rows,
+            frozen_h,
+            special_scroll_rows,
+            total_scrollable_h,
+        }
+    }
+
+    #[inline]
+    fn total_content_h(&self) -> f64 {
+        self.frozen_h as f64 + self.total_scrollable_h
+    }
+
+    /// Kaydırılabilir alandaki `target_vr` satırının üst Y konumunu (piksel) döndürür.
+    fn scroll_row_top_y(&self, target_vr: usize) -> f64 {
+        if target_vr <= self.freeze_rows {
+            return 0.0;
+        }
+        let mut y = (target_vr - self.freeze_rows) as f64 * self.default_row_h as f64;
+        for &(vr, rh) in &self.special_scroll_rows {
+            if vr >= target_vr {
+                break;
+            }
+            y += rh as f64 - self.default_row_h as f64;
+        }
+        y.max(0.0)
+    }
+
+    /// Verilen `scroll_y` konumundaki ilk görünür kaydırılabilir satırı ve onun üst Y konumunu döndürür.
+    fn row_at_scroll_y(&self, scroll_y: f64) -> (usize, f64) {
+        let scroll_y = scroll_y.max(0.0);
+        if self.vis_rows_total <= self.freeze_rows {
+            return (self.freeze_rows, 0.0);
+        }
+        let def = self.default_row_h as f64;
+        if self.special_scroll_rows.is_empty() {
+            let off = (scroll_y / def).floor().max(0.0) as usize;
+            let vr = (self.freeze_rows + off).min(self.vis_rows_total - 1);
+            return (vr, (vr - self.freeze_rows) as f64 * def);
+        }
+
+        let mut cur_vr = self.freeze_rows;
+        let mut cur_y = 0.0_f64;
+        for &(spec_vr, spec_h) in &self.special_scroll_rows {
+            let normal_count = spec_vr.saturating_sub(cur_vr);
+            let normal_span = normal_count as f64 * def;
+            if scroll_y < cur_y + normal_span {
+                let off = ((scroll_y - cur_y) / def).floor().max(0.0) as usize;
+                let vr = (cur_vr + off).min(self.vis_rows_total - 1);
+                return (vr, cur_y + off as f64 * def);
+            }
+            cur_y += normal_span;
+            if spec_h > 0.0 && scroll_y < cur_y + spec_h as f64 {
+                return (spec_vr, cur_y);
+            }
+            cur_y += spec_h as f64;
+            cur_vr = spec_vr + 1;
+        }
+
+        if cur_vr >= self.vis_rows_total {
+            return (self.vis_rows_total - 1, cur_y);
+        }
+        let off = ((scroll_y - cur_y) / def).floor().max(0.0) as usize;
+        let vr = (cur_vr + off).min(self.vis_rows_total - 1);
+        (vr, cur_y + (vr - cur_vr) as f64 * def)
+    }
+}
 
 use crate::context_menu::{collect_column_pick_list, ContextMenuState, ContextMenuTarget};
 use crate::filter_popup::open_filter_popup;
@@ -64,8 +224,15 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         )
     };
 
-    // 64-bit sanal kaydırma sınırları (1.048.576+ satırda hassasiyet kaybı olmaz)
-    let total_content_h = vis_rows_total as f64 * row_h as f64;
+    // 64-bit sanal kaydırma sınırları ve özel satır yüksekliği metrikleri (O(K), 1M+ satırda anlık)
+    let row_metrics = RowMetrics::build(
+        state.wb.active_sheet(),
+        vis_rows_total,
+        freeze_rows,
+        zoom,
+        row_h,
+    );
+    let total_content_h = row_metrics.total_content_h();
     let total_content_w: f64 = {
         let sheet = state.wb.active_sheet();
         (0..col_count)
@@ -74,7 +241,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             .sum()
     };
 
-    let max_scroll_y = (total_content_h - cells_rect.height() as f64).max(0.0);
+    let scrollable_viewport_h = (cells_rect.height() - row_metrics.frozen_h).max(1.0) as f64;
+    let max_scroll_y = (row_metrics.total_scrollable_h - scrollable_viewport_h).max(0.0);
     let max_scroll_x = (total_content_w - cells_rect.width() as f64).max(0.0);
     state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
     state.scroll_x = state.scroll_x.clamp(0.0, max_scroll_x);
@@ -123,45 +291,27 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Görünür satırları hesapla (manuel gizlenen satırları atlar, özel satır yüksekliğini uygular)
-    let frozen_h = freeze_rows as f32 * row_h;
-    let first_scroll_row = ((state.scroll_y / row_h as f64).floor() as usize).max(freeze_rows);
-    let visible_row_slots = ((cells_rect.height() / row_h).ceil() as usize) + 2;
-
-    let mut visible_rows_layout: Vec<(usize, f32)> = Vec::with_capacity(visible_row_slots + 2);
-    for fr in 0..freeze_rows {
-        visible_rows_layout.push((fr, (cells_rect.min.y + fr as f32 * row_h).round()));
+    // Görünür satırları kesin `(görsel_satır, ekran_y, satır_yüksekliği_px)` olarak hesapla
+    let frozen_h = row_metrics.frozen_h;
+    let visible_row_slots = ((cells_rect.height() / row_h).ceil() as usize) + 4;
+    let mut visible_rows_layout: Vec<(usize, f32, f32)> = Vec::with_capacity(visible_row_slots + 2);
+    for &(fr, rel_y, rh) in &row_metrics.frozen_rows {
+        visible_rows_layout.push((fr, (cells_rect.min.y + rel_y).round(), rh));
     }
-    let has_hidden_rows = !state.wb.active_sheet().hidden_rows.is_empty();
-    let has_custom_heights = !state.wb.active_sheet().row_heights.is_empty();
-    if !has_hidden_rows && !has_custom_heights {
-        for i in 0..visible_row_slots {
-            let vr = first_scroll_row + i;
-            if vr >= vis_rows_total {
-                break;
-            }
-            let sy = (cells_rect.min.y
-                + frozen_h
-                + ((vr - freeze_rows) as f64 * row_h as f64 - state.scroll_y) as f32)
-                .round();
-            if sy > cells_rect.max.y {
-                break;
-            }
-            if sy + row_h >= cells_rect.min.y + frozen_h {
-                visible_rows_layout.push((vr, sy));
-            }
-        }
-    } else {
+    {
         let sheet = state.wb.active_sheet();
-        let mut cur_y = cells_rect.min.y + frozen_h - (state.scroll_y % row_h as f64) as f32;
-        let mut vr = first_scroll_row;
+        let (mut vr, first_row_y) = row_metrics.row_at_scroll_y(state.scroll_y);
+        let mut cur_y = cells_rect.min.y + frozen_h + (first_row_y - state.scroll_y) as f32;
+        let scroll_top_y = cells_rect.min.y + frozen_h;
+        let max_emitted = visible_row_slots + 64;
         let mut emitted = 0usize;
-        while vr < vis_rows_total && cur_y <= cells_rect.max.y && emitted < visible_row_slots + 32 {
+        while vr < vis_rows_total && cur_y <= cells_rect.max.y && emitted < max_emitted {
             let pr = sheet.filter.physical_row(vr).unwrap_or(vr);
-            if !sheet.is_row_hidden(pr) {
-                let rh = (sheet.row_height(pr) * zoom).round();
-                if cur_y + rh >= cells_rect.min.y + frozen_h {
-                    visible_rows_layout.push((vr, cur_y.round()));
+            let rh = RowMetrics::row_pixel_height(sheet, pr, zoom, row_h);
+            if rh > 0.0 {
+                let sy = cur_y.round();
+                if sy + rh >= scroll_top_y {
+                    visible_rows_layout.push((vr, sy, rh));
                     emitted += 1;
                 }
                 cur_y += rh;
@@ -182,7 +332,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         zoom,
         filter_enabled,
         header_row,
-        freeze_rows,
+        &row_metrics,
         &visible_cols,
         &visible_rows_layout,
         vis_rows_total,
@@ -195,6 +345,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         state,
         cells_rect,
         row_h,
+        zoom,
+        &row_metrics,
         vis_rows_total,
         col_count,
         max_scroll_y,
@@ -220,15 +372,25 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_comment: Option<(Pos2, String)> = None;
     let cell_painter = ui.painter_at(cells_rect);
+    let scroll_cells_clip = Rect::from_min_max(
+        Pos2::new(cells_rect.min.x, cells_rect.min.y + frozen_h),
+        cells_rect.max,
+    );
+    let scroll_cell_painter = ui.painter_at(scroll_cells_clip);
     let mut text_buf = String::with_capacity(64);
     let mut cf_buf = String::with_capacity(64);
 
-    for &(vr, sy) in &visible_rows_layout {
+    for &(vr, sy, rh) in &visible_rows_layout {
+        let row_painter = if vr < freeze_rows {
+            &cell_painter
+        } else {
+            &scroll_cell_painter
+        };
         let phys_row = state.wb.active_sheet().filter.physical_row(vr);
         let is_header_row = filter_enabled && phys_row == Some(header_row);
 
         for &(c, sx, cw) in &visible_cols {
-            let mut rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(cw, row_h));
+            let mut rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(cw, rh));
             let mut is_merged_origin = false;
             if let Some(pr) = phys_row {
                 let sheet = state.wb.active_sheet();
@@ -240,10 +402,13 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     }
                     is_merged_origin = true;
                     let merged_w: f32 = (mc0..=mc1)
+                        .filter(|&mc| !sheet.is_col_hidden(mc))
                         .map(|mc| (sheet.col_width(mc) * zoom).round())
                         .sum();
-                    let merged_h = (mr1 - mr0 + 1) as f32 * row_h;
-                    rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(merged_w, merged_h));
+                    let merged_h: f32 = (mr0..=mr1)
+                        .map(|mr| RowMetrics::row_pixel_height(sheet, mr, zoom, row_h))
+                        .sum();
+                    rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(merged_w, merged_h.max(rh)));
                 }
             }
             let mut bg = pal.grid_bg;
@@ -254,6 +419,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             let mut is_bold = false;
             let mut is_italic = false;
             let mut is_underline = false;
+            let mut wrap_text = false;
             let mut borders = CellBorders::default();
             let mut data_bar: Option<(f32, Color32)> = None;
 
@@ -280,6 +446,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     is_bold = st.bold;
                     is_italic = st.italic;
                     is_underline = st.underline;
+                    wrap_text = st.wrap_text;
                     borders = st.borders;
                 }
 
@@ -316,7 +483,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             }
 
             if bg != pal.grid_bg || is_merged_origin {
-                cell_painter.rect_filled(rect, 0.0, bg);
+                row_painter.rect_filled(rect, 0.0, bg);
             }
 
             if let Some((frac, bar_col)) = data_bar {
@@ -325,22 +492,22 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     Pos2::new(rect.min.x + 2.0, rect.min.y + 2.0),
                     Vec2::new(bar_w, (rect.height() - 4.0).max(2.0)),
                 );
-                cell_painter.rect_filled(bar_rect, 2.0, bar_col);
+                row_painter.rect_filled(bar_rect, 2.0, bar_col);
             }
 
             let in_extra_row = state.selected_extra_rows.contains(&vr);
             if in_extra_row || (vr >= sel_r0 && vr <= sel_r1 && c >= sel_c0 && c <= sel_c1) {
                 if in_extra_row || !(vr == state.selection.anchor.row && c == state.selection.anchor.col) {
-                    cell_painter.rect_filled(rect, 0.0, pal.selection_fill);
+                    row_painter.rect_filled(rect, 0.0, pal.selection_fill);
                 }
             }
 
             if state.show_gridlines {
-                cell_painter.line_segment(
+                row_painter.line_segment(
                     [rect.right_top(), rect.right_bottom()],
                     Stroke::new(1.0_f32, pal.grid_line),
                 );
-                cell_painter.line_segment(
+                row_painter.line_segment(
                     [rect.left_bottom(), rect.right_bottom()],
                     Stroke::new(1.0_f32, pal.grid_line),
                 );
@@ -357,10 +524,10 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                             Color32::from_rgb(20, 20, 20)
                         }
                     });
-                paint_cell_border_side(&cell_painter, rect.left_top(), rect.right_top(), borders.top, bcol, true);
-                paint_cell_border_side(&cell_painter, rect.left_bottom(), rect.right_bottom(), borders.bottom, bcol, true);
-                paint_cell_border_side(&cell_painter, rect.left_top(), rect.left_bottom(), borders.left, bcol, false);
-                paint_cell_border_side(&cell_painter, rect.right_top(), rect.right_bottom(), borders.right, bcol, false);
+                paint_cell_border_side(row_painter, rect.left_top(), rect.right_top(), borders.top, bcol, true);
+                paint_cell_border_side(row_painter, rect.left_bottom(), rect.right_bottom(), borders.bottom, bcol, true);
+                paint_cell_border_side(row_painter, rect.left_top(), rect.left_bottom(), borders.left, bcol, false);
+                paint_cell_border_side(row_painter, rect.right_top(), rect.right_bottom(), borders.right, bcol, false);
             }
 
             if let Some(pr) = phys_row {
@@ -447,18 +614,28 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     let fid = state
                         .fonts
                         .resolve_cell_font(&font_name, is_bold, is_italic, font_size as f32 * zoom);
-                    let clipped = cell_painter.with_clip_rect(rect.shrink2(Vec2::new(2.0, 0.0)));
-                    let galley = clipped.layout_no_wrap(text_buf.clone(), fid, fg);
+                    let clipped = row_painter.with_clip_rect(
+                        rect.shrink2(Vec2::new(2.0, 1.0)).intersect(row_painter.clip_rect()),
+                    );
+                    let galley = if wrap_text {
+                        let wrap_w = (rect.width() - right_pad - 6.0).max(16.0);
+                        clipped.layout(text_buf.clone(), fid, fg, wrap_w)
+                    } else if text_buf.contains('\n') {
+                        clipped.layout(text_buf.clone(), fid, fg, f32::INFINITY)
+                    } else {
+                        clipped.layout_no_wrap(text_buf.clone(), fid, fg)
+                    };
                     let gsize = galley.size();
+                    let text_y = if gsize.y > rect.height() - 4.0 {
+                        (rect.min.y + 2.0).round()
+                    } else {
+                        (pos.y - gsize.y * 0.5).round()
+                    };
                     let text_pos = match align {
-                        Align2::LEFT_CENTER => Pos2::new(pos.x, (pos.y - gsize.y * 0.5).round()),
-                        Align2::CENTER_CENTER => {
-                            Pos2::new((pos.x - gsize.x * 0.5).round(), (pos.y - gsize.y * 0.5).round())
-                        }
-                        Align2::RIGHT_CENTER => {
-                            Pos2::new((pos.x - gsize.x).round(), (pos.y - gsize.y * 0.5).round())
-                        }
-                        _ => pos,
+                        Align2::LEFT_CENTER => Pos2::new(pos.x, text_y),
+                        Align2::CENTER_CENTER => Pos2::new((pos.x - gsize.x * 0.5).round(), text_y),
+                        Align2::RIGHT_CENTER => Pos2::new((pos.x - gsize.x).round(), text_y),
+                        _ => Pos2::new(pos.x, text_y),
                     };
                     clipped.galley(text_pos, galley, fg);
 
@@ -480,7 +657,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         Pos2::new(rect.max.x - 8.0, rect.min.y + 1.0),
                         Pos2::new(rect.max.x - 1.0, rect.min.y + 8.0),
                     ];
-                    cell_painter.add(egui::Shape::convex_polygon(
+                    row_painter.add(egui::Shape::convex_polygon(
                         tri,
                         Color32::from_rgb(220, 48, 52),
                         Stroke::NONE,
@@ -535,8 +712,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 } else {
                     pal.header_text
                 };
-                cell_painter.rect_filled(btn_rect, 2.0, btn_bg);
-                cell_painter.rect_stroke(
+                row_painter.rect_filled(btn_rect, 2.0, btn_bg);
+                row_painter.rect_stroke(
                     btn_rect,
                     2.0,
                     Stroke::new(1.0_f32, pal.header_border),
@@ -553,11 +730,11 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         Pos2::new((bc.x - 1.0).round(), (bc.y + 3.0).round()),
                         Pos2::new((bc.x - 1.0).round(), (bc.y + 0.5).round()),
                     ];
-                    cell_painter.add(egui::Shape::convex_polygon(funnel, arrow_col, Stroke::NONE));
+                    row_painter.add(egui::Shape::convex_polygon(funnel, arrow_col, Stroke::NONE));
                 } else if let Some(asc) = sort_dir {
                     // Sıralama yön oku (↑ artan, ↓ azalan)
                     let st = Stroke::new(1.4_f32, arrow_col);
-                    cell_painter.line_segment(
+                    row_painter.line_segment(
                         [
                             Pos2::new(bc.x.round(), (bc.y - 4.0).round()),
                             Pos2::new(bc.x.round(), (bc.y + 4.0).round()),
@@ -565,14 +742,14 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         st,
                     );
                     if asc {
-                        cell_painter.line_segment(
+                        row_painter.line_segment(
                             [
                                 Pos2::new((bc.x - 3.0).round(), (bc.y - 1.0).round()),
                                 Pos2::new(bc.x.round(), (bc.y - 4.0).round()),
                             ],
                             st,
                         );
-                        cell_painter.line_segment(
+                        row_painter.line_segment(
                             [
                                 Pos2::new((bc.x + 3.0).round(), (bc.y - 1.0).round()),
                                 Pos2::new(bc.x.round(), (bc.y - 4.0).round()),
@@ -580,14 +757,14 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                             st,
                         );
                     } else {
-                        cell_painter.line_segment(
+                        row_painter.line_segment(
                             [
                                 Pos2::new((bc.x - 3.0).round(), (bc.y + 1.0).round()),
                                 Pos2::new(bc.x.round(), (bc.y + 4.0).round()),
                             ],
                             st,
                         );
-                        cell_painter.line_segment(
+                        row_painter.line_segment(
                             [
                                 Pos2::new((bc.x + 3.0).round(), (bc.y + 1.0).round()),
                                 Pos2::new(bc.x.round(), (bc.y + 4.0).round()),
@@ -601,7 +778,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         Pos2::new((bc.x + 3.5).round(), (bc.y - 1.5).round()),
                         Pos2::new(bc.x.round(), (bc.y + 2.5).round()),
                     ];
-                    cell_painter.add(egui::Shape::convex_polygon(tri, arrow_col, Stroke::NONE));
+                    row_painter.add(egui::Shape::convex_polygon(tri, arrow_col, Stroke::NONE));
                 }
             }
         }
@@ -619,11 +796,11 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     if !state.audit_arrows.is_empty() {
         let cell_center = |phys_r: usize, col: usize| -> Option<Pos2> {
             let sheet = state.wb.active_sheet();
-            let &( _, sx, cw) = visible_cols.iter().find(|(c, _, _)| *c == col)?;
-            let &(_, sy) = visible_rows_layout
+            let &(_, sx, cw) = visible_cols.iter().find(|(c, _, _)| *c == col)?;
+            let &(_, sy, rh) = visible_rows_layout
                 .iter()
-                .find(|(vr, _)| sheet.filter.physical_row(*vr) == Some(phys_r))?;
-            Some(Pos2::new(sx + cw * 0.5, sy + row_h * 0.5))
+                .find(|(vr, _, _)| sheet.filter.physical_row(*vr) == Some(phys_r))?;
+            Some(Pos2::new(sx + cw * 0.5, sy + rh * 0.5))
         };
         for &((r0, c0), (r1, c1), is_dep) in &state.audit_arrows {
             if let (Some(p0), Some(p1)) = (cell_center(r0, c0), cell_center(r1, c1)) {
@@ -665,11 +842,11 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             // Fiziksel satırları görünür satır konumlarına eşle
             let mut min_y: Option<f32> = None;
             let mut max_y: Option<f32> = None;
-            for &(vr, sy) in &visible_rows_layout {
+            for &(vr, sy, rh) in &visible_rows_layout {
                 if let Some(pr) = sheet_ref.filter.physical_row(vr) {
                     if pr >= pr0 && pr <= pr1 {
                         min_y = Some(min_y.map_or(sy, |m| m.min(sy)));
-                        max_y = Some(max_y.map_or(sy + row_h, |m| m.max(sy + row_h)));
+                        max_y = Some(max_y.map_or(sy + rh, |m| m.max(sy + rh)));
                     }
                 }
             }
@@ -698,34 +875,86 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // 2. Aktif Seçim Yeşil Çerçevesi ve Doldurma Tutamacı
-    let sel_min_x = visible_cols.iter().find(|(c, _, _)| *c == sel_c0).map(|(_, x, _)| *x);
-    let sel_max_x = visible_cols
+    // 2. Aktif Seçim Yeşil Çerçevesi ve Doldurma Tutamacı (tüm satır/kısmi kaydırılmış seçimleri de çerçeveler!)
+    let mut vis_x0: Option<f32> = None;
+    let mut vis_x1: Option<f32> = None;
+    let mut has_left_edge = false;
+    let mut has_right_edge = false;
+    for &(c, sx, cw) in &visible_cols {
+        if c >= sel_c0 && c <= sel_c1 {
+            vis_x0 = Some(vis_x0.map_or(sx, |m| m.min(sx)));
+            vis_x1 = Some(vis_x1.map_or(sx + cw, |m| m.max(sx + cw)));
+            if c == sel_c0 {
+                has_left_edge = true;
+            }
+            if c == sel_c1 {
+                has_right_edge = true;
+            }
+        }
+    }
+    let mut vis_y0: Option<f32> = None;
+    let mut vis_y1: Option<f32> = None;
+    let mut has_top_edge = false;
+    let mut has_bot_edge = false;
+    for &(r, sy, rh) in &visible_rows_layout {
+        if r >= sel_r0 && r <= sel_r1 {
+            vis_y0 = Some(vis_y0.map_or(sy, |m| m.min(sy)));
+            vis_y1 = Some(vis_y1.map_or(sy + rh, |m| m.max(sy + rh)));
+            if r == sel_r0 {
+                has_top_edge = true;
+            }
+            if r == sel_r1 {
+                has_bot_edge = true;
+            }
+        }
+    }
+    let anchor_row_h = visible_rows_layout
         .iter()
-        .find(|(c, _, _)| *c == sel_c1)
-        .map(|(_, x, w)| *x + *w);
-    let sel_min_y = visible_rows_layout.iter().find(|(r, _)| *r == sel_r0).map(|(_, y)| *y);
-    let sel_max_y = visible_rows_layout
-        .iter()
-        .find(|(r, _)| *r == sel_r1)
-        .map(|(_, y)| *y + row_h);
+        .find(|(r, _, _)| *r == state.selection.anchor.row)
+        .map(|(_, _, h)| *h)
+        .unwrap_or(row_h);
 
-    if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (sel_min_x, sel_max_x, sel_min_y, sel_max_y) {
+    if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (vis_x0, vis_x1, vis_y0, vis_y1) {
         let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-        cell_painter.rect_stroke(
-            srect,
-            0.0,
-            Stroke::new(2.0_f32, pal.excel_green_bright),
-            egui::StrokeKind::Inside,
-        );
-        let handle = Rect::from_center_size(srect.right_bottom(), Vec2::splat(7.0));
-        cell_painter.rect_filled(handle, 0.0, pal.excel_green_bright);
-        cell_painter.rect_stroke(
-            handle,
-            0.0,
-            Stroke::new(1.0_f32, pal.grid_bg),
-            egui::StrokeKind::Outside,
-        );
+        let sel_stroke = Stroke::new(2.0_f32, pal.excel_green_bright);
+        if has_top_edge && has_bot_edge && has_left_edge && has_right_edge {
+            cell_painter.rect_stroke(srect, 0.0, sel_stroke, egui::StrokeKind::Inside);
+        } else {
+            if has_top_edge {
+                cell_painter.line_segment(
+                    [Pos2::new(x0, y0 + 1.0), Pos2::new(x1, y0 + 1.0)],
+                    sel_stroke,
+                );
+            }
+            if has_bot_edge {
+                cell_painter.line_segment(
+                    [Pos2::new(x0, y1 - 1.0), Pos2::new(x1, y1 - 1.0)],
+                    sel_stroke,
+                );
+            }
+            if has_left_edge {
+                cell_painter.line_segment(
+                    [Pos2::new(x0 + 1.0, y0), Pos2::new(x0 + 1.0, y1)],
+                    sel_stroke,
+                );
+            }
+            if has_right_edge {
+                cell_painter.line_segment(
+                    [Pos2::new(x1 - 1.0, y0), Pos2::new(x1 - 1.0, y1)],
+                    sel_stroke,
+                );
+            }
+        }
+        if has_bot_edge && has_right_edge {
+            let handle = Rect::from_center_size(srect.right_bottom(), Vec2::splat(7.0));
+            cell_painter.rect_filled(handle, 0.0, pal.excel_green_bright);
+            cell_painter.rect_stroke(
+                handle,
+                0.0,
+                Stroke::new(1.0_f32, pal.grid_bg),
+                egui::StrokeKind::Outside,
+            );
+        }
 
         // Veri Doğrulama (Liste) hücresi seçiliyse sağ kenarda hızlı açılır ok (▾) çiz
         let anchor_pr = state
@@ -746,7 +975,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         if has_list_dv {
             let dv_btn = Rect::from_min_size(
                 Pos2::new(x1 + 1.0, y0),
-                Vec2::new(18.0, row_h),
+                Vec2::new(18.0, anchor_row_h.min(26.0)),
             );
             cell_painter.rect_filled(dv_btn, 2.0, pal.header_bg);
             cell_painter.rect_stroke(
@@ -771,7 +1000,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 state.validation_dropdown_cell = Some((
                     anchor_pr,
                     anchor_col,
-                    Pos2::new(x0, y0 + row_h + 2.0),
+                    Pos2::new(x0, y0 + anchor_row_h + 2.0),
                 ));
             }
         }
@@ -786,8 +1015,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
             visible_cols.iter().find(|(c, _, _)| *c == p_c0).map(|(_, x, _)| *x),
             visible_cols.iter().find(|(c, _, _)| *c == p_c1).map(|(_, x, w)| *x + *w),
-            visible_rows_layout.iter().find(|(r, _)| *r == p_r0).map(|(_, y)| *y),
-            visible_rows_layout.iter().find(|(r, _)| *r == p_r1).map(|(_, y)| *y + row_h),
+            visible_rows_layout.iter().find(|(r, _, _)| *r == p_r0).map(|(_, y, _)| *y),
+            visible_rows_layout.iter().find(|(r, _, _)| *r == p_r1).map(|(_, y, h)| *y + *h),
         ) {
             let prect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
             cell_painter.rect_filled(
@@ -927,24 +1156,33 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             Pos2::new(cells_rect.min.x, grid_outer.max.y),
         );
         let row_hdr_painter = ui.painter_at(row_hdr_rect);
+        let scroll_row_hdr_painter = ui.painter_at(Rect::from_min_max(
+            Pos2::new(grid_outer.min.x, cells_rect.min.y + frozen_h),
+            Pos2::new(cells_rect.min.x, grid_outer.max.y),
+        ));
         row_hdr_painter.rect_filled(row_hdr_rect, 0.0, pal.header_bg);
 
-        for &(vr, sy) in &visible_rows_layout {
-            let rect = Rect::from_min_size(Pos2::new(grid_outer.min.x, sy), Vec2::new(row_header_w, row_h));
+        for &(vr, sy, rh) in &visible_rows_layout {
+            let hdr_p = if vr < freeze_rows {
+                &row_hdr_painter
+            } else {
+                &scroll_row_hdr_painter
+            };
+            let rect = Rect::from_min_size(Pos2::new(grid_outer.min.x, sy), Vec2::new(row_header_w, rh));
             let in_sel = state.is_visual_row_selected(vr);
             if in_sel {
-                row_hdr_painter.rect_filled(rect, 0.0, pal.header_active_bg);
-                row_hdr_painter.line_segment(
+                hdr_p.rect_filled(rect, 0.0, pal.header_active_bg);
+                hdr_p.line_segment(
                     [rect.right_top(), rect.right_bottom()],
                     Stroke::new(2.0_f32, pal.excel_green_bright),
                 );
             } else {
-                row_hdr_painter.line_segment(
+                hdr_p.line_segment(
                     [rect.right_top(), rect.right_bottom()],
                     Stroke::new(1.0_f32, pal.header_border),
                 );
             }
-            row_hdr_painter.line_segment(
+            hdr_p.line_segment(
                 [rect.left_bottom(), rect.right_bottom()],
                 Stroke::new(1.0_f32, pal.header_border),
             );
@@ -957,7 +1195,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             } else {
                 pal.header_text
             };
-            row_hdr_painter.text(
+            hdr_p.text(
                 Pos2::new(rect.center().x.round(), rect.center().y.round()),
                 Align2::CENTER_CENTER,
                 phys_num.to_string(),
@@ -987,16 +1225,76 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         painter.add(egui::Shape::convex_polygon(tri, pal.header_border, Stroke::NONE));
     }
 
+    // 3.5. Aktif Satır/Sütun Sürükle-Boyutlandır Kılavuz Çizgisi ve Canlı Piksel Göstergesi
+    if let Some((vr, phys_row, _, _)) = state.resizing_row {
+        if let Some(&(_, sy, rh)) = visible_rows_layout.iter().find(|(r, _, _)| *r == vr) {
+            let line_y = (sy + rh).round();
+            painter.line_segment(
+                [Pos2::new(grid_outer.min.x, line_y), Pos2::new(grid_outer.max.x, line_y)],
+                Stroke::new(1.5_f32, pal.excel_green_bright),
+            );
+            let cur_h = state.wb.active_sheet().row_height(phys_row);
+            let badge_pos = Pos2::new(
+                (cells_rect.min.x + 8.0).min(grid_outer.max.x - 140.0),
+                (line_y - 24.0).max(cells_rect.min.y + 4.0),
+            );
+            let badge_rect = Rect::from_min_size(badge_pos, Vec2::new(124.0, 20.0));
+            painter.rect_filled(badge_rect, 4.0, pal.ribbon_card_bg);
+            painter.rect_stroke(
+                badge_rect,
+                4.0,
+                Stroke::new(1.0_f32, pal.excel_green_bright),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Yükseklik: {:.0} px", cur_h),
+                bold_font(10.5),
+                pal.text_primary,
+            );
+        }
+    }
+    if let Some((col, _, _)) = state.resizing_col {
+        if let Some(&(_, sx, cw)) = visible_cols.iter().find(|(c, _, _)| *c == col) {
+            let line_x = (sx + cw).round();
+            painter.line_segment(
+                [Pos2::new(line_x, grid_outer.min.y), Pos2::new(line_x, grid_outer.max.y)],
+                Stroke::new(1.5_f32, pal.excel_green_bright),
+            );
+            let cur_w = state.wb.active_sheet().col_width(col);
+            let badge_pos = Pos2::new(
+                (line_x + 6.0).min(grid_outer.max.x - 132.0),
+                cells_rect.min.y + 4.0,
+            );
+            let badge_rect = Rect::from_min_size(badge_pos, Vec2::new(122.0, 20.0));
+            painter.rect_filled(badge_rect, 4.0, pal.ribbon_card_bg);
+            painter.rect_stroke(
+                badge_rect,
+                4.0,
+                Stroke::new(1.0_f32, pal.excel_green_bright),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Genişlik: {:.0} px", cur_w),
+                bold_font(10.5),
+                pal.text_primary,
+            );
+        }
+    }
+
     // 4. Hücre İçi Canlı Düzenleme
     if state.editing {
         let anchor = state.selection.anchor;
-        if let (Some(&(_, sx, cw)), Some(&(_, sy))) = (
+        if let (Some(&(_, sx, cw)), Some(&(_, sy, rh))) = (
             visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
-            visible_rows_layout.iter().find(|(r, _)| *r == anchor.row),
+            visible_rows_layout.iter().find(|(r, _, _)| *r == anchor.row),
         ) {
             let edit_rect = Rect::from_min_size(
                 Pos2::new(sx + 1.0, sy + 1.0),
-                Vec2::new((cw - 2.0).max(90.0), row_h - 2.0),
+                Vec2::new((cw - 2.0).max(90.0), (rh - 2.0).max(18.0)),
             );
             egui::Area::new(egui::Id::new("inline_cell_editor"))
                 .fixed_pos(edit_rect.min)
@@ -1131,13 +1429,13 @@ fn handle_grid_pointer(
     cells_rect: Rect,
     row_header_w: f32,
     col_header_h: f32,
-    row_h: f32,
+    _row_h: f32,
     zoom: f32,
     filter_enabled: bool,
     header_row: usize,
-    freeze_rows: usize,
+    row_metrics: &RowMetrics,
     visible_cols: &[(usize, f32, f32)],
-    visible_rows_layout: &[(usize, f32)],
+    visible_rows_layout: &[(usize, f32, f32)],
     vis_rows_total: usize,
     col_count: usize,
     max_scroll_y: f64,
@@ -1173,9 +1471,9 @@ fn handle_grid_pointer(
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if let Some(&(vr, _)) = visible_rows_layout
+                if let Some(&(vr, _, _)) = visible_rows_layout
                     .iter()
-                    .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
+                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
                 {
                     tr = vr.max(sr1);
                 }
@@ -1210,8 +1508,8 @@ fn handle_grid_pointer(
                 .map(|(_, x, w)| *x + *w),
             visible_rows_layout
                 .iter()
-                .find(|(r, _)| *r == sel_r1)
-                .map(|(_, y)| *y + row_h),
+                .find(|(r, _, _)| *r == sel_r1)
+                .map(|(_, y, h)| *y + *h),
         ) {
             let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(11.0));
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
@@ -1225,12 +1523,24 @@ fn handle_grid_pointer(
             }
         }
     }
+
+    // Aktif sütun genişliği sürüklemesi
     if let Some((col, start_x, start_w)) = state.resizing_col {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let delta = (pos.x - start_x) / zoom;
-                state.wb.active_sheet_mut().set_col_width(col, start_w + delta);
+                let new_w = (start_w + delta).clamp(24.0, 600.0);
+                let prev_w = state.wb.active_sheet().col_width(col);
+                if (prev_w - new_w).abs() > 0.1 {
+                    state.wb.active_sheet_mut().set_col_width(col, new_w);
+                    state.wb.dirty = true;
+                }
+                state.status_message = format!(
+                    "Sütun {} genişliği: {:.0} px",
+                    col_index_to_letters(col),
+                    new_w
+                );
             }
         } else {
             state.resizing_col = None;
@@ -1238,21 +1548,125 @@ fn handle_grid_pointer(
         return;
     }
 
+    // Aktif satır yüksekliği sürüklemesi (çoklu satır seçiliyse tüm seçili satırlara uygular!)
+    if let Some((vr, phys_row, start_y, start_h)) = state.resizing_row {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let delta = (pos.y - start_y) / zoom;
+                let new_h = (start_h + delta).clamp(14.0, 320.0);
+                let target_rows: Vec<usize> =
+                    if state.is_full_row_selection && state.is_visual_row_selected(vr) {
+                        let s_idx = state.wb.active_sheet;
+                        state
+                            .selected_visual_rows()
+                            .into_iter()
+                            .map(|r| state.wb.sheets[s_idx].filter.physical_row(r).unwrap_or(r))
+                            .collect()
+                    } else {
+                        vec![phys_row]
+                    };
+                let mut changed = false;
+                {
+                    let sheet = state.wb.active_sheet_mut();
+                    for pr in target_rows {
+                        if (sheet.row_height(pr) - new_h).abs() > 0.1 {
+                            sheet.set_row_height(pr, new_h);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    state.wb.dirty = true;
+                }
+                state.status_message =
+                    format!("Satır {} yüksekliği: {:.0} px", phys_row + 1, new_h);
+            }
+        } else {
+            state.resizing_row = None;
+        }
+        return;
+    }
+
     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+        // Sütun başlığı sağ kenarı: sürükle-genişlet veya çift tıkla otomatik sığdır
         if pos.y >= grid_outer.min.y && pos.y <= cells_rect.min.y && pos.x >= cells_rect.min.x {
             for &(c, sx, cw) in visible_cols {
                 if (pos.x - (sx + cw)).abs() <= 4.0 {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     if response.double_clicked() {
                         let s_idx = state.wb.active_sheet;
+                        let prev_w = state.wb.sheets[s_idx].col_width(c);
                         let pool = &state.wb.string_pool;
                         let st = &state.wb.style_table;
                         state.wb.sheets[s_idx].auto_fit_col(c, pool, st);
+                        let new_w = state.wb.sheets[s_idx].col_width(c);
+                        if (prev_w - new_w).abs() > 0.1 {
+                            state.wb.dirty = true;
+                        }
+                        state.status_message = format!(
+                            "Sütun {} otomatik sığdırıldı ({:.0} px)",
+                            col_index_to_letters(c),
+                            new_w
+                        );
                         return;
                     }
                     if ui.input(|i| i.pointer.primary_pressed()) {
                         let base_w = state.wb.active_sheet().col_width(c);
                         state.resizing_col = Some((c, pos.x, base_w));
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Satır başlığı alt kenarı: sürükle-uzat veya çift tıkla otomatik sığdır
+        if row_header_w > 0.0
+            && pos.x >= grid_outer.min.x
+            && pos.x <= cells_rect.min.x
+            && pos.y >= cells_rect.min.y
+            && pos.y <= grid_outer.max.y
+        {
+            for &(vr, sy, rh) in visible_rows_layout {
+                if (pos.y - (sy + rh)).abs() <= 4.0 {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                    let s_idx = state.wb.active_sheet;
+                    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                    if response.double_clicked() {
+                        let target_rows: Vec<usize> =
+                            if state.is_full_row_selection && state.is_visual_row_selected(vr) {
+                                state
+                                    .selected_visual_rows()
+                                    .into_iter()
+                                    .map(|r| state.wb.sheets[s_idx].filter.physical_row(r).unwrap_or(r))
+                                    .collect()
+                            } else {
+                                vec![pr]
+                            };
+                        let mut changed = false;
+                        let mut last_h = DEFAULT_ROW_HEIGHT;
+                        for tr in target_rows {
+                            let prev_h = state.wb.sheets[s_idx].row_height(tr);
+                            let pool = &state.wb.string_pool;
+                            let st = &state.wb.style_table;
+                            last_h = state.wb.sheets[s_idx].auto_fit_row(tr, pool, st);
+                            if (prev_h - last_h).abs() > 0.1 {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            state.wb.dirty = true;
+                        }
+                        state.status_message = format!(
+                            "Satır {} otomatik sığdırıldı ({:.0} px)",
+                            pr + 1,
+                            last_h
+                        );
+                        return;
+                    }
+                    if ui.input(|i| i.pointer.primary_pressed()) {
+                        let base_h = state.wb.sheets[s_idx].row_height(pr);
+                        state.resizing_row = Some((vr, pr, pos.y, base_h));
                         return;
                     }
                 }
@@ -1293,9 +1707,9 @@ fn handle_grid_pointer(
                 }
             }
             // 2. Satır başlığı veya hücre sağ tıkı
-            if let Some(&(vr, _)) = visible_rows_layout
+            if let Some(&(vr, _, _)) = visible_rows_layout
                 .iter()
-                .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
+                .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
             {
                 let pr = state.wb.active_sheet().filter.physical_row(vr).unwrap_or(vr);
                 if pos.x < cells_rect.min.x {
@@ -1395,9 +1809,9 @@ fn handle_grid_pointer(
 
         // Satır başlığı tıkı / sürükleme / Shift+Tık / Ctrl+Tık (MS Excel satır seçimi!)
         if pos.x < cells_rect.min.x && pos.y >= cells_rect.min.y {
-            if let Some(&(vr, _)) = visible_rows_layout
+            if let Some(&(vr, _, _)) = visible_rows_layout
                 .iter()
-                .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
+                .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
             {
                 let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
                 if ctrl && response.clicked() {
@@ -1449,19 +1863,19 @@ fn handle_grid_pointer(
                 .copied();
             let hit_row = visible_rows_layout
                 .iter()
-                .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
+                .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
                 .copied();
 
-            if let (Some((c, sx, cw)), Some((vr, sy))) = (hit_col, hit_row) {
+            if let (Some((c, sx, cw)), Some((vr, sy, rh))) = (hit_col, hit_row) {
                 let phys_row = state.wb.active_sheet().filter.physical_row(vr);
                 if filter_enabled && phys_row == Some(header_row) {
                     let btn_size = (16.0 * zoom).round();
                     let btn_rect = Rect::from_min_size(
-                        Pos2::new(sx + cw - btn_size - 2.0, sy + (row_h - btn_size) * 0.5),
+                        Pos2::new(sx + cw - btn_size - 2.0, sy + (rh - btn_size) * 0.5),
                         Vec2::splat(btn_size + 4.0),
                     );
                     if btn_rect.contains(pos) && response.clicked() {
-                        open_filter_popup(state, c, Pos2::new(sx, sy + row_h + 2.0));
+                        open_filter_popup(state, c, Pos2::new(sx, sy + rh + 2.0));
                         return;
                     }
                 }
@@ -1516,7 +1930,7 @@ fn handle_grid_pointer(
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 // Kenar dışına sürüklenince yumuşak otomatik kaydırma (binlerce satırı fareyle seçmek için!)
-                let frozen_h = freeze_rows as f32 * row_h;
+                let frozen_h = row_metrics.frozen_h;
                 let scroll_top = cells_rect.min.y + frozen_h;
                 let scroll_bot = cells_rect.max.y;
                 if pos.y > scroll_bot {
@@ -1530,14 +1944,14 @@ fn handle_grid_pointer(
                 }
 
                 // İşaretçi konumundan hedef görsel satırı hesapla (kenar dışına çıksa bile!)
-                let target_vr = if let Some(&(vr, _)) = visible_rows_layout
+                let target_vr = if let Some(&(vr, _, _)) = visible_rows_layout
                     .iter()
-                    .find(|&&(_, sy)| pos.y >= sy && pos.y < sy + row_h)
+                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
                 {
                     vr
                 } else {
                     let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
-                    let idx = (rel_y / row_h as f64).floor().max(0.0) as usize + freeze_rows;
+                    let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
                     idx.min(vis_rows_total.saturating_sub(1))
                 };
 
@@ -1578,11 +1992,14 @@ fn handle_grid_pointer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_grid_keyboard(
     ui: &mut Ui,
     state: &mut AppState,
     cells_rect: Rect,
     row_h: f32,
+    zoom: f32,
+    row_metrics: &RowMetrics,
     vis_rows_total: usize,
     col_count: usize,
     max_scroll_y: f64,
@@ -1829,12 +2246,22 @@ fn handle_grid_keyboard(
             state.selection.set_single(next.row, next.col);
             state.sync_formula_bar_from_selection();
         }
-        let target_y = next.row as f64 * row_h as f64;
-        let view_h = cells_rect.height() as f64;
-        if target_y < state.scroll_y {
-            state.scroll_y = target_y.clamp(0.0, max_scroll_y);
-        } else if target_y + row_h as f64 > state.scroll_y + view_h {
-            state.scroll_y = (target_y + row_h as f64 - view_h).clamp(0.0, max_scroll_y);
+        if next.row >= row_metrics.freeze_rows {
+            let target_y = row_metrics.scroll_row_top_y(next.row);
+            let next_pr = state
+                .wb
+                .active_sheet()
+                .filter
+                .physical_row(next.row)
+                .unwrap_or(next.row);
+            let next_rh = RowMetrics::row_pixel_height(state.wb.active_sheet(), next_pr, zoom, row_h)
+                .max(row_h) as f64;
+            let view_h = (cells_rect.height() - row_metrics.frozen_h).max(1.0) as f64;
+            if target_y < state.scroll_y {
+                state.scroll_y = target_y.clamp(0.0, max_scroll_y);
+            } else if target_y + next_rh > state.scroll_y + view_h {
+                state.scroll_y = (target_y + next_rh - view_h).clamp(0.0, max_scroll_y);
+            }
         }
         return;
     }
@@ -2094,4 +2521,87 @@ fn inline_trailing_formula_ident(buf: &str) -> Option<(usize, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod row_metrics_tests {
+    use super::*;
+    use rustexcel_core::{CellValue, StringPool};
+
+    #[test]
+    fn test_row_metrics_exact_scroll_and_tall_rows() {
+        let mut sheet = Sheet::new("Test");
+        sheet.ensure_dimensions(100, 10);
+        // Satır 1 (dondurulmuş) = 44 px, Satır 15 (indeks 14) = 150 px, Satır 6 (indeks 5) gizli
+        sheet.set_row_height(0, 44.0);
+        sheet.set_row_height(14, 150.0);
+        sheet.hidden_rows.insert(5);
+
+        let metrics = RowMetrics::build(&sheet, 100, 1, 1.0, 22.0);
+        assert_eq!(metrics.frozen_h, 44.0);
+        // 99 kaydırılabilir satır: 1 gizli (-22), 1 adet 150px (+128) => 99*22 - 22 + 128 = 2284
+        assert_eq!(metrics.total_scrollable_h, 99.0 * 22.0 - 22.0 + 128.0);
+        assert_eq!(metrics.total_content_h(), 44.0 + 2284.0);
+
+        // Satır 14'ün üst Y konumu: satır 1..13 arası 13 satır, 1'i (5) gizli => 12 * 22 = 264
+        let y14 = metrics.scroll_row_top_y(14);
+        assert_eq!(y14, 12.0 * 22.0);
+        // Satır 15 (görsel 15, yani 16. satır) tam olarak 264 + 150 = 414'te başlamalı (0 px boşluk!)
+        let y15 = metrics.scroll_row_top_y(15);
+        assert_eq!(y15, 264.0 + 150.0);
+
+        // Uzun satırın her pikselinde row_at_scroll_y kesintisiz olarak satır 14'ü döndürmeli
+        for dy in [0.0, 10.0, 75.0, 149.0] {
+            let (vr, top) = metrics.row_at_scroll_y(y14 + dy);
+            assert_eq!(vr, 14, "dy={} için yanlış satır!", dy);
+            assert_eq!(top, y14);
+        }
+        // Tam 150. pikselde satır 15 başlamalı
+        let (vr_next, top_next) = metrics.row_at_scroll_y(y15);
+        assert_eq!(vr_next, 15);
+        assert_eq!(top_next, y15);
+    }
+
+    #[test]
+    fn test_row_metrics_with_active_filter() {
+        use rustexcel_core::{ColumnFilterRule, StyleTable};
+        let mut sheet = Sheet::new("Filtered");
+        let mut pool = StringPool::new();
+        let style_table = StyleTable::new();
+        sheet.ensure_dimensions(10, 2);
+        sheet.set_cell_raw(0, 0, CellValue::Text("Kategori".into()), &mut pool);
+        for r in 1..10 {
+            let val = if r % 2 == 0 { "A" } else { "B" };
+            sheet.set_cell_raw(r, 0, CellValue::Text(val.into()), &mut pool);
+        }
+        sheet.set_row_height(4, 110.0); // Fiziksel satır 4 ("A")
+        sheet.filter.enabled = true;
+        sheet.filter.header_row = 0;
+        let allowed = std::iter::once("A".to_string()).collect();
+        sheet.filter.rules.insert(
+            0,
+            ColumnFilterRule {
+                allowed_values: Some(allowed),
+                ..Default::default()
+            },
+        );
+        sheet.filter.recompute(
+            sheet.row_count,
+            &sheet.columns,
+            &sheet.styles,
+            &pool,
+            &style_table,
+        );
+        // Görünür satırlar: [0 (başlık), 2, 4, 6, 8]
+        assert_eq!(sheet.filter.visible_rows, vec![0, 2, 4, 6, 8]);
+
+        let metrics = RowMetrics::build(&sheet, sheet.filter.visible_rows.len(), 0, 1.0, 22.0);
+        // Görsel 0(pr=0,22), 1(pr=2,22), 2(pr=4,110), 3(pr=6,22), 4(pr=8,22) => toplam 198
+        assert_eq!(metrics.total_content_h(), 4.0 * 22.0 + 110.0);
+        assert_eq!(metrics.scroll_row_top_y(2), 44.0);
+        assert_eq!(metrics.scroll_row_top_y(3), 154.0);
+        let (vr, top) = metrics.row_at_scroll_y(120.0);
+        assert_eq!(vr, 2);
+        assert_eq!(top, 44.0);
+    }
 }

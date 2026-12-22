@@ -668,6 +668,18 @@ fn parse_worksheet<R: Read>(
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"row" => {
+                    if let Some(r_1based) = attr_usize(e, b"r") {
+                        cur_row = r_1based.saturating_sub(1);
+                    }
+                    if let Some(ht) = attr_str(e, b"ht").and_then(|s| s.parse::<f32>().ok()) {
+                        sheet.set_row_height(cur_row, (ht / 0.75).clamp(14.0, 320.0));
+                    }
+                    if attr_str(e, b"hidden").as_deref() == Some("1") {
+                        sheet.hidden_rows.insert(cur_row as u32);
+                    }
+                    cur_row += 1;
+                }
                 b"col" => {
                     if let (Some(min), Some(max)) =
                         (attr_usize(e, b"min"), attr_usize(e, b"max"))

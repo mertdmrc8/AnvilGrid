@@ -1145,9 +1145,8 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                         let vis_rows = state.selected_visual_rows();
                         let s_idx = state.wb.active_sheet;
                         for vr in vis_rows {
-                            if let Some(pr) = state.wb.sheets[s_idx].filter.physical_row(vr) {
-                                state.wb.sheets[s_idx].set_row_height(pr, h);
-                            }
+                            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                            state.wb.sheets[s_idx].set_row_height(pr, h);
                         }
                         state.wb.dirty = true;
                         state.row_height_dialog.open = false;
@@ -1158,9 +1157,8 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                     let vis_rows = state.selected_visual_rows();
                     let s_idx = state.wb.active_sheet;
                     for vr in vis_rows {
-                        if let Some(pr) = state.wb.sheets[s_idx].filter.physical_row(vr) {
-                            state.wb.sheets[s_idx].set_row_height(pr, rustexcel_core::DEFAULT_ROW_HEIGHT);
-                        }
+                        let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                        state.wb.sheets[s_idx].set_row_height(pr, rustexcel_core::DEFAULT_ROW_HEIGHT);
                     }
                     state.wb.dirty = true;
                     state.row_height_dialog.open = false;
