@@ -1,17 +1,20 @@
-//! GitHub Releases API tabanlı Windows otomatik güncelleme modülü.
-//! - Kurulum paketi (`RustExcel-Setup-*.exe`) mevcutsa `%TEMP%` klasörüne indirip
-//!   Windows UAC (`RunAs`) ile `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` başlatır
-//!   (`C:\Program Files\RustExcel` içinde sorunsuz güncellenir).
-//! - Yalnızca taşınabilir `.exe` varsa mevcut dosyayı `.old.exe` olarak yeniden adlandırıp değiştirir.
+//! GitHub Releases tabanlı, API kota sınırsız (403'süz) Windows otomatik güncelleme modülü.
+//!
+//! `api.github.com` (saatte 60 istek sınırı olan API) yerine doğrudan
+//! `https://github.com/{owner}/{repo}/releases/latest` yönlendirmesini okuyarak en son sürümü
+//! tespit eder — ortak ofis/şirket IP'lerinde asla `403 Rate Limit` hatasına takılmaz!
 
 use semver::Version;
-use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+pub const GITHUB_OWNER: &str = "mertdmrc8";
+pub const GITHUB_REPO: &str = "RustExcel";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Windows Schannel (`native-tls`) destekli HTTPS istemcisi oluşturur.
 fn build_https_agent() -> Result<ureq::Agent, String> {
@@ -21,10 +24,6 @@ fn build_https_agent() -> Result<ureq::Agent, String> {
         .tls_connector(Arc::new(tls))
         .build())
 }
-
-pub const GITHUB_OWNER: &str = "mertdmrc8";
-pub const GITHUB_REPO: &str = "RustExcel";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -49,20 +48,6 @@ pub enum UpdateEvent {
     DownloadError(String),
 }
 
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    html_url: String,
-    body: Option<String>,
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
-
 /// Önceki taşınabilir güncellemeden kalan `RustExcel.old.exe` dosyasını temizler.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
@@ -73,74 +58,93 @@ pub fn cleanup_old_binary() {
     }
 }
 
-/// Senkron sürüm sorgusu (hem arka plan iş parçacığında hem testlerde kullanılır).
+/// API kotasına takılmadan (`api.github.com` kullanmadan) en son GitHub Release etiketini sorgular.
 pub fn fetch_latest_release_event() -> UpdateEvent {
     let agent = match build_https_agent() {
         Ok(a) => a,
         Err(e) => return UpdateEvent::Error(e),
     };
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
+
+    let latest_url = format!(
+        "https://github.com/{}/{}/releases/latest",
         GITHUB_OWNER, GITHUB_REPO
     );
-    let resp = agent
-        .get(&url)
-        .set("User-Agent", &format!("RustExcel/{}", CURRENT_VERSION))
-        .set("Accept", "application/vnd.github+json")
-        .call();
+    let ua = format!("RustExcel/{}", CURRENT_VERSION);
 
-    match resp {
-        Ok(r) => match r.into_json::<GhRelease>() {
-            Ok(rel) => {
-                let clean_tag = rel.tag_name.trim_start_matches('v').trim();
-                let cur = Version::parse(CURRENT_VERSION).ok();
-                let latest = Version::parse(clean_tag).ok();
-                if let (Some(c), Some(l)) = (cur, latest) {
-                    if l > c {
-                        let setup_asset = rel.assets.iter().find(|a| {
-                            let low = a.name.to_lowercase();
-                            low.ends_with(".exe") && low.contains("setup")
-                        });
-                        let (chosen, is_setup) = if let Some(s) = setup_asset {
-                            (Some(s), true)
-                        } else {
-                            let portable = rel
-                                .assets
-                                .iter()
-                                .find(|a| {
-                                    let low = a.name.to_lowercase();
-                                    low.ends_with(".exe") && low.contains("rustexcel")
-                                })
-                                .or_else(|| {
-                                    rel.assets
-                                        .iter()
-                                        .find(|a| a.name.to_lowercase().ends_with(".exe"))
-                                });
-                            (portable, false)
-                        };
+    // `releases/latest` -> 302 yönlendirmesi ile `.../releases/tag/vX.Y.Z` adresine gider (kota sınırı YOK!)
+    let resp = agent.head(&latest_url).set("User-Agent", &ua).call();
+    let final_url = match resp {
+        Ok(r) => r.get_url().to_string(),
+        Err(ureq::Error::Status(404, _)) => return UpdateEvent::UpToDate,
+        Err(e) => {
+            return UpdateEvent::Error(format!("Güncelleme sunucusuna ulaşılamadı: {}", e));
+        }
+    };
 
-                        return UpdateEvent::Available(ReleaseInfo {
-                            version: l.to_string(),
-                            tag_name: rel.tag_name,
-                            html_url: rel.html_url,
-                            notes: rel.body.unwrap_or_default(),
-                            download_url: chosen.map(|a| a.browser_download_url.clone()),
-                            asset_name: chosen.map(|a| a.name.clone()),
-                            is_setup_installer: is_setup,
-                        });
-                    }
-                }
-                UpdateEvent::UpToDate
-            }
-            Err(e) => UpdateEvent::Error(format!("Sürüm bilgisi okunamadı: {}", e)),
-        },
-        Err(ureq::Error::Status(404, _)) => UpdateEvent::UpToDate,
-        Err(e) => UpdateEvent::Error(format!("Güncelleme kontrolü başarısız: {}", e)),
+    let Some(tag_part) = final_url.rsplit("/releases/tag/").next() else {
+        return UpdateEvent::UpToDate;
+    };
+    let tag_name = tag_part
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag_name.is_empty() || final_url.ends_with("/releases") {
+        return UpdateEvent::UpToDate;
     }
+
+    let clean_ver = tag_name.trim_start_matches('v').trim();
+    let (Some(cur), Some(latest)) = (
+        Version::parse(CURRENT_VERSION).ok(),
+        Version::parse(clean_ver).ok(),
+    ) else {
+        return UpdateEvent::UpToDate;
+    };
+
+    if latest <= cur {
+        return UpdateEvent::UpToDate;
+    }
+
+    // Önce Setup kurulum paketini, yoksa taşınabilir `.exe` dosyasını doğrula
+    let setup_name = format!("RustExcel-Setup-{}.exe", tag_name);
+    let setup_url = format!(
+        "https://github.com/{}/{}/releases/download/{}/{}",
+        GITHUB_OWNER, GITHUB_REPO, tag_name, setup_name
+    );
+    let portable_name = "RustExcel-windows-x86_64.exe".to_string();
+    let portable_url = format!(
+        "https://github.com/{}/{}/releases/download/{}/{}",
+        GITHUB_OWNER, GITHUB_REPO, tag_name, portable_name
+    );
+
+    let (download_url, asset_name, is_setup) =
+        if agent.head(&setup_url).set("User-Agent", &ua).call().is_ok() {
+            (Some(setup_url), Some(setup_name), true)
+        } else if agent
+            .head(&portable_url)
+            .set("User-Agent", &ua)
+            .call()
+            .is_ok()
+        {
+            (Some(portable_url), Some(portable_name), false)
+        } else {
+            (None, None, false)
+        };
+
+    UpdateEvent::Available(ReleaseInfo {
+        version: latest.to_string(),
+        tag_name,
+        html_url: final_url,
+        notes: "Yeni sürüm GitHub Releases üzerinde hazır. Tek tıkla indirip kurabilirsiniz."
+            .to_string(),
+        download_url,
+        asset_name,
+        is_setup_installer: is_setup,
+    })
 }
 
-/// Arka plan iş parçacığında GitHub Releases API üzerinden yeni sürüm kontrolü yapar
-/// ve sonuç geldiğinde `ctx.request_repaint()` ile arayüzü anında uyandırır.
+/// Arka plan iş parçacığında yeni sürüm kontrolü yapar ve sonuç geldiğinde arayüzü anında uyandırır.
 pub fn check_for_updates_async(tx: Sender<UpdateEvent>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let ev = fetch_latest_release_event();
@@ -201,9 +205,7 @@ pub fn download_and_install_async(
             }
             drop(out_file);
 
-            // Windows'ta `PrivilegesRequired=admin` isteyen Setup'ı UAC ile (Error 740 olmadan!) başlat
-            let launch = launch_elevated_setup(&setup_path);
-            match launch {
+            match launch_elevated_setup(&setup_path) {
                 Ok(()) => {
                     let _ = tx.send(UpdateEvent::InstallerLaunched);
                 }
@@ -301,11 +303,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_github_latest_release_query_no_tls_or_parse_error() {
+    fn test_github_latest_release_query_no_rate_limit() {
         let ev = fetch_latest_release_event();
         match ev {
             UpdateEvent::UpToDate | UpdateEvent::Available(_) => {}
-            UpdateEvent::Error(e) => panic!("GitHub Releases API failed: {}", e),
+            UpdateEvent::Error(e) => panic!("GitHub Releases check failed: {}", e),
             other => panic!("Unexpected event: {:?}", other),
         }
     }
