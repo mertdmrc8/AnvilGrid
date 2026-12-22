@@ -424,8 +424,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             state.sync_formula_bar_from_selection();
                         } else if fb_resp.lost_focus() && !picked_autocomplete {
                             // Kullanıcı formül yazarken tabloda hücre/aralık veya öneri tıklıyorsa ONAYLAMA — ızgara seçim eklesin!
-                            let ptr = ui.input(|i| {
-                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                            let (ptr, ctrl_down) = ui.input(|i| {
+                                (
+                                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                                    i.modifiers.ctrl || i.modifiers.command,
+                                )
                             });
                             let over_grid = ptr
                                 .zip(state.last_cells_rect)
@@ -437,7 +440,8 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 .unwrap_or(false);
                             let keep_for_pick = state.formula_picking_drag
                                 || over_ac
-                                || (over_grid && crate::formula_ui::formula_can_pick_cell(state));
+                                || (over_grid
+                                    && crate::formula_ui::formula_can_pick_cell(state, ctrl_down));
                             if !keep_for_pick {
                                 state.commit_edit();
                             }

@@ -1416,6 +1416,14 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         let mut touched = 0usize;
         let mut any_formula = false;
+        // Tek atomik Ctrl+Z / Ctrl+Y kaydı için eski durumları topla
+        let mut undo_snaps: Vec<(
+            usize,
+            usize,
+            CellValue,
+            rustexcel_core::StyleId,
+            Option<String>,
+        )> = Vec::new();
 
         if target_vr > sr1 {
             // Aşağı doldurma
@@ -1440,6 +1448,18 @@ impl AppState {
                     let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
                         continue;
                     };
+                    if undo_snaps.len() < 100_000 {
+                        undo_snaps.push((
+                            pr,
+                            c,
+                            self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool),
+                            self.wb.sheets[s_idx].get_style_id(pr, c),
+                            self.wb.sheets[s_idx]
+                                .formulas
+                                .get(&(pr as u32, c as u32))
+                                .cloned(),
+                        ));
+                    }
                     let step = vr - sr0;
                     let src_idx = step % src_len;
                     let src_pr = self.wb.sheets[s_idx]
@@ -1489,6 +1509,18 @@ impl AppState {
                 }
 
                 for c in (sc1 + 1)..=target_col {
+                    if undo_snaps.len() < 100_000 {
+                        undo_snaps.push((
+                            pr,
+                            c,
+                            self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool),
+                            self.wb.sheets[s_idx].get_style_id(pr, c),
+                            self.wb.sheets[s_idx]
+                                .formulas
+                                .get(&(pr as u32, c as u32))
+                                .cloned(),
+                        ));
+                    }
                     let step = c - sc0;
                     let src_idx = step % src_len;
                     let src_c = sc0 + src_idx;
@@ -1517,12 +1549,30 @@ impl AppState {
 
         if touched > 0 {
             self.wb.sheets[s_idx].finalize_dimensions();
-            self.wb.dirty = true;
             if any_formula || self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
                 rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
+            let mut changes = Vec::with_capacity(undo_snaps.len());
+            for (pr, c, old_val, old_sid, old_f) in undo_snaps {
+                let new_val = self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool);
+                let new_sid = self.wb.sheets[s_idx].get_style_id(pr, c);
+                let new_f = self.wb.sheets[s_idx]
+                    .formulas
+                    .get(&(pr as u32, c as u32))
+                    .cloned();
+                if old_val != new_val || old_sid != new_sid || old_f != new_f {
+                    changes.push((pr, c, old_val, new_val, old_sid, new_sid, old_f, new_f));
+                }
+            }
+            if !changes.is_empty() {
+                self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            }
+            self.wb.dirty = true;
             self.sync_formula_bar_from_selection();
-            self.status_message = format!("{} hücre otomatik dolduruldu", touched);
+            self.status_message = format!("{} hücre otomatik dolduruldu (Ctrl+Z ile geri alınabilir)", touched);
         }
     }
 

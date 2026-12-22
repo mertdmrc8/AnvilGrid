@@ -1683,7 +1683,7 @@ fn handle_grid_pointer(
 
     // Seçim kenarından sürükle-bırak hücre taşıma kontrolü
     if let Some((sr0, sr1, sc0, sc1, mut tr, mut tc)) = state.move_cells_drag {
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if let Some(&(vr, _, _)) = visible_rows_layout
@@ -1707,134 +1707,7 @@ fn handle_grid_pointer(
         return;
     }
 
-    // 0. Formül yazarken fareyle hücre/aralık seçme (MS Excel Point Mode: tıkla = A3, sürükle = A3:A7!)
-    if state.formula_picking_drag {
-        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        if ui.input(|i| i.pointer.primary_down()) {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                let scroll_top = cells_rect.min.y + row_metrics.frozen_h;
-                let scroll_bot = cells_rect.max.y;
-                if pos.y > scroll_bot {
-                    let speed = ((pos.y - scroll_bot) * 0.7 + 8.0).min(90.0) as f64;
-                    state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
-                    ui.ctx().request_repaint();
-                } else if pos.y < scroll_top && state.scroll_y > 0.0 {
-                    let speed = ((scroll_top - pos.y) * 0.7 + 8.0).min(90.0) as f64;
-                    state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
-                    ui.ctx().request_repaint();
-                }
-                let hit_row = visible_rows_layout
-                    .iter()
-                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
-                    .map(|&(vr, _, _)| vr);
-                let hit_col = visible_cols
-                    .iter()
-                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
-                    .map(|&(c, _, _)| c);
-                if let (Some(vr), Some(c)) = (hit_row, hit_col) {
-                    crate::formula_ui::extend_formula_cell_pick(state, vr, c);
-                }
-            }
-        } else {
-            state.formula_picking_drag = false;
-            state.formula_cursor_to_end = true;
-        }
-        return;
-    }
-
-    if crate::formula_ui::formula_can_pick_cell(state) {
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            let over_ac = state
-                .formula_popup_rect
-                .map(|r| r.contains(pos))
-                .unwrap_or(false);
-            if response.hovered() && cells_rect.contains(pos) && !over_ac {
-                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                if ui.input(|i| i.pointer.primary_pressed()) {
-                    let hit_row = visible_rows_layout
-                        .iter()
-                        .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
-                        .map(|&(vr, _, _)| vr);
-                    let hit_col = visible_cols
-                        .iter()
-                        .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
-                        .map(|&(c, _, _)| c);
-                    if let (Some(vr), Some(c)) = (hit_row, hit_col) {
-                        crate::formula_ui::begin_formula_cell_pick(state, vr, c);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    // Seçim sağ alt köşesindeki yeşil doldurma tutamacı & seçim çerçevesi taşıma kenarları
-    // (Sadece ızgara doğrudan hover ediliyorsa ve düzenleme/açılır pencere kapalıyken imleç değiştir — SIFIR titreme!)
-    if response.hovered() && !state.editing && !state.formula_bar_focused {
-        let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
-        let x0_opt = visible_cols.iter().find(|(c, _, _)| *c == sel_c0).map(|(_, x, _)| *x);
-        let x1_opt = visible_cols
-            .iter()
-            .find(|(c, _, _)| *c == sel_c1)
-            .map(|(_, x, w)| *x + *w);
-        let y0_opt = visible_rows_layout
-            .iter()
-            .find(|(r, _, _)| *r == sel_r0)
-            .map(|(_, y, _)| *y);
-        let y1_opt = visible_rows_layout
-            .iter()
-            .find(|(r, _, _)| *r == sel_r1)
-            .map(|(_, y, h)| *y + *h);
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            let over_ac = state
-                .formula_popup_rect
-                .map(|r| r.contains(pos))
-                .unwrap_or(false);
-            if !over_ac {
-                if let (Some(x1), Some(y1)) = (x1_opt, y1_opt) {
-                    let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(10.0));
-                    if handle_hit.contains(pos) {
-                        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                        if ui.input(|i| i.pointer.primary_pressed()) {
-                            state.fill_handle_drag =
-                                Some((sel_r0, sel_r1, sel_c0, sel_c1, sel_r1, sel_c1));
-                            return;
-                        }
-                    }
-                }
-                if !state.is_full_row_selection
-                    && !state.is_full_col_selection
-                    && cells_rect.contains(pos)
-                {
-                    if let (Some(x0), Some(x1), Some(y0), Some(y1)) =
-                        (x0_opt, x1_opt, y0_opt, y1_opt)
-                    {
-                        let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-                        let on_handle =
-                            Rect::from_center_size(srect.right_bottom(), Vec2::splat(12.0))
-                                .contains(pos);
-                        // Keskin 2px kenar halkası (hücre ortasına taşmaz, imleci titretmez!)
-                        let near_h_edge = pos.x >= x0 + 2.0
-                            && pos.x <= x1 - 2.0
-                            && ((pos.y - y0).abs() <= 2.2 || (pos.y - y1).abs() <= 2.2);
-                        let near_v_edge = pos.y >= y0 + 2.0
-                            && pos.y <= y1 - 2.0
-                            && ((pos.x - x0).abs() <= 2.2 || (pos.x - x1).abs() <= 2.2);
-                        if (near_h_edge || near_v_edge) && !on_handle {
-                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                            if ui.input(|i| i.pointer.primary_pressed()) {
-                                state.move_cells_drag =
-                                    Some((sel_r0, sel_r1, sel_c0, sel_c1, sel_r0, sel_c0));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Aktif sütun genişliği sürüklemesi (çoklu sütun seçiliyse hepsini birlikte genişletir + Ctrl+Z destekli!)
+    // Aktif sütun genişliği sürüklemesi (tüm hover kontrollerinden ÖNCE — sıfır imleç titremesi!)
     if let Some((col, start_x, init_cols)) = state.resizing_col.clone() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         if ui.input(|i| i.pointer.primary_down()) {
@@ -1866,7 +1739,6 @@ fn handle_grid_pointer(
                 );
             }
         } else {
-            // Bırakılınca tek bir Ctrl+Z kaydı ekle!
             let s_idx = state.wb.active_sheet;
             let mut changes = Vec::new();
             for (tc, old_w) in init_cols {
@@ -1887,7 +1759,7 @@ fn handle_grid_pointer(
         return;
     }
 
-    // Aktif satır yüksekliği sürüklemesi (çoklu satır seçiliyse tüm seçili satırlara uygular + Ctrl+Z destekli!)
+    // Aktif satır yüksekliği sürüklemesi (tüm hover kontrollerinden ÖNCE — sıfır imleç titremesi!)
     if let Some((_vr, phys_row, start_y, init_rows)) = state.resizing_row.clone() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         if ui.input(|i| i.pointer.primary_down()) {
@@ -1936,7 +1808,280 @@ fn handle_grid_pointer(
         return;
     }
 
-    if response.hovered() {
+    // Aktif hücre / satır başlığı / sütun başlığı sürükleme seçimi
+    // (Tüm hover imleç kontrollerinden ÖNCE çalışır → sürüklerken imleç ASLA sapıtmaz/titremez!)
+    if state.is_row_header_drag || state.is_col_header_drag || state.is_dragging_selection {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let frozen_h = row_metrics.frozen_h;
+                let scroll_top = cells_rect.min.y + frozen_h;
+                let scroll_bot = cells_rect.max.y;
+                if !state.is_col_header_drag {
+                    if pos.y > scroll_bot {
+                        let speed = ((pos.y - scroll_bot) * 0.8 + 8.0).min(120.0) as f64;
+                        state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
+                        ui.ctx().request_repaint();
+                    } else if pos.y < scroll_top {
+                        let speed = ((scroll_top - pos.y) * 0.8 + 8.0).min(120.0) as f64;
+                        state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if state.is_col_header_drag || state.is_dragging_selection {
+                    let scroll_left = cells_rect.min.x + frozen_w;
+                    let scroll_right = cells_rect.max.x;
+                    if pos.x > scroll_right {
+                        let speed = ((pos.x - scroll_right) * 0.8 + 8.0).min(120.0) as f64;
+                        state.scroll_x = (state.scroll_x + speed).clamp(0.0, max_scroll_x);
+                        ui.ctx().request_repaint();
+                    } else if pos.x < scroll_left && state.scroll_x > 0.0 {
+                        let speed = ((scroll_left - pos.x) * 0.8 + 8.0).min(120.0) as f64;
+                        state.scroll_x = (state.scroll_x - speed).clamp(0.0, max_scroll_x);
+                        ui.ctx().request_repaint();
+                    }
+                }
+
+                let target_vr = if let Some(&(vr, _, _)) = visible_rows_layout
+                    .iter()
+                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
+                {
+                    vr
+                } else {
+                    let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
+                    let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
+                    idx.min(vis_rows_total.saturating_sub(1))
+                };
+
+                let target_col = visible_cols
+                    .iter()
+                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
+                    .map(|&(c, _, _)| c)
+                    .unwrap_or_else(|| {
+                        if pos.x < cells_rect.min.x + frozen_w {
+                            freeze_cols.saturating_sub(1)
+                        } else {
+                            visible_cols
+                                .last()
+                                .map(|&(c, _, _)| c)
+                                .unwrap_or(state.selection.focus.col)
+                        }
+                    });
+
+                if state.is_row_header_drag {
+                    let next_focus = CellCoord {
+                        row: target_vr,
+                        col: col_count.saturating_sub(1),
+                    };
+                    if state.selection.focus != next_focus {
+                        state.selection.focus = next_focus;
+                        state.stats_dirty = true;
+                    }
+                } else if state.is_col_header_drag {
+                    let next_focus = CellCoord {
+                        row: vis_rows_total.saturating_sub(1),
+                        col: target_col,
+                    };
+                    if state.selection.focus != next_focus {
+                        state.selection.focus = next_focus;
+                        state.stats_dirty = true;
+                    }
+                } else {
+                    let next_focus = CellCoord {
+                        row: target_vr,
+                        col: target_col,
+                    };
+                    if state.selection.focus != next_focus {
+                        state.selection.focus = next_focus;
+                        state.stats_dirty = true;
+                    }
+                }
+            }
+        } else {
+            // Sürükleyerek aralık seçimi tamamlandığında Biçim Boyacısı aktifse tüm aralığa uygula!
+            if let Some(copied_style) = state.format_painter_style.take() {
+                state.apply_style_to_selection(move |st| *st = copied_style.clone());
+                state.status_message =
+                    "Biçim seçili aralığa uygulandı (Ctrl+Z ile geri alınabilir)".to_string();
+            }
+            state.is_dragging_selection = false;
+            state.is_row_header_drag = false;
+            state.is_col_header_drag = false;
+        }
+        return;
+    }
+
+    // 0. Formül yazarken fareyle hücre/aralık seçme (MS Excel Point Mode: tıkla = A3, sürükle = A3:A7!)
+    if state.formula_picking_drag {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let scroll_top = cells_rect.min.y + row_metrics.frozen_h;
+                let scroll_bot = cells_rect.max.y;
+                if pos.y > scroll_bot {
+                    let speed = ((pos.y - scroll_bot) * 0.7 + 8.0).min(90.0) as f64;
+                    state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
+                    ui.ctx().request_repaint();
+                } else if pos.y < scroll_top && state.scroll_y > 0.0 {
+                    let speed = ((scroll_top - pos.y) * 0.7 + 8.0).min(90.0) as f64;
+                    state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
+                    ui.ctx().request_repaint();
+                }
+                let hit_row = visible_rows_layout
+                    .iter()
+                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
+                    .map(|&(vr, _, _)| vr);
+                let hit_col = visible_cols
+                    .iter()
+                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
+                    .map(|&(c, _, _)| c);
+                if let (Some(vr), Some(c)) = (hit_row, hit_col) {
+                    crate::formula_ui::extend_formula_cell_pick(state, vr, c);
+                }
+            }
+        } else {
+            state.formula_picking_drag = false;
+            state.formula_cursor_to_end = true;
+            if state.formula_bar_focused && !state.editing {
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(egui::Id::new("excel_formula_bar_input")));
+            }
+        }
+        return;
+    }
+
+    // 0.5. Izgara üzerindeyken varsayılan ok imlecini netleştir (Formül çubuğundaki I-Beam sızmasın;
+    // ancak formül öneri penceresinin PointingHand imlecini ASLA ezmesin!)
+    let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let over_ac_global = ui
+        .input(|i| i.pointer.hover_pos())
+        .zip(state.formula_popup_rect)
+        .map(|(p, r)| r.contains(p))
+        .unwrap_or(false);
+    if response.hovered() && !over_ac_global {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+    }
+
+    if crate::formula_ui::formula_can_pick_cell(state, ctrl_down) {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            let over_ac = state
+                .formula_popup_rect
+                .map(|r| r.contains(pos))
+                .unwrap_or(false);
+            let over_inline = if state.editing {
+                let anchor = state.selection.anchor;
+                match (
+                    visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
+                    visible_rows_layout.iter().find(|(r, _, _)| *r == anchor.row),
+                ) {
+                    (Some(&(_, sx, cw)), Some(&(_, sy, rh))) => {
+                        let er = Rect::from_min_size(
+                            Pos2::new(sx + 1.0, sy + 1.0),
+                            Vec2::new((cw - 2.0).max(120.0), (rh - 2.0).max(20.0)),
+                        );
+                        er.contains(pos)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            // `arg_hint` ipucu çubuğu etkileşimsiz Tooltip olduğu için altındaki B1:F2 hücrelerine
+            // tıklamak / Ctrl+tıklamak her zaman doğrudan çalışır.
+            if cells_rect.contains(pos) && !over_ac && !over_inline {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    let hit_row = visible_rows_layout
+                        .iter()
+                        .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
+                        .map(|&(vr, _, _)| vr);
+                    let hit_col = visible_cols
+                        .iter()
+                        .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
+                        .map(|&(c, _, _)| c);
+                    if let (Some(vr), Some(c)) = (hit_row, hit_col) {
+                        crate::formula_ui::begin_formula_cell_pick(state, vr, c, ctrl_down);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Seçim sağ alt köşesindeki yeşil doldurma tutamacı & seçim çerçevesi taşıma kenarları
+    // (Yalnızca ızgara doğrudan hover ediliyorsa, basılı sürükleme yokken ve düzenleme kapalıyken çalışır — SIFIR titreme!)
+    let allow_hover_handles = response.hovered()
+        && !state.editing
+        && !state.formula_bar_focused
+        && (!ui.input(|i| i.pointer.any_down()) || ui.input(|i| i.pointer.primary_pressed()));
+    if allow_hover_handles {
+        let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
+        let x0_opt = visible_cols.iter().find(|(c, _, _)| *c == sel_c0).map(|(_, x, _)| *x);
+        let x1_opt = visible_cols
+            .iter()
+            .find(|(c, _, _)| *c == sel_c1)
+            .map(|(_, x, w)| *x + *w);
+        let y0_opt = visible_rows_layout
+            .iter()
+            .find(|(r, _, _)| *r == sel_r0)
+            .map(|(_, y, _)| *y);
+        let y1_opt = visible_rows_layout
+            .iter()
+            .find(|(r, _, _)| *r == sel_r1)
+            .map(|(_, y, h)| *y + *h);
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            let over_ac = state
+                .formula_popup_rect
+                .map(|r| r.contains(pos))
+                .unwrap_or(false);
+            if !over_ac {
+                if let (Some(x1), Some(y1)) = (x1_opt, y1_opt) {
+                    let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(9.0));
+                    if handle_hit.contains(pos) {
+                        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                        if ui.input(|i| i.pointer.primary_pressed()) {
+                            state.fill_handle_drag =
+                                Some((sel_r0, sel_r1, sel_c0, sel_c1, sel_r1, sel_c1));
+                            return;
+                        }
+                    }
+                }
+                if !state.is_full_row_selection
+                    && !state.is_full_col_selection
+                    && cells_rect.contains(pos)
+                {
+                    if let (Some(x0), Some(x1), Some(y0), Some(y1)) =
+                        (x0_opt, x1_opt, y0_opt, y1_opt)
+                    {
+                        let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                        let on_handle =
+                            Rect::from_center_size(srect.right_bottom(), Vec2::splat(11.0))
+                                .contains(pos);
+                        // Sadece yeşil çerçevenin ince 1.8px dış kenarında MS Excel 4-yönlü taşıma imleci
+                        let near_h_edge = pos.x >= x0 + 4.0
+                            && pos.x <= x1 - 4.0
+                            && ((pos.y - y0).abs() <= 1.8 || (pos.y - y1).abs() <= 1.8);
+                        let near_v_edge = pos.y >= y0 + 4.0
+                            && pos.y <= y1 - 4.0
+                            && ((pos.x - x0).abs() <= 1.8 || (pos.x - x1).abs() <= 1.8);
+                        if (near_h_edge || near_v_edge) && !on_handle {
+                            ui.ctx().set_cursor_icon(CursorIcon::Move);
+                            if ui.input(|i| i.pointer.primary_pressed()) {
+                                state.move_cells_drag =
+                                    Some((sel_r0, sel_r1, sel_c0, sel_c1, sel_r0, sel_c0));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sütun/satır başlığı kenarı yeniden boyutlandırma hover'ı: başka bir sürükleme sırasında ASLA tetiklenmez!
+    let allow_header_resize_hover = response.hovered()
+        && (!ui.input(|i| i.pointer.any_down()) || ui.input(|i| i.pointer.primary_pressed()));
+    if allow_header_resize_hover {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
             // Sütun başlığı sağ kenarı: sürükle-genişlet veya çift tıkla otomatik sığdır (Ctrl+Z destekli!)
             if pos.y >= grid_outer.min.y && pos.y <= cells_rect.min.y && pos.x >= cells_rect.min.x {
@@ -2162,7 +2307,7 @@ fn handle_grid_pointer(
         };
 
         if state.editing || state.formula_bar_focused {
-            if cells_rect.contains(pos) && crate::formula_ui::formula_can_pick_cell(state) {
+            if cells_rect.contains(pos) && crate::formula_ui::formula_can_pick_cell(state, ctrl_down) {
                 let hit_row = visible_rows_layout
                     .iter()
                     .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
@@ -2172,7 +2317,7 @@ fn handle_grid_pointer(
                     .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
                     .map(|&(c, _, _)| c);
                 if let (Some(vr), Some(c)) = (hit_row, hit_col) {
-                    crate::formula_ui::begin_formula_cell_pick(state, vr, c);
+                    crate::formula_ui::begin_formula_cell_pick(state, vr, c, ctrl_down);
                     return;
                 }
             }
@@ -2365,105 +2510,6 @@ fn handle_grid_pointer(
                     }
                 }
             }
-        }
-    }
-
-    // Aktif sürükleme seçimi (satır başlığı, sütun başlığı veya hücre aralığı + otomatik kenar kaydırma!)
-    if state.is_row_header_drag || state.is_col_header_drag || state.is_dragging_selection {
-        if ui.input(|i| i.pointer.primary_down()) {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                let frozen_h = row_metrics.frozen_h;
-                let scroll_top = cells_rect.min.y + frozen_h;
-                let scroll_bot = cells_rect.max.y;
-                if !state.is_col_header_drag {
-                    if pos.y > scroll_bot {
-                        let speed = ((pos.y - scroll_bot) * 0.8 + 8.0).min(120.0) as f64;
-                        state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
-                        ui.ctx().request_repaint();
-                    } else if pos.y < scroll_top {
-                        let speed = ((scroll_top - pos.y) * 0.8 + 8.0).min(120.0) as f64;
-                        state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
-                        ui.ctx().request_repaint();
-                    }
-                }
-                if state.is_col_header_drag || state.is_dragging_selection {
-                    let scroll_left = cells_rect.min.x + frozen_w;
-                    let scroll_right = cells_rect.max.x;
-                    if pos.x > scroll_right {
-                        let speed = ((pos.x - scroll_right) * 0.8 + 8.0).min(120.0) as f64;
-                        state.scroll_x = (state.scroll_x + speed).clamp(0.0, max_scroll_x);
-                        ui.ctx().request_repaint();
-                    } else if pos.x < scroll_left && state.scroll_x > 0.0 {
-                        let speed = ((scroll_left - pos.x) * 0.8 + 8.0).min(120.0) as f64;
-                        state.scroll_x = (state.scroll_x - speed).clamp(0.0, max_scroll_x);
-                        ui.ctx().request_repaint();
-                    }
-                }
-
-                let target_vr = if let Some(&(vr, _, _)) = visible_rows_layout
-                    .iter()
-                    .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
-                {
-                    vr
-                } else {
-                    let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
-                    let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
-                    idx.min(vis_rows_total.saturating_sub(1))
-                };
-
-                let target_col = visible_cols
-                    .iter()
-                    .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
-                    .map(|&(c, _, _)| c)
-                    .unwrap_or_else(|| {
-                        if pos.x < cells_rect.min.x + frozen_w {
-                            freeze_cols.saturating_sub(1)
-                        } else {
-                            visible_cols
-                                .last()
-                                .map(|&(c, _, _)| c)
-                                .unwrap_or(state.selection.focus.col)
-                        }
-                    });
-
-                if state.is_row_header_drag {
-                    let next_focus = CellCoord {
-                        row: target_vr,
-                        col: col_count.saturating_sub(1),
-                    };
-                    if state.selection.focus != next_focus {
-                        state.selection.focus = next_focus;
-                        state.stats_dirty = true;
-                    }
-                } else if state.is_col_header_drag {
-                    let next_focus = CellCoord {
-                        row: vis_rows_total.saturating_sub(1),
-                        col: target_col,
-                    };
-                    if state.selection.focus != next_focus {
-                        state.selection.focus = next_focus;
-                        state.stats_dirty = true;
-                    }
-                } else {
-                    let next_focus = CellCoord {
-                        row: target_vr,
-                        col: target_col,
-                    };
-                    if state.selection.focus != next_focus {
-                        state.selection.focus = next_focus;
-                        state.stats_dirty = true;
-                    }
-                }
-            }
-        } else {
-            // Sürükleyerek aralık seçimi tamamlandığında Biçim Boyacısı aktifse tüm aralığa uygula!
-            if let Some(copied_style) = state.format_painter_style.take() {
-                state.apply_style_to_selection(move |st| *st = copied_style.clone());
-                state.status_message = "Biçim seçili aralığa uygulandı (Ctrl+Z ile geri alınabilir)".to_string();
-            }
-            state.is_dragging_selection = false;
-            state.is_row_header_drag = false;
-            state.is_col_header_drag = false;
         }
     }
 }

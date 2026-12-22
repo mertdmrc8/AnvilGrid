@@ -27,9 +27,16 @@ pub fn is_formula_editing(state: &AppState) -> bool {
 }
 
 /// Formül düzenlerken tabloya tıklayıp/sürükleyerek hücre başvurusu eklenebilecek konumda mı?
-pub fn formula_can_pick_cell(state: &AppState) -> bool {
+/// `ctrl_multi == true` iken (`Ctrl+Tık` / `Ctrl+Sürükle`) mevcut bir başvurunun hemen ardından da
+/// otomatik `;` / `,` ekleyerek çoklu başvuru seçimine izin verir (MS Excel davranışı!).
+pub fn formula_can_pick_cell(state: &AppState, ctrl_multi: bool) -> bool {
     if !is_formula_editing(state) {
         return false;
+    }
+    let trimmed = state.edit_buffer.trim_end();
+    if ctrl_multi {
+        // Kapanmış parantez veya boş `=` hariç her aktif referans/argüman konumunda Ctrl ile çoklu seçim yapılabilir
+        return !trimmed.ends_with(')');
     }
     // Az önce fareyle eklenmiş bir başvuru tamponun sonundaysa, yeni tık onun yerine geçer (MS Excel davranışı)
     if let Some((b0, b1, _, _, _, _)) = state.formula_pick_range {
@@ -37,7 +44,6 @@ pub fn formula_can_pick_cell(state: &AppState) -> bool {
             return true;
         }
     }
-    let trimmed = state.edit_buffer.trim_end();
     matches!(
         trimmed.chars().last(),
         Some('=' | '(' | ';' | ',' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>' | ':' | '%')
@@ -71,30 +77,48 @@ pub fn auto_close_formula_parens(formula: &str) -> String {
 }
 
 /// Formül düzenlerken hücreye tıklandığında başvuru (`A3`) ekler veya aktif başvuruyu günceller.
-pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize) {
+/// `ctrl_multi == true` (`Ctrl+Tık` / `Ctrl+Sürükle`) ise önceki başvuruyu korur, araya `;` (veya `,`)
+/// koyar ve yeni çoklu başvuruyu ekler (`=TOPLA(A3:A5;C3:C5`).
+pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize, ctrl_multi: bool) {
     let s_idx = state.wb.active_sheet;
     let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
     let ref_str = format!("{}{}", col_index_to_letters(col), pr + 1);
 
-    let replace_span = state.formula_pick_range.and_then(|(b0, b1, _, _, _, _)| {
-        if b0 <= b1
-            && b1 == state.edit_buffer.len()
-            && state.edit_buffer.is_char_boundary(b0)
-            && state.edit_buffer.is_char_boundary(b1)
-        {
-            Some((b0, b1))
-        } else {
-            None
+    if ctrl_multi {
+        let trimmed_last = state.edit_buffer.trim_end().chars().last();
+        let needs_sep = !matches!(
+            trimmed_last,
+            None | Some('=' | '(' | ';' | ',' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>' | ':' | '%')
+        );
+        if needs_sep {
+            state
+                .edit_buffer
+                .push(if state.turkish_formulas { ';' } else { ',' });
         }
-    });
-
-    if let Some((b0, b1)) = replace_span {
-        state.edit_buffer.replace_range(b0..b1, &ref_str);
-        state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
-    } else {
         let b0 = state.edit_buffer.len();
         state.edit_buffer.push_str(&ref_str);
         state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
+    } else {
+        let replace_span = state.formula_pick_range.and_then(|(b0, b1, _, _, _, _)| {
+            if b0 <= b1
+                && b1 == state.edit_buffer.len()
+                && state.edit_buffer.is_char_boundary(b0)
+                && state.edit_buffer.is_char_boundary(b1)
+            {
+                Some((b0, b1))
+            } else {
+                None
+            }
+        });
+
+        if let Some((b0, b1)) = replace_span {
+            state.edit_buffer.replace_range(b0..b1, &ref_str);
+            state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
+        } else {
+            let b0 = state.edit_buffer.len();
+            state.edit_buffer.push_str(&ref_str);
+            state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
+        }
     }
     state.formula_picking_drag = true;
     state.formula_cursor_to_end = true;
@@ -498,8 +522,8 @@ pub fn draw_formula_assist_popup(
             anchor_pos.x.min(screen.max.x - 420.0).max(8.0),
             anchor_pos.y.min(screen.max.y - 72.0).max(32.0),
         );
-        let area = egui::Area::new(Id::new((area_id_salt, "arg_hint")))
-            .order(Order::Foreground)
+        let _ = egui::Area::new(Id::new((area_id_salt, "arg_hint")))
+            .order(Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -567,14 +591,13 @@ pub fn draw_formula_assist_popup(
                         });
                         ui.label(
                             egui::RichText::new(
-                                "Hücre/aralık seçmek için tabloya tıklayın veya sürükleyin · F4: $ sabitle · Enter: Onayla",
+                                "Tıkla/Sürükle: Aralık · Ctrl+Tık/Sürükle: Çoklu aralık · F4: $ sabitle · Enter: Onayla",
                             )
                             .font(regular_font(9.5))
                             .color(pal.text_muted),
                         );
                     });
             });
-        state.formula_popup_rect = Some(area.response.rect);
     }
     false
 }

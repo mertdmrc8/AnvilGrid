@@ -1871,4 +1871,287 @@ mod ui_smoke_tests {
             );
         }
     }
+
+    #[test]
+    fn test_ui_v8_1_1_fill_handle_undo_ctrl_multi_formula_pick_and_drag_cursor() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Köşeden aşağı çekerek otomatik doldurma + Ctrl+Z / Ctrl+Y doğrulaması!
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(10));
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Int(20));
+        state.apply_fill_handle((0, 1, 0, 0), 4, 0); // A1:A2 → A5 (10, 20, 30, 40, 50)
+        assert_eq!(state.wb.active_sheet().get_cell(2, 0, &state.wb.string_pool), CellValue::Int(30));
+        assert_eq!(state.wb.active_sheet().get_cell(4, 0, &state.wb.string_pool), CellValue::Int(50));
+        assert!(state.wb.undo(), "Fill Handle Ctrl+Z başarısız!");
+        assert_eq!(state.wb.active_sheet().get_cell(2, 0, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.active_sheet().get_cell(4, 0, &state.wb.string_pool), CellValue::Empty);
+        assert!(state.wb.redo(), "Fill Handle Ctrl+Y başarısız!");
+        assert_eq!(state.wb.active_sheet().get_cell(4, 0, &state.wb.string_pool), CellValue::Int(50));
+
+        // 2. Ctrl basılı tutarak çoklu formül referansı seçme (=TOPLA(A1:A2;C1:C2;E1))!
+        state.wb.set_cell_with_undo(0, 0, 2, CellValue::Int(100)); // C1
+        state.wb.set_cell_with_undo(0, 1, 2, CellValue::Int(200)); // C2
+        state.wb.set_cell_with_undo(0, 0, 4, CellValue::Int(5));   // E1
+        state.selection.set_single(5, 1); // B6
+        run_frame(&ctx, &mut state, vec![]);
+        let cells_rect = state.last_cells_rect.unwrap();
+
+        let fb_id = egui::Id::new("excel_formula_bar_input");
+        state.formula_bar_focused = true;
+        state.edit_buffer = "=TOPLA(".to_string();
+        ctx.memory_mut(|m| m.request_focus(fb_id));
+        run_frame(&ctx, &mut state, vec![]);
+
+        let cell_pos = |r: usize, c: usize| {
+            Pos2::new(
+                cells_rect.min.x + c as f32 * 100.0 + 40.0,
+                cells_rect.min.y + r as f32 * 22.0 + 11.0,
+            )
+        };
+        // İlk aralık: A1..A2 (normal tık + sürükle)
+        let a1 = cell_pos(0, 0);
+        let a2 = cell_pos(1, 0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(a1)]);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: a1, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(a2)]);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: a2, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(state.edit_buffer, "=TOPLA(A1:A2");
+
+        // İkinci aralık: Ctrl + Tık C1 + Sürükle C2 → otomatik `;C1:C2` eklemeli!
+        let c1 = cell_pos(0, 2);
+        let c2 = cell_pos(1, 2);
+        let run_ctrl = |ctx: &egui::Context, state: &mut AppState, events: Vec<Event>| {
+            let _ = run_frame_with_input(
+                ctx,
+                state,
+                RawInput {
+                    events,
+                    modifiers: Modifiers::CTRL,
+                    ..Default::default()
+                },
+            );
+        };
+        run_ctrl(&ctx, &mut state, vec![Event::PointerMoved(c1)]);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerButton { pos: c1, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::CTRL }]);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerMoved(c2)]);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerButton { pos: c2, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL }]);
+        assert_eq!(state.edit_buffer, "=TOPLA(A1:A2;C1:C2");
+
+        // Üçüncü hücre: Ctrl + Tık E1 → otomatik `;E1` eklemeli!
+        let e1 = cell_pos(0, 4);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerMoved(e1)]);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerButton { pos: e1, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::CTRL }]);
+        run_ctrl(&ctx, &mut state, vec![Event::PointerButton { pos: e1, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL }]);
+        assert_eq!(state.edit_buffer, "=TOPLA(A1:A2;C1:C2;E1");
+
+        // Enter → otomatik parantez kapatıp 10+20+100+200+5 = 335 hesaplamalı!
+        run_frame(&ctx, &mut state, vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(
+            matches!(
+                state.wb.active_sheet().get_cell(5, 1, &state.wb.string_pool),
+                CellValue::Int(335) | CellValue::Float(335.0)
+            ),
+            "Ctrl çoklu seçim toplamı 335 olmalıydı!"
+        );
+
+        // 3. Videodaki birebir sürükle-seçim senaryosu (A1'den D16'ya sürüklerken imleç 1 kare bile sapıtmamalı!)
+        state.selection.set_single(0, 0);
+        run_frame(&ctx, &mut state, vec![]);
+        let start = cell_pos(0, 0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(start)]);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for step in 1..=15 {
+            let p = Pos2::new(
+                cells_rect.min.x + (step as f32 * 22.0),
+                cells_rect.min.y + (step as f32 * 22.0), // tam satır kenar çizgisi üstü!
+            );
+            let o = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    events: vec![Event::PointerMoved(p)],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                o.platform_output.cursor_icon,
+                egui::CursorIcon::Default,
+                "Sürükleyerek seçim yaparken imleç adım {}'de sapıttı: {:?}",
+                step,
+                o.platform_output.cursor_icon
+            );
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: cell_pos(15, 3), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    }
+
+    /// Fare imleci kararlılık regresyon test paketi:
+    /// Videodaki gibi imlecin titremesini, I-Beam sızmasını veya sürükleme sırasında yanlış simgeye
+    /// dönmesini tüm etkileşim senaryolarında (seçim sürükleme, başlık sürükleme, boyutlandırma,
+    /// doldurma tutamacı, kenardan taşıma, formül ipucu altı ve öneri penceresi) garanti altına alır.
+    #[test]
+    fn test_ui_v8_1_1_comprehensive_mouse_cursor_stability() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        run_frame(&ctx, &mut state, vec![]);
+        let cells_rect = state.last_cells_rect.expect("cells_rect kaydedilmiş olmalı");
+        let col_w = rustexcel_core::DEFAULT_COL_WIDTH;
+        let row_h = rustexcel_core::DEFAULT_ROW_HEIGHT;
+        let cell_center = |r: usize, c: usize| {
+            Pos2::new(
+                cells_rect.min.x + c as f32 * col_w + col_w * 0.5,
+                cells_rect.min.y + r as f32 * row_h + row_h * 0.5,
+            )
+        };
+        let hover_cursor = |ctx: &egui::Context, state: &mut AppState, pos: Pos2| {
+            run_frame_with_input(
+                ctx,
+                state,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            )
+            .platform_output
+            .cursor_icon
+        };
+
+        // Senaryo 1: Formül Çubuğu (I-Beam) → Boş Hücreye (F9, C4) geçişte I-Beam ASLA sızmamalı!
+        let fb_pos = Pos2::new(cells_rect.min.x + 180.0, cells_rect.min.y - 38.0);
+        let _ = hover_cursor(&ctx, &mut state, fb_pos);
+        for &(r, c) in &[(8, 5), (3, 2), (0, 0), (10, 4)] {
+            let ic = hover_cursor(&ctx, &mut state, cell_center(r, c));
+            assert_eq!(
+                ic,
+                egui::CursorIcon::Default,
+                "Formül çubuğundan ({},{}) hücresine geçince imleç Default olmalıydı, {:?} geldi",
+                r,
+                c,
+                ic
+            );
+        }
+
+        // Senaryo 2: Satır Başlığı sürükle-seçim (Satır 1..8) → satır ayırıcılarından geçerken ResizeVertical'a titrememeli!
+        let row_hdr_x = cells_rect.min.x - 20.0;
+        let r0_mid = Pos2::new(row_hdr_x, cells_rect.min.y + row_h * 0.5);
+        let _ = hover_cursor(&ctx, &mut state, r0_mid);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: r0_mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for step in 1..=7 {
+            // Tam satır alt çizgisi üstü (sy + rh)!
+            let p = Pos2::new(row_hdr_x, cells_rect.min.y + step as f32 * row_h);
+            let ic = hover_cursor(&ctx, &mut state, p);
+            assert_eq!(
+                ic,
+                egui::CursorIcon::Default,
+                "Satır başlığı sürükle-seçimde adım {} imleç sapıttı: {:?}",
+                step,
+                ic
+            );
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(row_hdr_x, cells_rect.min.y + 7.0 * row_h), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+
+        // Senaryo 3: Sütun Başlığı sürükle-seçim (A..E) → sütun ayırıcılarından geçerken ResizeHorizontal'a titrememeli!
+        let col_hdr_y = cells_rect.min.y - 11.0;
+        let c0_mid = Pos2::new(cells_rect.min.x + col_w * 0.5, col_hdr_y);
+        let _ = hover_cursor(&ctx, &mut state, c0_mid);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: c0_mid, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for step in 1..=4 {
+            // Tam sütun sağ kenarı üstü (sx + cw)!
+            let p = Pos2::new(cells_rect.min.x + step as f32 * col_w, col_hdr_y);
+            let ic = hover_cursor(&ctx, &mut state, p);
+            assert_eq!(
+                ic,
+                egui::CursorIcon::Default,
+                "Sütun başlığı sürükle-seçimde adım {} imleç sapıttı: {:?}",
+                step,
+                ic
+            );
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(cells_rect.min.x + 4.5 * col_w, col_hdr_y), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+
+        // Senaryo 4: Sütun & Satır Boyutlandırma sürüklemesi → tüm sürükleme boyunca sabit ResizeHorizontal / ResizeVertical!
+        state.selection.set_single(0, 0);
+        state.is_full_col_selection = false;
+        state.is_full_row_selection = false;
+        run_frame(&ctx, &mut state, vec![]);
+        let col_edge = Pos2::new(cells_rect.min.x + col_w, col_hdr_y);
+        assert_eq!(hover_cursor(&ctx, &mut state, col_edge), egui::CursorIcon::ResizeHorizontal);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: col_edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for dx in [10.0, 25.0, 40.0] {
+            let ic = hover_cursor(&ctx, &mut state, Pos2::new(col_edge.x + dx, cells_rect.min.y + 40.0));
+            assert_eq!(ic, egui::CursorIcon::ResizeHorizontal, "Sütun boyutlandırma sürüklemesinde imleç değişti!");
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(col_edge.x + 40.0, col_hdr_y), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        state.wb.undo(); // genişliği varsayılana geri al
+        run_frame(&ctx, &mut state, vec![]);
+
+        let row_edge = Pos2::new(row_hdr_x, cells_rect.min.y + row_h);
+        assert_eq!(hover_cursor(&ctx, &mut state, row_edge), egui::CursorIcon::ResizeVertical);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: row_edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for dy in [8.0, 18.0, 30.0] {
+            let ic = hover_cursor(&ctx, &mut state, Pos2::new(cells_rect.min.x + 60.0, row_edge.y + dy));
+            assert_eq!(ic, egui::CursorIcon::ResizeVertical, "Satır boyutlandırma sürüklemesinde imleç değişti!");
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(row_hdr_x, row_edge.y + 30.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        state.wb.undo(); // yüksekliği varsayılana geri al
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Senaryo 5: Doldurma Tutamacı (Crosshair) vs Seçim Dış Kenarı (Move) vs Hücre İçi (Default)
+        state.selection.set_single(2, 2); // C3
+        run_frame(&ctx, &mut state, vec![]);
+        let c3_x0 = cells_rect.min.x + 2.0 * col_w;
+        let c3_x1 = cells_rect.min.x + 3.0 * col_w;
+        let c3_y0 = cells_rect.min.y + 2.0 * row_h;
+        let c3_y1 = cells_rect.min.y + 3.0 * row_h;
+        // Hücre içi → Default
+        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y0 + row_h * 0.5)), egui::CursorIcon::Default);
+        // Hücre dış kenarı (1.8px şerit) → Move (ve sürüklerken sabit Move)
+        let edge_pt = Pos2::new(c3_x0 + col_w * 0.5, c3_y1);
+        assert_eq!(hover_cursor(&ctx, &mut state, edge_pt), egui::CursorIcon::Move);
+        // Kenardan 5px içeride → kesinlikle Default (yanlışlıkla taşıma başlatmamalı!)
+        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y1 - 5.0)), egui::CursorIcon::Default);
+        // Yeşil Doldurma Tutamacı köşesi → Crosshair (sürüklerken tüm karelerde sabit Crosshair)
+        let handle_pt = Pos2::new(c3_x1, c3_y1);
+        assert_eq!(hover_cursor(&ctx, &mut state, handle_pt), egui::CursorIcon::Crosshair);
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: handle_pt, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for step in 1..=4 {
+            let ic = hover_cursor(&ctx, &mut state, Pos2::new(c3_x1, c3_y1 + step as f32 * row_h));
+            assert_eq!(ic, egui::CursorIcon::Crosshair, "Fill Handle sürüklerken imleç sapıttı!");
+        }
+        run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(c3_x1, c3_y1 + 4.0 * row_h), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+
+        // Senaryo 6: Formül Point Mode — parametre ipucu altındaki C1 hücresinde sabit Crosshair
+        // ve canlı öneri popup'ı üzerinde sabit PointingHand!
+        state.selection.set_single(5, 1);
+        let fb_id = egui::Id::new("excel_formula_bar_input");
+        state.formula_bar_focused = true;
+        state.edit_buffer = "=TOPLA(".to_string();
+        ctx.memory_mut(|m| m.request_focus(fb_id));
+        run_frame(&ctx, &mut state, vec![]);
+        assert_eq!(
+            hover_cursor(&ctx, &mut state, cell_center(0, 2)),
+            egui::CursorIcon::Crosshair,
+            "Parametre ipucu altındaki C1 hücresinde formül seçim imleci Crosshair olmalıydı!"
+        );
+
+        // Öneri penceresi açıkken (`=TOPL`) öneri kutusu üzerinde PointingHand olmalı!
+        state.edit_buffer = "=TOPL".to_string();
+        ctx.memory_mut(|m| m.request_focus(fb_id));
+        run_frame(&ctx, &mut state, vec![]);
+        let popup_rect = state.formula_popup_rect.expect("Formül öneri kutusu görünür olmalı");
+        let ac_first_row = Pos2::new(popup_rect.min.x + 40.0, popup_rect.min.y + 18.0);
+        let ic1 = hover_cursor(&ctx, &mut state, ac_first_row);
+        let ic2 = hover_cursor(&ctx, &mut state, ac_first_row);
+        assert_eq!(
+            ic2,
+            egui::CursorIcon::PointingHand,
+            "Formül öneri satırı üzerinde imleç PointingHand olmalıydı! (ic1={:?}, ic2={:?}, popup={:?})",
+            ic1,
+            ic2,
+            popup_rect
+        );
+    }
 }
