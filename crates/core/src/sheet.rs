@@ -45,6 +45,101 @@ pub struct ColumnSummary {
     pub top_values: Vec<(String, usize)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaperSize {
+    #[default]
+    A4,
+    A3,
+    Letter,
+}
+
+impl PaperSize {
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperSize::A4 => "A4",
+            PaperSize::A3 => "A3",
+            PaperSize::Letter => "Letter",
+        }
+    }
+
+    pub fn css_name(self) -> &'static str {
+        match self {
+            PaperSize::A4 => "A4",
+            PaperSize::A3 => "A3",
+            PaperSize::Letter => "letter",
+        }
+    }
+
+    /// OOXML `<pageSetup paperSize="...">` kodu (9 = A4, 8 = A3, 1 = Letter).
+    pub fn ooxml_code(self) -> u32 {
+        match self {
+            PaperSize::A4 => 9,
+            PaperSize::A3 => 8,
+            PaperSize::Letter => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MarginPreset {
+    #[default]
+    Normal,
+    Narrow,
+    Wide,
+}
+
+impl MarginPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            MarginPreset::Normal => "Normal",
+            MarginPreset::Narrow => "Dar",
+            MarginPreset::Wide => "Geniş",
+        }
+    }
+
+    pub fn css_mm(self) -> u32 {
+        match self {
+            MarginPreset::Normal => 12,
+            MarginPreset::Narrow => 6,
+            MarginPreset::Wide => 22,
+        }
+    }
+
+    /// OOXML `<pageMargins>` inç değerleri `(left/right, top/bottom)`.
+    pub fn ooxml_inches(self) -> (f64, f64) {
+        match self {
+            MarginPreset::Normal => (0.7, 0.75),
+            MarginPreset::Narrow => (0.25, 0.75),
+            MarginPreset::Wide => (1.0, 1.0),
+        }
+    }
+}
+
+/// Sayfa Düzeni ve Baskı Ayarları (OOXML `<pageMargins>` / `<pageSetup>` ve HTML/PDF çıktı uyumlu).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageSetup {
+    pub landscape: bool,
+    pub paper_size: PaperSize,
+    pub margin_preset: MarginPreset,
+    pub fit_to_width: bool,
+    pub print_gridlines: bool,
+    /// İsteğe bağlı yazdırma alanı `(r0, c0, r1, c1)` (0-tabanlı fiziksel koordinat).
+    pub print_area: Option<(usize, usize, usize, usize)>,
+}
+
+impl Default for PageSetup {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            paper_size: PaperSize::A4,
+            margin_preset: MarginPreset::Normal,
+            fit_to_width: true,
+            print_gridlines: true,
+            print_area: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -72,6 +167,10 @@ pub struct Sheet {
     /// Sayfa sekmesi rengi (Excel Tab Color).
     pub tab_color: Option<ColorRgb>,
     pub charts: Vec<ChartSpec>,
+    /// Sayfa Düzeni & Baskı ayarları (Dikey/Yatay, A4/A3/Letter, Kenar Boşlukları, Yazdırma Alanı).
+    pub page_setup: PageSetup,
+    /// Ana Hat satır grupları: `(başlangıç_satırı, bitiş_satırı, daraltıldı_mı)`.
+    pub row_groups: Vec<(usize, usize, bool)>,
 }
 
 impl Sheet {
@@ -96,7 +195,92 @@ impl Sheet {
             hyperlinks: AHashMap::new(),
             tab_color: None,
             charts: Vec::new(),
+            page_setup: PageSetup::default(),
+            row_groups: Vec::new(),
         }
+    }
+
+    /// Sayfanın tamamen boş (hiç veri, formül, stil, not, grafik, birleştirme vb. olmadan) olup olmadığını kontrol eder.
+    pub fn is_completely_blank(&self) -> bool {
+        if !self.formulas.is_empty()
+            || !self.comments.is_empty()
+            || !self.merged_ranges.is_empty()
+            || !self.cond_formats.is_empty()
+            || !self.validations.is_empty()
+            || !self.hyperlinks.is_empty()
+            || !self.charts.is_empty()
+            || !self.row_heights.is_empty()
+            || !self.hidden_rows.is_empty()
+            || !self.hidden_cols.is_empty()
+            || !self.row_groups.is_empty()
+            || self.tab_color.is_some()
+            || self.freeze_rows > 0
+            || self.freeze_cols > 0
+            || self.filter.enabled
+            || self.page_setup != PageSetup::default()
+        {
+            return false;
+        }
+        for c in &self.columns {
+            if !matches!(c, ColumnData::Empty { .. }) {
+                for r in 0..self.row_count {
+                    if !c.is_cell_empty(r) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for s in &self.styles {
+            if !s.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Ana Hat (Outline): `r0..=r1` fiziksel satırlarını bir grup olarak ekler.
+    pub fn group_rows(&mut self, r0: usize, r1: usize) {
+        let (a, b) = (r0.min(r1), r0.max(r1));
+        if !self.row_groups.iter().any(|&(ga, gb, _)| ga == a && gb == b) {
+            self.row_groups.push((a, b, false));
+        }
+    }
+
+    /// Ana Hat (Outline): `r0..=r1` aralığıyla kesişen satır gruplarını çözer ve gizli satırlarını açar.
+    pub fn ungroup_rows(&mut self, r0: usize, r1: usize) -> usize {
+        let (a, b) = (r0.min(r1), r0.max(r1));
+        let before = self.row_groups.len();
+        let mut removed_ranges = Vec::new();
+        self.row_groups.retain(|&(ga, gb, _)| {
+            let overlaps = !(gb < a || ga > b);
+            if overlaps {
+                removed_ranges.push((ga, gb));
+            }
+            !overlaps
+        });
+        for (ga, gb) in removed_ranges {
+            for r in ga..=gb {
+                self.hidden_rows.remove(&(r as u32));
+            }
+        }
+        before - self.row_groups.len()
+    }
+
+    /// Tüm satır gruplarını daraltır (`collapsed = true`) veya genişletir (`collapsed = false`).
+    pub fn set_all_row_groups_collapsed(&mut self, collapsed: bool) -> usize {
+        let mut affected = 0usize;
+        for (ga, gb, state) in &mut self.row_groups {
+            *state = collapsed;
+            for r in *ga..=*gb {
+                if collapsed {
+                    self.hidden_rows.insert(r as u32);
+                } else {
+                    self.hidden_rows.remove(&(r as u32));
+                }
+                affected += 1;
+            }
+        }
+        affected
     }
 
     /// Belirtilen hücrenin dahil olduğu birleşik aralığı `(r0, c0, r1, c1)` döndürür.
@@ -609,6 +793,8 @@ pub struct Workbook {
     pub style_table: StyleTable,
     pub file_path: Option<PathBuf>,
     pub dirty: bool,
+    /// En son kaydedilen/açılan temiz durumdaki Undo yığını derinliği (`Ctrl+Z` ile temiz duruma dönüldüğünü algılar).
+    pub clean_undo_len: Option<usize>,
     pub undo_stack: UndoStack,
     /// Tanımlı Adlar (`Ad Yöneticisi` / `<definedNames>`): büyük harf ad -> formül veya aralık (`Sayfa1!$B$2:$B$100`, `0.20`).
     pub defined_names: std::collections::BTreeMap<String, String>,
@@ -631,9 +817,33 @@ impl Workbook {
             style_table: StyleTable::new(),
             file_path: None,
             dirty: false,
+            clean_undo_len: Some(0),
             undo_stack: UndoStack::new(),
             defined_names: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Çalışma kitabını kaydedilmiş/temiz olarak işaretler.
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+        self.clean_undo_len = Some(self.undo_stack.undo_len());
+    }
+
+    /// Gerçekten kaydedilmemiş anlamlı bir değişiklik olup olmadığını döndürür.
+    /// Hiç düzenlenmemiş veya tümüyle boş `Kitap1` için asla gereksiz "Kaydedilsin mi?" sormaz!
+    pub fn has_unsaved_changes(&self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        if self.file_path.is_none()
+            && self.sheets.len() == 1
+            && self.sheets[0].name == "Sayfa1"
+            && self.defined_names.is_empty()
+            && self.sheets[0].is_completely_blank()
+        {
+            return false;
+        }
+        true
     }
 
     /// Yeni bir tanımlı ad (`Ad Tanımla`) ekler veya günceller.
@@ -778,6 +988,7 @@ impl Workbook {
     ) {
         let sheet = &mut self.sheets[sheet_idx];
         let max_r = r1.min(sheet.row_count.saturating_sub(1));
+        let mut any_changed = false;
         for c in c0..=c1 {
             for r in r0..=max_r {
                 let sid = sheet.get_style_id(r, c);
@@ -785,6 +996,7 @@ impl Workbook {
                 mutate(&mut st);
                 let new_sid = self.style_table.intern(st);
                 if new_sid != sid {
+                    any_changed = true;
                     sheet.set_style_id(r, c, new_sid);
                     if record_changes && changes_out.len() < 200_000 {
                         changes_out.push((r, c, sid, new_sid));
@@ -792,7 +1004,9 @@ impl Workbook {
                 }
             }
         }
-        self.dirty = true;
+        if any_changed {
+            self.dirty = true;
+        }
     }
 
     pub fn toggle_autofilter(&mut self, sheet_idx: usize) {
@@ -1414,7 +1628,7 @@ impl Workbook {
             }
         }
         self.undo_stack.push_redo(action);
-        self.dirty = true;
+        self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
         true
     }
 
@@ -1482,7 +1696,7 @@ impl Workbook {
             }
         }
         self.undo_stack.push_undo_direct(action);
-        self.dirty = true;
+        self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
         true
     }
 

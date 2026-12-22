@@ -987,24 +987,31 @@ impl AppState {
             }
         }
         if text.trim_start().starts_with('=') {
-            let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
-            let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
-            let evaluated = rustexcel_formula::FormulaEngine::set_formula_cell(
-                &mut self.wb,
-                s_idx,
-                phys_row,
-                c.col,
-                &text,
-            );
-            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
-                sheet_idx: s_idx,
-                row: phys_row,
-                col: c.col,
-                old_val: old,
-                new_val: evaluated,
-                old_style: sid,
-                new_style: sid,
-            });
+            let new_canon = rustexcel_formula::normalize_to_canonical_en(&text);
+            let existing_f = self.wb.sheets[s_idx]
+                .formulas
+                .get(&(phys_row as u32, c.col as u32))
+                .cloned();
+            if existing_f.as_deref() != Some(new_canon.as_str()) {
+                let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
+                let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
+                let evaluated = rustexcel_formula::FormulaEngine::set_formula_cell(
+                    &mut self.wb,
+                    s_idx,
+                    phys_row,
+                    c.col,
+                    &text,
+                );
+                self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCell {
+                    sheet_idx: s_idx,
+                    row: phys_row,
+                    col: c.col,
+                    old_val: old,
+                    new_val: evaluated,
+                    old_style: sid,
+                    new_style: sid,
+                });
+            }
         } else {
             self.wb.sheets[s_idx]
                 .formulas
@@ -1029,7 +1036,7 @@ impl AppState {
         if self.editing || self.formula_bar_focused {
             self.commit_edit();
         }
-        if self.wb.dirty {
+        if self.wb.has_unsaved_changes() {
             self.pending_dirty_action = PendingDirtyAction::NewWorkbook;
             self.confirm_close_open = true;
         } else {
@@ -1053,7 +1060,7 @@ impl AppState {
         if self.editing || self.formula_bar_focused {
             self.commit_edit();
         }
-        if self.wb.dirty {
+        if self.wb.has_unsaved_changes() {
             self.pending_dirty_action = PendingDirtyAction::OpenFile;
             self.confirm_close_open = true;
         } else {
@@ -1067,11 +1074,14 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
         let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+        let merges_before = self.wb.sheets[s_idx].merged_ranges.len();
         let merged = self.wb.sheets[s_idx].toggle_merge(pr0, c0, pr1, c1);
+        let merges_after = self.wb.sheets[s_idx].merged_ranges.len();
         if merged {
             self.wb.apply_style_to_range(s_idx, pr0, pr0, c0, c0, |st| {
                 st.h_align = rustexcel_core::HAlign::Center;
             });
+            self.wb.dirty = true;
             self.status_message = format!(
                 "Hücreler birleştirildi ({}{}:{}{})",
                 col_index_to_letters(c0),
@@ -1079,10 +1089,12 @@ impl AppState {
                 col_index_to_letters(c1),
                 pr1 + 1
             );
-        } else {
+        } else if merges_after != merges_before {
+            self.wb.dirty = true;
             self.status_message = "Hücre birleştirmesi çözüldü".to_string();
+        } else {
+            self.status_message = "Birleştirmek için birden fazla hücre seçin".to_string();
         }
-        self.wb.dirty = true;
     }
 
     /// `Ctrl+D` (Aşağı Doldur): seçimin en üst satırını altındaki seçili satırlara formül kaydırarak kopyalar.
@@ -1307,7 +1319,7 @@ impl AppState {
         match rustexcel_io::save_workbook(&self.wb, &path) {
             Ok(()) => {
                 self.wb.file_path = Some(path.clone());
-                self.wb.dirty = false;
+                self.wb.mark_clean();
                 self.status_message = format!(
                     "Kaydedildi: {} ({} ms)",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
@@ -2309,6 +2321,7 @@ impl AppState {
                         if wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
                             rustexcel_formula::FormulaEngine::recalculate_all(&mut wb);
                         }
+                        wb.mark_clean();
                         let rows = wb.active_sheet().row_count;
                         let cols = wb.active_sheet().col_count();
                         let sheets = wb.sheets.len();

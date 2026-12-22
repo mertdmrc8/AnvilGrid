@@ -29,6 +29,22 @@ pub fn export_sheet_html(
     };
 
     let title = escape_html(&sheet.name);
+    let ps = &sheet.page_setup;
+    let orient = if ps.landscape { "landscape" } else { "portrait" };
+    let paper = ps.paper_size.css_name();
+    let margin_mm = ps.margin_preset.css_mm();
+    let cell_border = if ps.print_gridlines {
+        "1px solid #d8d8d8"
+    } else {
+        "1px solid transparent"
+    };
+    let table_width = if ps.fit_to_width { "100%" } else { "auto" };
+    let setup_badge = format!(
+        "{} · {} · Kenar: {}",
+        ps.paper_size.label(),
+        if ps.landscape { "Yatay" } else { "Dikey" },
+        ps.margin_preset.label()
+    );
     writeln!(
         w,
         r#"<!DOCTYPE html>
@@ -37,16 +53,18 @@ pub fn export_sheet_html(
 <meta charset="UTF-8">
 <title>{title} — RustExcel Rapor</title>
 <style>
+  @page {{ size: {paper} {orient}; margin: {margin_mm}mm; }}
   body {{ font-family: 'Segoe UI', Calibri, Arial, sans-serif; margin: 18px; color: #1b1b1b; background: #fff; }}
-  .toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding: 8px 12px; background: #f3f6f4; border: 1px solid #d4dfd8; border-radius: 6px; }}
-  .toolbar h1 {{ font-size: 16px; margin: 0; color: #217346; }}
-  .btn {{ background: #217346; color: #fff; border: none; padding: 7px 14px; border-radius: 4px; cursor: pointer; font-weight: 600; }}
-  .btn:hover {{ background: #185c37; }}
-  table {{ border-collapse: collapse; width: auto; font-size: 12px; }}
-  td {{ border: 1px solid #d8d8d8; padding: 4px 8px; white-space: nowrap; }}
+  .toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding: 8px 14px; background: #f3f6f4; border: 1px solid #d4dfd8; border-radius: 8px; }}
+  .toolbar h1 {{ font-size: 15px; margin: 0; color: #107C41; }}
+  .badge {{ font-size: 12px; color: #52606d; margin-left: 10px; font-weight: 500; }}
+  .btn {{ background: #107C41; color: #fff; border: none; padding: 7px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }}
+  .btn:hover {{ background: #0d6234; }}
+  table {{ border-collapse: collapse; width: {table_width}; font-size: 12px; }}
+  td {{ border: {cell_border}; padding: 4px 8px; white-space: nowrap; }}
   @media print {{
     .toolbar {{ display: none !important; }}
-    body {{ margin: 6mm; }}
+    body {{ margin: 0; }}
     table {{ page-break-inside: auto; }}
     tr {{ page-break-inside: avoid; }}
   }}
@@ -54,13 +72,22 @@ pub fn export_sheet_html(
 </head>
 <body>
 <div class="toolbar">
-  <h1>RustExcel Rapor — {title}</h1>
+  <div><h1 style="display:inline;">RustExcel Rapor — {title}</h1><span class="badge">{setup_badge}</span></div>
   <button class="btn" onclick="window.print()">Yazdır / PDF Olarak Kaydet</button>
 </div>
 <table>"#
     )?;
 
     let col_count = sheet.col_count();
+    let (pa_r0, pa_c0, pa_r1, pa_c1) = match ps.print_area {
+        Some((r0, c0, r1, c1)) => (
+            r0,
+            c0.min(col_count.saturating_sub(1)),
+            r1,
+            c1.min(col_count.saturating_sub(1)),
+        ),
+        None => (0, 0, usize::MAX, col_count.saturating_sub(1)),
+    };
     let vis_total = if visible_only {
         sheet.filter.visible_row_count(sheet.row_count)
     } else {
@@ -78,8 +105,14 @@ pub fn export_sheet_html(
         } else {
             vr
         };
+        if pr < pa_r0 || pr > pa_r1 || (visible_only && sheet.is_row_hidden(pr)) {
+            continue;
+        }
         writeln!(w, "<tr>")?;
-        for c in 0..col_count {
+        for c in pa_c0..=pa_c1 {
+            if c >= col_count || (visible_only && sheet.is_col_hidden(c)) {
+                continue;
+            }
             let mut span_attr = String::new();
             if let Some((mr0, mc0, mr1, mc1)) = sheet.find_merge(pr, c) {
                 if pr != mr0 as usize || c != mc0 as usize {

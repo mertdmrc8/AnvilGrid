@@ -831,6 +831,25 @@ fn write_sheet_xml<W: Write>(
         write!(w, "</hyperlinks>")?;
     }
 
+    // Sayfa Düzeni & Baskı Ayarları (OOXML XSD sırası: hyperlinks -> pageMargins -> pageSetup)
+    if sheet.page_setup != rustexcel_core::PageSetup::default() {
+        let (lr, tb) = sheet.page_setup.margin_preset.ooxml_inches();
+        write!(
+            w,
+            "\n  <pageMargins left=\"{lr}\" right=\"{lr}\" top=\"{tb}\" bottom=\"{tb}\" header=\"0.3\" footer=\"0.3\"/>"
+        )?;
+        let orient = if sheet.page_setup.landscape {
+            "landscape"
+        } else {
+            "portrait"
+        };
+        let paper = sheet.page_setup.paper_size.ooxml_code();
+        write!(
+            w,
+            "\n  <pageSetup paperSize=\"{paper}\" orientation=\"{orient}\"/>"
+        )?;
+    }
+
     write!(w, "\n</worksheet>")?;
     Ok(ext_rels)
 }

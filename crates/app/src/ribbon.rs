@@ -218,7 +218,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("Kitap1");
-                    let dirty_mark = if state.wb.dirty { " *" } else { "" };
+                    let dirty_mark = if state.wb.has_unsaved_changes() { " *" } else { "" };
                     let title_col = if pal.dark {
                         pal.text_muted
                     } else {
@@ -2448,30 +2448,159 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
 
+    ribbon_group(ui, pal, "Sayfa Yapısı", |ui| {
+        let is_land = state.wb.sheets[s_idx].page_setup.landscape;
+        if big_btn(
+            ui,
+            pal,
+            Icon::PrintHtml,
+            "Yönlendirme",
+            if is_land { "Yatay" } else { "Dikey" },
+            is_land,
+            false,
+            true,
+            "Yazdırma ve PDF sayfa yönünü Dikey / Yatay arasında değiştir",
+        )
+        .clicked()
+        {
+            state.wb.sheets[s_idx].page_setup.landscape = !is_land;
+            state.wb.dirty = true;
+            state.status_message = if !is_land {
+                "Sayfa yönü Yatay (Landscape) yapıldı".to_string()
+            } else {
+                "Sayfa yönü Dikey (Portrait) yapıldı".to_string()
+            };
+        }
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Boyut:").font(regular_font(11.0)).color(pal.text_muted));
+                let mut cur_paper = state.wb.sheets[s_idx].page_setup.paper_size;
+                egui::ComboBox::from_id_salt("pl_paper_size")
+                    .selected_text(cur_paper.label())
+                    .width(74.0)
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            rustexcel_core::PaperSize::A4,
+                            rustexcel_core::PaperSize::A3,
+                            rustexcel_core::PaperSize::Letter,
+                        ] {
+                            if ui.selectable_value(&mut cur_paper, p, p.label()).clicked() {
+                                state.wb.sheets[s_idx].page_setup.paper_size = p;
+                                state.wb.dirty = true;
+                            }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Kenar:").font(regular_font(11.0)).color(pal.text_muted));
+                let mut cur_margin = state.wb.sheets[s_idx].page_setup.margin_preset;
+                egui::ComboBox::from_id_salt("pl_margin_preset")
+                    .selected_text(cur_margin.label())
+                    .width(74.0)
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            rustexcel_core::MarginPreset::Normal,
+                            rustexcel_core::MarginPreset::Narrow,
+                            rustexcel_core::MarginPreset::Wide,
+                        ] {
+                            if ui.selectable_value(&mut cur_margin, m, m.label()).clicked() {
+                                state.wb.sheets[s_idx].page_setup.margin_preset = m;
+                                state.wb.dirty = true;
+                            }
+                        }
+                    });
+            });
+        });
+
+        let has_pa = state.wb.sheets[s_idx].page_setup.print_area.is_some();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::BorderGrid,
+                "Yazdırma Alanı",
+                has_pa,
+                true,
+                114.0,
+                "Seçili hücre aralığını yazdırma / PDF alanı olarak belirle",
+            )
+            .clicked()
+            {
+                let (r0, r1, c0, c1) = state.selection.normalized();
+                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                state.wb.sheets[s_idx].page_setup.print_area =
+                    Some((pr0.min(pr1), c0.min(c1), pr0.max(pr1), c0.max(c1)));
+                state.wb.dirty = true;
+                state.status_message = "Yazdırma alanı seçili aralığa ayarlandı".to_string();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::ClearEraser,
+                "Alanı Temizle",
+                false,
+                has_pa,
+                114.0,
+                "Özel yazdırma alanını kaldır (tüm sayfayı yazdır)",
+            )
+            .clicked()
+            {
+                state.wb.sheets[s_idx].page_setup.print_area = None;
+                state.wb.dirty = true;
+                state.status_message = "Yazdırma alanı temizlendi".to_string();
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::PrintHtml,
+                "Baskı Önizle",
+                false,
+                true,
+                114.0,
+                "Sayfa düzeni ayarlarıyla HTML/PDF baskı önizlemesini aç",
+            )
+            .clicked()
+            {
+                state.export_html_report_dialog();
+            }
+        });
+    });
+
     ribbon_group(ui, pal, "Sayfa Seçenekleri", |ui| {
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 3.0);
+            ui.add_space(2.0);
             ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri");
             ui.checkbox(&mut state.show_headers, "Satır/Sütun Başlıkları");
+            let mut fit = state.wb.sheets[s_idx].page_setup.fit_to_width;
+            if ui.checkbox(&mut fit, "Sayfaya Sığdır (Baskı)").changed() {
+                state.wb.sheets[s_idx].page_setup.fit_to_width = fit;
+                state.wb.dirty = true;
+            }
         });
     });
 
     ribbon_group(ui, pal, "Düzen & Ölçek", |ui| {
-        let frozen = state.wb.sheets[s_idx].freeze_rows > 0;
+        let frozen = state.wb.sheets[s_idx].freeze_rows > 0 || state.wb.sheets[s_idx].freeze_cols > 0;
         if big_btn(
             ui,
             pal,
             Icon::FreezePanes,
-            "Başlığı",
+            "Bölmeleri",
             "Dondur",
             frozen,
             false,
             true,
-            "1. başlık satırını kaydırırken üstte sabit tut",
+            "Seçili hücreye göre üst satırları ve sol sütunları dondur / çöz",
         )
         .clicked()
         {
-            state.wb.sheets[s_idx].freeze_rows = if frozen { 0 } else { 1 };
+            state.toggle_freeze_panes_smart();
         }
         if big_btn(
             ui,
@@ -3143,6 +3272,87 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.find_dialog.open = true;
             state.find_dialog.replace_mode = true;
         }
+    });
+
+    // 5. Ana Hat (Satır Gruplandırma / Daralt / Genişlet)
+    ribbon_group(ui, pal, "Ana Hat", |ui| {
+        let has_groups = !state.wb.sheets[s_idx].row_groups.is_empty();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::InsertRow,
+                "Gruplandır",
+                false,
+                true,
+                96.0,
+                "Seçili satırları daraltılabilir Ana Hat grubu yap",
+            )
+            .clicked()
+            {
+                let (r0, r1, _, _) = state.selection.normalized();
+                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                state.wb.sheets[s_idx].group_rows(pr0, pr1);
+                state.wb.dirty = true;
+                state.status_message = format!("Satır {}-{} gruplandırıldı", pr0.min(pr1) + 1, pr0.max(pr1) + 1);
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::DeleteRow,
+                "Grubu Çöz",
+                false,
+                has_groups,
+                96.0,
+                "Seçili satırlardaki Ana Hat grubunu kaldır",
+            )
+            .clicked()
+            {
+                let (r0, r1, _, _) = state.selection.normalized();
+                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let removed = state.wb.sheets[s_idx].ungroup_rows(pr0, pr1);
+                if removed > 0 {
+                    state.wb.dirty = true;
+                    state.status_message = format!("{} satır grubu çözüldü", removed);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                if small_row_btn(
+                    ui,
+                    pal,
+                    Icon::ZoomOut,
+                    "Daralt",
+                    false,
+                    has_groups,
+                    46.0,
+                    "Tüm gruplandırılmış satırları gizle (daralt)",
+                )
+                .clicked()
+                {
+                    let n = state.wb.sheets[s_idx].set_all_row_groups_collapsed(true);
+                    state.status_message = format!("{} gruplu satır daraltıldı", n);
+                }
+                if small_row_btn(
+                    ui,
+                    pal,
+                    Icon::ZoomIn,
+                    "Aç",
+                    false,
+                    has_groups,
+                    46.0,
+                    "Tüm gruplandırılmış satırları göster (genişlet)",
+                )
+                .clicked()
+                {
+                    let n = state.wb.sheets[s_idx].set_all_row_groups_collapsed(false);
+                    state.status_message = format!("{} gruplu satır genişletildi", n);
+                }
+            });
+        });
     });
 }
 

@@ -54,7 +54,7 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
         if state.editing || state.formula_bar_focused {
             state.commit_edit();
         }
-        if state.wb.dirty {
+        if state.wb.has_unsaved_changes() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             state.pending_dirty_action = state::PendingDirtyAction::CloseApp;
             state.confirm_close_open = true;
@@ -785,6 +785,45 @@ mod ui_smoke_tests {
         state.toggle_theme();
         run_frame(&ctx, &mut state, vec![]);
         state.format_cells_dialog.open = false;
+    }
+
+    #[test]
+    fn test_v6_2_no_false_dirty_prompt_and_page_setup_outline_groups() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Yeni boş Kitap1'de tıklama, no-op stil (Genel/default), tek hücre Birleştir -> ASLA dirty olmamalı!
+        assert!(!state.wb.has_unsaved_changes());
+        state.selection.set_single(11, 3); // D12
+        state.apply_style_to_selection(|st| *st = rustexcel_core::CellStyle::default());
+        assert!(!state.wb.has_unsaved_changes(), "No-op stil uygulaması boş Kitap1'i dirty yaptı!");
+        state.toggle_merge_selection();
+        assert!(!state.wb.has_unsaved_changes(), "1x1 hücrede Birleştir boş Kitap1'i dirty yaptı!");
+
+        // 2. Hücreye değer yaz -> dirty olmalı; Ctrl+Z (undo) yap -> tekrar temiz olmalı!
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(42));
+        assert!(state.wb.has_unsaved_changes());
+        assert!(state.wb.undo());
+        assert!(!state.wb.has_unsaved_changes(), "Ctrl+Z ile başlangıç durumuna dönünce dirty temizlenmedi!");
+
+        // 3. Sayfa Düzeni (Yatay + A3 + Dar Kenar + Yazdırma Alanı) & Ana Hat Satır Gruplandırma
+        state.wb.sheets[0].page_setup.landscape = true;
+        state.wb.sheets[0].page_setup.paper_size = rustexcel_core::PaperSize::A3;
+        state.wb.sheets[0].page_setup.margin_preset = rustexcel_core::MarginPreset::Narrow;
+        state.wb.sheets[0].page_setup.print_area = Some((0, 0, 5, 3));
+        state.wb.sheets[0].group_rows(2, 4);
+        assert_eq!(state.wb.sheets[0].set_all_row_groups_collapsed(true), 3);
+        assert!(state.wb.sheets[0].is_row_hidden(3));
+        assert_eq!(state.wb.sheets[0].set_all_row_groups_collapsed(false), 3);
+        assert!(!state.wb.sheets[0].is_row_hidden(3));
+        assert_eq!(state.wb.sheets[0].ungroup_rows(2, 4), 1);
+
+        // Sayfa Düzeni ve Veri (Ana Hat) sekmelerini çizdir
+        state.active_tab = RibbonTab::PageLayout;
+        run_frame(&ctx, &mut state, vec![]);
+        state.active_tab = RibbonTab::Data;
+        run_frame(&ctx, &mut state, vec![]);
     }
 
     #[test]

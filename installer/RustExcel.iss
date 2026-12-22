@@ -95,3 +95,5 @@ Root: HKLM; Subkey: "Software\Classes\.csv"; ValueType: string; ValueData: "Rust
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını şimdi başlat"; Flags: nowait postinstall skipifsilent
+; Otomatik sessiz güncelleme (/SILENT) tamamlandığında RustExcel'i normal kullanıcı olarak otomatik yeniden başlat
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser
