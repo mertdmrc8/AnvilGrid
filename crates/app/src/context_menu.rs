@@ -758,8 +758,9 @@ fn mini_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, active: bool, tip: &str
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), pal.btn_hover_bg);
+            .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
     }
     paint_icon(
         ui.painter(),
@@ -782,8 +783,9 @@ fn ctx_row(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 25.0), Sense::click());
     if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
+            .rect_filled(rect, CornerRadius::same(5), pal.btn_hover_bg);
     }
     let text_col = if danger {
         pal.danger_red

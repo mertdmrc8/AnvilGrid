@@ -122,9 +122,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 .color(Color32::WHITE),
                         )
                         .fill(pal.excel_green)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4));
-                        if ui.add(btn).clicked() {
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
+                        .corner_radius(CornerRadius::same(12));
+                        let r = ui.add(btn);
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
                             state.update_modal_open = true;
                         }
                     } else {
@@ -135,9 +139,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             Color32::WHITE
                         };
                         let bg_col = if pal.dark {
-                            Color32::from_rgb(48, 48, 48)
+                            Color32::from_rgb(44, 49, 57)
                         } else {
-                            Color32::from_rgb(24, 92, 55)
+                            Color32::from_rgb(13, 98, 52)
+                        };
+                        let border_col = if pal.dark {
+                            Color32::from_rgb(66, 73, 84)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
                         };
                         let btn = egui::Button::new(
                             egui::RichText::new("Güncellemeleri Denetle")
@@ -145,16 +154,16 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 .color(lbl_col),
                         )
                         .fill(bg_col)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4));
-                        if ui
-                            .add(btn)
-                            .on_hover_text(format!(
-                                "Mevcut sürüm v{} — GitHub'dan yeni sürüm kontrol et",
-                                updater::CURRENT_VERSION
-                            ))
-                            .clicked()
-                        {
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .corner_radius(CornerRadius::same(12));
+                        let r = ui.add(btn).on_hover_text(format!(
+                            "Mevcut sürüm v{} — GitHub'dan yeni sürüm kontrol et",
+                            updater::CURRENT_VERSION
+                        ));
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
                             state.update_status = "GitHub kontrol ediliyor...".to_string();
                             state.update_modal_open = true;
                             updater::check_for_updates_async(
@@ -164,17 +173,42 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         }
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    // Modern RAM durum kapsülü (canlı yeşil gösterge noktası ile)
+                    let ram_pill_bg = if pal.dark {
+                        Color32::from_rgb(24, 52, 37)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    };
                     let ram_col = if pal.dark {
                         pal.excel_green_bright
                     } else {
-                        Color32::from_rgb(215, 250, 226)
+                        Color32::from_rgb(225, 252, 234)
                     };
-                    ui.label(
-                        egui::RichText::new(format!("RAM: {:.0} MB", state.last_ram_mb))
-                            .font(bold_font(11.0))
-                            .color(ram_col),
-                    );
+                    Frame::new()
+                        .fill(ram_pill_bg)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if pal.dark {
+                                Color32::from_rgb(42, 92, 64)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.0, ram_col);
+                                ui.label(
+                                    egui::RichText::new(format!("RAM: {:.0} MB", state.last_ram_mb))
+                                        .font(bold_font(11.0))
+                                        .color(ram_col),
+                                );
+                            });
+                        });
 
                     ui.add_space(12.0);
                     let fname = state
@@ -217,8 +251,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
             Frame::new()
                 .fill(pal.ribbon_card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(6, 4))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if pal.dark { 75 } else { 18 }),
+                })
+                .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.set_max_height(RIBBON_CARD_HEIGHT - 8.0);
@@ -288,7 +328,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if formula_bar_btn(ui, &pal, Icon::CheckOk, "Değeri Onayla (Enter)").clicked() {
                         state.commit_edit();
                     }
-                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "İşlev Ekle (fx — 71 Türkçe/İngilizce Excel İşlevi)")
+                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "İşlev Ekle (fx — 115 Türkçe/İngilizce Excel İşlevi)")
                         .clicked()
                     {
                         state.fx_dialog_open = true;
@@ -302,6 +342,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             .desired_width(avail_w)
                             .font(regular_font(12.0)),
                     );
+                    if fb_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            fb_resp.rect.expand(1.0),
+                            CornerRadius::same(6),
+                            Stroke::new(1.8_f32, pal.excel_green_bright),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     if fb_resp.gained_focus() {
                         state.formula_bar_focused = true;
                     }
@@ -889,24 +937,27 @@ fn draw_tab_button(
     };
     let text_w = measure_text_width(ui, label, font.clone()) + 20.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w.max(48.0), 28.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter();
 
     if is_file && selected {
-        painter.rect_filled(rect, CornerRadius::same(4), pal.excel_green);
+        painter.rect_filled(rect, CornerRadius::same(5), pal.excel_green);
     } else if resp.hovered() && !selected {
         let hover_bg = if pal.dark {
-            Color32::from_rgb(48, 48, 48)
+            Color32::from_rgb(44, 49, 57)
         } else {
-            Color32::from_rgb(24, 92, 55)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
         };
-        painter.rect_filled(rect, CornerRadius::same(4), hover_bg);
+        painter.rect_filled(rect, CornerRadius::same(5), hover_bg);
     }
 
     let text_col = if pal.dark {
         if selected {
             Color32::WHITE
         } else {
-            Color32::from_rgb(212, 212, 212)
+            Color32::from_rgb(206, 212, 222)
         }
     } else {
         Color32::WHITE
@@ -926,11 +977,11 @@ fn draw_tab_button(
         } else {
             Color32::WHITE
         };
-        let y = (rect.max.y - 1.0).round();
-        painter.line_segment(
-            [Pos2::new(rect.min.x + 8.0, y), Pos2::new(rect.max.x - 8.0, y)],
-            Stroke::new(2.5_f32, line_col),
+        let pill = Rect::from_min_max(
+            Pos2::new(rect.min.x + 10.0, rect.max.y - 3.0),
+            Pos2::new(rect.max.x - 10.0, rect.max.y - 0.5),
         );
+        painter.rect_filled(pill, CornerRadius::same(2), line_col);
     }
     resp
 }
@@ -944,10 +995,16 @@ fn top_icon_btn(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
     if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+            CornerRadius::same(5),
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                if resp.is_pointer_button_down_on() { 44 } else { 26 },
+            ),
         );
     }
     paint_icon(ui.painter(), rect.shrink(4.0), icon, color, accent);
@@ -957,7 +1014,8 @@ fn top_icon_btn(
 fn formula_bar_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
     if resp.hovered() {
-        paint_hover_plate(ui.painter(), rect, pal, 3);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        paint_hover_plate(ui.painter(), rect, pal, 4);
     }
     paint_icon(
         ui.painter(),
@@ -1032,6 +1090,9 @@ fn big_btn(
 
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, RIBBON_CONTENT_HEIGHT), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter();
 
     if danger && enabled {
@@ -1132,6 +1193,9 @@ fn small_row_btn(
     };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.round(), 20.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter();
 
     if active && enabled {
@@ -1180,6 +1244,9 @@ fn mini_icon_btn(
     tooltip: &str,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter();
     if active {
         paint_active_plate(painter, rect, pal, 4);
@@ -1223,6 +1290,9 @@ fn split_icon_dropdown_btn(
 
     let painter = ui.painter();
     let any_hover = left_resp.hovered() || right_resp.hovered();
+    if any_hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
 
     if active {
         paint_active_plate(painter, total_rect, pal, 4);

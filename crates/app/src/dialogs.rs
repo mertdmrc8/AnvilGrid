@@ -13,7 +13,7 @@ use crate::state::{
     PendingDirtyAction,
 };
 use crate::theme::{
-    bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn, regular_font,
+    bold_font, fluent_danger_btn, fluent_primary_btn, fluent_secondary_btn, fluent_segmented_tab,
     OFFICE_COLOR_PALETTE,
 };
 use crate::updater;
@@ -1550,28 +1550,30 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
         .show(ctx, |ui| {
             ui.set_width(470.0);
 
-            // Sekme Şeridi (Sayı | Hizalama | Yazı Tipi | Kenarlık | Dolgu)
-            ui.horizontal(|ui| {
-                for (tab, label) in [
-                    (FormatCellsTab::Number, "Sayı"),
-                    (FormatCellsTab::Alignment, "Hizalama"),
-                    (FormatCellsTab::Font, "Yazı Tipi"),
-                    (FormatCellsTab::Border, "Kenarlık"),
-                    (FormatCellsTab::Fill, "Dolgu"),
-                ] {
-                    let active = state.format_cells_dialog.tab == tab;
-                    let text = if active {
-                        RichText::new(label).font(bold_font(12.0)).color(pal.excel_green_bright)
-                    } else {
-                        RichText::new(label).font(regular_font(12.0)).color(pal.text_muted)
-                    };
-                    if ui.selectable_label(active, text).clicked() {
-                        state.format_cells_dialog.tab = tab;
-                    }
-                }
-            });
-            ui.separator();
-            ui.add_space(4.0);
+            // Modern Fluent Segmentli Sekme Şeridi (Sayı | Hizalama | Yazı Tipi | Kenarlık | Dolgu)
+            egui::Frame::new()
+                .fill(pal.input_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                        for (tab, label) in [
+                            (FormatCellsTab::Number, "Sayı"),
+                            (FormatCellsTab::Alignment, "Hizalama"),
+                            (FormatCellsTab::Font, "Yazı Tipi"),
+                            (FormatCellsTab::Border, "Kenarlık"),
+                            (FormatCellsTab::Fill, "Dolgu"),
+                        ] {
+                            let active = state.format_cells_dialog.tab == tab;
+                            if fluent_segmented_tab(ui, &pal, label, active).clicked() {
+                                state.format_cells_dialog.tab = tab;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(8.0);
 
             match state.format_cells_dialog.tab {
                 FormatCellsTab::Number => {

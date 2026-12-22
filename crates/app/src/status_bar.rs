@@ -81,11 +81,50 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                             .color(pal.text_muted),
                     );
                     ui.separator();
-                    ui.label(
-                        RichText::new(format!("{:.0}%", state.zoom * 100.0))
-                            .font(regular_font(11.0))
-                            .color(pal.text_muted),
+
+                    // Etkileşimli Yakınlaştırma Kontrolü (`-` | `100%` | `+`)
+                    let zoom_plus = ui.add(
+                        egui::Button::new(RichText::new("+").font(bold_font(11.5)).color(pal.text_primary))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(egui::vec2(18.0, 18.0)),
                     );
+                    if zoom_plus.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if zoom_plus.on_hover_text("Yakınlaştır (+10%)").clicked() {
+                        state.zoom = (state.zoom + 0.1).clamp(0.5, 2.5);
+                    }
+
+                    let zoom_pct = ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("{:.0}%", state.zoom * 100.0))
+                                .font(bold_font(11.0))
+                                .color(pal.text_primary),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(egui::vec2(38.0, 18.0)),
+                    );
+                    if zoom_pct.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if zoom_pct.on_hover_text("Yakınlaştırmayı %100'e sıfırla").clicked() {
+                        state.zoom = 1.0;
+                    }
+
+                    let zoom_minus = ui.add(
+                        egui::Button::new(RichText::new("−").font(bold_font(11.5)).color(pal.text_primary))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(egui::vec2(18.0, 18.0)),
+                    );
+                    if zoom_minus.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if zoom_minus.on_hover_text("Uzaklaştır (-10%)").clicked() {
+                        state.zoom = (state.zoom - 0.1).clamp(0.5, 2.5);
+                    }
                     ui.separator();
 
                     let est_heap_mb = state.wb.estimated_heap_bytes() as f64 / (1024.0 * 1024.0);
@@ -125,7 +164,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
 
     // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri
     egui::TopBottomPanel::bottom("excel_sheet_tabs")
-        .exact_height(26.0)
+        .exact_height(28.0)
         .frame(
             Frame::new()
                 .fill(pal.tab_bar_bg)
@@ -144,11 +183,6 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
 
                 for (idx, sheet) in state.wb.sheets.iter().enumerate() {
                     let active = idx == state.wb.active_sheet;
-                    let fill = if active {
-                        pal.tab_active_bg
-                    } else {
-                        pal.tab_inactive_bg
-                    };
                     let text_col = if active {
                         pal.excel_green_bright
                     } else {
@@ -159,32 +193,49 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     } else {
                         regular_font(12.0)
                     };
-                    let border_col = sheet
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(sheet.name.clone(), font, text_col);
+                    let tab_w = (galley.size().x + 24.0).max(74.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(tab_w, 22.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fill = if active {
+                        pal.tab_active_bg
+                    } else if resp.hovered() {
+                        pal.btn_hover_bg
+                    } else {
+                        pal.tab_inactive_bg
+                    };
+                    let rnd = CornerRadius::same(5);
+                    ui.painter().rect_filled(rect, rnd, fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        rnd,
+                        Stroke::new(
+                            1.0_f32,
+                            if active { pal.ribbon_border } else { egui::Color32::TRANSPARENT },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let tpos = egui::Pos2::new(
+                        (rect.center().x - galley.size().x * 0.5).round(),
+                        (rect.center().y - galley.size().y * 0.5).round(),
+                    );
+                    ui.painter().galley(tpos, galley, text_col);
+
+                    let indicator = sheet
                         .tab_color
                         .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
-                        .unwrap_or(if active {
-                            pal.excel_green_bright
-                        } else {
-                            pal.ribbon_border
-                        });
-                    let resp = ui.add(
-                        egui::Button::new(RichText::new(&sheet.name).font(font).color(text_col))
-                            .fill(fill)
-                            .stroke(Stroke::new(
-                                if active || sheet.tab_color.is_some() { 1.8_f32 } else { 1.0_f32 },
-                                border_col,
-                            ))
-                            .corner_radius(CornerRadius::same(3)),
-                    );
-                    if let Some(tc) = sheet.tab_color {
-                        let r = resp.rect;
-                        ui.painter().line_segment(
-                            [
-                                egui::Pos2::new(r.min.x + 3.0, r.max.y - 1.5),
-                                egui::Pos2::new(r.max.x - 3.0, r.max.y - 1.5),
-                            ],
-                            Stroke::new(3.0_f32, egui::Color32::from_rgb(tc.r, tc.g, tc.b)),
+                        .or(if active { Some(pal.excel_green_bright) } else { None });
+                    if let Some(ic) = indicator {
+                        let bar = egui::Rect::from_min_max(
+                            egui::Pos2::new(rect.min.x + 8.0, rect.max.y - 2.5),
+                            egui::Pos2::new(rect.max.x - 8.0, rect.max.y - 0.5),
                         );
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), ic);
                     }
                     if resp.clicked() && !active {
                         switch_to = Some(idx);
@@ -275,15 +326,20 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     }
                 }
 
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").font(bold_font(14.0)).color(pal.text_primary))
-                            .fill(egui::Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                    )
-                    .on_hover_text("Yeni sayfa ekle")
-                    .clicked()
-                {
+                let (plus_rect, plus_resp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                if plus_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().circle_filled(plus_rect.center(), 10.0, pal.btn_hover_bg);
+                }
+                ui.painter().text(
+                    plus_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+",
+                    bold_font(14.0),
+                    pal.text_primary,
+                );
+                if plus_resp.on_hover_text("Yeni sayfa ekle").clicked() {
                     state.wb.add_sheet(None);
                     state.scroll_x = 0.0;
                     state.scroll_y = 0.0;
