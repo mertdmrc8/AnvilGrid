@@ -108,7 +108,7 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
 
 /// Aktif sayfanın görünür (filtreli) satırlarından kategori-değer çiftlerini çıkarır.
 /// Tekrar eden kategori adları otomatik olarak toplanır (ör. Supply Chain'de Ürün Kategorisi → Toplam Maliyet!).
-fn extract_chart_series(state: &AppState, s_idx: usize, spec: &ChartSpec) -> Vec<(String, f64)> {
+pub(crate) fn extract_chart_series(state: &AppState, s_idx: usize, spec: &ChartSpec) -> Vec<(String, f64)> {
     let sheet = &state.wb.sheets[s_idx];
     if spec.value_col >= sheet.col_count() {
         return Vec::new();
@@ -169,7 +169,7 @@ fn extract_chart_series(state: &AppState, s_idx: usize, spec: &ChartSpec) -> Vec
     data
 }
 
-fn draw_chart_canvas(
+pub(crate) fn draw_chart_canvas(
     ui: &mut Ui,
     pal: &ExcelPalette,
     rect: Rect,

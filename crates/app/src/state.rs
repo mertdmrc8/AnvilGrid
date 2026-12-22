@@ -553,6 +553,13 @@ pub enum BgTaskResult {
     },
 }
 
+/// Izgara üzerinde yüzen (sürüklenebilir/boyutlandırılabilir) resim veya grafik kimliği.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatingObjId {
+    Image(usize),
+    Chart(usize),
+}
+
 pub struct AppState {
     pub wb: Workbook,
     pub active_tab: RibbonTab,
@@ -562,6 +569,10 @@ pub struct AppState {
     pub is_full_row_selection: bool,
     /// `Ctrl+Tık` ile satır başlığından seçilen ek görsel satır indeksleri.
     pub selected_extra_rows: AHashSet<usize>,
+    pub is_col_header_drag: bool,
+    pub is_full_col_selection: bool,
+    /// `Ctrl+Tık` ile sütun başlığından seçilen ek sütun indeksleri.
+    pub selected_extra_cols: AHashSet<usize>,
 
     // Virtual 64-bit scroll offsets (in pixels) so 1M+ rows never suffer f32 precision loss
     pub scroll_x: f64,
@@ -575,10 +586,23 @@ pub struct AppState {
     pub name_box_buffer: String,
     pub formula_bar_focused: bool,
 
-    // Column & row resizing
-    pub resizing_col: Option<(usize, f32, f32)>,
-    /// Aktif satır yüksekliği sürükleme durumu: `(görsel_satır, fiziksel_satır, başlangıç_y, başlangıç_yükseklik_px)`.
-    pub resizing_row: Option<(usize, usize, f32, f32)>,
+    // Column & row resizing (with initial snapshot for multi-selection & Ctrl+Z Undo!)
+    /// `(ana_sütun, başlangıç_x, Vec<(sütun, ilk_genişlik_px)>)`
+    pub resizing_col: Option<(usize, f32, Vec<(usize, f32)>)>,
+    /// `(görsel_satır, fiziksel_satır, başlangıç_y, Vec<(fiziksel_satır, ilk_yükseklik_px)>)`
+    pub resizing_row: Option<(usize, usize, f32, Vec<(usize, f32)>)>,
+    /// Gerçek `Ctrl+X` Kes-Taşı kaynağı: `(sheet_idx, vis_r0, vis_r1, c0, c1)` (kesikli çerçeve ile gösterilir).
+    pub cut_source_range: Option<(usize, usize, usize, usize, usize)>,
+    /// Seçim kenarından sürükleyip hücre bloğu taşıma: `(sr0, sr1, sc0, sc1, target_r0, target_c0)`.
+    pub move_cells_drag: Option<(usize, usize, usize, usize, usize, usize)>,
+    /// Izgara üstünde yüzen grafik yerleşimleri: `(sheet_idx, chart_idx) -> (x_px, y_px, w_px, h_px)`.
+    pub floating_chart_layouts: std::collections::HashMap<(usize, usize), (f32, f32, f32, f32)>,
+    /// Gömülü görsel doku önbelleği: `(sheet_idx, img_idx, bytes_len) -> egui::TextureHandle`.
+    pub image_tex_cache: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    pub selected_floating_obj: Option<FloatingObjId>,
+    /// Yüzen nesne sürükleme/boyutlandırma: `(id, is_resize, start_mouse, init_x, init_y, init_w, init_h)`.
+    pub floating_drag: Option<(FloatingObjId, bool, egui::Pos2, f32, f32, f32, f32)>,
+    pub show_floating_objects: bool,
 
     // Popups & Dialogs
     pub filter_popup: Option<FilterPopupState>,
@@ -687,6 +711,9 @@ impl AppState {
             is_row_header_drag: false,
             is_full_row_selection: false,
             selected_extra_rows: AHashSet::new(),
+            is_col_header_drag: false,
+            is_full_col_selection: false,
+            selected_extra_cols: AHashSet::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             zoom: 1.0,
@@ -697,6 +724,13 @@ impl AppState {
             formula_bar_focused: false,
             resizing_col: None,
             resizing_row: None,
+            cut_source_range: None,
+            move_cells_drag: None,
+            floating_chart_layouts: std::collections::HashMap::new(),
+            image_tex_cache: std::collections::HashMap::new(),
+            selected_floating_obj: None,
+            floating_drag: None,
+            show_floating_objects: true,
             filter_popup: None,
             find_dialog: FindDialogState::default(),
             sort_dialog: SortDialogState::default(),
@@ -1115,18 +1149,23 @@ impl AppState {
         }
     }
 
-    /// Seçili hücreleri birleştirir ve ortalar veya mevcut birleşimi çözer (MS Excel Birleştir ve Ortala).
+    /// Seçili hücreleri birleştirir ve ortalar veya mevcut birleşimi çözer (`Ctrl+Z` / `Ctrl+Y` destekli).
     pub fn toggle_merge_selection(&mut self) {
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
         let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
         let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
-        let merges_before = self.wb.sheets[s_idx].merged_ranges.len();
+        let old_ranges = self.wb.sheets[s_idx].merged_ranges.clone();
         let merged = self.wb.sheets[s_idx].toggle_merge(pr0, c0, pr1, c1);
-        let merges_after = self.wb.sheets[s_idx].merged_ranges.len();
+        let new_ranges = self.wb.sheets[s_idx].merged_ranges.clone();
         if merged {
             self.wb.apply_style_to_range(s_idx, pr0, pr0, c0, c0, |st| {
                 st.h_align = rustexcel_core::HAlign::Center;
+            });
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetMergedRanges {
+                sheet_idx: s_idx,
+                old_ranges,
+                new_ranges,
             });
             self.wb.dirty = true;
             self.status_message = format!(
@@ -1136,12 +1175,187 @@ impl AppState {
                 col_index_to_letters(c1),
                 pr1 + 1
             );
-        } else if merges_after != merges_before {
+        } else if new_ranges != old_ranges {
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetMergedRanges {
+                sheet_idx: s_idx,
+                old_ranges,
+                new_ranges,
+            });
             self.wb.dirty = true;
             self.status_message = "Hücre birleştirmesi çözüldü".to_string();
         } else {
             self.status_message = "Birleştirmek için birden fazla hücre seçin".to_string();
         }
+    }
+
+    /// Belirtilen sütun indeksinin mevcut seçimde (veya `Ctrl+Tık` ek sütunlarında) olup olmadığını döndürür.
+    pub fn is_col_selected(&self, col: usize) -> bool {
+        let (_, _, c0, c1) = self.selection.normalized();
+        (col >= c0 && col <= c1) || self.selected_extra_cols.contains(&col)
+    }
+
+    /// Seçili tüm sütun indekslerini sıralı ve tekil olarak döndürür.
+    pub fn selected_cols(&self) -> Vec<usize> {
+        let (_, _, c0, c1) = self.selection.normalized();
+        let mut set = std::collections::BTreeSet::new();
+        for c in c0..=c1 {
+            set.insert(c);
+        }
+        for &c in &self.selected_extra_cols {
+            set.insert(c);
+        }
+        set.into_iter().collect()
+    }
+
+    /// MS Excel `Ctrl+X`: seçili aralığı panoya kopyalar ve kesikli çerçeveyle "Taşımaya Hazır" işaretler.
+    /// Yapıştır (`Ctrl+V`) çağrılınca kaynak hücreler temizlenerek hedefe atomik taşınır.
+    pub fn cut_selection_to_clipboard(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
+        let anchor_pr = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, c0) {
+            self.status_message =
+                "Sayfa korumalı! Kesmek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
+            return;
+        }
+        self.copy_selection_to_clipboard();
+        self.cut_source_range = Some((s_idx, r0, r1, c0, c1));
+        self.status_message = format!(
+            "Kesildi ({}{}:{}{}) — Hedef hücreyi seçip Ctrl+V ile taşıyın (Esc iptal)",
+            col_index_to_letters(c0),
+            r0 + 1,
+            col_index_to_letters(c1),
+            r1 + 1
+        );
+    }
+
+    /// Seçili hücre bloğunu (`src = (sr0, sr1, sc0, sc1)`) yeni hedef köşeye (`dst_r0, dst_c0`)
+    /// değer + stil + formülleriyle birlikte tek bir `Ctrl+Z` kaydıyla taşır (sürükle-bırak & `Ctrl+X`).
+    pub fn move_cell_block(
+        &mut self,
+        src: (usize, usize, usize, usize),
+        dst_r0: usize,
+        dst_c0: usize,
+    ) {
+        let (sr0, sr1, sc0, sc1) = src;
+        if sr0 == dst_r0 && sc0 == dst_c0 {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        let rows = sr1 - sr0 + 1;
+        let cols = sc1 - sc0 + 1;
+        if rows * cols > 100_000 {
+            return;
+        }
+        let anchor_pr = self.wb.sheets[s_idx].filter.physical_row(dst_r0).unwrap_or(dst_r0);
+        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, dst_c0) {
+            self.status_message = "Sayfa korumalı! Hücre taşınamadı.".to_string();
+            return;
+        }
+
+        // 1. Önce kaynak bloğun tam anlık görüntüsünü al (çakışan taşımalarda veri kaybını önler)
+        let mut src_phys_coords: Vec<(usize, usize)> = Vec::with_capacity(rows * cols);
+        let mut src_snap: Vec<(CellValue, rustexcel_core::StyleId, Option<String>)> =
+            Vec::with_capacity(rows * cols);
+        for dr in 0..rows {
+            let spr = self.wb.sheets[s_idx]
+                .filter
+                .physical_row(sr0 + dr)
+                .unwrap_or(sr0 + dr);
+            for dc in 0..cols {
+                let sc = sc0 + dc;
+                src_phys_coords.push((spr, sc));
+                let val = self.wb.sheets[s_idx].get_cell(spr, sc, &self.wb.string_pool);
+                let sid = self.wb.sheets[s_idx].get_style_id(spr, sc);
+                let f = self.wb.sheets[s_idx].formulas.get(&(spr as u32, sc as u32)).cloned();
+                src_snap.push((val, sid, f));
+            }
+        }
+
+        // 2. Etkilenecek tüm benzersiz fiziksel hücrelerin eski durumlarını kaydet (Undo için)
+        let mut dst_phys_coords: Vec<(usize, usize)> = Vec::with_capacity(rows * cols);
+        for dr in 0..rows {
+            let dpr = self.wb.sheets[s_idx]
+                .filter
+                .physical_row(dst_r0 + dr)
+                .unwrap_or(dst_r0 + dr);
+            for dc in 0..cols {
+                dst_phys_coords.push((dpr, dst_c0 + dc));
+            }
+        }
+        let mut before_map: std::collections::BTreeMap<
+            (usize, usize),
+            (CellValue, rustexcel_core::StyleId, Option<String>),
+        > = std::collections::BTreeMap::new();
+        for &(r, c) in src_phys_coords.iter().chain(dst_phys_coords.iter()) {
+            before_map.entry((r, c)).or_insert_with(|| {
+                (
+                    self.wb.sheets[s_idx].get_cell(r, c, &self.wb.string_pool),
+                    self.wb.sheets[s_idx].get_style_id(r, c),
+                    self.wb.sheets[s_idx].formulas.get(&(r as u32, c as u32)).cloned(),
+                )
+            });
+        }
+
+        // 3. Kaynağı temizle, sonra hedefe yaz
+        for &(spr, sc) in &src_phys_coords {
+            self.wb.sheets[s_idx].set_cell_raw(spr, sc, CellValue::Empty, &mut self.wb.string_pool);
+            self.wb.sheets[s_idx].set_style_id(spr, sc, 0);
+            self.wb.sheets[s_idx].formulas.remove(&(spr as u32, sc as u32));
+        }
+        for (idx, &(dpr, dc)) in dst_phys_coords.iter().enumerate() {
+            let (val, sid, f) = &src_snap[idx];
+            self.wb.sheets[s_idx].set_cell_raw(dpr, dc, val.clone(), &mut self.wb.string_pool);
+            self.wb.sheets[s_idx].set_style_id(dpr, dc, *sid);
+            if let Some(formula) = f {
+                self.wb.sheets[s_idx].formulas.insert((dpr as u32, dc as u32), formula.clone());
+            } else {
+                self.wb.sheets[s_idx].formulas.remove(&(dpr as u32, dc as u32));
+            }
+        }
+
+        // 4. Tek atomik Undo kaydı oluştur
+        let mut changes = Vec::with_capacity(before_map.len());
+        for ((r, c), (old_val, old_sid, old_f)) in before_map {
+            let new_val = self.wb.sheets[s_idx].get_cell(r, c, &self.wb.string_pool);
+            let new_sid = self.wb.sheets[s_idx].get_style_id(r, c);
+            let new_f = self.wb.sheets[s_idx].formulas.get(&(r as u32, c as u32)).cloned();
+            if old_val != new_val || old_sid != new_sid || old_f != new_f {
+                changes.push((r, c, old_val, new_val, old_sid, new_sid, old_f, new_f));
+            }
+        }
+        if !changes.is_empty() {
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsFullBatch {
+                sheet_idx: s_idx,
+                changes,
+            });
+            self.wb.dirty = true;
+        }
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+        if self.wb.sheets[s_idx].filter.has_active_rules() {
+            self.wb.recompute_filter(s_idx);
+        }
+        self.selected_extra_rows.clear();
+        self.selected_extra_cols.clear();
+        self.is_full_row_selection = false;
+        self.is_full_col_selection = false;
+        self.selection.anchor = CellCoord { row: dst_r0, col: dst_c0 };
+        self.selection.focus = CellCoord {
+            row: dst_r0 + rows - 1,
+            col: dst_c0 + cols - 1,
+        };
+        self.sync_formula_bar_from_selection();
+        self.status_message = format!(
+            "{}×{} hücre taşındı ({}{}:{}{})",
+            rows,
+            cols,
+            col_index_to_letters(dst_c0),
+            dst_r0 + 1,
+            col_index_to_letters(dst_c0 + cols - 1),
+            dst_r0 + rows
+        );
     }
 
     /// `Ctrl+D` (Aşağı Doldur): seçimin en üst satırını altındaki seçili satırlara formül kaydırarak kopyalar.
@@ -1538,6 +1752,7 @@ impl AppState {
                 out.push('\n');
             }
         }
+        self.cut_source_range = None;
         if copied_rows > 0 && copied_cols > 0 && internal_cells.len() == copied_rows * copied_cols {
             self.internal_clipboard = Some(InternalClipboard {
                 rows: copied_rows,
@@ -2152,6 +2367,18 @@ impl AppState {
     }
 
     pub fn paste_from_clipboard(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let start_vr = self.selection.anchor.row;
+        let start_c = self.selection.anchor.col;
+
+        // Aktif bir `Ctrl+X` (Kes-Taşı) kaynağı varsa aynı sayfada atomik taşıma yap!
+        if let Some((cut_s, cr0, cr1, cc0, cc1)) = self.cut_source_range.take() {
+            if cut_s == s_idx {
+                self.move_cell_block((cr0, cr1, cc0, cc1), start_vr, start_c);
+                return;
+            }
+        }
+
         let Ok(mut cb) = arboard::Clipboard::new() else {
             return;
         };
@@ -2161,10 +2388,8 @@ impl AppState {
         if text.is_empty() {
             return;
         }
-        let s_idx = self.wb.active_sheet;
-        let start_vr = self.selection.anchor.row;
-        let start_c = self.selection.anchor.col;
         let mut pasted = 0usize;
+        let mut changes = Vec::new();
 
         for (dr, line) in text.lines().enumerate() {
             let vr = start_vr + dr;
@@ -2173,17 +2398,27 @@ impl AppState {
                 .physical_row(vr)
                 .unwrap_or(vr);
             for (dc, field) in line.split('\t').enumerate() {
+                let old = self.wb.sheets[s_idx].get_cell(phys, start_c + dc, &self.wb.string_pool);
                 let val = CellValue::parse_user_input(field);
                 self.wb.sheets[s_idx].set_cell_raw(
                     phys,
                     start_c + dc,
-                    val,
+                    val.clone(),
                     &mut self.wb.string_pool,
                 );
+                if old != val && changes.len() < 100_000 {
+                    changes.push((phys, start_c + dc, old, val));
+                }
                 pasted += 1;
             }
         }
-        self.wb.dirty = true;
+        if !changes.is_empty() {
+            self.wb.undo_stack.push(rustexcel_core::UndoAction::SetCellsBatch {
+                sheet_idx: s_idx,
+                changes,
+            });
+            self.wb.dirty = true;
+        }
         if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
             rustexcel_formula::FormulaEngine::recalculate_all(&mut self.wb);
         }

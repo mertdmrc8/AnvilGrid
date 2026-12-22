@@ -1589,9 +1589,8 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-            if small_row_btn(ui, pal, Icon::Cut, "Kes", false, true, 108.0, "Kopyala ve temizle (Ctrl+X)").clicked() {
-                state.copy_selection_to_clipboard();
-                state.clear_selected_cells();
+            if small_row_btn(ui, pal, Icon::Cut, "Kes", state.cut_source_range.is_some(), true, 108.0, "Seçili hücreleri kes ve yapıştırınca taşı (Ctrl+X)").clicked() {
+                state.cut_selection_to_clipboard();
             }
             if small_row_btn(ui, pal, Icon::Copy, "Kopyala", false, true, 108.0, "Seçimi panoya kopyala (Ctrl+C)").clicked() {
                 state.copy_selection_to_clipboard();
@@ -1838,11 +1837,59 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
-    // 3. Hizalama (MS Excel 365 düzeni: solda hizalama simgeleri, sağda Metni Kaydır + Birleştir)
+    // 3. Hizalama (MS Excel 365 düzeni: üstte dikey, altta yatay hizalama, sağda Metni Kaydır + Birleştir)
     ribbon_group(ui, pal, "Hizalama", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
             ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignTop,
+                    active_st.v_align == rustexcel_core::VAlign::Top,
+                    "Üste Hizala",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Top);
+                }
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignMiddle,
+                    active_st.v_align == rustexcel_core::VAlign::Center,
+                    "Ortaya Hizala (Dikey)",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Center);
+                }
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::AlignBottom,
+                    active_st.v_align == rustexcel_core::VAlign::Bottom,
+                    "Alta Hizala",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| st.v_align = rustexcel_core::VAlign::Bottom);
+                }
+                if mini_icon_btn(
+                    ui,
+                    pal,
+                    Icon::ClearStyle,
+                    false,
+                    "Seçili hücrelerin tüm biçimlendirmesini sıfırla",
+                )
+                .clicked()
+                {
+                    state.apply_style_to_selection(|st| *st = CellStyle::default());
+                    state.status_message = "Hücre biçimleri sıfırlandı".to_string();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                 if mini_icon_btn(
@@ -1877,21 +1924,6 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 .clicked()
                 {
                     state.apply_style_to_selection(|st| st.h_align = HAlign::Right);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
-                if mini_icon_btn(
-                    ui,
-                    pal,
-                    Icon::ClearStyle,
-                    false,
-                    "Seçili hücrelerin tüm biçimlendirmesini sıfırla",
-                )
-                .clicked()
-                {
-                    state.apply_style_to_selection(|st| *st = CellStyle::default());
-                    state.status_message = "Hücre biçimleri sıfırlandı".to_string();
                 }
             });
         });
@@ -3614,8 +3646,9 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Pencere", |ui| {
-        let frozen =
-            state.wb.sheets[s_idx].freeze_rows > 0 || state.wb.sheets[s_idx].freeze_cols > 0;
+        let fr = state.wb.sheets[s_idx].freeze_rows;
+        let fc = state.wb.sheets[s_idx].freeze_cols;
+        let frozen = fr > 0 || fc > 0;
         if big_btn(
             ui,
             pal,
@@ -3625,12 +3658,74 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             frozen,
             false,
             true,
-            "A1'deyken 1. satırı; başka hücredeyken üstündeki satırları ve solundaki sütunları dondurur",
+            "A1'deyken 1. satırı; başka hücredeyken üstündeki satırları ve solundaki sütunları dondurur / çözer",
         )
         .clicked()
         {
             state.toggle_freeze_panes_smart();
         }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FreezePanes,
+                "Üst Satırı Dondur",
+                fr == 1 && fc == 0,
+                true,
+                128.0,
+                "1. başlık satırını sabitler",
+            )
+            .clicked()
+            {
+                state.wb.sheets[s_idx].freeze_rows = if fr == 1 && fc == 0 { 0 } else { 1 };
+                state.wb.sheets[s_idx].freeze_cols = 0;
+                state.wb.dirty = true;
+                state.status_message = if state.wb.sheets[s_idx].freeze_rows == 1 {
+                    "Üst satır donduruldu".to_string()
+                } else {
+                    "Bölme dondurma kaldırıldı".to_string()
+                };
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::FreezePanes,
+                "İlk Sütunu Dondur",
+                fc == 1 && fr == 0,
+                true,
+                128.0,
+                "A sütununu yatay kaydırmada sabitler",
+            )
+            .clicked()
+            {
+                state.wb.sheets[s_idx].freeze_cols = if fc == 1 && fr == 0 { 0 } else { 1 };
+                state.wb.sheets[s_idx].freeze_rows = 0;
+                state.wb.dirty = true;
+                state.status_message = if state.wb.sheets[s_idx].freeze_cols == 1 {
+                    "İlk sütun (A) donduruldu".to_string()
+                } else {
+                    "Bölme dondurma kaldırıldı".to_string()
+                };
+            }
+            if small_row_btn(
+                ui,
+                pal,
+                Icon::CancelX,
+                "Bölmeleri Çöz",
+                false,
+                frozen,
+                128.0,
+                "Tüm dondurulmuş satır ve sütunları serbest bırakır",
+            )
+            .clicked()
+            {
+                state.wb.sheets[s_idx].freeze_rows = 0;
+                state.wb.sheets[s_idx].freeze_cols = 0;
+                state.wb.dirty = true;
+                state.status_message = "Bölme dondurma kaldırıldı".to_string();
+            }
+        });
         if big_btn(
             ui,
             pal,

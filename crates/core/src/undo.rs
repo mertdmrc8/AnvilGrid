@@ -170,6 +170,22 @@ pub enum UndoAction {
             Option<String>,
         )>,
     },
+    /// Satır yüksekliği değişiklikleri (`(fiziksel_satır, eski_px, yeni_px)`) için `Ctrl+Z` / `Ctrl+Y`.
+    SetRowHeights {
+        sheet_idx: usize,
+        changes: Vec<(usize, f32, f32)>,
+    },
+    /// Sütun genişliği değişiklikleri (`(sütun, eski_px, yeni_px)`) için `Ctrl+Z` / `Ctrl+Y`.
+    SetColWidths {
+        sheet_idx: usize,
+        changes: Vec<(usize, f32, f32)>,
+    },
+    /// Hücre birleştirme / ayırma değişiklikleri için `Ctrl+Z` / `Ctrl+Y`.
+    SetMergedRanges {
+        sheet_idx: usize,
+        old_ranges: Vec<(u32, u32, u32, u32)>,
+        new_ranges: Vec<(u32, u32, u32, u32)>,
+    },
     DeleteRows {
         sheet_idx: usize,
         deleted_indices: Vec<u32>,
@@ -246,6 +262,12 @@ impl UndoStack {
                 UndoAction::SetCellsBatch { changes, .. } => changes.capacity() * 64,
                 UndoAction::SetStylesBatch { changes, .. } => changes.capacity() * 24,
                 UndoAction::SetCellsFullBatch { changes, .. } => changes.capacity() * 128,
+                UndoAction::SetRowHeights { changes, .. } | UndoAction::SetColWidths { changes, .. } => {
+                    changes.capacity() * 16
+                }
+                UndoAction::SetMergedRanges { old_ranges, new_ranges, .. } => {
+                    (old_ranges.capacity() + new_ranges.capacity()) * 16
+                }
                 _ => 64,
             })
             .sum()

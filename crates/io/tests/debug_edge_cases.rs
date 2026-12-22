@@ -496,6 +496,7 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
         font_color: Some(ColorRgb::new(0, 112, 192)),
         bg_color: Some(ColorRgb::new(255, 242, 204)),
         h_align: HAlign::Center,
+        v_align: rustexcel_core::VAlign::Top,
         num_fmt: NumberFormat::General,
         wrap_text: true,
         borders: CellBorders {

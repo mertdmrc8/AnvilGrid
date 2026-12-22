@@ -500,7 +500,9 @@ fn write_styles_xml<W: Write>(
         let nf = style_nf_ids[idx];
         let border_id = border_indices[idx];
         let fill_id = fill_indices[idx];
-        let has_align = st.h_align != HAlign::General || st.wrap_text;
+        let has_align = st.h_align != HAlign::General
+            || st.v_align != rustexcel_core::VAlign::Center
+            || st.wrap_text;
         write!(
             w,
             "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyNumberFormat=\"{}\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
@@ -516,9 +518,14 @@ fn write_styles_xml<W: Write>(
                 HAlign::Center => "center",
                 HAlign::Right => "right",
             };
+            let v = match st.v_align {
+                rustexcel_core::VAlign::Top => "top",
+                rustexcel_core::VAlign::Center => "center",
+                rustexcel_core::VAlign::Bottom => "bottom",
+            };
             write!(
                 w,
-                "<alignment horizontal=\"{h}\" wrapText=\"{}\"/>",
+                "<alignment horizontal=\"{h}\" vertical=\"{v}\" wrapText=\"{}\"/>",
                 if st.wrap_text { 1 } else { 0 }
             )?;
         }

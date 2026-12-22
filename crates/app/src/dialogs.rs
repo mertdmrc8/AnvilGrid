@@ -1144,11 +1144,23 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                     if let Ok(h) = state.row_height_dialog.height_str.trim().replace(',', ".").parse::<f32>() {
                         let vis_rows = state.selected_visual_rows();
                         let s_idx = state.wb.active_sheet;
+                        let mut changes = Vec::new();
                         for vr in vis_rows {
                             let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                            let old_h = state.wb.sheets[s_idx].row_height(pr);
                             state.wb.sheets[s_idx].set_row_height(pr, h);
+                            let new_h = state.wb.sheets[s_idx].row_height(pr);
+                            if (old_h - new_h).abs() > 0.1 {
+                                changes.push((pr, old_h, new_h));
+                            }
                         }
-                        state.wb.dirty = true;
+                        if !changes.is_empty() {
+                            state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                                sheet_idx: s_idx,
+                                changes,
+                            });
+                            state.wb.dirty = true;
+                        }
                         state.row_height_dialog.open = false;
                         state.status_message = format!("Satır yüksekliği {:.0} px yapıldı", h.clamp(14.0, 320.0));
                     }
@@ -1156,11 +1168,23 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                 if fluent_secondary_btn(ui, &pal, "Varsayılan (22 px)").clicked() {
                     let vis_rows = state.selected_visual_rows();
                     let s_idx = state.wb.active_sheet;
+                    let mut changes = Vec::new();
                     for vr in vis_rows {
                         let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                        let old_h = state.wb.sheets[s_idx].row_height(pr);
                         state.wb.sheets[s_idx].set_row_height(pr, rustexcel_core::DEFAULT_ROW_HEIGHT);
+                        let new_h = state.wb.sheets[s_idx].row_height(pr);
+                        if (old_h - new_h).abs() > 0.1 {
+                            changes.push((pr, old_h, new_h));
+                        }
                     }
-                    state.wb.dirty = true;
+                    if !changes.is_empty() {
+                        state.wb.undo_stack.push(rustexcel_core::UndoAction::SetRowHeights {
+                            sheet_idx: s_idx,
+                            changes,
+                        });
+                        state.wb.dirty = true;
+                    }
                     state.row_height_dialog.open = false;
                 }
                 if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
@@ -1785,6 +1809,14 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
                         ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Left, "Sola Hizala");
                         ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Center, "Ortala");
                         ui.radio_value(&mut state.format_cells_dialog.draft.h_align, HAlign::Right, "Sağa Hizala");
+                    });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Dikey Metin Hizalama:").font(bold_font(12.0)));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Top, "Üste Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Center, "Ortaya Hizala");
+                        ui.radio_value(&mut state.format_cells_dialog.draft.v_align, rustexcel_core::VAlign::Bottom, "Alta Hizala");
                     });
                     ui.add_space(10.0);
                     ui.label(RichText::new("Metin Denetimi:").font(bold_font(12.0)));

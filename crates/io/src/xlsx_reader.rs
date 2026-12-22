@@ -229,6 +229,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     let mut cur_xf_border: usize = 0;
     let mut cur_xf_numfmt: u32 = 0;
     let mut cur_xf_align = HAlign::General;
+    let mut cur_xf_valign = rustexcel_core::VAlign::Center;
     let mut cur_xf_wrap = false;
 
     loop {
@@ -294,6 +295,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     cur_xf_border = attr_usize(e, b"borderId").unwrap_or(0);
                     cur_xf_numfmt = attr_usize(e, b"numFmtId").unwrap_or(0) as u32;
                     cur_xf_align = HAlign::General;
+                    cur_xf_valign = rustexcel_core::VAlign::Center;
                     cur_xf_wrap = false;
                 }
                 _ => {}
@@ -376,6 +378,13 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                             _ => HAlign::General,
                         };
                     }
+                    if let Some(v) = attr_str(e, b"vertical") {
+                        cur_xf_valign = match v.as_str() {
+                            "top" => rustexcel_core::VAlign::Top,
+                            "bottom" => rustexcel_core::VAlign::Bottom,
+                            _ => rustexcel_core::VAlign::Center,
+                        };
+                    }
                     if attr_str(e, b"wrapText").as_deref() == Some("1") {
                         cur_xf_wrap = true;
                     }
@@ -392,6 +401,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         nf_id,
                         &custom_num_fmts,
                         HAlign::General,
+                        rustexcel_core::VAlign::Center,
                         false,
                     );
                     xf_to_style.push(wb.style_table.intern(st));
@@ -432,6 +442,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         cur_xf_numfmt,
                         &custom_num_fmts,
                         cur_xf_align,
+                        cur_xf_valign,
                         cur_xf_wrap,
                     );
                     xf_to_style.push(wb.style_table.intern(st));
@@ -460,12 +471,14 @@ fn build_cell_style(
     num_fmt_id: u32,
     custom_num_fmts: &std::collections::HashMap<u32, String>,
     h_align: HAlign,
+    v_align: rustexcel_core::VAlign,
     wrap_text: bool,
 ) -> (CellStyle, bool) {
     let mut style = CellStyle {
         bg_color,
         borders,
         h_align,
+        v_align,
         wrap_text,
         ..Default::default()
     };

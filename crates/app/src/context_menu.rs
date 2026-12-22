@@ -295,8 +295,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                     if matches_q("Kes")
                         && ctx_row(ui, &pal, Some(Icon::Cut), "Kes", "Ctrl+X", false, menu_w).clicked()
                     {
-                        state.copy_selection_to_clipboard();
-                        state.clear_selected_cells();
+                        state.cut_selection_to_clipboard();
                         close_now = true;
                     }
                     if matches_q("Kopyala")

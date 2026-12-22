@@ -35,6 +35,9 @@ pub enum Icon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    AlignTop,
+    AlignMiddle,
+    AlignBottom,
     WrapText,
     Currency,
     Percent,
@@ -280,6 +283,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, acc
             for (y, l) in [(-5.0, -6.5), (-1.5, -2.0), (2.0, -6.5), (5.5, -3.5)] {
                 painter.line_segment([p(l, y), p(6.5, y)], st);
             }
+        }
+        Icon::AlignTop => {
+            painter.line_segment([p(-6.5, -6.5), p(6.5, -6.5)], st_acc);
+            painter.line_segment([p(-5.0, -3.0), p(5.0, -3.0)], st);
+            painter.line_segment([p(-3.5, 0.5), p(3.5, 0.5)], st);
+        }
+        Icon::AlignMiddle => {
+            painter.line_segment([p(-5.0, -3.5), p(5.0, -3.5)], st);
+            painter.line_segment([p(-6.5, 0.0), p(6.5, 0.0)], st_acc);
+            painter.line_segment([p(-5.0, 3.5), p(5.0, 3.5)], st);
+        }
+        Icon::AlignBottom => {
+            painter.line_segment([p(-3.5, -0.5), p(3.5, -0.5)], st);
+            painter.line_segment([p(-5.0, 3.0), p(5.0, 3.0)], st);
+            painter.line_segment([p(-6.5, 6.5), p(6.5, 6.5)], st_acc);
         }
         Icon::WrapText => {
             painter.line_segment([p(-7.0, -5.0), p(7.0, -5.0)], st);

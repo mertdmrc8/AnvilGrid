@@ -1713,6 +1713,25 @@ impl Workbook {
                     self.recompute_filter(s);
                 }
             }
+            UndoAction::SetRowHeights { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(pr, old_h, _) in changes.iter().rev() {
+                    self.sheets[s].set_row_height(pr, old_h);
+                }
+            }
+            UndoAction::SetColWidths { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(col, old_w, _) in changes.iter().rev() {
+                    self.sheets[s].set_col_width(col, old_w);
+                }
+            }
+            UndoAction::SetMergedRanges {
+                sheet_idx,
+                old_ranges,
+                ..
+            } => {
+                self.sheets[*sheet_idx].merged_ranges = old_ranges.clone();
+            }
             UndoAction::DeleteRows {
                 sheet_idx, storage, ..
             } => {
@@ -1781,6 +1800,25 @@ impl Workbook {
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
                 }
+            }
+            UndoAction::SetRowHeights { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(pr, _, new_h) in changes.iter() {
+                    self.sheets[s].set_row_height(pr, new_h);
+                }
+            }
+            UndoAction::SetColWidths { sheet_idx, changes } => {
+                let s = *sheet_idx;
+                for &(col, _, new_w) in changes.iter() {
+                    self.sheets[s].set_col_width(col, new_w);
+                }
+            }
+            UndoAction::SetMergedRanges {
+                sheet_idx,
+                new_ranges,
+                ..
+            } => {
+                self.sheets[*sheet_idx].merged_ranges = new_ranges.clone();
             }
             UndoAction::DeleteRows {
                 sheet_idx,

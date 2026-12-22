@@ -110,6 +110,15 @@ pub enum HAlign {
     Right,
 }
 
+/// Dikey hücre metin hizalaması (`Üste / Ortaya / Alta Hizala` — OOXML `<alignment vertical="..."/>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum VAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum NumberFormat {
     #[default]
@@ -150,6 +159,7 @@ pub struct CellStyle {
     pub font_color: Option<ColorRgb>,
     pub bg_color: Option<ColorRgb>,
     pub h_align: HAlign,
+    pub v_align: VAlign,
     pub num_fmt: NumberFormat,
     pub wrap_text: bool,
     pub borders: CellBorders,
@@ -166,6 +176,7 @@ impl Default for CellStyle {
             font_color: None,
             bg_color: None,
             h_align: HAlign::General,
+            v_align: VAlign::Center,
             num_fmt: NumberFormat::General,
             wrap_text: false,
             borders: CellBorders::default(),

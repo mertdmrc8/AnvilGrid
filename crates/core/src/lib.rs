@@ -38,7 +38,7 @@ pub use sheet::{
 pub use string_pool::StringPool;
 pub use style::{
     BorderLine, CellBorders, CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId,
-    StyleTable,
+    StyleTable, VAlign,
 };
 pub use undo::{UndoAction, UndoStack};
 

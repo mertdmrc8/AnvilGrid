@@ -1414,4 +1414,225 @@ mod ui_smoke_tests {
             loaded_h0
         );
     }
+
+    #[test]
+    fn test_ui_v8_0_0_valign_freeze_undo_resize_merge_cut_drag_and_floating() {
+        use rustexcel_core::{ChartKind, ChartSpec, EmbeddedImage, VAlign};
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Dikey Hizalama (Top / Center / Bottom) + uzun satırda çizim + XLSX round-trip
+        state.wb.active_sheet_mut().set_row_height(0, 100.0);
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Text("Üst".into()));
+        state.wb.set_cell_with_undo(0, 0, 1, CellValue::Text("Orta".into()));
+        state.wb.set_cell_with_undo(0, 0, 2, CellValue::Text("Alt".into()));
+        state.wb.apply_style_to_range(0, 0, 0, 0, 0, |st| st.v_align = VAlign::Top);
+        state.wb.apply_style_to_range(0, 0, 0, 1, 1, |st| st.v_align = VAlign::Center);
+        state.wb.apply_style_to_range(0, 0, 0, 2, 2, |st| st.v_align = VAlign::Bottom);
+
+        // 2. Tam Bölmeleri Dondur (3 satır + 2 sütun) + kaydırma
+        state.wb.active_sheet_mut().freeze_rows = 3;
+        state.wb.active_sheet_mut().freeze_cols = 2;
+        state.scroll_x = 240.0;
+        state.scroll_y = 180.0;
+        run_frame(&ctx, &mut state, vec![]);
+        let tmp = std::env::temp_dir().join("rustexcel_v800_roundtrip.xlsx");
+        rustexcel_io::save_workbook(&state.wb, &tmp).expect("v8 XLSX kaydı başarısız");
+        let loaded = rustexcel_io::open_workbook(&tmp).expect("v8 XLSX okuma başarısız");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.sheets[0].freeze_rows, 3);
+        assert_eq!(loaded.sheets[0].freeze_cols, 2);
+        let s_top = loaded.style_table.get(loaded.sheets[0].get_style_id(0, 0)).v_align;
+        let s_bot = loaded.style_table.get(loaded.sheets[0].get_style_id(0, 2)).v_align;
+        assert_eq!(s_top, VAlign::Top, "VAlign::Top XLSX round-trip korunmadı!");
+        assert_eq!(s_bot, VAlign::Bottom, "VAlign::Bottom XLSX round-trip korunmadı!");
+
+        // Dondurma ve kaydırmayı sıfırla, diğer etkileşimleri temiz zeminde test et
+        state.wb.active_sheet_mut().freeze_rows = 0;
+        state.wb.active_sheet_mut().freeze_cols = 0;
+        state.wb.active_sheet_mut().set_row_height(0, 22.0);
+        state.scroll_x = 0.0;
+        state.scroll_y = 0.0;
+        state.wb.undo_stack.clear();
+
+        // 3. Hücre Birleştirme için Ctrl+Z / Ctrl+Y
+        state.selection.anchor = state::CellCoord { row: 1, col: 0 };
+        state.selection.focus = state::CellCoord { row: 2, col: 1 };
+        state.toggle_merge_selection();
+        assert_eq!(state.wb.active_sheet().merged_ranges.len(), 1);
+        assert!(state.wb.undo());
+        assert_eq!(state.wb.active_sheet().merged_ranges.len(), 0, "Birleştirme Ctrl+Z ile geri alınmadı!");
+        assert!(state.wb.redo());
+        assert_eq!(state.wb.active_sheet().merged_ranges.len(), 1, "Birleştirme Ctrl+Y ile yinelenmedi!");
+        assert!(state.wb.undo());
+
+        // 4. Satır sürükle-uzat için Ctrl+Z / Ctrl+Y
+        state.selection.set_single(0, 0);
+        run_frame(&ctx, &mut state, vec![]);
+        let out = run_frame_with_input(&ctx, &mut state, RawInput::default());
+        let pal = state.palette();
+        let mut hdr_rects = Vec::new();
+        collect_filled_rects_with_color(&out.shapes, pal.header_active_bg, &mut hdr_rects);
+        let row0_hdr = hdr_rects
+            .iter()
+            .find(|r| r.width() <= 60.0 && (r.height() - 22.0).abs() <= 2.0)
+            .copied()
+            .expect("Satır 1 başlığı bulunamadı");
+        let col0_hdr = hdr_rects
+            .iter()
+            .find(|r| r.height() <= 30.0 && r.width() >= 60.0)
+            .copied()
+            .expect("Sütun A başlığı bulunamadı");
+
+        let r_border = Pos2::new(row0_hdr.center().x, row0_hdr.max.y);
+        let r_drag = Pos2::new(r_border.x, r_border.y + 58.0);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(r_border)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: r_border,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(r_drag)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: r_drag,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!((state.wb.active_sheet().row_height(0) - 80.0).abs() <= 2.0);
+        assert!(state.wb.undo(), "Satır yüksekliği Ctrl+Z başarısız!");
+        assert!((state.wb.active_sheet().row_height(0) - 22.0).abs() <= 1.0);
+        assert!(state.wb.redo(), "Satır yüksekliği Ctrl+Y başarısız!");
+        assert!((state.wb.active_sheet().row_height(0) - 80.0).abs() <= 2.0);
+        assert!(state.wb.undo());
+
+        // 5. Çoklu sütun seçimi (A..=C) + toplu sütun genişletme + tek Ctrl+Z
+        state.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = state::CellCoord { row: 50, col: 2 };
+        state.is_full_col_selection = true;
+        run_frame(&ctx, &mut state, vec![]);
+        let orig_w0 = state.wb.active_sheet().col_width(0);
+        let c_border = Pos2::new(col0_hdr.max.x, col0_hdr.center().y);
+        let c_drag = Pos2::new(c_border.x + 50.0, c_border.y);
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(c_border)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: c_border,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(c_drag)]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: c_drag,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        for c in 0..=2 {
+            assert!(
+                (state.wb.active_sheet().col_width(c) - (orig_w0 + 50.0)).abs() <= 2.5,
+                "Çoklu seçili sütun {} genişlemedi!",
+                c
+            );
+        }
+        assert!(state.wb.undo(), "Sütun genişliği Ctrl+Z başarısız!");
+        for c in 0..=2 {
+            assert!((state.wb.active_sheet().col_width(c) - orig_w0).abs() <= 1.5);
+        }
+
+        // 6. Gerçek Ctrl+X (Kes-Taşı) + kesikli çerçeve + Ctrl+V + Ctrl+Z
+        state.is_full_col_selection = false;
+        state.wb.set_cell_with_undo(0, 3, 0, CellValue::Int(777));
+        state.wb.apply_style_to_range(0, 3, 3, 0, 0, |st| st.bold = true);
+        state.selection.set_single(3, 0);
+        state.cut_selection_to_clipboard();
+        assert!(state.cut_source_range.is_some());
+        run_frame(&ctx, &mut state, vec![]); // Kesikli çerçeveyi çiz
+        state.selection.set_single(6, 3); // D7
+        state.paste_from_clipboard();
+        assert!(state.cut_source_range.is_none());
+        assert_eq!(state.wb.active_sheet().get_cell(3, 0, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.active_sheet().get_cell(6, 3, &state.wb.string_pool), CellValue::Int(777));
+        assert!(state.wb.style_table.get(state.wb.active_sheet().get_style_id(6, 3)).bold);
+        assert!(state.wb.undo(), "Kes-Taşı Ctrl+Z başarısız!");
+        assert_eq!(state.wb.active_sheet().get_cell(3, 0, &state.wb.string_pool), CellValue::Int(777));
+        assert_eq!(state.wb.active_sheet().get_cell(6, 3, &state.wb.string_pool), CellValue::Empty);
+
+        // 7. Sürükle-bırak hücre bloğu taşıma + Ctrl+Z
+        state.move_cell_block((3, 3, 0, 0), 8, 2);
+        assert_eq!(state.wb.active_sheet().get_cell(3, 0, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.active_sheet().get_cell(8, 2, &state.wb.string_pool), CellValue::Int(777));
+        assert!(state.wb.undo());
+        assert_eq!(state.wb.active_sheet().get_cell(3, 0, &state.wb.string_pool), CellValue::Int(777));
+
+        // 8. Izgara üzerinde yüzen resim + canlı grafik katmanı (render + doku önbelleği + sürükleme + silme)
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Text("Ocak".into()));
+        state.wb.set_cell_with_undo(0, 1, 1, CellValue::Int(120));
+        state.wb.set_cell_with_undo(0, 2, 0, CellValue::Text("Şubat".into()));
+        state.wb.set_cell_with_undo(0, 2, 1, CellValue::Int(240));
+        state.wb.active_sheet_mut().charts.push(ChartSpec {
+            title: "Aylık Satış".into(),
+            kind: ChartKind::Bar,
+            label_col: 0,
+            value_col: 1,
+            r0: 1,
+            r1: 2,
+        });
+        // Gerçek 4x4 yeşil PNG görsel üret
+        let img_buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([33, 150, 83, 255]));
+        let mut tiny_png: Vec<u8> = Vec::new();
+        image::DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut std::io::Cursor::new(&mut tiny_png), image::ImageFormat::Png)
+            .expect("Test PNG oluşturulamadı");
+        state.wb.active_sheet_mut().images.push(EmbeddedImage {
+            name: "logo.png".into(),
+            ext: "png".into(),
+            anchor_row: 1,
+            anchor_col: 2,
+            width_px: 120,
+            height_px: 80,
+            bytes: tiny_png,
+        });
+        run_frame(&ctx, &mut state, vec![]);
+        assert!(
+            !state.image_tex_cache.is_empty(),
+            "Gömülü PNG görsel GPU doku önbelleğine yüklenmedi!"
+        );
+        // Yüzen grafiği seçip Delete ile sil
+        state.selected_floating_obj = Some(state::FloatingObjId::Chart(0));
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            state.wb.active_sheet().charts.is_empty(),
+            "Seçili yüzen grafik Delete tuşuyla silinmedi!"
+        );
+    }
 }
