@@ -1,6 +1,6 @@
 # AnvilGrid v8.5.2
 
-**Anvil Office Suite** ekosisteminin **Saf Native Rust (`egui` / `glow`)** ile geliştirilen, modern şerit arayüzlü ve **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
+**Anvil Forge** ekosisteminin **Saf Native Rust (`egui` / `glow`)** ile geliştirilen, modern şerit arayüzlü ve **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
 
 > 1 milyon satır × 10 sütunda yalnızca **~96 MB veri belleği (~99 MB OS RSS)** kullanır; 3-sütunlu AutoFilter **~7 ms**, 50K dağınık satır silme **~49 ms**, LZ4 disk taşmalı `Ctrl+Z` **~180 ms**, 1M satır çoklu sıralama **~106 ms** sürer. 200.000 satır stilli + formüllü `.xlsx` dosyası **~104 ms** içinde standart OOXML uyumuyla kaydedilir.
 

@@ -605,7 +605,7 @@ fn draw_advanced_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> b
 fn draw_about_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
     let mut changed = false;
 
-    section_heading(ui, pal, "AnvilGrid — Anvil Office Suite");
+    section_heading(ui, pal, "AnvilGrid — Anvil Forge");
     ui.label(
         egui::RichText::new(format!("Sürüm: v{}", updater::CURRENT_VERSION))
             .font(bold_font(12.5))

@@ -3843,7 +3843,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.settings_open && state.settings_category == crate::settings::SettingsCategory::General,
             false,
             true,
-            "5 Anvil Suite teması (Koyu, Koyu Gri, Renkli, Beyaz, Gece Mavisi) ve Seçenekler",
+            "5 Anvil teması (Koyu, Koyu Gri, Renkli, Beyaz, Gece Mavisi) ve Seçenekler",
         )
         .clicked()
         {
