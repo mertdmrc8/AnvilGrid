@@ -13,14 +13,51 @@ use anvilgrid_core::{
 use crate::IoError;
 
 /// Streams a `Workbook` directly into an MS Excel-compatible `.xlsx` archive with minimal RAM overhead.
-/// Uses `wb.string_pool` directly as `xl/sharedStrings.xml` (1-pass, zero string duplication!).
+/// Writes atomically via a sibling temp file + rename so mid-write errors never truncate existing files.
 pub fn write_xlsx(wb: &Workbook, path: &Path) -> Result<(), IoError> {
-    write_xlsx_internal(wb, path, None)
+    write_xlsx_atomic(wb, path, None)
 }
 
 /// Exports ONLY the currently visible (filtered) rows of `sheet_idx` to a new `.xlsx` file.
 pub fn export_visible_xlsx(wb: &Workbook, sheet_idx: usize, path: &Path) -> Result<(), IoError> {
-    write_xlsx_internal(wb, path, Some(sheet_idx))
+    write_xlsx_atomic(wb, path, Some(sheet_idx))
+}
+
+fn write_xlsx_atomic(
+    wb: &Workbook,
+    path: &Path,
+    only_visible_sheet: Option<usize>,
+) -> Result<(), IoError> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workbook.xlsx");
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{fname}.anvilgrid.tmp.{pid}.{ts}"));
+    let res = write_xlsx_internal(wb, &tmp_path, only_visible_sheet);
+    match res {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                // Farklı birim / Windows kilit yedek planı: kopyala ve geçici dosyayı sil
+                if std::fs::copy(&tmp_path, path).is_ok() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Ok(());
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(IoError::Io(e));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
 }
 
 fn write_xlsx_internal(
@@ -242,20 +279,64 @@ fn write_xlsx_internal(
     zip.start_file("xl/styles.xml", opts)?;
     write_styles_xml(&mut zip, wb.style_table.all(), &dxf_list)?;
 
-    // 6. xl/sharedStrings.xml (streamed directly from StringPool!)
+    // 6. xl/sharedStrings.xml
+    // `visible_only == true` iken yalnızca dışa aktarılan GÖRÜNÜR satırların metinlerini yaz (gizli satır sızıntısı SIFIR!)
+    let mut visible_sst_remap: Option<std::collections::HashMap<u32, u32>> = None;
     zip.start_file("xl/sharedStrings.xml", opts)?;
-    let pool_len = wb.string_pool.len();
-    write!(
-        zip,
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{pool_len}\" uniqueCount=\"{pool_len}\">"
-    )?;
-    for id in 0..pool_len as u32 {
-        let s = wb.string_pool.get(id);
-        write!(zip, "<si><t xml:space=\"preserve\">")?;
-        write_escaped_xml(&mut zip, s)?;
-        write!(zip, "</t></si>")?;
+    if visible_only {
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut used_ids: Vec<u32> = Vec::new();
+        for &s_idx in &sheet_indices {
+            let sh = &wb.sheets[s_idx];
+            let row_iter_len = if sh.filter.has_active_rules() {
+                sh.filter.visible_rows.len()
+            } else {
+                sh.row_count
+            };
+            for out_idx in 0..row_iter_len {
+                let phys_row = if sh.filter.has_active_rules() {
+                    sh.filter.visible_rows[out_idx] as usize
+                } else {
+                    out_idx
+                };
+                for col in &sh.columns {
+                    if let Some(tid) = col.get_text_id(phys_row) {
+                        if !remap.contains_key(&tid) {
+                            let new_id = used_ids.len() as u32;
+                            remap.insert(tid, new_id);
+                            used_ids.push(tid);
+                        }
+                    }
+                }
+            }
+        }
+        let ulen = used_ids.len();
+        write!(
+            zip,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{ulen}\" uniqueCount=\"{ulen}\">"
+        )?;
+        for orig_id in used_ids {
+            let s = wb.string_pool.get(orig_id);
+            write!(zip, "<si><t xml:space=\"preserve\">")?;
+            write_escaped_xml(&mut zip, s)?;
+            write!(zip, "</t></si>")?;
+        }
+        write!(zip, "</sst>")?;
+        visible_sst_remap = Some(remap);
+    } else {
+        let pool_len = wb.string_pool.len();
+        write!(
+            zip,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{pool_len}\" uniqueCount=\"{pool_len}\">"
+        )?;
+        for id in 0..pool_len as u32 {
+            let s = wb.string_pool.get(id);
+            write!(zip, "<si><t xml:space=\"preserve\">")?;
+            write_escaped_xml(&mut zip, s)?;
+            write!(zip, "</t></si>")?;
+        }
+        write!(zip, "</sst>")?;
     }
-    write!(zip, "</sst>")?;
 
     // 7. xl/worksheets/sheet{i}.xml (+ _rels, grafikler, görseller ve Excel tabloları)
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
@@ -271,6 +352,7 @@ fn write_xlsx_internal(
             sh,
             &wb.string_pool,
             visible_only,
+            visible_sst_remap.as_ref(),
             is_active,
             &sheet_cf_dxf_ids[pos],
             has_drawing,
@@ -574,6 +656,7 @@ fn write_sheet_xml<W: Write>(
     sheet: &Sheet,
     pool: &anvilgrid_core::StringPool,
     visible_only: bool,
+    sst_remap: Option<&std::collections::HashMap<u32, u32>>,
     is_active: bool,
     cf_dxf_ids: &[Option<usize>],
     has_drawing: bool,
@@ -704,6 +787,7 @@ fn write_sheet_xml<W: Write>(
                 b'>' => buf.extend_from_slice(b"&gt;"),
                 b'"' => buf.extend_from_slice(b"&quot;"),
                 b'\'' => buf.extend_from_slice(b"&apos;"),
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => {}
                 _ => buf.push(b),
             }
         }
@@ -851,9 +935,12 @@ fn write_sheet_xml<W: Write>(
                         push_escaped_xml(&mut xml_buf, txt);
                         xml_buf.extend_from_slice(b"</v></c>");
                     } else {
+                        let out_id = sst_remap
+                            .and_then(|m| m.get(&ids[phys_row]).copied())
+                            .unwrap_or(ids[phys_row]);
                         push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"s"), &mut ibuf);
                         xml_buf.extend_from_slice(b"><v>");
-                        xml_buf.extend_from_slice(ibuf.format(ids[phys_row]).as_bytes());
+                        xml_buf.extend_from_slice(ibuf.format(out_id).as_bytes());
                         xml_buf.extend_from_slice(b"</v></c>");
                     }
                 }
@@ -925,9 +1012,12 @@ fn write_sheet_xml<W: Write>(
                                 push_escaped_xml(&mut xml_buf, txt);
                                 xml_buf.extend_from_slice(b"</v></c>");
                             } else {
+                                let out_id = sst_remap
+                                    .and_then(|m| m.get(&id).copied())
+                                    .unwrap_or(id);
                                 push_cell_open(&mut xml_buf, col_b, row_b, sid, Some(b"s"), &mut ibuf);
                                 xml_buf.extend_from_slice(b"><v>");
-                                xml_buf.extend_from_slice(ibuf.format(id).as_bytes());
+                                xml_buf.extend_from_slice(ibuf.format(out_id).as_bytes());
                                 xml_buf.extend_from_slice(b"</v></c>");
                             }
                         }
@@ -974,9 +1064,14 @@ fn write_sheet_xml<W: Write>(
     if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 && (visible_only || table_count == 0)
     {
         let last_col = &col_letters[col_count - 1];
+        let hdr_row_1 = if visible_only {
+            1
+        } else {
+            (sheet.filter.header_row + 1).min(row_iter_len)
+        };
         write!(
             w,
-            "\n  <autoFilter ref=\"A1:{last_col}{row_iter_len}\"/>"
+            "\n  <autoFilter ref=\"A{hdr_row_1}:{last_col}{row_iter_len}\"/>"
         )?;
     }
 

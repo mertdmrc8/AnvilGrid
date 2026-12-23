@@ -265,7 +265,24 @@ where
             continue;
         }
 
-        // Başka sayfaya ait başvurulara (`Sayfa2!A1`) bu sayfanın satır/sütun değişiminde dokunma
+        // Başka sayfaya ait başvurulara (`Sayfa2!A1` veya `'Sayfa 2'!A1:B5`) bu sayfanın satır/sütun değişiminde
+        // DOKUNMA — özellikle `:` sonrasındaki ikinci koordinatı (`B5`) da atla!
+        if i > 0 && chars[i - 1] == '!' && (ch == '$' || ch.is_ascii_alphabetic()) {
+            if let Some((_, _, _, _, len1)) = parse_ref_parts(&chars[i..]) {
+                let mut skip_end = i + len1;
+                if skip_end < chars.len() && chars[skip_end] == ':' {
+                    if let Some((_, _, _, _, len2)) = parse_ref_parts(&chars[skip_end + 1..]) {
+                        skip_end = skip_end + 1 + len2;
+                    }
+                }
+                for &sc in &chars[i..skip_end] {
+                    out.push(sc);
+                }
+                i = skip_end;
+                continue;
+            }
+        }
+
         let prev_is_ident_or_bang = i > 0
             && (chars[i - 1].is_alphanumeric()
                 || chars[i - 1] == '_'

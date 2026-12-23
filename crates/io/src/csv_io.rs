@@ -117,6 +117,27 @@ fn parse_csv_field(field: &str) -> CellValue {
             return CellValue::Float(fv);
         }
     }
+    // Türkçe ondalık virgül (`12,50` veya `1.234,56`) desteği!
+    if t.contains(',') && t.matches(',').count() == 1 {
+        let normalized = if t.contains('.') {
+            // `1.234,56` biçimi: binlik noktaları kaldırıp virgülü noktaya çevir
+            let parts: Vec<&str> = t.split(',').collect();
+            if parts.len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit()) {
+                format!("{}.{}", parts[0].replace('.', ""), parts[1])
+            } else {
+                String::new()
+            }
+        } else {
+            t.replace(',', ".")
+        };
+        if !normalized.is_empty() {
+            if let Ok(fv) = normalized.parse::<f64>() {
+                if fv.is_finite() {
+                    return CellValue::Float(fv);
+                }
+            }
+        }
+    }
     if t.eq_ignore_ascii_case("true") {
         return CellValue::Bool(true);
     }

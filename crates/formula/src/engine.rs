@@ -369,7 +369,7 @@ impl FormulaEngine {
             let mut queue: VecDeque<CellAddr> = VecDeque::new();
             for &addr in &g.subtotal_formulas {
                 if let Some(entry) = g.parsed.get(&addr) {
-                    if addr.0 == sheet_idx || references_sheet(wb, &entry.deps, sheet_idx) {
+                    if addr.0 == sheet_idx || references_sheet(wb, addr.0, &entry.deps, sheet_idx) {
                         if affected.insert(addr) {
                             queue.push_back(addr);
                         }
@@ -386,24 +386,45 @@ impl FormulaEngine {
     }
 }
 
+fn eq_sheet_name_tr(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| match c {
+                'İ' => 'i'.to_lowercase(),
+                'I' => 'ı'.to_lowercase(),
+                _ => c.to_lowercase(),
+            })
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
 fn resolve_sheet_by_name(wb: &Workbook, name: Option<&str>, default_idx: usize) -> Option<usize> {
     match name {
         None => Some(default_idx),
-        Some(n) => wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(n)),
+        Some(n) => wb.sheets.iter().position(|s| eq_sheet_name_tr(&s.name, n)),
     }
 }
 
-fn references_sheet(wb: &Workbook, deps: &FormulaDeps, sheet_idx: usize) -> bool {
+fn references_sheet(
+    wb: &Workbook,
+    owner_sheet: usize,
+    deps: &FormulaDeps,
+    target_sheet: usize,
+) -> bool {
     for cr in &deps.cells {
-        if let Some(s) = resolve_sheet_by_name(wb, cr.sheet.as_deref(), sheet_idx) {
-            if s == sheet_idx {
+        if let Some(s) = resolve_sheet_by_name(wb, cr.sheet.as_deref(), owner_sheet) {
+            if s == target_sheet {
                 return true;
             }
         }
     }
     for rr in &deps.ranges {
-        if let Some(s) = resolve_sheet_by_name(wb, rr.sheet.as_deref(), sheet_idx) {
-            if s == sheet_idx {
+        if let Some(s) = resolve_sheet_by_name(wb, rr.sheet.as_deref(), owner_sheet) {
+            if s == target_sheet {
                 return true;
             }
         }

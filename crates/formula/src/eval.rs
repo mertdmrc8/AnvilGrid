@@ -80,9 +80,9 @@ impl Val {
             Val::Empty => Ok(false),
             Val::Bool(b) => Ok(*b),
             Val::Num(n) => Ok(*n != 0.0),
-            Val::Text(s) => match s.trim().to_ascii_uppercase().as_str() {
-                "TRUE" | "DOĞRU" => Ok(true),
-                "FALSE" | "YANLIŞ" => Ok(false),
+            Val::Text(s) => match lower_tr_str(s.trim()).as_str() {
+                "true" | "doğru" => Ok(true),
+                "false" | "yanlış" => Ok(false),
                 _ => Err("#VALUE!".to_string()),
             },
             Val::Error(e) => Err(e.clone()),
@@ -126,9 +126,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx<'_>) -> Val {
             };
             read_cell_ref(&cr, ctx)
         }
-        Expr::Name(name) => resolve_defined_name_expr(name, ctx)
-            .map(|e| eval_expr(&e, ctx))
-            .unwrap_or_else(|| Val::Error("#NAME?".to_string())),
+        Expr::Name(name) => eval_defined_name_guarded(name, ctx),
         Expr::Unary(op, inner) => {
             let v = eval_expr(inner, ctx);
             if v.is_error() {
@@ -151,11 +149,9 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx<'_>) -> Val {
 fn resolve_sheet_idx(sheet_name: Option<&str>, ctx: &EvalCtx<'_>) -> Option<usize> {
     match sheet_name {
         None => Some(ctx.sheet_idx),
-        Some(name) => ctx
-            .wb
-            .sheets
-            .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(name)),
+        Some(name) => ctx.wb.sheets.iter().position(|s| {
+            s.name.eq_ignore_ascii_case(name) || lower_tr_str(&s.name) == lower_tr_str(name)
+        }),
     }
 }
 
@@ -196,6 +192,46 @@ fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize) -> bool {
     }
     f.visible_rows.binary_search(&(phys_row as u32)).is_ok()
         || f.visible_rows.contains(&(phys_row as u32))
+}
+
+std::thread_local! {
+    static ACTIVE_DEFINED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lower_tr_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn eval_defined_name_guarded(name: &str, ctx: &EvalCtx<'_>) -> Val {
+    let key = name.trim().to_uppercase();
+    let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+        let b = stk.borrow();
+        b.len() >= 16 || b.iter().any(|x| x == &key)
+    });
+    if is_cycle {
+        return Val::Error("#REF!".to_string());
+    }
+    let Some(expr) = resolve_defined_name_expr(&key, ctx) else {
+        return Val::Error("#NAME?".to_string());
+    };
+    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+    let res = eval_expr(&expr, ctx);
+    ACTIVE_DEFINED_NAMES.with(|stk| {
+        stk.borrow_mut().pop();
+    });
+    res
 }
 
 fn resolve_defined_name_expr(name: &str, ctx: &EvalCtx<'_>) -> Option<Expr> {
@@ -283,7 +319,7 @@ fn compare_vals(a: &Val, b: &Val) -> std::cmp::Ordering {
                 x.total_cmp(y)
             }
         }
-        (Val::Text(x), Val::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        (Val::Text(x), Val::Text(y)) => lower_tr_str(x).cmp(&lower_tr_str(y)),
         (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
         // Excel tip sırası: Num < Text < Bool
         (Val::Num(_), Val::Text(_)) | (Val::Num(_), Val::Bool(_)) | (Val::Text(_), Val::Bool(_)) => {
@@ -315,9 +351,20 @@ fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Re
                 }
             }
             Expr::Name(name) => {
-                if let Some(resolved) = resolve_defined_name_expr(name, ctx) {
-                    let sub = collect_arg_values(&[resolved], ctx, skip_hidden)?;
-                    out.extend(sub);
+                let key = name.trim().to_uppercase();
+                let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                    let b = stk.borrow();
+                    b.len() >= 16 || b.iter().any(|x| x == &key)
+                });
+                if is_cycle {
+                    out.push(Val::Error("#REF!".to_string()));
+                } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
+                    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+                    let sub = collect_arg_values(&[resolved], ctx, skip_hidden);
+                    ACTIVE_DEFINED_NAMES.with(|stk| {
+                        stk.borrow_mut().pop();
+                    });
+                    out.extend(sub?);
                 } else {
                     out.push(Val::Error("#NAME?".to_string()));
                 }
@@ -355,9 +402,20 @@ fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Resul
                 }
             }
             Expr::Name(name) => {
-                if let Some(resolved) = resolve_defined_name_expr(name, ctx) {
-                    let sub = collect_numbers(&[resolved], ctx, skip_hidden)?;
-                    nums.extend(sub);
+                let key = name.trim().to_uppercase();
+                let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                    let b = stk.borrow();
+                    b.len() >= 16 || b.iter().any(|x| x == &key)
+                });
+                if is_cycle {
+                    return Err("#REF!".to_string());
+                } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
+                    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+                    let sub = collect_numbers(&[resolved], ctx, skip_hidden);
+                    ACTIVE_DEFINED_NAMES.with(|stk| {
+                        stk.borrow_mut().pop();
+                    });
+                    nums.extend(sub?);
                 } else {
                     return Err("#NAME?".to_string());
                 }
@@ -394,10 +452,16 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             Ok(nums) => Val::Num(nums.iter().sum::<f64>() / nums.len() as f64),
             Err(e) => Val::Error(e),
         },
-        "COUNT" => match collect_numbers(args, ctx, false) {
-            Ok(nums) => Val::Num(nums.len() as f64),
-            Err(_) => Val::Num(0.0),
-        },
+        "COUNT" => {
+            // MS Excel uyumu: COUNT aralıktaki hata/metin/boş hücreleri yok sayarak yalnızca geçerli sayıları sayar!
+            match collect_arg_values(args, ctx, false) {
+                Ok(vals) => {
+                    let cnt = vals.iter().filter(|v| matches!(v, Val::Num(_))).count();
+                    Val::Num(cnt as f64)
+                }
+                Err(e) => Val::Error(e),
+            }
+        }
         "COUNTA" => match collect_arg_values(args, ctx, false) {
             Ok(vals) => Val::Num(vals.iter().filter(|v| !matches!(v, Val::Empty)).count() as f64),
             Err(e) => Val::Error(e),
@@ -667,10 +731,14 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             let Ok(n) = eval_expr(&args[1], ctx).as_num() else {
                 return Val::Error("#VALUE!".to_string());
             };
-            if n < 0.0 || n > 10_000.0 {
+            if n < 0.0 || !n.is_finite() {
                 return Val::Error("#VALUE!".to_string());
             }
-            Val::Text(s.repeat(n.floor() as usize))
+            let times = n.floor() as usize;
+            if s.chars().count().saturating_mul(times) > 32_767 {
+                return Val::Error("#VALUE!".to_string());
+            }
+            Val::Text(s.repeat(times))
         }
 
         // =================== TARİH & BİLGİ ===================
@@ -695,7 +763,16 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             ) else {
                 return Val::Error("#VALUE!".to_string());
             };
-            match NaiveDate::from_ymd_opt(y as i32, m.clamp(1.0, 12.0) as u32, d.clamp(1.0, 31.0) as u32) {
+            let y_i = y.trunc() as i64;
+            let m_i = m.trunc() as i64;
+            let d_i = d.trunc() as i64;
+            let base_y = if (0..1900).contains(&y_i) { 1900 + y_i } else { y_i };
+            let total_months = base_y.saturating_mul(12).saturating_add(m_i - 1);
+            let adj_y = total_months.div_euclid(12);
+            let adj_m = (total_months.rem_euclid(12) + 1) as u32;
+            match NaiveDate::from_ymd_opt(adj_y as i32, adj_m, 1)
+                .and_then(|first| first.checked_add_signed(chrono::Duration::days(d_i - 1)))
+            {
                 Some(dt) => Val::Num(naive_date_to_excel(dt)),
                 None => Val::Error("#NUM!".to_string()),
             }
@@ -986,14 +1063,29 @@ fn eval_round(args: &[Expr], ctx: &EvalCtx<'_>, dir: i8) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(n), Ok(digits)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-    ) else {
+    let v0 = eval_expr(&args[0], ctx);
+    if v0.is_error() {
+        return v0;
+    }
+    let v1 = eval_expr(&args[1], ctx);
+    if v1.is_error() {
+        return v1;
+    }
+    let (Ok(n), Ok(digits)) = (v0.as_num(), v1.as_num()) else {
         return Val::Error("#VALUE!".to_string());
     };
-    let factor = 10.0_f64.powi(digits.round() as i32);
+    let d_i32 = digits.round() as i32;
+    if d_i32 < -308 {
+        return Val::Num(0.0);
+    }
+    let factor = 10.0_f64.powi(d_i32);
+    if !factor.is_finite() || factor == 0.0 {
+        return Val::Num(if d_i32 < 0 { 0.0 } else { n });
+    }
     let scaled = n * factor;
+    if !scaled.is_finite() {
+        return Val::Num(n);
+    }
     let rounded = match dir {
         0 => scaled.round(),
         1 => {
@@ -1005,7 +1097,12 @@ fn eval_round(args: &[Expr], ctx: &EvalCtx<'_>, dir: i8) -> Val {
         }
         _ => scaled.trunc(),
     };
-    Val::Num(rounded / factor)
+    let res = rounded / factor;
+    if res.is_finite() {
+        Val::Num(res)
+    } else {
+        Val::Num(0.0)
+    }
 }
 
 fn eval_single_num(args: &[Expr], ctx: &EvalCtx<'_>, f: impl FnOnce(f64) -> Result<f64, String>) -> Val {
@@ -1268,20 +1365,38 @@ fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if needle.is_error() {
         return needle;
     }
-    let Expr::Range(rr) = &args[1] else {
-        return Val::Error("#VALUE!".to_string());
+    let resolved_range = match &args[1] {
+        Expr::Range(rr) => rr.clone(),
+        Expr::Name(nm) => match resolve_defined_name_expr(nm, ctx) {
+            Some(Expr::Range(rr)) => rr,
+            _ => return Val::Error("#VALUE!".to_string()),
+        },
+        _ => return Val::Error("#VALUE!".to_string()),
     };
-    let Ok(col_idx_f) = eval_expr(&args[2], ctx).as_num() else {
+    let rr = &resolved_range;
+    let v_col = eval_expr(&args[2], ctx);
+    if v_col.is_error() {
+        return v_col;
+    }
+    let Ok(col_idx_f) = v_col.as_num() else {
         return Val::Error("#VALUE!".to_string());
     };
     let col_idx = col_idx_f.floor() as isize;
     if col_idx < 1 {
         return Val::Error("#VALUE!".to_string());
     }
-    let approx = args
-        .get(3)
-        .and_then(|e| eval_expr(e, ctx).as_bool().ok())
-        .unwrap_or(true);
+    let approx = if let Some(e) = args.get(3) {
+        let va = eval_expr(e, ctx);
+        if va.is_error() {
+            return va;
+        }
+        match va.as_bool() {
+            Ok(b) => b,
+            Err(err) => return Val::Error(err),
+        }
+    } else {
+        true
+    };
 
     let Ok((s_idx, r0, r1, c0, c1)) = read_range_bounds(rr, ctx) else {
         return Val::Error("#REF!".to_string());
@@ -1295,6 +1410,10 @@ fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let mut best_approx: Option<usize> = None;
     for r in r0..=r1 {
         let cand = Val::from_cell_value(sheet.get_cell(r, c0, &ctx.wb.string_pool));
+        // Boş hücreler (özellikle aralık sonundaki boş satırlar) asla 0 olarak eşleşmemeli!
+        if matches!(cand, Val::Empty) {
+            continue;
+        }
         let ord = compare_vals(&cand, &needle);
         if ord == std::cmp::Ordering::Equal {
             return Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool));
@@ -1427,6 +1546,9 @@ fn eval_match(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
     let mut best: Option<usize> = None;
     for (i, v) in vals.iter().enumerate() {
+        if matches!(v, Val::Empty) {
+            continue;
+        }
         let ord = compare_vals(v, &needle);
         if ord == std::cmp::Ordering::Equal {
             return Val::Num((i + 1) as f64);

@@ -690,3 +690,44 @@ fn test_v2_merge_cells_condfmt_validation_multisort_and_fill_series() {
         CellValue::Text("SHP-40004".into())
     );
 }
+
+#[test]
+fn test_round4_export_visible_xlsx_sst_privacy_and_autofilter_header() {
+    use anvilgrid_core::{ColumnFilterRule, FilterCondition};
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0].ensure_dimensions(4, 2);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kategori".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Bilgi".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Açık".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("GÖRÜNÜR_VERİ".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Gizli".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("GİZLİ_MAAŞ_999999".into()), &mut wb.string_pool);
+    let rule = ColumnFilterRule {
+        allowed_values: None,
+        include_blanks: false,
+        condition: Some(FilterCondition::Contains("Açık".into())),
+    };
+    wb.set_column_filter(0, 0, Some(rule));
+    let dir = tempfile::tempdir().unwrap();
+    let vis_xlsx = dir.path().join("visible_only.xlsx");
+    anvilgrid_io::export_visible_rows(&wb, 0, &vis_xlsx).unwrap();
+
+    // Doğrudan ZIP içindeki xl/sharedStrings.xml denetimi: gizli satır metni SIZMAMALI!
+    let zf = std::fs::File::open(&vis_xlsx).unwrap();
+    let mut archive = zip::ZipArchive::new(zf).unwrap();
+    let mut sst_xml = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name("xl/sharedStrings.xml").unwrap(), &mut sst_xml)
+        .unwrap();
+    assert!(sst_xml.contains("GÖRÜNÜR_VERİ"), "Görünür veri SST'de olmalı!");
+    assert!(
+        !sst_xml.contains("GİZLİ_MAAŞ_999999"),
+        "Gizli satır metni export_visible_rows sharedStrings.xml dosyasına sızmamalı!"
+    );
+
+    let re = anvilgrid_io::open_workbook(&vis_xlsx).unwrap();
+    assert_eq!(re.sheets[0].row_count, 2);
+    assert_eq!(
+        re.sheets[0].get_cell(1, 1, &re.string_pool),
+        CellValue::Text("GÖRÜNÜR_VERİ".into())
+    );
+}

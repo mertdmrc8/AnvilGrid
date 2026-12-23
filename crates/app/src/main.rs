@@ -80,11 +80,14 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
 
 impl eframe::App for AnvilGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         win_icon::ensure_window_icon_applied();
         handle_close_request(ctx, &mut self.state);
 
         // Global Ctrl+P: odak nerede olursa olsun Excel Yazdır (Print Preview) penceresini aç!
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P)) {
+        if !self.state.print_dialog.open
+            && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P))
+        {
             self.state.open_print_dialog();
         }
         if self.state.print_dialog.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -98,7 +101,7 @@ impl eframe::App for AnvilGridApp {
 
         self.state.poll_background_events(ctx);
 
-        // Sürükle-bırak dosya açma
+        // Sürükle-bırak dosya açma (kaydedilmemiş değişiklik varsa onay sorar!)
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -106,7 +109,7 @@ impl eframe::App for AnvilGridApp {
                 .and_then(|f| f.path.clone())
         });
         if let Some(path) = dropped {
-            self.state.open_path_async(path);
+            self.state.request_open_path(path);
         }
 
         // Üst MS Excel 365 Şerit Menü + Formül Çubuğu
@@ -156,10 +159,10 @@ fn draw_central_grid_or_split(ui: &mut egui::Ui, state: &mut AppState) {
     );
     let bot_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, div_rect.max.y), full.max);
 
-    // Üst Bölme (`state.scroll_y`)
+    // Üst Bölme (`state.scroll_y`) — klavye kısayolları yalnızca bir kez çalışır!
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
         ui.push_id("split_top_pane", |ui| {
-            grid::draw_spreadsheet_grid(ui, state);
+            grid::draw_spreadsheet_grid_pane(ui, state, true);
         });
     });
 
@@ -188,11 +191,11 @@ fn draw_central_grid_or_split(ui: &mut egui::Ui, state: &mut AppState) {
     ui.painter()
         .rect_filled(grip, 1.0, pal.text_muted);
 
-    // Alt Bölme (`state.split_scroll_y` bağımsız kaydırma)
+    // Alt Bölme (`state.split_scroll_y` bağımsız kaydırma — klavye çift çalışmaz!)
     std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
         ui.push_id("split_bottom_pane", |ui| {
-            grid::draw_spreadsheet_grid(ui, state);
+            grid::draw_spreadsheet_grid_pane(ui, state, false);
         });
     });
     std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
@@ -2583,7 +2586,7 @@ mod ui_smoke_tests {
         let html = std::fs::read_to_string(&out_path).unwrap();
         assert!(html.contains("@page { size: A4 landscape;"));
         assert!(html.contains("<th class=\"xl-hdr\">A</th>"));
-        assert!(html.contains("grayscale(100%)"));
+        assert!(html.contains("color:#111111;"), "Siyah-beyaz mod vektör gri tonlama üretmeliydi");
         assert!(html.contains("Q4 Finansal Özet"));
         assert!(html.contains("window.print()"));
     }
@@ -2833,6 +2836,437 @@ mod ui_smoke_tests {
             let paper = state.print_dialog.last_paper_rect.expect("paper_rect");
             assert!(stage.contains_rect(paper));
             assert!((paper.center().x - stage.center().x).abs() <= 1.5);
+        }
+    }
+
+    #[test]
+    fn test_v850_audit_fixes_and_ctrl_wheel_zoom() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+        run_frame(&ctx, &mut state, vec![]);
+
+        // 1. Ctrl + Fare Tekerleği ile Zoom In / Zoom Out (dikey kaydırma olmadan!)
+        let z0 = state.zoom;
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, 2.0),
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(state.zoom > z0, "Ctrl+Tekerlek yukarı yakınlaştırmalı! z0={}, now={}", z0, state.zoom);
+        assert_eq!(state.scroll_y, 0.0, "Ctrl+Tekerlek yakınlaştırırken tabloyu kaydırmamalı!");
+        let z1 = state.zoom;
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, -2.0),
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(state.zoom < z1, "Ctrl+Tekerlek aşağı uzaklaştırmalı! z1={}, now={}", z1, state.zoom);
+
+        // 2. [C1] Sayfa silip Ctrl+Z yapınca ASLA çökmemeli + [H15] yinelenen sayfa adı olmamalı!
+        let s2 = state.wb.add_sheet(None);
+        let _s3 = state.wb.add_sheet(None);
+        state.wb.set_cell_with_undo(s2, 0, 0, CellValue::Int(42));
+        assert!(state.wb.delete_sheet(s2));
+        let _ = state.perform_undo(); // panik yok!
+        let s4 = state.wb.add_sheet(None);
+        let names: std::collections::HashSet<&str> =
+            state.wb.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.len(), state.wb.sheets.len(), "Tüm sayfa adları benzersiz olmalı: {:?}", state.wb.sheets[s4].name);
+        state.wb.active_sheet = 0;
+
+        // 3. [C2] Split View açıkken ArrowDown yalnızca 1 satır inmeli (2 kez çalışmamalı!)
+        state.split_view_enabled = true;
+        state.selection.set_single(0, 0);
+        run_frame(&ctx, &mut state, vec![]);
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: Some(egui::Key::ArrowDown),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.selection.anchor.row, 1, "Split View'da ArrowDown sadece 1 satır ilerlemeli!");
+        state.split_view_enabled = false;
+
+        // 4. [C3] Formül üzerine değer yazıp / silip Ctrl+Z yapınca formül geri gelmeli!
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(10));
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Int(25));
+        state.selection.set_single(0, 1);
+        state.editing = true;
+        state.edit_buffer = "=SUM(A1:A2)".to_string();
+        state.commit_edit();
+        assert_eq!(state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool), CellValue::Int(35));
+        state.editing = true;
+        state.edit_buffer = "999".to_string();
+        state.commit_edit();
+        assert!(state.wb.sheets[0].formulas.get(&(0, 1)).is_none());
+        assert!(state.perform_undo());
+        assert!(state.wb.sheets[0].formulas.get(&(0, 1)).is_some(), "Ctrl+Z formülü geri getirmeliydi!");
+        assert_eq!(state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool), CellValue::Int(35));
+
+        // 5. [H4] Yazdır penceresi açıkken Delete tuşu arkadaki hücreyi silmemeli!
+        state.selection.set_single(0, 0);
+        state.open_print_dialog();
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: Some(egui::Key::Delete),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(10), "Yazdır açıkken Delete arkadaki hücreyi sildi!");
+
+        // 6. [C4] Kopya Sayısı = 3 HTML çıktısına yansımalı!
+        state.print_dialog.copies = 3;
+        let out_p = state.execute_print_now().expect("HTML üretilmeli");
+        let html = std::fs::read_to_string(&out_p).unwrap();
+        assert!(html.contains("data-copy=\"1\"") && html.contains("data-copy=\"3\""), "3 kopya basılmalı!");
+        assert!(html.contains("3 Kopya"));
+        state.print_dialog.open = false;
+
+        // 7. [H14] Türkçe İ harfi içeren hücrede Replace All büyük/küçük harfi bozmamalı!
+        state.wb.set_cell_with_undo(0, 5, 0, CellValue::Text("İstanbul Şubesi — Eski".into()));
+        let replaced = state.wb.replace_all(0, "eski", "Yeni", false);
+        assert_eq!(replaced, 1);
+        assert_eq!(
+            state.wb.sheets[0].get_cell(5, 0, &state.wb.string_pool),
+            CellValue::Text("İstanbul Şubesi — Yeni".into())
+        );
+
+        // 8. [Round-2 #5] DATE(2025, 13, 1) -> 2026-01-01 ve REPT 32767 sınırı!
+        let dt_val = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 0, "=DATE(2025,13,1)");
+        let expected_jan2026 = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 1, "=DATE(2026,1,1)");
+        assert_eq!(dt_val, expected_jan2026, "DATE(2025,13,1) 2026-01-01'e devretmeliydi!");
+        let rept_err = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 7, 0, "=REPT(\"abcdef\",10000)");
+        assert_eq!(rept_err, CellValue::Error("#VALUE!".into()), "REPT 32767 karakter sınırını aşmamalı!");
+    }
+
+    #[test]
+    fn test_v850_print_and_round3_audit_regressions() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // 1. [Print #6 & #8 & #13] Sayfa sınırını aşan birleştirilmiş hücre + dinamik A3/Wide sayfalama + exact renk!
+        for r in 0..34 {
+            state.wb.set_cell_with_undo(0, r, 0, CellValue::Text(format!("A{}", r + 1)));
+            state.wb.set_cell_with_undo(0, r, 1, CellValue::Int((r + 1) as i64 * 10));
+        }
+        state.wb.sheets[0].merged_ranges.push((24, 0, 27, 0)); // A25:A28 sayfa sınırını (26) keser!
+        let a4_opts = state.build_excel_print_options(false);
+        let a4_pages = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, 0, &a4_opts);
+        assert!(a4_pages.len() >= 2);
+        state.wb.sheets[0].page_setup.paper_size = anvilgrid_core::PaperSize::A3;
+        let a3_pages = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, 0, &a4_opts);
+        assert_eq!(a3_pages.len(), 1, "A3 kağıt 34 satırı tek sayfaya sığdırmalıydı!");
+        state.wb.sheets[0].page_setup.paper_size = anvilgrid_core::PaperSize::A4;
+
+        let p_html_path = state.execute_print_now().expect("HTML baskı üretilmeli");
+        let p_html = std::fs::read_to_string(&p_html_path).unwrap();
+        assert!(p_html.contains("print-color-adjust: exact"), "Koyu arka planlar baskıda korunmalı!");
+        // A25:A28 iki sayfaya bölündüğünde Page 1'de rowspan="2", Page 2'de de sütun kaymadan B27/B28 yer almalı!
+        assert!(p_html.contains("rowspan=\"2\""), "Sayfa sınırındaki merge kırpılmalıydı!");
+        assert!(p_html.contains(">270<") && p_html.contains(">280<"));
+
+        // 2. [Print #12 & #15] 0 seçili sekme ve geçersiz aralık baskıyı reddetmeli (asla tüm sayfaları basmamalı)!
+        state.print_dialog.scope_idx = 3;
+        state.print_dialog.selected_sheet_flags = vec![false];
+        assert!(state.execute_print_now().is_none(), "0 seçili sekme ile baskı reddedilmeli!");
+        state.print_dialog.scope_idx = 0;
+        state.print_dialog.page_range_mode = 2;
+        state.print_dialog.page_range_text = "999".to_string();
+        assert!(state.execute_print_now().is_none(), "Geçersiz aralıkta tüm sayfalar basılmamalı!");
+        state.print_dialog.page_range_mode = 0;
+        state.print_dialog.page_range_text.clear();
+
+        // 3. [Round-3 C1] Döngüsel Tanımlı Adlar (A -> =B, B -> =A) stack overflow yapmamalı!
+        state.wb.set_defined_name("CYC_A", "=CYC_B");
+        state.wb.set_defined_name("CYC_B", "=CYC_A");
+        let cyc_res = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 5, "=CYC_A");
+        assert_eq!(cyc_res, CellValue::Error("#REF!".into()), "Döngüsel tanımlı ad #REF! dönmeli!");
+
+        // 4. [Round-3 C2] Çapraz sayfa aralığı (`'Sayfa 2'!A1:B5`) aktif sayfada satır eklenince bozulmamalı!
+        state.wb.sheets[0].formulas.insert((0, 12), "=SUM('Sayfa 2'!A1:B5)+SUM(A1:B5)".into());
+        anvilgrid_formula::rewrite_sheet_formulas_on_rows_inserted(&mut state.wb, 0, 0, 1);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(0, 12)).map(String::as_str),
+            Some("=SUM('Sayfa 2'!A1:B5)+SUM(A2:B6)")
+        );
+
+        // 5. [Round-3 C8] Türkçe ondalık virgül `=A1*1,18` ve tırnak içi `;` (`=IF(A1=";",1,2)`)
+        state.wb.set_cell_with_undo(0, 0, 6, CellValue::Int(100));
+        let tr_dec = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 7, "=G1*1,18");
+        assert_eq!(tr_dec, CellValue::Int(118), "=G1*1,18 -> 118 olmalı!");
+        let semi_str = anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 7, "=IF(G1=\";\",1,2)");
+        assert_eq!(semi_str, CellValue::Int(2), "Tırnak içi ';' İngilizce argümanları bozmamalı!");
+
+        // 6. [Round-3 H1/H3/H4/M3] Türkçe İ karşılaştırma, COUNT hata toleransı, VLOOKUP boş satırlar, ROUND(-400)
+        state.wb.set_cell_with_undo(0, 0, 8, CellValue::Text("İSTANBUL".into()));
+        assert_eq!(
+            anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 8, "=I1=\"istanbul\""),
+            CellValue::Bool(true)
+        );
+        state.wb.set_cell_with_undo(0, 0, 9, CellValue::Int(10));
+        state.wb.set_cell_with_undo(0, 1, 9, CellValue::Int(20));
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 2, 9, "=1/0");
+        assert_eq!(
+            anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 9, "=COUNT(J1:J3)"),
+            CellValue::Int(2),
+            "COUNT hata hücrelerini yok sayıp geçerli sayıları (2) saymalı!"
+        );
+        assert_eq!(
+            anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 4, 9, "=ROUND(123,-400)"),
+            CellValue::Int(0),
+            "ROUND(123,-400) 0 dönmeli!"
+        );
+
+        // 7. [Round-3 H5] AutoSum `Ctrl+Z` formülü tamamen temizlemeli!
+        state.selection.set_single(3, 9);
+        state.wb.set_cell_with_undo(0, 0, 10, CellValue::Int(15));
+        state.wb.set_cell_with_undo(0, 1, 10, CellValue::Int(25));
+        state.selection.set_single(2, 10);
+        state.insert_quick_aggregate("SUM");
+        assert!(state.wb.sheets[0].formulas.contains_key(&(2, 10)));
+        assert!(state.perform_undo());
+        assert!(!state.wb.sheets[0].formulas.contains_key(&(2, 10)), "AutoSum Ctrl+Z formülü kaldırmalı!");
+
+        // 8. [Round-3 C5] open_hyperlink zararlı şemaları reddetmeli!
+        state.wb.sheets[0].hyperlinks.insert((0, 0), "calc.exe".into());
+        state.open_hyperlink(0, 0);
+        assert!(state.status_message.contains("Güvenlik uyarısı"));
+    }
+
+    #[test]
+    fn test_v850_round4_deep_audit_regressions() {
+        use anvilgrid_core::{ChartKind, ChartSpec, Workbook};
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+        state.wb = Workbook::new_empty();
+        state.wb.sheets[0].ensure_dimensions(20, 10);
+
+        // 1. [Round-4 C3] Satır silme + satır ekleme Ctrl+Z / Ctrl+Y formülleri eksiksiz geri getirmeli!
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(10));
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Int(20));
+        state.wb.set_cell_with_undo(0, 2, 0, CellValue::Int(30));
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 1, "=A2*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 2, 1, "=SUM(A1:A3)");
+        assert_eq!(state.wb.sheets[0].get_cell(2, 1, &state.wb.string_pool), CellValue::Int(60));
+
+        state.selection.set_single(1, 0);
+        state.delete_selected_rows();
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(1, 1)).map(String::as_str),
+            Some("=SUM(A1:A2)"),
+            "Silme sonrası kalan formül kaymalı!"
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(40));
+
+        assert!(state.perform_undo(), "Satır silme Ctrl+Z çalışmalı!");
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(20));
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(1, 1)).map(String::as_str),
+            Some("=A2*2"),
+            "Silinen satırdaki formül Ctrl+Z ile geri gelmeli!"
+        );
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(2, 1)).map(String::as_str),
+            Some("=SUM(A1:A3)"),
+            "Kalan satırdaki formül Ctrl+Z ile eski haline dönmeli!"
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(2, 1, &state.wb.string_pool), CellValue::Int(60));
+
+        assert!(state.perform_redo(), "Satır silme Ctrl+Y çalışmalı!");
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(1, 1)).map(String::as_str),
+            Some("=SUM(A1:A2)")
+        );
+        assert!(state.perform_undo());
+
+        // Çoklu satır ekleme + tek atomik Ctrl+Z formülleri geri kaydırmalı!
+        state.insert_rows_at(1, 2);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(4, 1)).map(String::as_str),
+            Some("=SUM(A1:A5)")
+        );
+        assert!(state.perform_undo(), "Satır ekleme Ctrl+Z çalışmalı!");
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(2, 1)).map(String::as_str),
+            Some("=SUM(A1:A3)"),
+            "Satır ekleme Ctrl+Z formülü eski satırına ve aralığına döndürmeli!"
+        );
+
+        // 2. [Round-4 C4] Sıralama formüllerin göreceli satır başvurularını + metaverileri (yükseklik/yorum) taşımalı!
+        let mut sort_wb = Workbook::new_empty();
+        sort_wb.sheets[0].ensure_dimensions(5, 4);
+        sort_wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ad".into()), &mut sort_wb.string_pool);
+        sort_wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Deger".into()), &mut sort_wb.string_pool);
+        sort_wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Z".into()), &mut sort_wb.string_pool);
+        sort_wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(30), &mut sort_wb.string_pool);
+        sort_wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("A".into()), &mut sort_wb.string_pool);
+        sort_wb.sheets[0].set_cell_raw(2, 1, CellValue::Int(10), &mut sort_wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut sort_wb, 0, 1, 2, "=B2*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut sort_wb, 0, 2, 2, "=B3*2+$B$2");
+        sort_wb.sheets[0].set_row_height(2, 48.0);
+        sort_wb.sheets[0].comments.insert((2, 0), "Not A".into());
+        sort_wb.sort_sheet(0, 1, true);
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut sort_wb);
+        assert_eq!(
+            sort_wb.sheets[0].formulas.get(&(1, 2)).map(String::as_str),
+            Some("=B2*2+$B$2"),
+            "Sıralama sonrası göreceli satır B3->B2 kaymalı, mutlak $B$2 sabit kalmalı!"
+        );
+        assert_eq!(
+            sort_wb.sheets[0].formulas.get(&(2, 2)).map(String::as_str),
+            Some("=B3*2"),
+            "Sıralama sonrası B2->B3 kaymalı!"
+        );
+        assert_eq!(sort_wb.sheets[0].row_heights.get(&1).copied(), Some(48.0));
+        assert_eq!(sort_wb.sheets[0].comments.get(&(1, 0)).map(String::as_str), Some("Not A"));
+
+        // 3. [Round-4 H8] Sayfa koruması fill/move/insert/delete işlemlerini engellemeli!
+        state.wb.sheets[0].protected = true;
+        let rows_before = state.wb.sheets[0].row_count;
+        let cols_before = state.wb.sheets[0].col_count();
+        state.insert_rows_at(1, 1);
+        state.insert_cols_at(1, 1);
+        state.delete_cols_range(1, 1);
+        state.move_cell_block((0, 0, 0, 0), 5, 5);
+        state.apply_fill_handle((0, 0, 0, 0), 3, 0);
+        assert_eq!(state.wb.sheets[0].row_count, rows_before, "Korumalı sayfada satır eklenememeli!");
+        assert_eq!(state.wb.sheets[0].col_count(), cols_before, "Korumalı sayfada sütun değişmemeli!");
+        assert_eq!(state.wb.sheets[0].get_cell(5, 5, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(3, 0, &state.wb.string_pool), CellValue::Empty);
+        state.wb.sheets[0].protected = false;
+
+        // 4. [Round-4 M5] Yüzen grafik silinince floating_chart_layouts indeksleri kaydırılmalı!
+        state.wb.sheets[0].charts.push(ChartSpec {
+            title: "G1".into(),
+            kind: ChartKind::Bar,
+            label_col: 0,
+            value_col: 1,
+            r0: 0,
+            r1: 2,
+        });
+        state.wb.sheets[0].charts.push(ChartSpec {
+            title: "G2".into(),
+            kind: ChartKind::Line,
+            label_col: 0,
+            value_col: 1,
+            r0: 0,
+            r1: 2,
+        });
+        let r0 = (10.0_f32, 10.0_f32, 200.0_f32, 150.0_f32);
+        let r1 = (300.0_f32, 40.0_f32, 260.0_f32, 180.0_f32);
+        state.floating_chart_layouts.insert((0, 0), r0);
+        state.floating_chart_layouts.insert((0, 1), r1);
+        state.remove_floating_chart(0, 0);
+        assert_eq!(state.wb.sheets[0].charts.len(), 1);
+        assert_eq!(state.wb.sheets[0].charts[0].title, "G2");
+        assert_eq!(state.floating_chart_layouts.get(&(0, 0)).copied(), Some(r1));
+        assert!(!state.floating_chart_layouts.contains_key(&(0, 1)));
+
+        // 5. [Round-4 C10] Kısmen ekran dışına kaydırılmış birleşik hücre paniksiz çizilmeli!
+        state.wb.sheets[0].merged_ranges.push((0, 0, 5, 2));
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Birleşik".into()), &mut state.wb.string_pool);
+        state.scroll_y = 66.0;
+        run_frame(&ctx, &mut state, vec![]);
+    }
+
+    #[test]
+    fn test_v850_ui_ux_audit_polish_regressions() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+
+        // 1. Ctrl+- yalnızca satır/hücre silme diyaloğunu açmalı, zoom'u DEĞİŞTİRMEMELİ!
+        state.zoom = 1.0;
+        run_frame(&ctx, &mut state, vec![]);
+        run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Minus,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(
+            (state.zoom - 1.0).abs() < 0.001,
+            "Ctrl+- yakınlaştırmayı bozmamalı (yalnızca Sil diyaloğunu açmalı)!"
+        );
+        assert!(state.delete_cells_dialog.open, "Ctrl+- Hücreleri Sil diyaloğunu açmalı!");
+
+        // 2. Merkezi Escape tuşu tüm açık diyalogları kapatmalı!
+        state.cond_fmt_dialog.open = true;
+        state.rename_sheet_modal = Some((0, "Test".into()));
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!state.delete_cells_dialog.open);
+        assert!(!state.cond_fmt_dialog.open);
+        assert!(state.rename_sheet_modal.is_none());
+
+        // 3. 15 sayfa sekmesi + tüm 5 tema + Yazdır + Ayarlar paniksiz çizilmeli!
+        for _ in 0..14 {
+            state.wb.add_sheet(None);
+        }
+        for &tm in theme::ThemeMode::ALL {
+            state.theme_mode = tm;
+            state.settings.theme = tm;
+            theme::apply_excel_theme(&ctx, tm);
+            state.active_tab = state::RibbonTab::File;
+            state.print_dialog.open = true;
+            run_frame(&ctx, &mut state, vec![]);
+            state.print_dialog.open = false;
+            state.settings_open = true;
+            run_frame(&ctx, &mut state, vec![]);
+            state.settings_open = false;
         }
     }
 }

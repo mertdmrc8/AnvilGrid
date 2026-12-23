@@ -179,6 +179,10 @@ const COL_HEADER_H: f32 = 24.0;
 const SCROLLBAR_THICKNESS: f32 = 13.0;
 
 pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
+    draw_spreadsheet_grid_pane(ui, state, true);
+}
+
+pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyboard: bool) {
     let avail = ui.available_rect_before_wrap();
     if avail.width() < 60.0 || avail.height() < 60.0 {
         return;
@@ -263,11 +267,36 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
 
     let response = ui.allocate_rect(grid_outer, Sense::click_and_drag());
 
-    // Fare tekerleği ile kaydırma / Ctrl+Tekerlek yakınlaştırma
+    // Fare tekerleği ile kaydırma + Ctrl+Tekerlek ile akıcı yakınlaştırma/uzaklaştırma (%50 - %250)
+    // (Ctrl basılıyken tablo dikey kaymaz; Split View'da `handle_keyboard` ile yalnızca 1 kez uygulanır!)
+    if handle_keyboard && !state.any_modal_open() {
+        let (zd, ctrl_down, raw_y) = ui.input(|i| {
+            (
+                i.zoom_delta(),
+                i.modifiers.ctrl || i.modifiers.command,
+                i.raw_scroll_delta.y,
+            )
+        });
+        if (zd - 1.0).abs() > 0.001 {
+            let step = if zd > 1.0 { 0.1_f32 } else { -0.1_f32 };
+            state.zoom = (((state.zoom + step) * 10.0).round() / 10.0).clamp(0.5, 2.5);
+        } else if ctrl_down && raw_y.abs() > 0.1 {
+            let step = if raw_y > 0.0 { 0.1_f32 } else { -0.1_f32 };
+            state.zoom = (((state.zoom + step) * 10.0).round() / 10.0).clamp(0.5, 2.5);
+        } else if ctrl_down && !ui.ctx().wants_keyboard_input() {
+            // Ctrl+- MS Excel'de satır/hücre silme kısayoludur; çakışmayı önlemek için yalnızca Ctrl+Plus / Ctrl+0 / Ctrl+Wheel kullan!
+            if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                state.zoom = (((state.zoom + 0.1) * 10.0).round() / 10.0).clamp(0.5, 2.5);
+            } else if ui.input(|i| i.key_pressed(egui::Key::Num0)) {
+                state.zoom = 1.0;
+            }
+        }
+    }
     if response.hovered() {
-        let (scroll_delta, modifiers) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers));
-        if modifiers.ctrl && scroll_delta.y.abs() > 0.1 {
-            state.zoom = (state.zoom + scroll_delta.y * 0.001).clamp(0.7, 1.8);
+        let (scroll_delta, modifiers, zd) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.zoom_delta()));
+        if modifiers.ctrl || modifiers.command || (zd - 1.0).abs() > 0.001 {
+            // Yakınlaştırma sırasında tablo dikey kaymaz!
         } else if modifiers.shift {
             state.scroll_x = (state.scroll_x - (scroll_delta.y + scroll_delta.x) as f64 * 1.5)
                 .clamp(0.0, max_scroll_x);
@@ -384,20 +413,22 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         );
     }
 
-    handle_grid_keyboard(
-        ui,
-        state,
-        cells_rect,
-        row_h,
-        zoom,
-        &row_metrics,
-        frozen_w,
-        freeze_cols,
-        vis_rows_total,
-        col_count,
-        max_scroll_y,
-        max_scroll_x,
-    );
+    if handle_keyboard {
+        handle_grid_keyboard(
+            ui,
+            state,
+            cells_rect,
+            row_h,
+            zoom,
+            &row_metrics,
+            frozen_w,
+            freeze_cols,
+            vis_rows_total,
+            col_count,
+            max_scroll_y,
+            max_scroll_x,
+        );
+    }
 
     // ===================== ÇİZİM (KESKİN TAM PİKSEL) =====================
     let painter = ui.painter_at(grid_outer);
@@ -440,6 +471,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     ));
     let mut text_buf = String::with_capacity(64);
     let mut cf_buf = String::with_capacity(64);
+    let mut drawn_merges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
 
     for &(vr, sy, rh) in &visible_rows_layout {
         let phys_row = state.wb.active_sheet().filter.physical_row(vr);
@@ -454,15 +486,31 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             };
             let mut rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(cw, rh));
             let mut is_merged_origin = false;
+            let mut eff_pr = phys_row;
+            let mut eff_c = c;
             if let Some(pr) = phys_row {
                 let sheet = state.wb.active_sheet();
                 if let Some((mr0, mc0, mr1, mc1)) = sheet.find_merge(pr, c) {
-                    let (mr0, mc0, mr1, mc1) = (mr0 as usize, mc0 as usize, mr1 as usize, mc1 as usize);
-                    if pr != mr0 || c != mc0 {
-                        // Birleştirilmiş alanın kaplanan alt hücresi — ana hücre çizildiği için atla
+                    if !drawn_merges.insert((mr0, mc0)) {
+                        // Birleştirilmiş alan bu karede zaten çizildi
                         continue;
                     }
+                    let (mr0, mc0, mr1, mc1) = (mr0 as usize, mc0 as usize, mr1 as usize, mc1 as usize);
                     is_merged_origin = true;
+                    eff_pr = Some(mr0);
+                    eff_c = mc0;
+                    // Ana hücre (mr0, mc0) ekran dışına kaydırılmış olsa bile görünür parçayı doğru konumda çiz!
+                    let off_x: f32 = (mc0..c)
+                        .filter(|&mc| !sheet.is_col_hidden(mc))
+                        .map(|mc| (sheet.col_width(mc) * zoom).round())
+                        .sum();
+                    let off_y: f32 = if !sheet.filter.has_active_rules() {
+                        (mr0..pr)
+                            .map(|mr| RowMetrics::row_pixel_height(sheet, mr, zoom, row_h))
+                            .sum()
+                    } else {
+                        0.0
+                    };
                     let merged_w: f32 = (mc0..=mc1)
                         .filter(|&mc| !sheet.is_col_hidden(mc))
                         .map(|mc| (sheet.col_width(mc) * zoom).round())
@@ -470,7 +518,10 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                     let merged_h: f32 = (mr0..=mr1)
                         .map(|mr| RowMetrics::row_pixel_height(sheet, mr, zoom, row_h))
                         .sum();
-                    rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(merged_w, merged_h.max(rh)));
+                    rect = Rect::from_min_size(
+                        Pos2::new(sx - off_x, sy - off_y),
+                        Vec2::new(merged_w, merged_h.max(rh)),
+                    );
                 }
             }
             let mut bg = pal.grid_bg;
@@ -486,9 +537,9 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             let mut borders = CellBorders::default();
             let mut data_bar: Option<(f32, Color32)> = None;
 
-            if let Some(pr) = phys_row {
+            if let Some(pr) = eff_pr {
                 let sheet = state.wb.active_sheet();
-                let sid = sheet.get_style_id(pr, c);
+                let sid = sheet.get_style_id(pr, eff_c);
                 if sid != 0 {
                     let st = state.wb.style_table.get(sid);
                     if let Some(bgc) = st.bg_color {
@@ -501,7 +552,13 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                         };
                     }
                     if let Some(fgc) = st.font_color {
-                        fg = Color32::from_rgb(fgc.r, fgc.g, fgc.b);
+                        let f_lum = 0.299 * fgc.r as f32 + 0.587 * fgc.g as f32 + 0.114 * fgc.b as f32;
+                        // Dolgusuz hücrelerde koyu temada saf siyah / açık temada saf beyaz yazı rengini tema metnine uyarla
+                        if st.bg_color.is_none() && ((pal.dark && f_lum < 55.0) || (!pal.dark && f_lum > 225.0)) {
+                            fg = pal.text_primary;
+                        } else {
+                            fg = Color32::from_rgb(fgc.r, fgc.g, fgc.b);
+                        }
                     }
                     h_align = st.h_align;
                     v_align = st.v_align;
@@ -516,15 +573,15 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
 
                 // Koşullu Biçimlendirme kurallarını uygula (Dolgu / Yazı Rengi / Veri Çubuğu / 3-Renkli Ölçek)
                 if let Some(ref cache) = cf_cache {
-                    let num_val = sheet.columns.get(c).and_then(|col| col.get_numeric(pr));
+                    let num_val = sheet.columns.get(eff_c).and_then(|col| col.get_numeric(pr));
                     sheet.format_cell_into(
                         pr,
-                        c,
+                        eff_c,
                         &state.wb.string_pool,
                         &state.wb.style_table,
                         &mut cf_buf,
                     );
-                    let vis = cache.evaluate_cell(sheet, pr, c, num_val, &cf_buf);
+                    let vis = cache.evaluate_cell(sheet, pr, eff_c, num_val, &cf_buf);
                     if let Some(bgc) = vis.bg_color {
                         bg = Color32::from_rgb(bgc.r, bgc.g, bgc.b);
                         let lum = 0.299 * bgc.r as f32 + 0.587 * bgc.g as f32 + 0.114 * bgc.b as f32;
@@ -601,35 +658,35 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 paint_cell_border_side(row_painter, rect.right_top(), rect.right_bottom(), borders.right, bcol, false);
             }
 
-            if let Some(pr) = phys_row {
+            if let Some(pr) = eff_pr {
                 let (has_text, is_num, is_err) = {
                     let sheet = state.wb.active_sheet();
                     if state.show_formulas {
-                        if let Some(f) = sheet.formulas.get(&(pr as u32, c as u32)) {
+                        if let Some(f) = sheet.formulas.get(&(pr as u32, eff_c as u32)) {
                             text_buf.clear();
                             text_buf.push_str(&anvilgrid_formula::format_formula_for_display(
                                 f,
                                 state.turkish_formulas,
                             ));
                             (true, false, false)
-                        } else if c < sheet.col_count() && pr < sheet.row_count {
+                        } else if eff_c < sheet.col_count() && pr < sheet.row_count {
                             sheet.format_cell_into(
                                 pr,
-                                c,
+                                eff_c,
                                 &state.wb.string_pool,
                                 &state.wb.style_table,
                                 &mut text_buf,
                             );
                             let err = text_buf.starts_with('#');
-                            (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some(), err)
+                            (!text_buf.is_empty(), sheet.columns[eff_c].get_numeric(pr).is_some(), err)
                         } else {
                             text_buf.clear();
                             (false, false, false)
                         }
-                    } else if c < sheet.col_count() && pr < sheet.row_count {
+                    } else if eff_c < sheet.col_count() && pr < sheet.row_count {
                         sheet.format_cell_into(
                             pr,
-                            c,
+                            eff_c,
                             &state.wb.string_pool,
                             &state.wb.style_table,
                             &mut text_buf,
@@ -639,16 +696,20 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                                 text_buf.as_str(),
                                 "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#N/A" | "#NUM!" | "#CYCLE!" | "#ERROR!"
                             );
-                        (!text_buf.is_empty(), sheet.columns[c].get_numeric(pr).is_some(), err)
+                        (!text_buf.is_empty(), sheet.columns[eff_c].get_numeric(pr).is_some(), err)
                     } else {
                         text_buf.clear();
                         (false, false, false)
                     }
                 };
                 if is_err {
-                    fg = Color32::from_rgb(240, 82, 82);
-                } else if state.wb.active_sheet().hyperlinks.contains_key(&(pr as u32, c as u32)) {
-                    fg = Color32::from_rgb(76, 154, 255);
+                    fg = pal.danger_red;
+                } else if state.wb.active_sheet().hyperlinks.contains_key(&(pr as u32, eff_c as u32)) {
+                    fg = if pal.dark {
+                        Color32::from_rgb(96, 172, 255)
+                    } else {
+                        pal.filter_row_blue
+                    };
                     is_underline = true;
                 }
                 if has_text {
@@ -725,8 +786,8 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             }
 
             // Hücre Notu / Açıklama (sağ üst köşede MS Excel kırmızı üçgen + hover önizleme!)
-            if let Some(pr) = phys_row {
-                if let Some(comment) = state.wb.active_sheet().comments.get(&(pr as u32, c as u32)) {
+            if let Some(pr) = eff_pr {
+                if let Some(comment) = state.wb.active_sheet().comments.get(&(pr as u32, eff_c as u32)) {
                     let tri = vec![
                         Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0),
                         Pos2::new(rect.max.x - 8.0, rect.min.y + 1.0),
@@ -1195,7 +1256,9 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
                 };
                 let bw = (badge_txt.chars().count() as f32 * 6.4 + 16.0).max(96.0);
                 let bx = (prect.max.x + 8.0).min(cells_rect.max.x - bw - 6.0).max(cells_rect.min.x + 4.0);
-                let by = (prect.max.y - 22.0).clamp(cells_rect.min.y + 4.0, cells_rect.max.y - 24.0);
+                let min_by = cells_rect.min.y + 4.0;
+                let max_by = (cells_rect.max.y - 24.0).max(min_by);
+                let by = (prect.max.y - 22.0).clamp(min_by, max_by);
                 let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 20.0));
                 cell_painter.rect_filled(br, 4.0, pal.excel_green);
                 cell_painter.text(
@@ -1285,11 +1348,13 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         freeze_cols,
     );
 
-    // Hücre Notu Hover Kartı
+    // Hücre Notu Hover Kartı (ekran kenarından taşmayı önler)
     if let Some((pos, text)) = hovered_comment {
+        let screen = ui.ctx().screen_rect().shrink(6.0);
         egui::Area::new(egui::Id::new("cell_comment_tooltip"))
             .order(egui::Order::Tooltip)
             .fixed_pos(pos)
+            .constrain_to(screen)
             .interactable(false)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
@@ -1308,7 +1373,7 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
             });
     }
 
-    // Veri Doğrulama Liste Açılır Seçicisi
+    // Veri Doğrulama Liste Açılır Seçicisi (ekran sınırlı, kaydırılabilir ve dışarı tıklayınca kapanır)
     if let Some((dv_pr, dv_col, dv_pos)) = state.validation_dropdown_cell {
         let items = match state
             .wb
@@ -1321,36 +1386,54 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         };
         if let Some(items) = items {
             let mut close = false;
-            egui::Area::new(egui::Id::new("dv_list_popup"))
+            let screen = ui.ctx().screen_rect().shrink(6.0);
+            let dv_area = egui::Area::new(egui::Id::new("dv_list_popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(dv_pos)
+                .constrain_to(screen)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
                         .fill(pal.ribbon_card_bg)
                         .stroke(Stroke::new(1.0_f32, pal.excel_green_bright))
-                        .corner_radius(egui::CornerRadius::same(4))
+                        .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
-                            ui.set_min_width(150.0);
-                            for item in &items {
-                                if ui.selectable_label(false, item).clicked() {
-                                    let s_idx = state.wb.active_sheet;
-                                    state.wb.set_cell_with_undo(
-                                        s_idx,
-                                        dv_pr,
-                                        dv_col,
-                                        CellValue::parse_user_input(item),
-                                    );
-                                    if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                                        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                            ui.set_min_width(156.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("dv_list_popup_scroll")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for item in &items {
+                                        let r = ui.selectable_label(false, item);
+                                        if r.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if r.clicked() {
+                                            let s_idx = state.wb.active_sheet;
+                                            state.wb.set_cell_with_undo(
+                                                s_idx,
+                                                dv_pr,
+                                                dv_col,
+                                                CellValue::parse_user_input(item),
+                                            );
+                                            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+                                                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                                            }
+                                            state.sync_formula_bar_from_selection();
+                                            close = true;
+                                        }
                                     }
-                                    state.sync_formula_bar_from_selection();
-                                    close = true;
-                                }
-                            }
+                                });
                         });
                 });
-            if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let clicked_outside = ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|p| !dv_area.response.rect.contains(p))
+                        .unwrap_or(false)
+            });
+            if close || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 state.validation_dropdown_cell = None;
             }
         } else {
@@ -1689,36 +1772,18 @@ fn handle_grid_pointer(
     max_scroll_y: f64,
     max_scroll_x: f64,
 ) {
-    if state.active_ribbon_popup.is_some()
-        || state.filter_popup.is_some()
-        || state.context_menu.is_some()
-        || state.confirm_close_open
-        || state.cond_fmt_dialog.open
-        || state.validation_dialog.open
-        || state.comment_dialog.open
-        || state.pivot_dialog.open
-        || state.chart_dialog.open
-        || state.command_palette_open
-        || state.name_manager_dialog.open
-        || state.row_height_dialog.open
-        || state.paste_special_open
-        || state.table_format_dialog.open
-        || state.hyperlink_dialog.open
-        || state.goal_seek_dialog.open
-        || state.error_audit_dialog.open
-        || state.delete_cells_dialog.open
-        || state.insert_cells_dialog.open
-        || state.format_cells_dialog.open
-        || state.protect_sheet_dialog.open
-        || state.autorecover_prompt.is_some()
-        || state.settings_open
-    {
+    if state.any_modal_open() {
         return;
     }
 
-    // Doldurma Tutamacı (Fill Handle) sürükleme kontrolü + kenar otomatik kaydırma!
+    // Doldurma Tutamacı (Fill Handle) sürükleme kontrolü + kenar otomatik kaydırma + Escape iptali!
     if let Some((sr0, sr1, sc0, sc1, mut tr, mut tc)) = state.fill_handle_drag {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.fill_handle_drag = None;
+            state.last_fill_preview_rect = None;
+            return;
+        }
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let scroll_top = cells_rect.min.y + row_metrics.frozen_h;
@@ -2165,6 +2230,34 @@ fn handle_grid_pointer(
                     let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(13.0));
                     if handle_hit.contains(pos) {
                         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                        if response.double_clicked() {
+                            // MS Excel çift-tık otomatik doldurma: komşu sütunun son dolu satırına kadar doldur!
+                            let s_idx = state.wb.active_sheet;
+                            let mut last_adj = sel_r1;
+                            let sheet = &state.wb.sheets[s_idx];
+                            let probe_cols: Vec<usize> = [
+                                sel_c0.checked_sub(1),
+                                Some(sel_c1 + 1).filter(|&c| c < col_count),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                            for pc in probe_cols {
+                                for vr in (sel_r1 + 1)..vis_rows_total {
+                                    let Some(pr) = sheet.filter.physical_row(vr) else {
+                                        break;
+                                    };
+                                    if sheet.columns.get(pc).map(|col| col.is_cell_empty(pr)).unwrap_or(true) {
+                                        break;
+                                    }
+                                    last_adj = last_adj.max(vr);
+                                }
+                            }
+                            if last_adj > sel_r1 {
+                                state.apply_fill_handle((sel_r0, sel_r1, sel_c0, sel_c1), last_adj, sel_c1);
+                            }
+                            return;
+                        }
                         if ui.input(|i| i.pointer.primary_pressed()) {
                             state.fill_handle_drag =
                                 Some((sel_r0, sel_r1, sel_c0, sel_c1, sel_r1, sel_c1));
@@ -2491,15 +2584,26 @@ fn handle_grid_pointer(
                     }
                     if state.selected_extra_cols.contains(&c) {
                         state.selected_extra_cols.remove(&c);
+                        if let Some(&fallback) = state.selected_extra_cols.iter().next() {
+                            state.selection.anchor = CellCoord { row: 0, col: fallback };
+                            state.selection.focus = CellCoord {
+                                row: vis_rows_total.saturating_sub(1),
+                                col: fallback,
+                            };
+                            state.is_full_col_selection = true;
+                        } else {
+                            state.is_full_col_selection = false;
+                            state.selection.set_single(0, c);
+                        }
                     } else {
                         state.selected_extra_cols.insert(c);
+                        state.selection.anchor = CellCoord { row: 0, col: c };
+                        state.selection.focus = CellCoord {
+                            row: vis_rows_total.saturating_sub(1),
+                            col: c,
+                        };
+                        state.is_full_col_selection = true;
                     }
-                    state.selection.anchor = CellCoord { row: 0, col: c };
-                    state.selection.focus = CellCoord {
-                        row: vis_rows_total.saturating_sub(1),
-                        col: c,
-                    };
-                    state.is_full_col_selection = true;
                 } else if shift {
                     state.selection.anchor.row = 0;
                     state.selection.focus = CellCoord {
@@ -2539,15 +2643,26 @@ fn handle_grid_pointer(
                     }
                     if state.selected_extra_rows.contains(&vr) {
                         state.selected_extra_rows.remove(&vr);
+                        if let Some(&fallback) = state.selected_extra_rows.iter().next() {
+                            state.selection.anchor = CellCoord { row: fallback, col: 0 };
+                            state.selection.focus = CellCoord {
+                                row: fallback,
+                                col: col_count.saturating_sub(1),
+                            };
+                            state.is_full_row_selection = true;
+                        } else {
+                            state.is_full_row_selection = false;
+                            state.selection.set_single(vr, 0);
+                        }
                     } else {
                         state.selected_extra_rows.insert(vr);
+                        state.selection.anchor = CellCoord { row: vr, col: 0 };
+                        state.selection.focus = CellCoord {
+                            row: vr,
+                            col: col_count.saturating_sub(1),
+                        };
+                        state.is_full_row_selection = true;
                     }
-                    state.selection.anchor = CellCoord { row: vr, col: 0 };
-                    state.selection.focus = CellCoord {
-                        row: vr,
-                        col: col_count.saturating_sub(1),
-                    };
-                    state.is_full_row_selection = true;
                 } else if shift {
                     state.selection.anchor.col = 0;
                     state.selection.focus = CellCoord {
@@ -2616,11 +2731,31 @@ fn handle_grid_pointer(
                     state.selection.focus = CellCoord { row: vr, col: c };
                     state.stats_dirty = true;
                 } else {
-                    state.selection.set_single(vr, c);
+                    // [C10] Birleştirilmiş hücrenin gölge (slave) hücresine tıklanırsa ana (master) hücreye yapış!
+                    let (snap_r, snap_c) = if let Some(pr) = phys_row {
+                        if let Some((mr0, mc0, _, _)) = state.wb.active_sheet().find_merge(pr, c) {
+                            let mr0 = mr0 as usize;
+                            let mc0 = mc0 as usize;
+                            let m_vr = if state.wb.active_sheet().filter.has_active_rules() {
+                                (0..vis_rows_total)
+                                    .find(|&v| state.wb.active_sheet().filter.physical_row(v) == Some(mr0))
+                                    .unwrap_or(vr)
+                            } else {
+                                mr0
+                            };
+                            (m_vr, mc0)
+                        } else {
+                            (vr, c)
+                        }
+                    } else {
+                        (vr, c)
+                    };
+                    state.selection.set_single(snap_r, snap_c);
                     state.sync_formula_bar_from_selection();
                     if response.double_clicked() {
-                        if let Some(pr) = phys_row {
-                            if state.wb.active_sheet().is_cell_locked(pr, c) {
+                        let snap_pr = state.wb.active_sheet().filter.physical_row(snap_r);
+                        if let Some(pr) = snap_pr {
+                            if state.wb.active_sheet().is_cell_locked(pr, snap_c) {
                                 state.status_message =
                                     "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
                                         .to_string();
@@ -2661,35 +2796,19 @@ fn handle_grid_keyboard(
     max_scroll_y: f64,
     max_scroll_x: f64,
 ) {
-    if state.editing
-        || state.formula_bar_focused
-        || state.filter_popup.is_some()
-        || state.active_ribbon_popup.is_some()
-        || state.context_menu.is_some()
-        || state.confirm_close_open
-        || state.fx_dialog_open
-        || state.find_dialog.open
-        || state.cond_fmt_dialog.open
-        || state.validation_dialog.open
-        || state.comment_dialog.open
-        || state.sort_dialog.open
-        || state.pivot_dialog.open
-        || state.chart_dialog.open
-        || state.command_palette_open
-        || state.name_manager_dialog.open
-        || state.row_height_dialog.open
-        || state.paste_special_open
-        || state.table_format_dialog.open
-        || state.hyperlink_dialog.open
-        || state.goal_seek_dialog.open
-        || state.error_audit_dialog.open
-        || state.delete_cells_dialog.open
-        || state.insert_cells_dialog.open
-        || state.format_cells_dialog.open
-        || state.protect_sheet_dialog.open
-        || state.autorecover_prompt.is_some()
-        || state.settings_open
-    {
+    if state.editing {
+        // [H6] Düzenlenen hücre kaydırılarak ekran dışına çıktıysa dahi Escape / Enter klavyeyi kilitlemesin!
+        if !ui.ctx().wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                state.editing = false;
+                state.sync_formula_bar_from_selection();
+            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                state.commit_edit();
+            }
+        }
+        return;
+    }
+    if state.formula_bar_focused || state.any_modal_open() {
         return;
     }
     if ui.ctx().wants_keyboard_input() {
@@ -2850,6 +2969,11 @@ fn handle_grid_keyboard(
         return;
     }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::A)) {
+        state.is_full_row_selection = false;
+        state.is_full_col_selection = false;
+        state.selected_extra_rows.clear();
+        state.selected_extra_cols.clear();
+        state.selected_floating_obj = None;
         state.selection.anchor = CellCoord { row: 0, col: 0 };
         state.selection.focus = CellCoord {
             row: vis_rows_total.saturating_sub(1),
@@ -2884,11 +3008,7 @@ fn handle_grid_keyboard(
                     }
                 }
                 FloatingObjId::Chart(i) => {
-                    if i < state.wb.sheets[s_idx].charts.len() {
-                        state.wb.sheets[s_idx].charts.remove(i);
-                        state.wb.dirty = true;
-                        state.status_message = "Grafik silindi".to_string();
-                    }
+                    state.remove_floating_chart(s_idx, i);
                 }
             }
             return;
@@ -2946,6 +3066,11 @@ fn handle_grid_keyboard(
     }
 
     if moved {
+        state.is_full_row_selection = false;
+        state.is_full_col_selection = false;
+        state.selected_extra_rows.clear();
+        state.selected_extra_cols.clear();
+        state.selected_floating_obj = None;
         if shift {
             state.selection.focus = next;
             state.stats_dirty = true;
@@ -3425,7 +3550,18 @@ fn handle_floating_objects_pointer(
             Pos2::new(rect.max.x - 14.0, rect.max.y - 14.0),
             rect.max,
         );
-        let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 24.0));
+        let header_drag_rect = Rect::from_min_size(
+            rect.min,
+            Vec2::new((rect.width() - 70.0).max(20.0), 24.0),
+        );
+        let header_btns_rect = Rect::from_min_max(
+            Pos2::new((rect.max.x - 70.0).max(rect.min.x), rect.min.y),
+            Pos2::new(rect.max.x, rect.min.y + 24.0),
+        );
+        if header_btns_rect.contains(pos) {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            return true;
+        }
         if resize_rect.contains(pos) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
             if ui.input(|inp| inp.pointer.primary_pressed()) {
@@ -3433,7 +3569,7 @@ fn handle_floating_objects_pointer(
                 state.floating_drag = Some((FloatingObjId::Chart(i), true, pos, ox, oy, w, h));
                 return true;
             }
-        } else if header_rect.contains(pos) {
+        } else if header_drag_rect.contains(pos) {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
             if ui.input(|inp| inp.pointer.primary_pressed()) {
                 state.selected_floating_obj = Some(FloatingObjId::Chart(i));
@@ -3652,7 +3788,11 @@ fn draw_floating_objects_overlay(
         let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
         overlay_painter.rect_filled(hdr_rect, 4.0, pal.header_bg);
         let spec = state.wb.sheets[s_idx].charts[i].clone();
-        overlay_painter.text(
+        let title_clip = Rect::from_min_max(
+            hdr_rect.min,
+            Pos2::new((hdr_rect.max.x - 72.0).max(hdr_rect.min.x + 16.0), hdr_rect.max.y),
+        );
+        overlay_painter.with_clip_rect(title_clip.intersect(cells_rect)).text(
             Pos2::new(hdr_rect.min.x + 8.0, hdr_rect.center().y),
             Align2::LEFT_CENTER,
             &spec.title,
@@ -3670,7 +3810,12 @@ fn draw_floating_objects_overlay(
             Vec2::new(40.0, 18.0),
         );
         if cells_rect.contains(expand_btn.center()) {
-            let exp_resp = ui.interact(expand_btn, ui.id().with(("fl_ch_exp", s_idx, i)), Sense::click());
+            let exp_resp = ui
+                .interact(expand_btn, ui.id().with(("fl_ch_exp", s_idx, i)), Sense::click())
+                .on_hover_text("Grafik Stüdyosunda Aç");
+            if exp_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             overlay_painter.rect_filled(
                 expand_btn,
                 3.0,
@@ -3692,7 +3837,12 @@ fn draw_floating_objects_overlay(
             }
         }
         if cells_rect.contains(close_btn.center()) {
-            let cls_resp = ui.interact(close_btn, ui.id().with(("fl_ch_cls", s_idx, i)), Sense::click());
+            let cls_resp = ui
+                .interact(close_btn, ui.id().with(("fl_ch_cls", s_idx, i)), Sense::click())
+                .on_hover_text("Grafiği Sil");
+            if cls_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             overlay_painter.rect_filled(
                 close_btn,
                 3.0,
@@ -3750,12 +3900,7 @@ fn draw_floating_objects_overlay(
         state.charts_window_open = true;
     }
     if let Some(idx) = delete_chart_idx {
-        if idx < state.wb.sheets[s_idx].charts.len() {
-            state.wb.sheets[s_idx].charts.remove(idx);
-            state.selected_floating_obj = None;
-            state.wb.dirty = true;
-            state.status_message = "Grafik silindi".to_string();
-        }
+        state.remove_floating_chart(s_idx, idx);
     }
 }
 

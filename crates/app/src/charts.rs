@@ -261,7 +261,7 @@ pub(crate) fn draw_chart_canvas(
                         painter.rect_stroke(
                             bar_rect,
                             CornerRadius::same(3),
-                            Stroke::new(1.5_f32, Color32::WHITE),
+                            Stroke::new(1.5_f32, pal.text_primary),
                             egui::StrokeKind::Inside,
                         );
                         tooltip = Some((
@@ -336,15 +336,25 @@ pub(crate) fn draw_chart_canvas(
                 let sweep = frac * std::f32::consts::TAU;
                 let col = SERIES_COLORS[i % SERIES_COLORS.len()];
 
-                // Dilimi çokgen fan olarak çiz
-                let steps = ((sweep * 20.0).ceil() as usize).clamp(3, 48);
-                let mut verts = Vec::with_capacity(steps + 2);
-                verts.push(center);
-                for s in 0..=steps {
-                    let a = angle + sweep * (s as f32 / steps as f32);
-                    verts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+                // Dilimi her zaman dışbükey alt-dilimlere (<= 90°) bölerek çiz (> %50 dilimlerde içbükey bozulma olmaz!)
+                let max_chunk = std::f32::consts::FRAC_PI_2;
+                let chunks = ((sweep / max_chunk).ceil() as usize).max(1);
+                let chunk_sweep = sweep / chunks as f32;
+                for ci in 0..chunks {
+                    let a0 = angle + chunk_sweep * ci as f32;
+                    let steps = ((chunk_sweep * 18.0).ceil() as usize).clamp(3, 24);
+                    let mut verts = Vec::with_capacity(steps + 2);
+                    verts.push(center);
+                    for s in 0..=steps {
+                        let a = a0 + chunk_sweep * (s as f32 / steps as f32);
+                        verts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+                    }
+                    painter.add(Shape::convex_polygon(verts, col, Stroke::NONE));
                 }
-                painter.add(Shape::convex_polygon(verts, col, Stroke::new(1.0_f32, pal.grid_bg)));
+                if sweep < std::f32::consts::TAU - 0.01 {
+                    let p0 = Pos2::new(center.x + radius * angle.cos(), center.y + radius * angle.sin());
+                    painter.line_segment([center, p0], Stroke::new(1.0_f32, pal.grid_bg));
+                }
 
                 // Fare bu dilimin üstünde mi?
                 if let Some(hp) = hover_pos {
@@ -385,7 +395,9 @@ pub(crate) fn draw_chart_canvas(
     if let Some((pos, msg)) = tooltip {
         let g = painter.layout_no_wrap(msg, bold_font(11.0), Color32::WHITE);
         let box_sz = g.size() + Vec2::new(12.0, 8.0);
-        let bx = (pos.x - box_sz.x * 0.5).clamp(rect.min.x + 4.0, rect.max.x - box_sz.x - 4.0);
+        let min_bx = rect.min.x + 4.0;
+        let max_bx = (rect.max.x - box_sz.x - 4.0).max(min_bx);
+        let bx = (pos.x - box_sz.x * 0.5).clamp(min_bx, max_bx);
         let by = (pos.y - box_sz.y - 4.0).max(rect.min.y + 4.0);
         let brect = Rect::from_min_size(Pos2::new(bx, by), box_sz);
         painter.rect_filled(brect, CornerRadius::same(4), Color32::from_rgb(28, 32, 36));

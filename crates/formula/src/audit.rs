@@ -153,13 +153,30 @@ pub fn goal_seek(
         }
     };
 
-    let mut f0 = eval_err(wb, x0)?;
+    let restore = |wb: &mut Workbook, orig: CellValue| {
+        wb.sheets[sheet_idx].set_cell_raw(change_r, change_c, orig, &mut wb.string_pool);
+        FormulaEngine::recalculate_all(wb);
+    };
+
+    let mut f0 = match eval_err(wb, x0) {
+        Ok(v) => v,
+        Err(e) => {
+            restore(wb, orig_val);
+            return Err(e);
+        }
+    };
     if f0.abs() < 1e-6 {
         return Ok((x0, 0));
     }
 
     let mut x1 = if x0.abs() > 1e-3 { x0 * 1.05 } else { x0 + 1.0 };
-    let mut f1 = eval_err(wb, x1)?;
+    let mut f1 = match eval_err(wb, x1) {
+        Ok(v) => v,
+        Err(e) => {
+            restore(wb, orig_val);
+            return Err(e);
+        }
+    };
 
     for iter in 1..=80 {
         if f1.abs() < 1e-6 {
@@ -193,7 +210,13 @@ pub fn goal_seek(
         if !x2.is_finite() {
             break;
         }
-        let f2 = eval_err(wb, x2)?;
+        let f2 = match eval_err(wb, x2) {
+            Ok(v) => v,
+            Err(e) => {
+                restore(wb, orig_val);
+                return Err(e);
+            }
+        };
         x0 = x1;
         f0 = f1;
         x1 = x2;
@@ -201,8 +224,7 @@ pub fn goal_seek(
     }
 
     // Yakınsamazsa eski değeri geri yükle
-    wb.sheets[sheet_idx].set_cell_raw(change_r, change_c, orig_val, &mut wb.string_pool);
-    FormulaEngine::recalculate_all(wb);
+    restore(wb, orig_val);
     Err("Hedef Ara yakınsamadı — başlangıç değerini veya formülü kontrol edin".to_string())
 }
 

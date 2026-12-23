@@ -73,13 +73,17 @@ pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
     match expr {
         Expr::Cell(c) => out.cells.push(c.clone()),
         Expr::Range(r) => out.ranges.push(r.clone()),
+        Expr::Name(_) => {
+            // Tanımlı adlar hücreye/aralığa işaret edebilir; her yeniden hesaplamada güncel kalması için volatile işaretle
+            out.is_volatile = true;
+        }
         Expr::Unary(_, e) => collect_dependencies(e, out),
         Expr::Binary(_, l, r) => {
             collect_dependencies(l, out);
             collect_dependencies(r, out);
         }
         Expr::Call { name, args } => {
-            if matches!(name.as_str(), "TODAY" | "NOW") {
+            if matches!(name.as_str(), "TODAY" | "NOW" | "RAND" | "RANDBETWEEN") {
                 out.is_volatile = true;
             }
             if name == "SUBTOTAL" {
@@ -93,9 +97,15 @@ pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse_formula(canonical_en: &str) -> Result<Expr, String> {
     let tokens = tokenize(canonical_en)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.parse_comparison()?;
     if parser.peek() != &Token::Eof {
         return Err(format!("Beklenmeyen ifade sonu: {:?}", parser.peek()));
@@ -106,9 +116,21 @@ pub fn parse_formula(canonical_en: &str) -> Result<Expr, String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err("Formül iç içe derinlik sınırı aşıldı".to_string());
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
@@ -194,13 +216,17 @@ impl Parser {
         match self.peek() {
             Token::Minus => {
                 self.advance();
-                let inner = self.parse_unary()?;
-                Ok(Expr::Unary(UnaryOp::Neg, Box::new(inner)))
+                self.enter_depth()?;
+                let inner = self.parse_unary();
+                self.leave_depth();
+                Ok(Expr::Unary(UnaryOp::Neg, Box::new(inner?)))
             }
             Token::Plus => {
                 self.advance();
-                let inner = self.parse_unary()?;
-                Ok(Expr::Unary(UnaryOp::Pos, Box::new(inner)))
+                self.enter_depth()?;
+                let inner = self.parse_unary();
+                self.leave_depth();
+                Ok(Expr::Unary(UnaryOp::Pos, Box::new(inner?)))
             }
             _ => self.parse_postfix(),
         }
@@ -217,12 +243,37 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.advance() {
-            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::Number(n) => {
+                // Tam satır aralığı desteği: `1:1`, `2:5` (MS Excel satır aralığı)
+                if self.peek() == &Token::Colon && n.fract() == 0.0 && n >= 1.0 && n <= 1_048_576.0 {
+                    let saved = self.pos;
+                    self.advance();
+                    if let Token::Number(m) = self.peek().clone() {
+                        if m.fract() == 0.0 && m >= 1.0 && m <= 1_048_576.0 {
+                            self.advance();
+                            let r0 = (n as usize) - 1;
+                            let r1 = (m as usize) - 1;
+                            return Ok(Expr::Range(RangeRef {
+                                sheet: None,
+                                r0: r0.min(r1),
+                                c0: 0,
+                                r1: r0.max(r1),
+                                c1: usize::MAX,
+                            }));
+                        }
+                    }
+                    self.pos = saved;
+                }
+                Ok(Expr::Number(n))
+            }
             Token::String(s) => Ok(Expr::String(s)),
             Token::Bool(b) => Ok(Expr::Bool(b)),
             Token::Error(e) => Ok(Expr::Error(e)),
             Token::LParen => {
-                let inner = self.parse_comparison()?;
+                self.enter_depth()?;
+                let inner = self.parse_comparison();
+                self.leave_depth();
+                let inner = inner?;
                 if self.advance() != Token::RParen {
                     return Err("Kapanmamış parantez ')'".to_string());
                 }
@@ -232,14 +283,21 @@ impl Parser {
                 // Fonksiyon çağrısı mı?
                 if self.peek() == &Token::LParen {
                     self.advance();
+                    self.enter_depth()?;
                     let mut args = Vec::new();
                     if self.peek() != &Token::RParen {
                         loop {
-                            if self.peek() == &Token::Comma {
-                                // Boş argüman (ör. IF(A1>0, , 0))
+                            if self.peek() == &Token::Comma || self.peek() == &Token::RParen {
+                                // Boş argüman (ör. IF(A1>0, , 0) veya IF(A1>0, 1, ))
                                 args.push(Expr::String(String::new()));
                             } else {
-                                args.push(self.parse_comparison()?);
+                                match self.parse_comparison() {
+                                    Ok(arg) => args.push(arg),
+                                    Err(e) => {
+                                        self.leave_depth();
+                                        return Err(e);
+                                    }
+                                }
                             }
                             if self.peek() == &Token::Comma {
                                 self.advance();
@@ -248,6 +306,7 @@ impl Parser {
                             }
                         }
                     }
+                    self.leave_depth();
                     if self.advance() != Token::RParen {
                         return Err(format!("'{}' çağrısında ')' eksik", ident));
                     }

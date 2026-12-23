@@ -228,12 +228,47 @@ pub fn normalize_to_canonical_en(input: &str) -> String {
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
-    // Formülde ';' argüman ayırıcı varsa sayı içindeki virgül (ör. 1,18) Türkçe ondalık ayırıcıdır!
-    let has_semicolon = trimmed.contains(';');
+    // Dize (`"..."`) ve sayfa adı (`'...'`) dışındaki gerçek ';' argüman ayırıcılarını tara!
+    let has_semicolon = {
+        let mut s = false;
+        let mut q = false;
+        let mut found = false;
+        let mut k = 0;
+        while k < chars.len() {
+            let c = chars[k];
+            if s {
+                if c == '"' {
+                    if k + 1 < chars.len() && chars[k + 1] == '"' {
+                        k += 1;
+                    } else {
+                        s = false;
+                    }
+                }
+            } else if q {
+                if c == '\'' {
+                    if k + 1 < chars.len() && chars[k + 1] == '\'' {
+                        k += 1;
+                    } else {
+                        q = false;
+                    }
+                }
+            } else if c == '"' {
+                s = true;
+            } else if c == '\'' {
+                q = true;
+            } else if c == ';' {
+                found = true;
+                break;
+            }
+            k += 1;
+        }
+        found
+    };
     let mut out = String::with_capacity(trimmed.len() + 8);
     let mut i = 0;
     let mut in_string = false;
     let mut in_quoted_sheet = false;
+    let mut paren_depth = 0usize;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -253,7 +288,12 @@ pub fn normalize_to_canonical_en(input: &str) -> String {
         if in_quoted_sheet {
             out.push(ch);
             if ch == '\'' {
-                in_quoted_sheet = false;
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_quoted_sheet = false;
+                }
             }
             i += 1;
             continue;
@@ -271,8 +311,21 @@ pub fn normalize_to_canonical_en(input: &str) -> String {
             i += 1;
             continue;
         }
+        if ch == '(' {
+            paren_depth += 1;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        // ';' varsa her `rakam,rakam` ondalıktır; parantez dışındaki `=A1*1,18` de kesinlikle Türkçe ondalıktır!
         if ch == ','
-            && has_semicolon
+            && (has_semicolon || paren_depth == 0)
             && i > 0
             && i + 1 < chars.len()
             && chars[i - 1].is_ascii_digit()
@@ -355,7 +408,12 @@ pub fn format_formula_for_display(canonical_en: &str, turkish: bool) -> String {
         if in_quoted_sheet {
             out.push(ch);
             if ch == '\'' {
-                in_quoted_sheet = false;
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_quoted_sheet = false;
+                }
             }
             i += 1;
             continue;

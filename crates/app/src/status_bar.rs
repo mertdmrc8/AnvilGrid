@@ -141,6 +141,20 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         state.zoom = 1.0;
                     }
 
+                    // Etkileşimli Yakınlaştırma Kaydırıcısı (geniş ekranda MS Excel 365 deneyimi)
+                    if right_min_x - left_end_x >= 180.0 {
+                        let sl = ui.add_sized(
+                            egui::vec2(68.0, 16.0),
+                            egui::Slider::new(&mut state.zoom, 0.5..=2.5)
+                                .show_value(false)
+                                .step_by(0.05),
+                        );
+                        right_min_x = right_min_x.min(sl.rect.min.x);
+                        if sl.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                    }
+
                     let zoom_minus = ui.add(
                         egui::Button::new(RichText::new("−").font(bold_font(11.5)).color(pal.text_primary))
                             .fill(egui::Color32::TRANSPARENT)
@@ -219,7 +233,14 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 let mut color_req: Option<(usize, Option<anvilgrid_core::ColorRgb>)> = None;
                 let sheet_count = state.wb.sheets.len();
 
-                for (idx, sheet) in state.wb.sheets.iter().enumerate() {
+                let max_tabs_w = (ui.available_width() - 36.0).max(160.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("excel_sheet_tabs_scroll")
+                    .max_width(max_tabs_w)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            for (idx, sheet) in state.wb.sheets.iter().enumerate() {
                     let active = idx == state.wb.active_sheet;
                     let text_col = if active {
                         pal.excel_green_bright
@@ -326,14 +347,16 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         }
                     });
                 }
+                        });
+                    });
 
                 if let Some(idx) = switch_to {
                     state.commit_edit();
                     state.wb.active_sheet = idx;
+                    state.reset_transient_interaction_state();
                     state.scroll_x = 0.0;
                     state.scroll_y = 0.0;
                     state.selection = Default::default();
-                    state.filter_popup = None;
                     state.audit_arrows.clear();
                     state.sync_formula_bar_from_selection();
                 }

@@ -161,6 +161,9 @@ impl SystemFontManager {
                     if self.font_defs.font_data.contains_key("ui_regular") {
                         fam.push("ui_regular".to_owned());
                     }
+                    if self.font_defs.font_data.contains_key("ui_symbol") {
+                        fam.push("ui_symbol".to_owned());
+                    }
                     self.staged_keys.insert(key.clone());
                     self.needs_upload = true;
                 }
@@ -250,6 +253,24 @@ fn build_base_ui_fonts() -> FontDefinitions {
             .entry(FontFamily::Monospace)
             .or_default()
             .push("ui_regular".to_owned());
+    }
+
+    // Windows sembol yedek fontu (`seguisym.ttf`): UI/formül özel gliflerinin asla `?` kutusu olmaması için!
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
+        fonts
+            .font_data
+            .insert("ui_symbol".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        for fam in [
+            FontFamily::Proportional,
+            FontFamily::Name("semibold".into()),
+            FontFamily::Monospace,
+        ] {
+            fonts
+                .families
+                .entry(fam)
+                .or_default()
+                .push("ui_symbol".to_owned());
+        }
     }
 
     fonts

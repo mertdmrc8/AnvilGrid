@@ -110,12 +110,19 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                         ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                         let font_lbl = truncate_str(&active_st.font_name, 10);
-                        let (fr, _) = ui.allocate_exact_size(Vec2::new(76.0, 22.0), Sense::hover());
-                        ui.painter().rect_filled(fr, CornerRadius::same(3), pal.input_bg);
+                        let (fr, f_resp) = ui.allocate_exact_size(Vec2::new(76.0, 22.0), Sense::click());
+                        if f_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().rect_filled(
+                            fr,
+                            CornerRadius::same(3),
+                            if f_resp.hovered() { pal.btn_hover_bg } else { pal.input_bg },
+                        );
                         ui.painter().rect_stroke(
                             fr,
                             CornerRadius::same(3),
-                            Stroke::new(1.0_f32, pal.input_border),
+                            Stroke::new(1.0_f32, if f_resp.hovered() { pal.excel_green_bright } else { pal.input_border }),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().text(
@@ -125,13 +132,26 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             regular_font(11.0),
                             pal.text_primary,
                         );
+                        if f_resp.on_hover_text("Yazı Tipi ve Biçim Ayarlarını Aç (Ctrl+1)").clicked() {
+                            state.format_cells_dialog.draft = active_st.clone();
+                            state.format_cells_dialog.tab = crate::state::FormatCellsTab::Font;
+                            state.format_cells_dialog.open = true;
+                            state.context_menu = None;
+                        }
 
-                        let (sr, _) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), Sense::hover());
-                        ui.painter().rect_filled(sr, CornerRadius::same(3), pal.input_bg);
+                        let (sr, s_resp) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), Sense::click());
+                        if s_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().rect_filled(
+                            sr,
+                            CornerRadius::same(3),
+                            if s_resp.hovered() { pal.btn_hover_bg } else { pal.input_bg },
+                        );
                         ui.painter().rect_stroke(
                             sr,
                             CornerRadius::same(3),
-                            Stroke::new(1.0_f32, pal.input_border),
+                            Stroke::new(1.0_f32, if s_resp.hovered() { pal.excel_green_bright } else { pal.input_border }),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().text(
@@ -141,6 +161,12 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             regular_font(11.0),
                             pal.text_primary,
                         );
+                        if s_resp.on_hover_text("Yazı Boyutu Seç (Ctrl+1)").clicked() {
+                            state.format_cells_dialog.draft = active_st.clone();
+                            state.format_cells_dialog.tab = crate::state::FormatCellsTab::Font;
+                            state.format_cells_dialog.open = true;
+                            state.context_menu = None;
+                        }
 
                         if mini_btn(ui, &pal, Icon::FontSizeUp, false, "Yazı Boyutunu Büyüt").clicked() {
                             let next = (active_st.font_size + 2).min(48);
@@ -775,6 +801,9 @@ pub fn collect_column_pick_list(state: &AppState, col: usize) -> Vec<String> {
 
 fn mini_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, active: bool, tip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if active {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(3), pal.btn_active_bg);
@@ -785,7 +814,6 @@ fn mini_btn(ui: &mut Ui, pal: &ExcelPalette, icon: Icon, active: bool, tip: &str
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
     }

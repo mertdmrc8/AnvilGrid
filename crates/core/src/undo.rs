@@ -190,17 +190,104 @@ pub enum UndoAction {
         sheet_idx: usize,
         deleted_indices: Vec<u32>,
         storage: BulkStorage,
+        /// Satır silmeden önceki sayfa formülleri (silinen + kaydırılmadan önceki formülleri Ctrl+Z ile tam kurtarır).
+        prev_formulas: Vec<((u32, u32), String)>,
+        /// Satır silindikten ve formüller kaydırıldıktan sonraki sayfa formülleri (Ctrl+Y Redo için).
+        after_formulas: Vec<((u32, u32), String)>,
     },
     InsertRow {
         sheet_idx: usize,
         at_row: usize,
+        count: usize,
+        prev_formulas: Vec<((u32, u32), String)>,
+        after_formulas: Vec<((u32, u32), String)>,
     },
+}
+
+impl UndoAction {
+    pub fn sheet_idx(&self) -> usize {
+        match self {
+            Self::SetCell { sheet_idx, .. }
+            | Self::SetCellsBatch { sheet_idx, .. }
+            | Self::SetStylesBatch { sheet_idx, .. }
+            | Self::SetCellsFullBatch { sheet_idx, .. }
+            | Self::SetRowHeights { sheet_idx, .. }
+            | Self::SetColWidths { sheet_idx, .. }
+            | Self::SetMergedRanges { sheet_idx, .. }
+            | Self::DeleteRows { sheet_idx, .. }
+            | Self::InsertRow { sheet_idx, .. } => *sheet_idx,
+        }
+    }
+
+    pub fn sheet_idx_mut(&mut self) -> &mut usize {
+        match self {
+            Self::SetCell { sheet_idx, .. }
+            | Self::SetCellsBatch { sheet_idx, .. }
+            | Self::SetStylesBatch { sheet_idx, .. }
+            | Self::SetCellsFullBatch { sheet_idx, .. }
+            | Self::SetRowHeights { sheet_idx, .. }
+            | Self::SetColWidths { sheet_idx, .. }
+            | Self::SetMergedRanges { sheet_idx, .. }
+            | Self::DeleteRows { sheet_idx, .. }
+            | Self::InsertRow { sheet_idx, .. } => sheet_idx,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct UndoStack {
     undo: Vec<UndoAction>,
     redo: Vec<UndoAction>,
+}
+
+impl UndoStack {
+    /// Sayfa silindiğinde ilgili sayfanın geri alma kayıtlarını temizler ve sonraki indeksleri kaydırır (çökme önleme!).
+    pub fn remap_on_sheet_deleted(&mut self, deleted_idx: usize) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            stack.retain_mut(|a| {
+                let s = a.sheet_idx_mut();
+                if *s == deleted_idx {
+                    false
+                } else {
+                    if *s > deleted_idx {
+                        *s -= 1;
+                    }
+                    true
+                }
+            });
+        }
+    }
+
+    /// Sayfa araya eklendiğinde (kopyalandığında) sonraki sayfa indekslerini +1 kaydırır.
+    pub fn remap_on_sheet_inserted(&mut self, inserted_idx: usize) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            for a in stack.iter_mut() {
+                let s = a.sheet_idx_mut();
+                if *s >= inserted_idx {
+                    *s += 1;
+                }
+            }
+        }
+    }
+
+    /// Sayfa taşındığında (`from -> to`) tüm geri alma kayıtlarının sayfa indekslerini eşler.
+    pub fn remap_on_sheet_moved(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        for stack in [&mut self.undo, &mut self.redo] {
+            for a in stack.iter_mut() {
+                let s = a.sheet_idx_mut();
+                if *s == from {
+                    *s = to;
+                } else if from < to && *s > from && *s <= to {
+                    *s -= 1;
+                } else if to < from && *s >= to && *s < from {
+                    *s += 1;
+                }
+            }
+        }
+    }
 }
 
 impl UndoStack {
@@ -214,6 +301,19 @@ impl UndoStack {
             self.undo.remove(0);
         }
         self.undo.push(action);
+    }
+
+    /// En son `DeleteRows` veya `InsertRow` kaydının formül kaydırma sonrası durumunu günceller (Redo tutarlılığı).
+    pub fn set_last_after_formulas(&mut self, formulas: Vec<((u32, u32), String)>) {
+        if let Some(last) = self.undo.last_mut() {
+            match last {
+                UndoAction::DeleteRows { after_formulas, .. }
+                | UndoAction::InsertRow { after_formulas, .. } => {
+                    *after_formulas = formulas;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn can_undo(&self) -> bool {

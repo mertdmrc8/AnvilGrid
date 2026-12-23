@@ -75,11 +75,12 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
                 .inner_margin(Margin::same(12)),
         )
         .show(ctx, |ui| {
+            let body_h = (ui.available_height() - 56.0).max(200.0);
             ui.horizontal(|ui| {
                 // SOL KATEGORİ KENAR ÇUBUĞU (MS Excel Seçenekleri stili)
                 ui.vertical(|ui| {
                     ui.set_width(174.0);
-                    ui.set_min_height(410.0);
+                    ui.set_min_height(body_h);
                     Frame::new()
                         .fill(pal.ribbon_outer_bg)
                         .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
@@ -87,7 +88,7 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_width(160.0);
-                            ui.set_min_height(398.0);
+                            ui.set_min_height((body_h - 12.0).max(188.0));
                             ui.label(
                                 egui::RichText::new("Kategoriler")
                                     .font(bold_font(11.0))
@@ -151,7 +152,7 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
                     let content_w = ui.available_width().max(360.0);
                     egui::ScrollArea::vertical()
                         .id_salt("anvilgrid_settings_body")
-                        .max_height(406.0)
+                        .max_height(body_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(content_w - 8.0);
@@ -288,7 +289,11 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
                 pal.text_primary
             },
         );
-        ui.painter().text(
+        let desc_clip = Rect::from_min_max(
+            Pos2::new(sw.max.x + 12.0, rect.min.y),
+            Pos2::new((rect.max.x - 56.0).max(sw.max.x + 24.0), rect.max.y),
+        );
+        ui.painter().with_clip_rect(desc_clip).text(
             Pos2::new(sw.max.x + 12.0, rect.min.y + 32.0),
             Align2::LEFT_CENTER,
             mode.desc_tr(),
@@ -378,13 +383,13 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
         ui.label(egui::RichText::new("Varsayılan yakınlaştırma:").font(regular_font(12.0)));
         if ui
             .add(
-                egui::Slider::new(&mut state.settings.default_zoom_pct, 70..=150)
+                egui::Slider::new(&mut state.settings.default_zoom_pct, 50..=250)
                     .step_by(10.0)
                     .suffix("%"),
             )
             .changed()
         {
-            state.zoom = (state.settings.default_zoom_pct as f32 / 100.0).clamp(0.7, 1.5);
+            state.zoom = (state.settings.default_zoom_pct as f32 / 100.0).clamp(0.5, 2.5);
             changed = true;
         }
     });

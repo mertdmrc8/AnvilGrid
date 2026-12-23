@@ -244,7 +244,7 @@ fn prepare_rules<'a>(
                     | FilterCondition::NotContains(s)
                     | FilterCondition::StartsWith(s)
                     | FilterCondition::EndsWith(s),
-                ) => Some(s.to_lowercase()),
+                ) => Some(lower_tr_filter(s)),
                 _ => None,
             };
 
@@ -257,6 +257,22 @@ fn prepare_rules<'a>(
             }
         })
         .collect()
+}
+
+fn lower_tr_filter(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn eval_prepared_rule(
@@ -363,7 +379,7 @@ fn eval_prepared_rule(
                     None
                 };
                 col_data.unwrap().format_into(row, pool, style, scratch);
-                let cell_low = scratch.to_lowercase();
+                let cell_low = lower_tr_filter(scratch);
                 let needle = pr.cond_needle_low.as_deref().unwrap_or("");
                 return match cond {
                     FilterCondition::Equals(_) => cell_low == needle,

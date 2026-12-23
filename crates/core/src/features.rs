@@ -352,6 +352,7 @@ pub struct PivotSpec {
 #[derive(Default)]
 struct AggState {
     count: usize,
+    num_count: usize,
     sum: f64,
     min: f64,
     max: f64,
@@ -365,6 +366,7 @@ impl AggState {
         }
         self.count += 1;
         if let Some(v) = num {
+            self.num_count += 1;
             self.sum += v;
             if v < self.min {
                 self.min = v;
@@ -380,10 +382,10 @@ impl AggState {
             PivotAgg::Sum => self.sum,
             PivotAgg::Count => self.count as f64,
             PivotAgg::Average => {
-                if self.count == 0 {
+                if self.num_count == 0 {
                     0.0
                 } else {
-                    self.sum / self.count as f64
+                    self.sum / self.num_count as f64
                 }
             }
             PivotAgg::Min => {
@@ -649,9 +651,15 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
             })
             .collect();
         if let Some(ns) = nums {
+            let all_dates = source_vals.iter().all(|v| matches!(v, CellValue::Date(_)));
             let delta = ns[ns.len() - 1] - ns[ns.len() - 2];
-            let extra = (step_from_start - source_vals.len() + 1) as f64;
+            let extra = step_from_start
+                .saturating_add(1)
+                .saturating_sub(source_vals.len()) as f64;
             let next = ns[ns.len() - 1] + delta * extra;
+            if all_dates {
+                return CellValue::Date(next);
+            }
             if next.fract() == 0.0 && next.abs() < 1e15 {
                 return CellValue::Int(next as i64);
             }

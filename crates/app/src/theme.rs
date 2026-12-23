@@ -415,11 +415,11 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     let (btn_idle, btn_border, btn_hover, btn_hover_border, btn_active) = if pal.dark {
         (
-            Color32::from_rgb(52, 52, 54),
-            Color32::from_rgb(78, 78, 82),
-            Color32::from_rgb(64, 64, 68),
-            Color32::from_rgb(104, 104, 110),
-            Color32::from_rgb(44, 44, 46),
+            pal.tab_inactive_bg,
+            pal.ribbon_border,
+            pal.btn_hover_bg,
+            pal.input_border,
+            pal.btn_active_bg,
         )
     } else {
         (
@@ -449,6 +449,10 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
+    visuals.widgets.open.bg_fill = btn_hover;
+    visuals.widgets.open.weak_bg_fill = btn_hover;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.excel_green_bright);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
     visuals.widgets.open.corner_radius = CornerRadius::same(6);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.ribbon_border);
     visuals.window_shadow = egui::Shadow {
@@ -488,13 +492,18 @@ enum FluentBtnKind {
 }
 
 fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: FluentBtnKind) -> Response {
+    let enabled = ui.is_enabled();
     let font = match kind {
         FluentBtnKind::Secondary => regular_font(12.5),
         FluentBtnKind::Primary | FluentBtnKind::Danger => bold_font(12.5),
     };
-    let text_color = match kind {
-        FluentBtnKind::Primary | FluentBtnKind::Danger => Color32::WHITE,
-        FluentBtnKind::Secondary => pal.text_primary,
+    let text_color = if !enabled {
+        pal.text_muted.gamma_multiply(0.65)
+    } else {
+        match kind {
+            FluentBtnKind::Primary | FluentBtnKind::Danger => Color32::WHITE,
+            FluentBtnKind::Secondary => pal.text_primary,
+        }
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
     let min_w = match kind {
@@ -502,91 +511,100 @@ fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: Fluent
         FluentBtnKind::Primary | FluentBtnKind::Danger => 92.0,
     };
     let size = Vec2::new((galley.size().x + 30.0).max(min_w), 31.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.hovered() {
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let (fill, border, top_hi, bot_sh) = match kind {
-        FluentBtnKind::Primary => {
-            let idle = if pal.dark {
-                Color32::from_rgb(32, 134, 76)
-            } else {
-                Color32::from_rgb(24, 118, 66)
-            };
-            let hover = if pal.dark {
-                Color32::from_rgb(42, 154, 90)
-            } else {
-                Color32::from_rgb(30, 136, 78)
-            };
-            let active = Color32::from_rgb(18, 94, 52);
-            let f = if resp.is_pointer_button_down_on() {
-                active
-            } else if resp.hovered() {
-                hover
-            } else {
-                idle
-            };
-            (
-                f,
-                Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 44 } else { 22 }),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 58),
-            )
-        }
-        FluentBtnKind::Danger => {
-            let idle = if pal.dark {
-                Color32::from_rgb(204, 52, 44)
-            } else {
-                Color32::from_rgb(196, 43, 28)
-            };
-            let hover = Color32::from_rgb(220, 62, 48);
-            let active = Color32::from_rgb(164, 34, 22);
-            let f = if resp.is_pointer_button_down_on() {
-                active
-            } else if resp.hovered() {
-                hover
-            } else {
-                idle
-            };
-            (
-                f,
-                Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 40 } else { 20 }),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 58),
-            )
-        }
-        FluentBtnKind::Secondary => {
-            let (idle, hover, active, stroke_idle, stroke_hover) = if pal.dark {
+    let (fill, border, top_hi, bot_sh) = if !enabled {
+        (
+            pal.tab_inactive_bg.gamma_multiply(0.85),
+            pal.ribbon_border.gamma_multiply(0.7),
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+        )
+    } else {
+        match kind {
+            FluentBtnKind::Primary => {
+                let idle = if pal.dark {
+                    Color32::from_rgb(32, 134, 76)
+                } else {
+                    Color32::from_rgb(24, 118, 66)
+                };
+                let hover = if pal.dark {
+                    Color32::from_rgb(42, 154, 90)
+                } else {
+                    Color32::from_rgb(30, 136, 78)
+                };
+                let active = Color32::from_rgb(18, 94, 52);
+                let f = if resp.is_pointer_button_down_on() {
+                    active
+                } else if resp.hovered() {
+                    hover
+                } else {
+                    idle
+                };
                 (
-                    Color32::from_rgb(54, 54, 58),
-                    Color32::from_rgb(68, 68, 74),
-                    Color32::from_rgb(44, 44, 48),
-                    Color32::from_rgb(82, 82, 88),
-                    Color32::from_rgb(112, 112, 120),
+                    f,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 44 } else { 22 }),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 58),
                 )
-            } else {
+            }
+            FluentBtnKind::Danger => {
+                let idle = if pal.dark {
+                    Color32::from_rgb(204, 52, 44)
+                } else {
+                    Color32::from_rgb(196, 43, 28)
+                };
+                let hover = Color32::from_rgb(220, 62, 48);
+                let active = Color32::from_rgb(164, 34, 22);
+                let f = if resp.is_pointer_button_down_on() {
+                    active
+                } else if resp.hovered() {
+                    hover
+                } else {
+                    idle
+                };
                 (
-                    Color32::from_rgb(252, 252, 253),
-                    Color32::from_rgb(242, 245, 248),
-                    Color32::from_rgb(230, 235, 240),
-                    Color32::from_rgb(206, 211, 216),
-                    Color32::from_rgb(166, 174, 182),
+                    f,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 40 } else { 20 }),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 58),
                 )
-            };
-            let (f, b) = if resp.is_pointer_button_down_on() {
-                (active, stroke_hover)
-            } else if resp.hovered() {
-                (hover, stroke_hover)
-            } else {
-                (idle, stroke_idle)
-            };
-            (
-                f,
-                b,
-                Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 18 } else { 180 }),
-                Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { 40 } else { 26 }),
-            )
+            }
+            FluentBtnKind::Secondary => {
+                let (idle, hover, active, stroke_idle, stroke_hover) = if pal.dark {
+                    (
+                        pal.tab_inactive_bg,
+                        pal.btn_hover_bg,
+                        pal.btn_active_bg,
+                        pal.ribbon_border,
+                        pal.input_border,
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(252, 252, 253),
+                        Color32::from_rgb(242, 245, 248),
+                        Color32::from_rgb(230, 235, 240),
+                        Color32::from_rgb(206, 211, 216),
+                        Color32::from_rgb(166, 174, 182),
+                    )
+                };
+                let (f, b) = if resp.is_pointer_button_down_on() {
+                    (active, stroke_hover)
+                } else if resp.hovered() {
+                    (hover, stroke_hover)
+                } else {
+                    (idle, stroke_idle)
+                };
+                (
+                    f,
+                    b,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 18 } else { 180 }),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { 40 } else { 26 }),
+                )
+            }
         }
     };
 
@@ -652,12 +670,12 @@ pub fn fluent_segmented_tab(ui: &mut Ui, pal: &ExcelPalette, label: &str, active
     let rnd = CornerRadius::same(6);
     if active {
         let bg = if pal.dark {
-            Color32::from_rgb(52, 58, 66)
+            pal.btn_hover_bg
         } else {
             Color32::WHITE
         };
         let border = if pal.dark {
-            Color32::from_rgb(76, 84, 96)
+            pal.input_border
         } else {
             Color32::from_rgb(206, 213, 221)
         };

@@ -120,18 +120,25 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         {
             let start = i;
             let mut has_dot = ch == '.';
+            let mut has_exp = false;
             i += 1;
             while i < chars.len() {
                 let c = chars[i];
                 if c.is_ascii_digit() {
                     i += 1;
-                } else if c == '.' && !has_dot {
+                } else if c == '.' && !has_dot && !has_exp {
                     has_dot = true;
                     i += 1;
-                } else if (c == 'e' || c == 'E') && i + 1 < chars.len() {
-                    i += 1;
-                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
-                        i += 1;
+                } else if (c == 'e' || c == 'E') && !has_exp && i + 1 < chars.len() {
+                    let mut look = i + 1;
+                    if look < chars.len() && (chars[look] == '+' || chars[look] == '-') {
+                        look += 1;
+                    }
+                    if look < chars.len() && chars[look].is_ascii_digit() {
+                        has_exp = true;
+                        i = look;
+                    } else {
+                        break;
                     }
                 } else {
                     break;

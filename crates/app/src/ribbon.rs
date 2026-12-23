@@ -49,23 +49,19 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     Color32::from_rgb(200, 245, 215)
                 };
 
-                // Hızlı Erişim: Kaydet, Geri Al, Yinele
+                // Hızlı Erişim: Kaydet, Geri Al, Yinele (boş yığında soluklaştırılır)
                 if top_icon_btn(ui, Icon::Save, top_icon_col, top_acc, "Kaydet (Ctrl+S)").clicked() {
                     state.save_current_or_prompt(false);
                 }
-                if top_icon_btn(ui, Icon::Undo, top_icon_col, top_acc, "Geri Al (Ctrl+Z)").clicked()
-                    && state.wb.undo()
-                {
-                    state.sync_formula_bar_from_selection();
-                    state.refresh_ram_usage();
-                    state.status_message = "Son işlem geri alındı".to_string();
+                let can_undo = state.wb.undo_stack.can_undo();
+                let undo_col = if can_undo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
+                if top_icon_btn(ui, Icon::Undo, undo_col, top_acc, "Geri Al (Ctrl+Z)").clicked() && can_undo {
+                    state.perform_undo();
                 }
-                if top_icon_btn(ui, Icon::Redo, top_icon_col, top_acc, "Yinele (Ctrl+Y)").clicked()
-                    && state.wb.redo()
-                {
-                    state.sync_formula_bar_from_selection();
-                    state.refresh_ram_usage();
-                    state.status_message = "İşlem yinelendi".to_string();
+                let can_redo = state.wb.undo_stack.can_redo();
+                let redo_col = if can_redo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
+                if top_icon_btn(ui, Icon::Redo, redo_col, top_acc, "Yinele (Ctrl+Y)").clicked() && can_redo {
+                    state.perform_redo();
                 }
 
                 ui.add_space(10.0);
@@ -169,15 +165,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             Color32::WHITE
                         };
                         let bg_col = if pal.dark {
-                            Color32::from_rgb(44, 49, 57)
+                            pal.tab_inactive_bg
                         } else if light_top {
                             Color32::from_rgb(232, 236, 242)
                         } else {
                             Color32::from_rgb(13, 98, 52)
                         };
-                        let border_col = if pal.dark {
-                            Color32::from_rgb(66, 73, 84)
-                        } else if light_top {
+                        let border_col = if pal.dark || light_top {
                             pal.ribbon_border
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 42)
@@ -235,6 +229,8 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 1.0_f32,
                                 if pal.dark {
                                     Color32::from_rgb(42, 92, 64)
+                                } else if light_top {
+                                    Color32::from_rgb(164, 214, 184)
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 36)
                                 },
@@ -363,6 +359,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if nb_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Some((r, c)) = parse_a1_ref(&state.name_box_buffer) {
                             let sheet = state.wb.active_sheet();
+                            let clamped_c = c.min(sheet.col_count().saturating_sub(1));
                             let vis_r = if sheet.filter.has_active_rules() {
                                 sheet
                                     .filter
@@ -373,9 +370,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             } else {
                                 r.min(sheet.row_count.saturating_sub(1))
                             };
-                            state.selection.set_single(vis_r, c);
+                            let target_x: f32 = (0..clamped_c)
+                                .filter(|&col_i| !sheet.is_col_hidden(col_i))
+                                .map(|col_i| sheet.col_width(col_i) * state.zoom)
+                                .sum();
+                            state.selection.set_single(vis_r, clamped_c);
                             state.scroll_y =
                                 (vis_r as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
+                            state.scroll_x = ((target_x - 120.0).max(0.0)) as f64;
                             state.sync_formula_bar_from_selection();
                         }
                     }
@@ -395,9 +397,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if formula_bar_btn(ui, &pal, Icon::CheckOk, "Değeri Onayla (Enter)").clicked() {
                         state.commit_edit();
                     }
-                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, "İşlev Ekle (fx — 115 Türkçe/İngilizce Excel İşlevi)")
-                        .clicked()
-                    {
+                    let fx_tip = format!(
+                        "İşlev Ekle (fx — {} Türkçe/İngilizce Excel İşlevi)",
+                        anvilgrid_formula::FUNCTION_CATALOG.len()
+                    );
+                    if formula_bar_btn(ui, &pal, Icon::FunctionFx, &fx_tip).clicked() {
                         state.fx_dialog_open = true;
                     }
 
@@ -683,15 +687,18 @@ fn draw_font_picker_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
                     }
-                    let txt = if is_cur {
-                        format!("✓  {}", name)
-                    } else {
-                        name.clone()
-                    };
+                    if is_cur {
+                        let p = ui.painter();
+                        let cx = rect.min.x + 12.0;
+                        let cy = rect.center().y;
+                        let ck = Stroke::new(1.7_f32, pal.excel_green_bright);
+                        p.line_segment([Pos2::new(cx - 4.0, cy), Pos2::new(cx - 1.0, cy + 3.2)], ck);
+                        p.line_segment([Pos2::new(cx - 1.0, cy + 3.2), Pos2::new(cx + 4.5, cy - 3.5)], ck);
+                    }
                     ui.painter().text(
-                        Pos2::new(rect.min.x + 8.0, rect.center().y.round()),
+                        Pos2::new(rect.min.x + if is_cur { 24.0 } else { 10.0 }, rect.center().y.round()),
                         Align2::LEFT_CENTER,
-                        txt,
+                        name.clone(),
                         if is_cur {
                             bold_font(12.0)
                         } else {
@@ -804,19 +811,66 @@ fn draw_border_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
 
     let col = state.last_border_color;
     let items: [(&str, u8); 9] = [
-        ("⊞  Tüm Kenarlıklar", 0),
-        ("□  Dış Kenarlıklar", 1),
-        ("▣  Kalın Dış Kenarlık", 2),
-        ("▁  Alt Kenarlık", 3),
-        ("▔  Üst Kenarlık", 4),
-        ("▏  Sol Kenarlık", 5),
-        ("▕  Sağ Kenarlık", 6),
-        ("═  Çift Alt Kenarlık", 7),
-        ("✕  Kenarlık Yok (Temizle)", 8),
+        ("Tüm Kenarlıklar", 0),
+        ("Dış Kenarlıklar", 1),
+        ("Kalın Dış Kenarlık", 2),
+        ("Alt Kenarlık", 3),
+        ("Üst Kenarlık", 4),
+        ("Sol Kenarlık", 5),
+        ("Sağ Kenarlık", 6),
+        ("Çift Alt Kenarlık", 7),
+        ("Kenarlık Yok (Temizle)", 8),
     ];
 
     for (label, id) in items {
-        if popup_action_row(ui, pal, label, 210.0).clicked() {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(210.0, 26.0), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
+        }
+        let icon_r = Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0));
+        let muted = Stroke::new(0.8_f32, pal.ribbon_border);
+        let active = Stroke::new(if id == 2 { 2.0_f32 } else { 1.4_f32 }, pal.text_primary);
+        let p = ui.painter();
+        p.rect_stroke(icon_r, 0.0, muted, egui::StrokeKind::Inside);
+        match id {
+            0 => {
+                p.rect_stroke(icon_r, 0.0, active, egui::StrokeKind::Inside);
+                p.line_segment([Pos2::new(icon_r.center().x, icon_r.min.y), Pos2::new(icon_r.center().x, icon_r.max.y)], active);
+                p.line_segment([Pos2::new(icon_r.min.x, icon_r.center().y), Pos2::new(icon_r.max.x, icon_r.center().y)], active);
+            }
+            1 | 2 => {
+                p.rect_stroke(icon_r, 0.0, active, egui::StrokeKind::Inside);
+            }
+            3 => { p.line_segment([icon_r.left_bottom(), icon_r.right_bottom()], active); }
+            4 => { p.line_segment([icon_r.left_top(), icon_r.right_top()], active); }
+            5 => { p.line_segment([icon_r.left_top(), icon_r.left_bottom()], active); }
+            6 => { p.line_segment([icon_r.right_top(), icon_r.right_bottom()], active); }
+            7 => {
+                p.line_segment([icon_r.left_bottom(), icon_r.right_bottom()], Stroke::new(1.1_f32, pal.text_primary));
+                p.line_segment(
+                    [Pos2::new(icon_r.min.x, icon_r.max.y - 2.6), Pos2::new(icon_r.max.x, icon_r.max.y - 2.6)],
+                    Stroke::new(1.1_f32, pal.text_primary),
+                );
+            }
+            _ => {
+                let xst = Stroke::new(1.3_f32, Color32::from_rgb(220, 82, 82));
+                p.line_segment([icon_r.min + Vec2::splat(2.5), icon_r.max - Vec2::splat(2.5)], xst);
+                p.line_segment(
+                    [Pos2::new(icon_r.max.x - 2.5, icon_r.min.y + 2.5), Pos2::new(icon_r.min.x + 2.5, icon_r.max.y - 2.5)],
+                    xst,
+                );
+            }
+        }
+        p.text(
+            Pos2::new(rect.min.x + 30.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            regular_font(11.5),
+            pal.text_primary,
+        );
+        if resp.clicked() {
             match id {
                 0 => state.apply_style_to_selection(|st| {
                     st.borders = CellBorders::all(BorderLine::Thin, col);
@@ -945,7 +999,7 @@ fn popup_action_row(ui: &mut Ui, pal: &ExcelPalette, label: &str, width: f32) ->
 
 fn hover_border_color(pal: &ExcelPalette) -> Color32 {
     if pal.dark {
-        Color32::from_rgb(86, 86, 86)
+        pal.input_border
     } else {
         Color32::from_rgb(182, 206, 192)
     }
@@ -1007,7 +1061,7 @@ fn draw_tab_button(
         painter.rect_filled(rect, CornerRadius::same(5), pal.excel_green);
     } else if resp.hovered() && !selected {
         let hover_bg = if pal.dark {
-            Color32::from_rgb(44, 49, 57)
+            pal.btn_hover_bg
         } else if light_title_bg {
             pal.btn_hover_bg
         } else {
@@ -1030,8 +1084,10 @@ fn draw_tab_button(
         } else {
             Color32::from_rgb(206, 212, 222)
         }
-    } else {
+    } else if selected {
         Color32::WHITE
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
     };
 
     painter.text(
@@ -1067,16 +1123,23 @@ fn top_icon_btn(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(5),
+        let dark_icon = (color.r() as u16 + color.g() as u16 + color.b() as u16) < 384;
+        let hover_fill = if dark_icon {
+            Color32::from_rgba_unmultiplied(
+                15,
+                23,
+                42,
+                if resp.is_pointer_button_down_on() { 30 } else { 16 },
+            )
+        } else {
             Color32::from_rgba_unmultiplied(
                 255,
                 255,
                 255,
                 if resp.is_pointer_button_down_on() { 44 } else { 26 },
-            ),
-        );
+            )
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(5), hover_fill);
     }
     paint_icon(ui.painter(), rect.shrink(4.0), icon, color, accent);
     resp.on_hover_text(tooltip)
@@ -1296,7 +1359,11 @@ fn small_row_btn(
         Vec2::splat(15.0),
     );
     paint_icon(painter, icon_rect, icon, col, acc);
-    painter.text(
+    let txt_clip = Rect::from_min_max(
+        Pos2::new(rect.min.x + 20.0, rect.min.y),
+        Pos2::new((rect.max.x - 3.0).max(rect.min.x + 21.0), rect.max.y),
+    );
+    painter.with_clip_rect(txt_clip).text(
         Pos2::new((rect.min.x + 22.0).round(), rect.center().y.round()),
         Align2::LEFT_CENTER,
         label,
@@ -1354,8 +1421,8 @@ fn split_icon_dropdown_btn(
         total_rect.max,
     );
 
-    let left_id = ui.id().with("split_l").with(total_rect.min.x as i32);
-    let right_id = ui.id().with("split_r").with(total_rect.min.x as i32);
+    let left_id = ui.id().with("split_l").with(main_tip);
+    let right_id = ui.id().with("split_r").with(main_tip);
     let left_resp = ui.interact(left_rect, left_id, Sense::click());
     let right_resp = ui.interact(right_rect, right_id, Sense::click());
 
@@ -1477,7 +1544,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             Icon::OpenFolder,
             "Dosya",
             "Aç",
-            true,
+            false,
             false,
             true,
             "XLSX, XLSM, XLSB, XLS, CSV, TSV, ODS aç (Ctrl+O)",
@@ -1540,8 +1607,8 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             Icon::PrintHtml,
             "Yazdır",
             "(Ctrl+P)",
-            false,
             state.print_dialog.open,
+            false,
             true,
             "MS Excel Yazdır penceresini aç (Yazıcı, Yönlendirme, Ölçeklendirme ve Canlı Baskı Önizleme — Ctrl+P)",
         )
@@ -1562,7 +1629,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            state.export_html_report_dialog();
+            state.export_html_report_dialog(false);
         }
     });
 
@@ -2761,11 +2828,11 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
                 false,
                 true,
                 114.0,
-                "Sayfa düzeni ayarlarıyla HTML/PDF baskı önizlemesini aç",
+                "Sayfa düzeni ayarlarıyla canlı baskı önizlemesini aç (Ctrl+P)",
             )
             .clicked()
             {
-                state.export_html_report_dialog();
+                state.open_print_dialog();
             }
         });
     });
@@ -2918,7 +2985,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "Sayıları Say",
                 false,
                 true,
-                96.0,
+                112.0,
                 "Canlı =SAY(...) formülü ekle",
             )
             .clicked()
@@ -2932,7 +2999,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 "En Büyük (Mak)",
                 false,
                 true,
-                96.0,
+                112.0,
                 "Canlı =MAK(...) formülü ekle",
             )
             .clicked()
@@ -3527,7 +3594,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     "Daralt",
                     false,
                     has_groups,
-                    46.0,
+                    66.0,
                     "Tüm gruplandırılmış satırları gizle (daralt)",
                 )
                 .clicked()
@@ -3542,7 +3609,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     "Aç",
                     false,
                     has_groups,
-                    46.0,
+                    50.0,
                     "Tüm gruplandırılmış satırları göster (genişlet)",
                 )
                 .clicked()
@@ -3709,9 +3776,15 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     ribbon_group(ui, pal, "Göster", |ui| {
         ui.vertical(|ui| {
             ui.add_space(2.0);
-            ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri");
-            ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu");
-            ui.checkbox(&mut state.show_headers, "Başlıklar");
+            if ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri").changed() {
+                state.settings.show_gridlines = state.show_gridlines;
+            }
+            if ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu").changed() {
+                state.settings.show_formula_bar = state.show_formula_bar;
+            }
+            if ui.checkbox(&mut state.show_headers, "Başlıklar").changed() {
+                state.settings.show_headers = state.show_headers;
+            }
         });
     });
 
@@ -3729,7 +3802,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            state.zoom = (state.zoom + 0.1).min(1.8);
+            state.zoom = (state.zoom + 0.1).min(2.5);
         }
         if big_btn(
             ui,
@@ -3744,7 +3817,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         )
         .clicked()
         {
-            state.zoom = (state.zoom - 0.1).max(0.6);
+            state.zoom = (state.zoom - 0.1).max(0.5);
         }
         if big_btn(
             ui,

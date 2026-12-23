@@ -20,6 +20,12 @@ pub enum ExcelPrintScope {
     ActiveSheet,
     EntireWorkbook,
     Selection((usize, usize, usize, usize)),
+    /// Filtreli/sıralı sayfalarda kullanıcının gerçekten seçtiği fiziksel satırların kesin listesi.
+    SelectionRows {
+        phys_rows: Vec<usize>,
+        c0: usize,
+        c1: usize,
+    },
     SelectedSheets(Vec<usize>),
 }
 
@@ -48,6 +54,10 @@ pub struct ExcelPrintOptions {
     pub selected_pages: Option<Vec<usize>>,
     /// Sayfa başına satır sayısı (0 ise yönlendirmeye göre otomatik: Dikey 26, Yatay 18).
     pub rows_per_page: usize,
+    /// Kopya sayısı (`1..=99`; 1'den büyükse harmanlanmış kopyalar olarak basılır).
+    pub copies: u32,
+    /// Seçili hedef yazıcı adı (bilgilendirme / çıktı başlığı için).
+    pub printer_name: String,
 }
 
 impl Default for ExcelPrintOptions {
@@ -65,6 +75,8 @@ impl Default for ExcelPrintOptions {
             auto_print: false,
             selected_pages: None,
             rows_per_page: 0,
+            copies: 1,
+            printer_name: String::new(),
         }
     }
 }
@@ -232,11 +244,72 @@ pub fn compute_sheet_used_bounds(sheet: &Sheet) -> Option<(usize, usize, usize, 
         }
     }
 
+    // Birleştirilmiş hücrelerin sağ/alt uçlarını da kullanılan alana dahil et (A1:F1 gibi birleştirmeler kırpılmasın!)
+    for &(mr0, mc0, mr1, mc1) in &sheet.merged_ranges {
+        let r0 = (mr0 as usize).min(sheet.row_count.saturating_sub(1));
+        let r1 = (mr1 as usize).min(sheet.row_count.saturating_sub(1));
+        let c0 = (mc0 as usize).min(sheet.col_count().saturating_sub(1));
+        let c1 = (mc1 as usize).min(sheet.col_count().saturating_sub(1));
+        if sheet.row_count > 0 && sheet.col_count() > 0 {
+            found = true;
+            min_r = min_r.min(r0);
+            max_r = max_r.max(r1);
+            min_c = min_c.min(c0);
+            max_c = max_c.max(c1);
+        }
+    }
+
     if found {
         Some((min_r, min_c, max_r, max_c))
     } else {
         None
     }
+}
+
+/// Kağıt boyutu, yönlendirme, kenar boşluğu ve üst/alt bilgi rezervine göre sayfa başına satır & sütun kapasitesini hesaplar.
+pub fn compute_sheet_page_capacity(
+    ps: &anvilgrid_core::PageSetup,
+    opts: &ExcelPrintOptions,
+    multi_sheet: bool,
+) -> (usize, usize) {
+    let (raw_w_mm, raw_h_mm) = match ps.paper_size {
+        anvilgrid_core::PaperSize::A3 => (297.0_f32, 420.0_f32),
+        anvilgrid_core::PaperSize::Letter => (215.9_f32, 279.4_f32),
+        anvilgrid_core::PaperSize::A4 => (210.0_f32, 297.0_f32),
+    };
+    let (w_mm, h_mm) = if ps.landscape {
+        (raw_h_mm, raw_w_mm)
+    } else {
+        (raw_w_mm, raw_h_mm)
+    };
+    let margin_mm = ps.margin_preset.css_mm() as f32;
+    let usable_w_pt = ((w_mm - margin_mm * 2.0) * 2.8346).max(160.0);
+    let usable_h_pt = ((h_mm - margin_mm * 2.0) * 2.8346).max(160.0);
+
+    let mut reserve_h = 46.0_f32;
+    if !opts.header_text.trim().is_empty() {
+        reserve_h += 24.0;
+    }
+    if !opts.footer_text.trim().is_empty() {
+        reserve_h += 24.0;
+    }
+    if opts.print_headers {
+        reserve_h += 22.0;
+    }
+    if multi_sheet {
+        reserve_h += 22.0;
+    }
+    let row_pitch_pt = if ps.landscape { 26.5_f32 } else { 28.0_f32 };
+    let rpp = ((usable_h_pt - reserve_h).max(110.0) / row_pitch_pt)
+        .round()
+        .clamp(6.0, 80.0) as usize;
+
+    let reserve_w = if opts.print_headers { 32.0_f32 } else { 0.0 };
+    let col_pitch_pt = if ps.landscape { 96.0_f32 } else { 98.0_f32 };
+    let cpp = ((usable_w_pt - reserve_w).max(140.0) / col_pitch_pt)
+        .round()
+        .clamp(2.0, 24.0) as usize;
+    (rpp, cpp)
 }
 
 /// Çalışma kitabı ve yazdırma ayarlarına göre tüm baskı sayfalarını kesin olarak planlar.
@@ -260,11 +333,14 @@ pub fn build_excel_print_pages(
                 valid
             }
         }
-        ExcelPrintScope::ActiveSheet | ExcelPrintScope::Selection(_) => {
+        ExcelPrintScope::ActiveSheet
+        | ExcelPrintScope::Selection(_)
+        | ExcelPrintScope::SelectionRows { .. } => {
             vec![active_sheet_idx.min(wb.sheets.len().saturating_sub(1))]
         }
     };
 
+    let multi_sheet = target_sheets.len() > 1;
     let mut all_pages: Vec<ExcelPrintPagePlan> = Vec::new();
     let mut global_page = 1usize;
 
@@ -274,13 +350,22 @@ pub fn build_excel_print_pages(
         let col_count = sheet.col_count().max(1);
         let default_cols = if ps.landscape { 10 } else { 7 };
 
-        let (pa_r0, pa_c0, pa_r1, pa_c1, is_blank_sheet) = match &opts.scope {
+        let (pa_r0, pa_c0, pa_r1, pa_c1, is_blank_sheet, explicit_rows) = match &opts.scope {
             ExcelPrintScope::Selection((r0, c0, r1, c1)) => (
                 *r0,
                 (*c0).min(col_count - 1),
                 *r1,
                 (*c1).min(col_count - 1),
                 false,
+                None,
+            ),
+            ExcelPrintScope::SelectionRows { phys_rows, c0, c1 } => (
+                0,
+                (*c0).min(col_count - 1),
+                0,
+                (*c1).min(col_count - 1),
+                false,
+                Some(phys_rows.clone()),
             ),
             _ => match ps.print_area {
                 Some((r0, c0, r1, c1)) => (
@@ -289,10 +374,11 @@ pub fn build_excel_print_pages(
                     r1,
                     c1.min(col_count - 1),
                     false,
+                    None,
                 ),
                 None => match compute_sheet_used_bounds(sheet) {
-                    Some((_mr0, _mc0, mr1, mc1)) => (0, 0, mr1, mc1.min(col_count - 1), false),
-                    None => (0, 0, 0, default_cols.min(col_count) - 1, true),
+                    Some((_mr0, _mc0, mr1, mc1)) => (0, 0, mr1, mc1.min(col_count - 1), false, None),
+                    None => (0, 0, 0, default_cols.min(col_count) - 1, true, None),
                 },
             },
         };
@@ -321,25 +407,33 @@ pub fn build_excel_print_pages(
             continue;
         }
 
-        let vis_total = if opts.visible_only {
-            sheet.filter.visible_row_count(sheet.row_count)
-        } else {
-            sheet.row_count
-        };
         let mut sheet_phys_rows: Vec<usize> = Vec::new();
-        for vr in 0..vis_total {
-            let pr = if opts.visible_only {
-                match sheet.filter.physical_row(vr) {
-                    Some(p) => p,
-                    None => continue,
+        if let Some(exp) = explicit_rows {
+            for pr in exp {
+                if pr < sheet.row_count && (!opts.visible_only || !sheet.is_row_hidden(pr)) {
+                    sheet_phys_rows.push(pr);
                 }
-            } else {
-                vr
-            };
-            if pr < pa_r0 || pr > pa_r1 || (opts.visible_only && sheet.is_row_hidden(pr)) {
-                continue;
             }
-            sheet_phys_rows.push(pr);
+        } else {
+            let vis_total = if opts.visible_only {
+                sheet.filter.visible_row_count(sheet.row_count)
+            } else {
+                sheet.row_count
+            };
+            for vr in 0..vis_total {
+                let pr = if opts.visible_only {
+                    match sheet.filter.physical_row(vr) {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                } else {
+                    vr
+                };
+                if pr < pa_r0 || pr > pa_r1 || (opts.visible_only && sheet.is_row_hidden(pr)) {
+                    continue;
+                }
+                sheet_phys_rows.push(pr);
+            }
         }
 
         if sheet_phys_rows.is_empty() {
@@ -357,14 +451,13 @@ pub fn build_excel_print_pages(
             continue;
         }
 
+        let (dyn_rpp, dyn_cpp) = compute_sheet_page_capacity(ps, opts, multi_sheet);
         let rpp = if opts.scaling == ExcelPrintScaling::FitSheetOnePage {
             sheet_phys_rows.len().max(1)
         } else if opts.rows_per_page > 0 {
             opts.rows_per_page
-        } else if ps.landscape {
-            18
         } else {
-            26
+            dyn_rpp
         };
 
         let mut chunks: Vec<(Vec<usize>, bool)> = Vec::new();
@@ -391,7 +484,7 @@ pub fn build_excel_print_pages(
 
         let col_chunks: Vec<Vec<usize>> = match opts.scaling {
             ExcelPrintScaling::NoScaling => {
-                let cols_per_page = if ps.landscape { 8 } else { 5 };
+                let cols_per_page = dyn_cpp;
                 if vis_cols.len() > cols_per_page {
                     vis_cols.chunks(cols_per_page).map(|c| c.to_vec()).collect()
                 } else {
@@ -463,6 +556,8 @@ pub fn export_sheet_html(
         auto_print: false,
         selected_pages: None,
         rows_per_page: 0,
+        copies: 1,
+        printer_name: String::new(),
     };
     export_excel_print_html(wb, sheet_idx, path, &opts)
 }
@@ -476,10 +571,6 @@ pub fn export_excel_print_html(
     path: &Path,
     opts: &ExcelPrintOptions,
 ) -> Result<usize, IoError> {
-    let active = &wb.sheets[sheet_idx];
-    let file = File::create(path)?;
-    let mut w = BufWriter::with_capacity(64 * 1024, file);
-
     let all_pages = build_excel_print_pages(wb, sheet_idx, opts);
     let total_plan_pages = all_pages.len();
     let selected_set: Option<BTreeSet<usize>> = opts
@@ -496,29 +587,70 @@ pub fn export_excel_print_html(
         })
         .collect();
 
-    let title = escape_html(&active.name);
-    let ps = &active.page_setup;
+    let file = File::create(path)?;
+    let mut w = BufWriter::with_capacity(64 * 1024, file);
+
+    // Çoklu sayfa / seçili sayfalarda başlık ve varsayılan kağıt ayarını ilk basılacak sayfadan al!
+    let primary_sheet_idx = pages_to_emit
+        .first()
+        .map(|p| p.sheet_idx)
+        .unwrap_or(sheet_idx)
+        .min(wb.sheets.len().saturating_sub(1));
+    let primary_sheet = &wb.sheets[primary_sheet_idx];
+    let title = escape_html(&primary_sheet.name);
+    let ps = &primary_sheet.page_setup;
     let orient = if ps.landscape { "landscape" } else { "portrait" };
     let paper = ps.paper_size.css_name();
     let margin_mm = ps.margin_preset.css_mm();
-    let cell_border = if opts.print_gridlines {
-        "1px solid #d4d8dd"
-    } else {
-        "1px solid transparent"
-    };
     let table_width = match opts.scaling {
         ExcelPrintScaling::NoScaling => "auto",
         ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => "100%",
     };
+    let max_cols_emitted = pages_to_emit
+        .iter()
+        .map(|p| p.vis_cols.len())
+        .max()
+        .unwrap_or(1);
     let table_font = match opts.scaling {
-        ExcelPrintScaling::FitSheetOnePage => "10.5px",
-        _ => "12px",
+        ExcelPrintScaling::FitSheetOnePage => {
+            let max_rows = pages_to_emit
+                .iter()
+                .map(|p| p.phys_rows.len())
+                .max()
+                .unwrap_or(1);
+            if max_rows > 55 || max_cols_emitted > 14 {
+                "8px"
+            } else if max_rows > 35 || max_cols_emitted > 10 {
+                "9.2px"
+            } else {
+                "10.5px"
+            }
+        }
+        ExcelPrintScaling::FitAllColumnsOnePage => {
+            if max_cols_emitted > 14 {
+                "8.5px"
+            } else if max_cols_emitted > 9 {
+                "10px"
+            } else {
+                "11.5px"
+            }
+        }
+        ExcelPrintScaling::NoScaling => "11.5px",
     };
-    let bw_css = if opts.black_and_white {
-        "filter: grayscale(100%) contrast(1.12);"
-    } else {
-        ""
+    let cell_pad = match opts.scaling {
+        ExcelPrintScaling::FitSheetOnePage => "2px 4px",
+        ExcelPrintScaling::FitAllColumnsOnePage if max_cols_emitted > 10 => "3px 5px",
+        _ => "3px 7px",
     };
+    let cell_wrap = match opts.scaling {
+        ExcelPrintScaling::NoScaling => "pre-wrap",
+        ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => "pre-wrap",
+    };
+    let table_layout = match opts.scaling {
+        ExcelPrintScaling::NoScaling => "auto",
+        ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => "auto",
+    };
+    let copies = opts.copies.clamp(1, 99);
     let page_badge = match &opts.selected_pages {
         Some(sel) if !sel.is_empty() => format!(
             "Seçili Sayfalar: {} ({}/{})",
@@ -528,13 +660,67 @@ pub fn export_excel_print_html(
         ),
         _ => format!("{} Sayfa", pages_to_emit.len()),
     };
+    let copy_badge = if copies > 1 {
+        format!(" · {} Kopya", copies)
+    } else {
+        String::new()
+    };
+    let printer_badge = if !opts.printer_name.trim().is_empty() {
+        format!(" · Yazıcı: {}", escape_html(opts.printer_name.trim()))
+    } else {
+        String::new()
+    };
     let setup_badge = format!(
-        "{} · {} · Kenar: {} · {}",
+        "{} · {} · Kenar: {} · {}{}{}",
         ps.paper_size.label(),
         if ps.landscape { "Yatay" } else { "Dikey" },
         ps.margin_preset.label(),
-        page_badge
+        page_badge,
+        copy_badge,
+        printer_badge
     );
+    // Çoklu çalışma sayfası baskısında her sayfanın kendi Dikey/Yatay/Kağıt/Kenar/Kılavuz ayarı için isimli @page kuralları
+    let mut per_sheet_page_css = String::new();
+    let distinct_sheets: BTreeSet<usize> = pages_to_emit.iter().map(|p| p.sheet_idx).collect();
+    for &si in &distinct_sheets {
+        let sps = &wb.sheets[si].page_setup;
+        let so = if sps.landscape { "landscape" } else { "portrait" };
+        let use_gl = if distinct_sheets.len() > 1 {
+            sps.print_gridlines
+        } else {
+            opts.print_gridlines
+        };
+        let gl_border = if use_gl {
+            "1px solid #d4d8dd"
+        } else {
+            "1px solid transparent"
+        };
+        per_sheet_page_css.push_str(&format!(
+            "  @page sheet_{si} {{ size: {} {}; margin: {}mm; }}\n  section[data-sheet=\"{si}\"] {{ page: sheet_{si}; }}\n  section[data-sheet=\"{si}\"] td, section[data-sheet=\"{si}\"] th {{ border: {gl_border}; }}\n",
+            sps.paper_size.css_name(),
+            so,
+            sps.margin_preset.css_mm()
+        ));
+    }
+    let default_border = if opts.print_gridlines {
+        "1px solid #d4d8dd"
+    } else {
+        "1px solid transparent"
+    };
+    let fit_one_page_flag = opts.scaling == ExcelPrintScaling::FitSheetOnePage;
+    let (fit_w_mm, fit_h_mm) = match ps.paper_size {
+        anvilgrid_core::PaperSize::A3 => (297.0_f32, 420.0_f32),
+        anvilgrid_core::PaperSize::Letter => (215.9_f32, 279.4_f32),
+        anvilgrid_core::PaperSize::A4 => (210.0_f32, 297.0_f32),
+    };
+    let (fit_pw, fit_ph) = if ps.landscape {
+        (fit_h_mm, fit_w_mm)
+    } else {
+        (fit_w_mm, fit_h_mm)
+    };
+    let usable_px_w = ((fit_pw - margin_mm as f32 * 2.0) * 3.7795).max(320.0);
+    let usable_px_h = ((fit_ph - margin_mm as f32 * 2.0) * 3.7795).max(320.0);
+
     writeln!(
         w,
         r#"<!DOCTYPE html>
@@ -544,26 +730,27 @@ pub fn export_excel_print_html(
 <title>{title} — AnvilGrid Yazdır</title>
 <style>
   @page {{ size: {paper} {orient}; margin: {margin_mm}mm; }}
-  body {{ font-family: 'Segoe UI', Calibri, Arial, sans-serif; margin: 18px; color: #1b1b1b; background: #fff; {bw_css} }}
+{per_sheet_page_css}  * {{ -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; box-sizing: border-box; }}
+  body {{ font-family: 'Segoe UI', Calibri, Arial, sans-serif; margin: 18px; color: #1b1b1b; background: #fff; }}
   .toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding: 8px 14px; background: #f3f6f4; border: 1px solid #d4dfd8; border-radius: 8px; }}
   .toolbar h1 {{ font-size: 15px; margin: 0; color: #107C41; }}
   .badge {{ font-size: 12px; color: #52606d; margin-left: 10px; font-weight: 500; }}
   .btn {{ background: #107C41; color: #fff; border: none; padding: 7px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }}
   .btn:hover {{ background: #0d6234; }}
-  .print-hdr {{ font-size: 11px; color: #475569; text-align: right; margin-bottom: 6px; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px; }}
-  .print-ftr {{ font-size: 10.5px; color: #64748b; text-align: center; margin-top: 8px; border-top: 1px solid #e2e8f0; padding-top: 3px; }}
+  .print-hdr {{ font-size: 11px; color: #475569; text-align: right; margin-bottom: 5px; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px; }}
+  .print-ftr {{ font-size: 10.5px; color: #64748b; text-align: center; margin-top: 6px; border-top: 1px solid #e2e8f0; padding-top: 3px; }}
   .page-sheet {{ margin-bottom: 16px; }}
   .page-break {{ page-break-before: always; break-before: page; }}
-  .sheet-title {{ font-size: 13px; font-weight: 700; color: #107C41; margin: 4px 0 6px 0; }}
-  table {{ border-collapse: collapse; width: {table_width}; font-size: {table_font}; }}
+  .sheet-title {{ font-size: 12.5px; font-weight: 700; color: #107C41; margin: 3px 0 5px 0; }}
+  table {{ border-collapse: collapse; width: {table_width}; table-layout: {table_layout}; font-size: {table_font}; }}
   thead {{ display: table-header-group; }}
-  td, th {{ border: {cell_border}; padding: 4px 8px; white-space: nowrap; }}
-  th.xl-hdr {{ background: #f1f5f9; color: #334155; font-weight: 600; text-align: center; border: 1px solid #cbd5e1; }}
+  td, th {{ border: {default_border}; padding: {cell_pad}; white-space: {cell_wrap}; overflow-wrap: anywhere; line-height: 1.25; }}
+  th.xl-hdr {{ background: #f1f5f9; color: #334155; font-weight: 600; text-align: center; border: 1px solid #cbd5e1 !important; white-space: nowrap; }}
   @media print {{
     .toolbar {{ display: none !important; }}
     body {{ margin: 0; }}
     .page-sheet {{ margin-bottom: 0; }}
-    tr {{ page-break-inside: avoid; }}
+    tr {{ page-break-inside: avoid; break-inside: avoid; }}
   }}
 </style>
 </head>
@@ -579,10 +766,11 @@ pub fn export_excel_print_html(
     let mut cf_caches: std::collections::HashMap<usize, CondFormatCache> =
         std::collections::HashMap::new();
 
-    let distinct_sheets: BTreeSet<usize> = pages_to_emit.iter().map(|p| p.sheet_idx).collect();
     let multi_sheet = distinct_sheets.len() > 1;
+    let mut emit_seq = 0usize;
 
-    for (emit_i, page) in pages_to_emit.iter().enumerate() {
+    for copy_i in 0..copies {
+      for page in &pages_to_emit {
         let sheet = &wb.sheets[page.sheet_idx];
         if !sheet.cond_formats.is_empty() && !cf_caches.contains_key(&page.sheet_idx) {
             cf_caches.insert(
@@ -592,15 +780,19 @@ pub fn export_excel_print_html(
         }
         let cf_cache = cf_caches.get(&page.sheet_idx);
 
-        let cls = if emit_i > 0 {
+        let cls = if emit_seq > 0 {
             "page-sheet page-break"
         } else {
             "page-sheet"
         };
+        emit_seq += 1;
         writeln!(
             w,
-            "<section class=\"{}\" data-page=\"{}\">",
-            cls, page.global_page_num
+            "<section class=\"{}\" data-page=\"{}\" data-sheet=\"{}\" data-copy=\"{}\">",
+            cls,
+            page.global_page_num,
+            page.sheet_idx,
+            copy_i + 1
         )?;
 
         if !opts.header_text.trim().is_empty() {
@@ -620,50 +812,91 @@ pub fn export_excel_print_html(
             )?;
         }
 
-        writeln!(w, "<table>")?;
-        if opts.print_headers {
-            writeln!(w, "<thead><tr><th class=\"xl-hdr\"></th>")?;
-            for &c in &page.vis_cols {
-                write!(
-                    w,
-                    "<th class=\"xl-hdr\">{}</th>",
-                    anvilgrid_core::col_index_to_letters(c)
-                )?;
-            }
-            writeln!(w, "</tr></thead>")?;
-        }
+        // Boş sayfa + kılavuz çizgisi açıksa önizlemeyle birebir uyumlu boş kılavuz satırları yaz
+        let use_page_gl = if multi_sheet {
+            sheet.page_setup.print_gridlines
+        } else {
+            opts.print_gridlines
+        };
 
-        writeln!(w, "<tbody>")?;
-        for &pr in &page.phys_rows {
+        // Birleştirilmiş hücreleri bu sayfanın kesin (r_pos, c_pos) dilimine kırparak tablo kaymasını %100 önle!
+        let row_len = page.phys_rows.len();
+        let col_len = page.vis_cols.len();
+        let mut rendered_skip: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+
+        let write_row_cells = |w: &mut BufWriter<File>,
+                               r_pos: usize,
+                               pr: usize,
+                               rendered_skip: &mut std::collections::HashSet<(usize, usize)>,
+                               cell_buf: &mut String|
+         -> Result<(), IoError> {
             writeln!(w, "<tr>")?;
             if opts.print_headers {
                 write!(w, "<th class=\"xl-hdr\">{}</th>", pr + 1)?;
             }
-            for &c in &page.vis_cols {
+            for (c_pos, &c) in page.vis_cols.iter().enumerate() {
+                if rendered_skip.contains(&(r_pos, c_pos)) {
+                    continue;
+                }
                 let mut span_attr = String::new();
+                let mut src_r = pr;
+                let mut src_c = c;
                 if let Some((mr0, mc0, mr1, mc1)) = sheet.find_merge(pr, c) {
-                    if pr != mr0 as usize || c != mc0 as usize {
-                        continue;
+                    let mr0 = mr0 as usize;
+                    let mc0 = mc0 as usize;
+                    let mr1 = mr1 as usize;
+                    let mc1 = mc1 as usize;
+                    // Yatay yayılım: bu sayfa diliminde [mc0..=mc1] içinde kalan ardışık sütun sayısı
+                    let mut cs = 1usize;
+                    while c_pos + cs < col_len {
+                        let nc = page.vis_cols[c_pos + cs];
+                        if nc >= mc0 && nc <= mc1 {
+                            cs += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    let rs = mr1 - mr0 + 1;
-                    let cs = mc1 - mc0 + 1;
+                    // Dikey yayılım: yinelenen başlık satırında (r_pos == 0 && has_repeated_header)
+                    // asla veri satırlarına taşma yapma!
+                    let mut rs = 1usize;
+                    if !(r_pos == 0 && page.has_repeated_header) {
+                        while r_pos + rs < row_len {
+                            let nr = page.phys_rows[r_pos + rs];
+                            if nr >= mr0 && nr <= mr1 {
+                                rs += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    for dr in 0..rs {
+                        for dc in 0..cs {
+                            if dr != 0 || dc != 0 {
+                                rendered_skip.insert((r_pos + dr, c_pos + dc));
+                            }
+                        }
+                    }
                     if rs > 1 {
                         span_attr.push_str(&format!(" rowspan=\"{}\"", rs));
                     }
                     if cs > 1 {
                         span_attr.push_str(&format!(" colspan=\"{}\"", cs));
                     }
+                    // Bölünmüş birleştirmede bu sayfadaki ilk görünür parça kaynak değer/stili gösterir
+                    src_r = mr0;
+                    src_c = mc0;
                 }
 
-                sheet.format_cell_into(pr, c, &wb.string_pool, &wb.style_table, &mut cell_buf);
-                let sid = sheet.get_style_id(pr, c);
+                sheet.format_cell_into(src_r, src_c, &wb.string_pool, &wb.style_table, cell_buf);
+                let sid = sheet.get_style_id(src_r, src_c);
                 let st = wb.style_table.get(sid);
 
                 let mut bg = st.bg_color;
                 let mut fg = st.font_color;
                 if let Some(cache) = cf_cache {
-                    let num_val = sheet.columns.get(c).and_then(|col| col.get_numeric(pr));
-                    let vis = cache.evaluate_cell(sheet, pr, c, num_val, &cell_buf);
+                    let num_val = sheet.columns.get(src_c).and_then(|col| col.get_numeric(src_r));
+                    let vis = cache.evaluate_cell(sheet, src_r, src_c, num_val, cell_buf);
                     if vis.bg_color.is_some() {
                         bg = vis.bg_color;
                     }
@@ -673,7 +906,15 @@ pub fn export_excel_print_html(
                 }
 
                 let mut css = String::new();
-                if !opts.black_and_white {
+                if opts.black_and_white {
+                    // Vektör keskinliğini koruyan saf gri tonlama (Chromium bitmap rasterizasyonu yapmaz!)
+                    if let Some(bgc) = bg {
+                        let lum = ((bgc.r as u16 * 3 + bgc.g as u16 * 6 + bgc.b as u16) / 10) as u8;
+                        let soft = lum.max(228);
+                        css.push_str(&format!("background:#{:02X}{:02X}{:02X};", soft, soft, soft));
+                    }
+                    css.push_str("color:#111111;");
+                } else {
                     if let Some(bgc) = bg {
                         css.push_str(&format!(
                             "background:#{:02X}{:02X}{:02X};",
@@ -695,8 +936,8 @@ pub fn export_excel_print_html(
                 }
                 let is_num = sheet
                     .columns
-                    .get(c)
-                    .and_then(|col| col.get_numeric(pr))
+                    .get(src_c)
+                    .and_then(|col| col.get_numeric(src_r))
                     .is_some();
                 match st.h_align {
                     HAlign::Center => css.push_str("text-align:center;"),
@@ -721,7 +962,7 @@ pub fn export_excel_print_html(
                         ("right", st.borders.right),
                     ] {
                         if let Some(spec) = border_css(line, &bc) {
-                            css.push_str(&format!("border-{}:{};", side, spec));
+                            css.push_str(&format!("border-{}:{} !important;", side, spec));
                         }
                     }
                 }
@@ -731,21 +972,92 @@ pub fn export_excel_print_html(
                 } else {
                     format!(" style=\"{}\"", css)
                 };
-                write!(w, "<td{span_attr}{style_attr}>{}</td>", escape_html(&cell_buf))?;
+                write!(w, "<td{span_attr}{style_attr}>{}</td>", escape_html(cell_buf))?;
             }
             writeln!(w, "</tr>")?;
-            total_rows_written += 1;
+            Ok(())
+        };
+
+        // 1. satır yineleme etkinse başlık satırını `<thead>` içine koy (tarayıcı taşmasında dahi başlık tekrarlanır!)
+        let header_row_in_thead =
+            opts.repeat_header_row && !page.phys_rows.is_empty() && (page.has_repeated_header || page.total_in_sheet > 1);
+
+        writeln!(w, "<table>")?;
+        if opts.print_headers || header_row_in_thead {
+            writeln!(w, "<thead>")?;
+            if opts.print_headers {
+                writeln!(w, "<tr><th class=\"xl-hdr\"></th>")?;
+                for &c in &page.vis_cols {
+                    write!(
+                        w,
+                        "<th class=\"xl-hdr\">{}</th>",
+                        anvilgrid_core::col_index_to_letters(c)
+                    )?;
+                }
+                writeln!(w, "</tr>")?;
+            }
+            if header_row_in_thead {
+                let pr0 = page.phys_rows[0];
+                write_row_cells(&mut w, 0, pr0, &mut rendered_skip, &mut cell_buf)?;
+                total_rows_written += 1;
+            }
+            writeln!(w, "</thead>")?;
+        }
+
+        writeln!(w, "<tbody>")?;
+        if page.phys_rows.is_empty() {
+            if use_page_gl {
+                let blank_rows = if sheet.page_setup.landscape { 12 } else { 18 };
+                for ri in 0..blank_rows {
+                    writeln!(w, "<tr>")?;
+                    if opts.print_headers {
+                        write!(w, "<th class=\"xl-hdr\">{}</th>", ri + 1)?;
+                    }
+                    for _ in &page.vis_cols {
+                        write!(w, "<td>&nbsp;</td>")?;
+                    }
+                    writeln!(w, "</tr>")?;
+                }
+            }
+        } else {
+            let start_pos = if header_row_in_thead { 1 } else { 0 };
+            for (offset, &pr) in page.phys_rows[start_pos..].iter().enumerate() {
+                let r_pos = start_pos + offset;
+                write_row_cells(&mut w, r_pos, pr, &mut rendered_skip, &mut cell_buf)?;
+                total_rows_written += 1;
+            }
         }
         writeln!(w, "</tbody></table>")?;
 
-        if !opts.footer_text.trim().is_empty() {
+        let footer_txt = opts.footer_text.trim();
+        let page_num_footer = if total_plan_pages > 1 {
+            format!("Sayfa {} / {}", page.global_page_num, total_plan_pages)
+        } else {
+            String::new()
+        };
+        let combined_footer = match (footer_txt.is_empty(), page_num_footer.is_empty()) {
+            (false, false) => format!("{} — {}", footer_txt, page_num_footer),
+            (false, true) => footer_txt.to_string(),
+            (true, false) => page_num_footer,
+            (true, true) => String::new(),
+        };
+        if !combined_footer.is_empty() {
             writeln!(
                 w,
                 "<div class=\"print-ftr\">{}</div>",
-                escape_html(opts.footer_text.trim())
+                escape_html(&combined_footer)
             )?;
         }
         writeln!(w, "</section>")?;
+      }
+    }
+
+    if fit_one_page_flag {
+        writeln!(
+            w,
+            "<script>(function(){{function fit(){{var maxW={:.1},maxH={:.1};document.querySelectorAll('section.page-sheet').forEach(function(s){{s.style.zoom='1';var w=s.scrollWidth||1,h=s.scrollHeight||1;var k=Math.min(1,maxW/w,maxH/h);if(k<0.99){{s.style.zoom=k.toFixed(3);}}}});}}window.addEventListener('load',fit);window.addEventListener('beforeprint',fit);}})();</script>",
+            usable_px_w, usable_px_h
+        )?;
     }
 
     if opts.auto_print {

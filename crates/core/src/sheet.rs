@@ -530,23 +530,77 @@ impl Sheet {
             s.reorder(&perm);
         }
 
-        if !self.formulas.is_empty() {
-            let mut inv = vec![0u32; self.row_count];
-            for (new_r, &old_r) in perm.iter().enumerate() {
-                inv[old_r as usize] = new_r as u32;
-            }
-            let old_formulas = std::mem::take(&mut self.formulas);
-            for ((r, c), f) in old_formulas {
-                if (r as usize) < inv.len() {
-                    self.formulas.insert((inv[r as usize], c), f);
-                }
-            }
-        }
+        self.remap_row_metadata_on_sort(&perm);
 
         self.filter.sort_state = Some((col, ascending));
         if self.filter.has_active_rules() {
             self.filter
                 .recompute(self.row_count, &self.columns, &self.styles, pool, style_table);
+        }
+    }
+
+    /// Sıralama sonrası (`perm[new_r] = old_r`) formüllerin göreceli satır başvurularını yeni
+    /// konumlarına göre kaydırır ve satır yüksekliği / gizli satır / yorum / köprü metaverilerini taşır.
+    pub fn remap_row_metadata_on_sort(&mut self, perm: &[u32]) {
+        if self.formulas.is_empty()
+            && self.row_heights.is_empty()
+            && self.hidden_rows.is_empty()
+            && self.comments.is_empty()
+            && self.hyperlinks.is_empty()
+        {
+            return;
+        }
+        let mut inv = vec![0u32; self.row_count];
+        for (new_r, &old_r) in perm.iter().enumerate() {
+            if (old_r as usize) < inv.len() {
+                inv[old_r as usize] = new_r as u32;
+            }
+        }
+        if !self.formulas.is_empty() {
+            let old_formulas = std::mem::take(&mut self.formulas);
+            for ((r, c), f) in old_formulas {
+                if let Some(&nr) = inv.get(r as usize) {
+                    let delta = nr as isize - r as isize;
+                    let shifted = if delta != 0 {
+                        shift_formula_relative_rows(&f, delta)
+                    } else {
+                        f
+                    };
+                    self.formulas.insert((nr, c), shifted);
+                }
+            }
+        }
+        if !self.row_heights.is_empty() {
+            let old = std::mem::take(&mut self.row_heights);
+            for (r, h) in old {
+                if let Some(&nr) = inv.get(r as usize) {
+                    self.row_heights.insert(nr, h);
+                }
+            }
+        }
+        if !self.hidden_rows.is_empty() {
+            let old = std::mem::take(&mut self.hidden_rows);
+            for r in old {
+                if let Some(&nr) = inv.get(r as usize) {
+                    self.hidden_rows.insert(nr);
+                }
+            }
+        }
+        if !self.comments.is_empty() {
+            let old = std::mem::take(&mut self.comments);
+            for ((r, c), txt) in old {
+                if let Some(&nr) = inv.get(r as usize) {
+                    self.comments.insert((nr, c), txt);
+                }
+            }
+        }
+        if !self.hyperlinks.is_empty() {
+            let old = std::mem::take(&mut self.hyperlinks);
+            for ((r, c), url) in old {
+                if let Some(&nr) = inv.get(r as usize) {
+                    self.hyperlinks.insert((nr, c), url);
+                }
+            }
         }
     }
 
@@ -1012,6 +1066,7 @@ impl Workbook {
         copy.name = cand;
         let new_idx = idx + 1;
         self.sheets.insert(new_idx, copy);
+        self.undo_stack.remap_on_sheet_inserted(new_idx);
         self.active_sheet = new_idx;
         self.dirty = true;
         Some(new_idx)
@@ -1026,6 +1081,7 @@ impl Workbook {
         let dest = target as usize;
         let s = self.sheets.remove(idx);
         self.sheets.insert(dest, s);
+        self.undo_stack.remap_on_sheet_moved(idx, dest);
         self.active_sheet = dest;
         self.dirty = true;
         Some(dest)
@@ -1037,6 +1093,7 @@ impl Workbook {
             return false;
         }
         self.sheets.remove(idx);
+        self.undo_stack.remap_on_sheet_deleted(idx);
         if self.active_sheet >= self.sheets.len() {
             self.active_sheet = self.sheets.len() - 1;
         }
@@ -1054,8 +1111,15 @@ impl Workbook {
     }
 
     pub fn add_sheet(&mut self, name: Option<String>) -> usize {
-        let idx = self.sheets.len() + 1;
-        let final_name = name.unwrap_or_else(|| format!("Sayfa{}", idx));
+        let final_name = name.unwrap_or_else(|| {
+            let mut n = self.sheets.len() + 1;
+            let mut cand = format!("Sayfa{}", n);
+            while self.sheets.iter().any(|s| s.name == cand) {
+                n += 1;
+                cand = format!("Sayfa{}", n);
+            }
+            cand
+        });
         let mut sheet = Sheet::new(final_name);
         sheet.ensure_dimensions(100, 26);
         self.sheets.push(sheet);
@@ -1264,12 +1328,17 @@ impl Workbook {
         let text_ranks: Vec<u32> = if has_text_key && !pool.is_empty() {
             let mut order: Vec<u32> = (0..pool.len() as u32).collect();
             let lowered: Vec<String> = (0..pool.len() as u32)
-                .map(|id| pool.get(id).to_lowercase())
+                .map(|id| lower_tr_str(pool.get(id)))
                 .collect();
             order.sort_unstable_by(|&a, &b| lowered[a as usize].cmp(&lowered[b as usize]));
             let mut ranks = vec![0u32; pool.len()];
-            for (rank, &id) in order.iter().enumerate() {
-                ranks[id as usize] = rank as u32;
+            // Eşit (büyük/küçük harf duyarsız) metinlere AYNI sıralama derecesini ver ki 2./3. anahtar eşitliği bozabilsin!
+            let mut cur_rank = 0u32;
+            for (pos, &id) in order.iter().enumerate() {
+                if pos > 0 && lowered[order[pos - 1] as usize] != lowered[id as usize] {
+                    cur_rank += 1;
+                }
+                ranks[id as usize] = cur_rank;
             }
             ranks
         } else {
@@ -1333,18 +1402,7 @@ impl Workbook {
         for s in &mut sheet.styles {
             s.reorder(&perm);
         }
-        if !sheet.formulas.is_empty() {
-            let mut inv = vec![0u32; sheet.row_count];
-            for (new_r, &old_r) in perm.iter().enumerate() {
-                inv[old_r as usize] = new_r as u32;
-            }
-            let old_f = std::mem::take(&mut sheet.formulas);
-            for ((r, c), f) in old_f {
-                if let Some(&nr) = inv.get(r as usize) {
-                    sheet.formulas.insert((nr, c), f);
-                }
-            }
-        }
+        sheet.remap_row_metadata_on_sort(&perm);
         sheet.filter.sort_state = Some(keys[0]);
         if sheet.filter.has_active_rules() {
             self.recompute_filter(sheet_idx);
@@ -1418,7 +1476,19 @@ impl Workbook {
         }
         deleted_sorted.sort_unstable();
 
-        if record_undo {
+        let prev_formulas: Vec<((u32, u32), String)> = if record_undo
+            && !self.sheets[sheet_idx].formulas.is_empty()
+        {
+            self.sheets[sheet_idx]
+                .formulas
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let pending_undo_storage = if record_undo {
             // Sıfır `String` klonlamalı + akışlı LZ4 disk tamponlu Undo kaydı (500K satırda <4 MB geçici RAM!)
             let sheet = &self.sheets[sheet_idx];
             let col_count = sheet.col_count();
@@ -1438,16 +1508,32 @@ impl Workbook {
                     cells,
                 }
             });
-            if let Ok(storage) = BulkStorage::store_streaming(deleted_sorted.len(), snap_iter) {
-                self.undo_stack.push(UndoAction::DeleteRows {
-                    sheet_idx,
-                    deleted_indices: deleted_sorted,
-                    storage,
-                });
-            }
-        }
+            BulkStorage::store_streaming(deleted_sorted.len(), snap_iter).ok()
+        } else {
+            None
+        };
 
         let deleted = self.sheets[sheet_idx].compact_by_keep_mask(&keep);
+        if let Some(storage) = pending_undo_storage {
+            let after_formulas: Vec<((u32, u32), String)> = if !self.sheets[sheet_idx].formulas.is_empty()
+                || !prev_formulas.is_empty()
+            {
+                self.sheets[sheet_idx]
+                    .formulas
+                    .iter()
+                    .map(|(&k, v)| (k, v.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.undo_stack.push(UndoAction::DeleteRows {
+                sheet_idx,
+                deleted_indices: deleted_sorted,
+                storage,
+                prev_formulas,
+                after_formulas,
+            });
+        }
         if deleted > 0 {
             self.bump_formula_version();
             self.dirty = true;
@@ -1801,17 +1887,34 @@ impl Workbook {
                 self.sheets[*sheet_idx].merged_ranges = old_ranges.clone();
             }
             UndoAction::DeleteRows {
-                sheet_idx, storage, ..
+                sheet_idx,
+                storage,
+                prev_formulas,
+                ..
             } => {
                 let s = *sheet_idx;
                 if let Ok(rows) = storage.load() {
                     self.restore_deleted_rows(s, rows);
                 }
+                if !prev_formulas.is_empty() {
+                    self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
+                }
             }
-            UndoAction::InsertRow { sheet_idx, at_row } => {
+            UndoAction::InsertRow {
+                sheet_idx,
+                at_row,
+                count,
+                prev_formulas,
+                ..
+            } => {
                 let s = *sheet_idx;
-                let r = *at_row as u32;
-                self.delete_rows_by_indices(s, &[r], false);
+                let rows: Vec<u32> = (*at_row..(*at_row + (*count).max(1)))
+                    .map(|r| r as u32)
+                    .collect();
+                self.delete_rows_by_indices(s, &rows, false);
+                if !prev_formulas.is_empty() {
+                    self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
+                }
             }
         }
         self.undo_stack.push_redo(action);
@@ -1892,14 +1995,30 @@ impl Workbook {
             UndoAction::DeleteRows {
                 sheet_idx,
                 deleted_indices,
+                after_formulas,
                 ..
             } => {
                 let s = *sheet_idx;
                 let idxs = deleted_indices.clone();
                 self.delete_rows_by_indices(s, &idxs, false);
+                if !after_formulas.is_empty() || !self.sheets[s].formulas.is_empty() {
+                    self.sheets[s].formulas = after_formulas.iter().cloned().collect();
+                }
             }
-            UndoAction::InsertRow { sheet_idx, at_row } => {
-                self.sheets[*sheet_idx].insert_empty_row(*at_row);
+            UndoAction::InsertRow {
+                sheet_idx,
+                at_row,
+                count,
+                after_formulas,
+                ..
+            } => {
+                let s = *sheet_idx;
+                for _ in 0..(*count).max(1) {
+                    self.sheets[s].insert_empty_row(*at_row);
+                }
+                if !after_formulas.is_empty() {
+                    self.sheets[s].formulas = after_formulas.iter().cloned().collect();
+                }
             }
         }
         self.undo_stack.push_undo_direct(action);
@@ -2127,7 +2246,7 @@ impl Workbook {
         }
         let mut changes = Vec::new();
         let mut buf = String::with_capacity(64);
-        let find_low = find.to_lowercase();
+        let find_low_tr = lower_tr_str(find);
 
         {
             let sheet = &self.sheets[sheet_idx];
@@ -2137,7 +2256,7 @@ impl Workbook {
                     continue;
                 };
                 for c in 0..sheet.col_count() {
-                    if sheet.columns[c].is_cell_empty(pr) {
+                    if sheet.columns[c].is_cell_empty(pr) || sheet.is_cell_locked(pr, c) {
                         continue;
                     }
                     sheet.format_cell_into(pr, c, &self.string_pool, &self.style_table, &mut buf);
@@ -2147,8 +2266,13 @@ impl Workbook {
                         } else {
                             None
                         }
-                    } else if buf.to_lowercase().contains(&find_low) {
-                        Some(replace_case_insensitive(&buf, find, replace))
+                    } else if lower_tr_str(&buf).contains(&find_low_tr) {
+                        let replaced = replace_case_insensitive(&buf, find, replace);
+                        if replaced != buf {
+                            Some(replaced)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -2163,16 +2287,24 @@ impl Workbook {
 
         let count = changes.len();
         if count > 0 {
-            for (pr, c, _, new_val) in &changes {
+            let mut full_changes = Vec::with_capacity(count);
+            for (pr, c, old_val, new_val) in changes {
+                let sid = self.sheets[sheet_idx].get_style_id(pr, c);
+                let old_f = self.sheets[sheet_idx]
+                    .formulas
+                    .remove(&(pr as u32, c as u32));
                 self.sheets[sheet_idx].set_cell_raw(
-                    *pr,
-                    *c,
+                    pr,
+                    c,
                     new_val.clone(),
                     &mut self.string_pool,
                 );
+                full_changes.push((pr, c, old_val, new_val, sid, sid, old_f, None));
             }
-            self.undo_stack
-                .push(UndoAction::SetCellsBatch { sheet_idx, changes });
+            self.undo_stack.push(UndoAction::SetCellsFullBatch {
+                sheet_idx,
+                changes: full_changes,
+            });
             self.dirty = true;
             if self.sheets[sheet_idx].filter.has_active_rules() {
                 self.recompute_filter(sheet_idx);
@@ -2187,20 +2319,241 @@ impl Workbook {
     }
 }
 
+fn lower_tr_char(ch: char) -> char {
+    match ch {
+        'İ' => 'i',
+        'I' => 'ı',
+        'Ç' => 'ç',
+        'Ğ' => 'ğ',
+        'Ö' => 'ö',
+        'Ş' => 'ş',
+        'Ü' => 'ü',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
+fn lower_tr_str(s: &str) -> String {
+    s.chars().map(lower_tr_char).collect()
+}
+
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let low_h = haystack.to_lowercase();
-    let low_n = needle.to_lowercase();
-    if low_n.is_empty() || low_h.len() != haystack.len() {
-        // Fallback for Turkish İ/ı byte-length mismatch: case-insensitive char scan
-        return low_h.replace(&low_n, replacement);
+    let n_chars: Vec<char> = needle.chars().map(lower_tr_char).collect();
+    if n_chars.is_empty() {
+        return haystack.to_string();
+    }
+    let h_chars: Vec<(usize, char, char)> = haystack
+        .char_indices()
+        .map(|(b, ch)| (b, ch, lower_tr_char(ch)))
+        .collect();
+    if h_chars.len() < n_chars.len() {
+        return haystack.to_string();
     }
     let mut out = String::with_capacity(haystack.len());
-    let mut last = 0;
-    for (idx, _) in low_h.match_indices(&low_n) {
-        out.push_str(&haystack[last..idx]);
-        out.push_str(replacement);
-        last = idx + low_n.len();
+    let mut i = 0usize;
+    let mut last_byte = 0usize;
+    while i + n_chars.len() <= h_chars.len() {
+        let mut matched = true;
+        for k in 0..n_chars.len() {
+            if h_chars[i + k].2 != n_chars[k] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let start_b = h_chars[i].0;
+            let end_b = if i + n_chars.len() < h_chars.len() {
+                h_chars[i + n_chars.len()].0
+            } else {
+                haystack.len()
+            };
+            out.push_str(&haystack[last_byte..start_b]);
+            out.push_str(replacement);
+            last_byte = end_b;
+            i += n_chars.len();
+        } else {
+            i += 1;
+        }
     }
-    out.push_str(&haystack[last..]);
+    out.push_str(&haystack[last_byte..]);
     out
+}
+
+/// Sıralama sırasında bir formüldeki aynı sayfaya ait göreceli satır başvurularını (`A2`, `$A2`)
+/// `delta_row` kadar kaydırır; mutlak satırları (`A$2`, `$A$2`), metin sabitlerini (`"A2"`)
+/// ve başka sayfa başvurularını (`Sayfa2!A2:B5`, `'Satış 2026'!A2`) dokunmadan korur.
+pub fn shift_formula_relative_rows(formula: &str, delta_row: isize) -> String {
+    if delta_row == 0 || formula.is_empty() {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Metin sabiti ("...") atla (UTF-8 güvenli dilim kopyalama)
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < len && bytes[i] == b'"' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        // Tırnaklı sayfa adı ('Sayfa 2'!A1:B5) atla
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len && bytes[i] == b'!' {
+                i += 1;
+                i = skip_a1_range_bytes(bytes, i);
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        // Önceki karakter tanımlayıcı veya '!' değilse A1 başvurusu adayını dene
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'.'
+                || bytes[i - 1] == b'!');
+        if !prev_is_ident && (b == b'$' || b.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let col_abs = if j < len && bytes[j] == b'$' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            let col_start = j;
+            while j < len && bytes[j].is_ascii_alphabetic() && (j - col_start) < 4 {
+                j += 1;
+            }
+            let col_len = j - col_start;
+            if col_len > 0 && col_len <= 3 {
+                let row_abs = if j < len && bytes[j] == b'$' {
+                    j += 1;
+                    true
+                } else {
+                    false
+                };
+                let row_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let row_len = j - row_start;
+                if row_len > 0 {
+                    // Eğer hemen ardından '!' geliyorsa bu bir sayfa adıdır (ör. S1!A1:B2) — tamamını atla!
+                    if j < len && bytes[j] == b'!' {
+                        j += 1;
+                        j = skip_a1_range_bytes(bytes, j);
+                        out.push_str(&formula[start..j]);
+                        i = j;
+                        continue;
+                    }
+                    let next_is_ident = j < len
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'('
+                            || bytes[j] == b'.');
+                    if !next_is_ident {
+                        if let Ok(row_num) = formula[row_start..j].parse::<isize>() {
+                            if row_num >= 1 && row_num <= 1_048_576 {
+                                if row_abs {
+                                    out.push_str(&formula[start..j]);
+                                } else {
+                                    let new_row = row_num + delta_row;
+                                    if new_row < 1 || new_row > 1_048_576 {
+                                        out.push_str("#REF!");
+                                    } else {
+                                        if col_abs {
+                                            out.push('$');
+                                        }
+                                        out.push_str(&formula[col_start..col_start + col_len]);
+                                        out.push_str(&new_row.to_string());
+                                    }
+                                }
+                                i = j;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Eğer tırnaksız sayfa adı (ör. Sayfa2!A1:B5) ise '!' dahil aralığı atla
+            let mut k = start;
+            while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                k += 1;
+            }
+            if k > start && k < len && bytes[k] == b'!' {
+                k += 1;
+                k = skip_a1_range_bytes(bytes, k);
+                out.push_str(&formula[start..k]);
+                i = k;
+                continue;
+            }
+        }
+        // UTF-8 çok baytlı karakterleri güvenli biçimde kopyala
+        if let Some(ch) = formula[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn skip_a1_range_bytes(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    for part in 0..2 {
+        let start = i;
+        if i < len && bytes[i] == b'$' {
+            i += 1;
+        }
+        let col_s = i;
+        while i < len && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'$' {
+            i += 1;
+        }
+        let row_s = i;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == col_s && i == row_s {
+            return start;
+        }
+        if part == 0 && i < len && bytes[i] == b':' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
 }

@@ -146,6 +146,12 @@ fn parse_shared_strings<R: Read>(
                 }
                 _ => {}
             },
+            Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"si" {
+                    let id = wb.string_pool.intern("");
+                    sst_map.push(id);
+                }
+            }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                 b"si" => {
                     in_si = false;
@@ -407,6 +413,15 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     xf_to_style.push(wb.style_table.intern(st));
                     xf_is_date.push(is_date);
                 }
+                b"font" if in_fonts => {
+                    fonts.push(FontDef::default());
+                }
+                b"fill" if in_fills => {
+                    fills.push(None);
+                }
+                b"dxf" if in_dxfs => {
+                    dxfs.push((None, None));
+                }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
@@ -508,20 +523,62 @@ fn classify_num_fmt(id: u32, custom: Option<&String>) -> (NumberFormat, bool) {
         2 | 4 => (NumberFormat::Decimal2, false),
         _ => {
             if let Some(code) = custom {
-                let low = code.to_lowercase();
+                // Tırnaklı sabit metinleri (`"bottle"`, `"added"`) ve `[Red]`/`[$₺-41F]` köşeli bloklarını ayıkla!
+                let mut stripped = String::with_capacity(code.len());
+                let mut in_q = false;
+                let mut in_br = false;
+                let mut has_tr_currency_br = false;
+                let mut has_usd_currency_br = false;
+                let mut br_buf = String::new();
+                for ch in code.chars() {
+                    if in_q {
+                        if ch == '"' {
+                            in_q = false;
+                        }
+                        continue;
+                    }
+                    if in_br {
+                        if ch == ']' {
+                            in_br = false;
+                            let bl = br_buf.to_lowercase();
+                            if bl.contains('₺') || bl.contains("$tl") || bl.contains("try") {
+                                has_tr_currency_br = true;
+                            } else if bl.contains("$$") || bl.contains("usd") {
+                                has_usd_currency_br = true;
+                            }
+                            br_buf.clear();
+                        } else {
+                            br_buf.push(ch);
+                        }
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_q = true;
+                        continue;
+                    }
+                    if ch == '[' {
+                        in_br = true;
+                        br_buf.clear();
+                        continue;
+                    }
+                    stripped.push(ch);
+                }
+                let low = stripped.to_lowercase();
                 if (low.contains("yy") || low.contains("dd"))
                     && (low.contains("mm") || low.contains("dd"))
-                    && !low.contains("red")
                 {
+                    if low.contains("yyyy-mm-dd") || low.contains("yy-mm-dd") {
+                        return (NumberFormat::DateIso, true);
+                    }
                     return (NumberFormat::DateTr, true);
                 }
                 if low.contains('%') {
                     return (NumberFormat::Percent, false);
                 }
-                if low.contains('₺') || low.contains("tl") {
+                if has_tr_currency_br || code.contains('₺') || code.contains("\"TL\"") {
                     return (NumberFormat::CurrencyTry, false);
                 }
-                if low.contains('$') {
+                if has_usd_currency_br || low.contains('$') || code.contains("\"$\"") {
                     return (NumberFormat::CurrencyUsd, false);
                 }
                 return (NumberFormat::Custom(code.clone()), false);
@@ -677,6 +734,10 @@ fn parse_worksheet<R: Read>(
     let mut cur_dv_f2 = String::new();
     let mut in_dv_f1 = false;
     let mut in_dv_f2 = false;
+    // [C6] MS Excel paylaşımlı formül (`<f t="shared" si="0">`) ana formül tablosu: si -> (master_r, master_c, formula)
+    let mut shared_formulas: std::collections::HashMap<usize, (usize, usize, String)> =
+        std::collections::HashMap::new();
+    let mut cur_f_shared_si: Option<usize> = None;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -794,6 +855,18 @@ fn parse_worksheet<R: Read>(
                         }
                     }
                 }
+                b"f" if in_c => {
+                    // Self-closing paylaşımlı formül takipçisi: `<f t="shared" si="0"/>`
+                    if attr_str(e, b"t").as_deref() == Some("shared") {
+                        if let Some(si) = attr_usize(e, b"si") {
+                            if let Some((mr, mc, mf)) = shared_formulas.get(&si) {
+                                let dr = cur_row as isize - *mr as isize;
+                                let dc = cur_col as isize - *mc as isize;
+                                formula_buf = shift_a1_refs_for_shared(mf, dr, dc);
+                            }
+                        }
+                    }
+                }
                 b"c" => {
                     // Empty styled cell
                     let (r, c) = resolve_cell_coords(e, cur_row, &mut next_col);
@@ -883,6 +956,7 @@ fn parse_worksheet<R: Read>(
                         Some("str") => b't',
                         Some("b") => b'b',
                         Some("e") => b'e',
+                        Some("d") => b'd',
                         _ => b'n',
                     };
                     if let Some(xf) = attr_usize(e, b"s") {
@@ -894,6 +968,7 @@ fn parse_worksheet<R: Read>(
                     }
                     text_buf.clear();
                     formula_buf.clear();
+                    cur_f_shared_si = None;
                 }
                 b"v" if in_c => {
                     in_v = true;
@@ -902,6 +977,11 @@ fn parse_worksheet<R: Read>(
                 b"f" if in_c => {
                     in_f = true;
                     formula_buf.clear();
+                    cur_f_shared_si = if attr_str(e, b"t").as_deref() == Some("shared") {
+                        attr_usize(e, b"si")
+                    } else {
+                        None
+                    };
                 }
                 b"is" if in_c => {
                     in_is = true;
@@ -1042,7 +1122,18 @@ fn parse_worksheet<R: Read>(
                     }
                 }
                 b"v" => in_v = false,
-                b"f" => in_f = false,
+                b"f" => {
+                    in_f = false;
+                    if let Some(si) = cur_f_shared_si.take() {
+                        if !formula_buf.is_empty() {
+                            shared_formulas.insert(si, (cur_row, cur_col, formula_buf.clone()));
+                        } else if let Some((mr, mc, mf)) = shared_formulas.get(&si) {
+                            let dr = cur_row as isize - *mr as isize;
+                            let dc = cur_col as isize - *mc as isize;
+                            formula_buf = shift_a1_refs_for_shared(mf, dr, dc);
+                        }
+                    }
+                }
                 b"is" => in_is = false,
                 b"t" => in_t = false,
                 b"c" if in_c => {
@@ -1055,9 +1146,15 @@ fn parse_worksheet<R: Read>(
                     let is_date = has_xf && styles.xf_is_date.get(cur_xf).copied().unwrap_or(false);
 
                     if !formula_buf.is_empty() {
+                        sheet.ensure_dimensions(cur_row + 1, cur_col + 1);
+                        let normalized_f = if formula_buf.starts_with('=') {
+                            formula_buf.clone()
+                        } else {
+                            format!("={}", formula_buf)
+                        };
                         sheet
                             .formulas
-                            .insert((cur_row as u32, cur_col as u32), format!("={}", formula_buf));
+                            .insert((cur_row as u32, cur_col as u32), normalized_f);
                     }
 
                     if !text_buf.is_empty() {
@@ -1084,6 +1181,14 @@ fn parse_worksheet<R: Read>(
                                     CellValue::Error(text_buf.clone()),
                                     &mut wb.string_pool,
                                 );
+                            }
+                            b'd' => {
+                                if let Some(serial) = parse_iso8601_to_excel_serial(text_buf.trim()) {
+                                    sheet.set_cell_raw(cur_row, cur_col, CellValue::Date(serial), &mut wb.string_pool);
+                                } else {
+                                    let pool_id = wb.string_pool.intern(text_buf.trim());
+                                    sheet.set_text_id_raw(cur_row, cur_col, pool_id);
+                                }
                             }
                             _ => {
                                 let trimmed = text_buf.trim();
@@ -1321,4 +1426,143 @@ fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::Tabl
         style_name,
         has_filter,
     })
+}
+
+/// MS Excel `<f t="shared" si="N"/>` takipçi hücreleri için ana formüldeki göreli A1 başvurularını `(dr, dc)` kaydırır.
+fn shift_a1_refs_for_shared(formula: &str, dr: isize, dc: isize) -> String {
+    if dr == 0 && dc == 0 {
+        return formula.to_string();
+    }
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_sq = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_str = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            out.push(ch);
+            if ch == '\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            in_sq = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let prev_ident = i > 0
+            && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '.');
+        if !prev_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let mut j = i;
+            let abs_c = if chars[j] == '$' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            let c_start = j;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() && (j - c_start) < 3 {
+                j += 1;
+            }
+            if j > c_start && j < chars.len() && (chars[j] == '$' || chars[j].is_ascii_digit()) {
+                let col_str: String = chars[c_start..j].iter().collect();
+                let abs_r = if chars[j] == '$' {
+                    j += 1;
+                    true
+                } else {
+                    false
+                };
+                let r_start = j;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let bad_after = j < chars.len()
+                    && (chars[j] == '('
+                        || chars[j] == '!'
+                        || chars[j].is_alphanumeric()
+                        || chars[j] == '_');
+                if j > r_start && !bad_after {
+                    let row_str: String = chars[r_start..j].iter().collect();
+                    if let (Some(c0), Ok(r1)) =
+                        (anvilgrid_core::letters_to_col_index(&col_str), row_str.parse::<usize>())
+                    {
+                        if r1 >= 1 {
+                            let nc = if abs_c {
+                                c0 as isize
+                            } else {
+                                c0 as isize + dc
+                            };
+                            let nr = if abs_r {
+                                (r1 - 1) as isize
+                            } else {
+                                (r1 - 1) as isize + dr
+                            };
+                            if nc >= 0 && nr >= 0 {
+                                if abs_c {
+                                    out.push('$');
+                                }
+                                out.push_str(&anvilgrid_core::col_index_to_letters(nc as usize));
+                                if abs_r {
+                                    out.push('$');
+                                }
+                                out.push_str(&(nr as usize + 1).to_string());
+                            } else {
+                                out.push_str("#REF!");
+                            }
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// ISO 8601 tarih dizesini (`YYYY-MM-DD` veya `YYYY-MM-DDTHH:MM:SS`) Excel seri gün numarasına çevirir.
+fn parse_iso8601_to_excel_serial(s: &str) -> Option<f64> {
+    let date_part = s.split('T').next()?;
+    let mut parts = date_part.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant sivil takvim -> gün sayısı; Excel seri 1 = 1900-01-01 (1900 artık yıl +1 uyumlu)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u32;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe as i32 - 719_468; // 1970-01-01 = 0
+    let serial = days_since_epoch + 25_569; // 1970-01-01 = 25569
+    Some(serial as f64)
 }

@@ -359,6 +359,10 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                 });
         });
 
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep_open = false;
+    }
+
     let s_idx = state.wb.active_sheet;
     if let Some(asc) = sort_req {
         let t0 = std::time::Instant::now();
