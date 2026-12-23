@@ -33,7 +33,11 @@ struct AnvilGridApp {
 }
 
 impl AnvilGridApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_file: Option<PathBuf>,
+        initial_template: Option<String>,
+    ) -> Self {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&cc.egui_ctx);
         updater::cleanup_old_binary();
 
@@ -41,7 +45,8 @@ impl AnvilGridApp {
         let loaded_settings = persistence::load_settings();
         state.apply_settings_from_disk(loaded_settings);
         state.recent_files = persistence::load_recent_files();
-        if initial_file.is_none() && state.settings.autorecover_enabled {
+        if initial_file.is_none() && initial_template.is_none() && state.settings.autorecover_enabled
+        {
             state.autorecover_prompt = persistence::check_autorecover_available();
         }
         theme::apply_excel_theme(&cc.egui_ctx, state.theme_mode);
@@ -54,9 +59,107 @@ impl AnvilGridApp {
             if path.exists() {
                 state.open_path_async(path);
             }
+        } else if let Some(ref slug) = initial_template {
+            apply_cli_template(&mut state, slug);
         }
         Self { state }
     }
+}
+
+/// Anvil Forge hızlı şablon parametresini (`--template=budget|invoice`) uygular.
+fn apply_cli_template(state: &mut AppState, slug: &str) {
+    let put = |state: &mut AppState, r: usize, c: usize, input: &str| {
+        state.selection.set_single(r, c);
+        state.editing = true;
+        state.edit_buffer = input.to_string();
+        state.commit_edit();
+    };
+    let style_row = |state: &mut AppState, r: usize, cols: usize, bg: [u8; 3], fg: Option<[u8; 3]>| {
+        let mut st = anvilgrid_core::CellStyle::default();
+        st.bold = true;
+        st.bg_color = Some(anvilgrid_core::ColorRgb::new(bg[0], bg[1], bg[2]));
+        if let Some(f) = fg {
+            st.font_color = Some(anvilgrid_core::ColorRgb::new(f[0], f[1], f[2]));
+        }
+        let sid = state.wb.style_table.intern(st);
+        for c in 0..cols {
+            state.wb.sheets[0].set_style_id(r, c, sid);
+        }
+    };
+
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "budget" | "butce" => {
+            state.wb.sheets[0].name = "Aylık Bütçe".to_string();
+            put(state, 0, 0, "Kategori");
+            put(state, 0, 1, "Planlanan (TL)");
+            put(state, 0, 2, "Gerçekleşen (TL)");
+            put(state, 0, 3, "Fark");
+            style_row(state, 0, 4, [16, 124, 65], Some([255, 255, 255]));
+            let rows = [
+                ("Maaş / Gelir", "65000", "65000"),
+                ("Kira & Aidat", "-18500", "-18500"),
+                ("Market & Gıda", "-12000", "-11450"),
+                ("Faturalar (Elektrik/Su/İnternet)", "-3500", "-3280"),
+                ("Ulaşım", "-3000", "-2750"),
+                ("Tasarruf & Yatırım", "-15000", "-15000"),
+            ];
+            for (i, (k, p, g)) in rows.iter().enumerate() {
+                let r = i + 1;
+                put(state, r, 0, k);
+                put(state, r, 1, p);
+                put(state, r, 2, g);
+                put(state, r, 3, &format!("=C{}-B{}", r + 1, r + 1));
+            }
+            let tot = rows.len() + 1;
+            put(state, tot, 0, "NET BÜTÇE");
+            put(state, tot, 1, &format!("=TOPLA(B2:B{})", tot));
+            put(state, tot, 2, &format!("=TOPLA(C2:C{})", tot));
+            put(state, tot, 3, &format!("=C{}-B{}", tot + 1, tot + 1));
+            style_row(state, tot, 4, [232, 245, 238], Some([15, 23, 42]));
+            state.wb.sheets[0].set_col_width(0, 230.0);
+            state.wb.sheets[0].set_col_width(1, 130.0);
+            state.wb.sheets[0].set_col_width(2, 140.0);
+            state.wb.sheets[0].set_col_width(3, 110.0);
+            state.selection.set_single(1, 1);
+            state.status_message = "Şablon yüklendi: Aylık Bütçe Tablosu".to_string();
+        }
+        "invoice" | "fatura" => {
+            state.wb.sheets[0].name = "Fatura Teklif".to_string();
+            put(state, 0, 0, "Hizmet / Ürün Açıklaması");
+            put(state, 0, 1, "Adet");
+            put(state, 0, 2, "Birim Fiyat (TL)");
+            put(state, 0, 3, "Tutar (TL)");
+            style_row(state, 0, 4, [24, 90, 189], Some([255, 255, 255]));
+            let items = [
+                ("Yazılım Danışmanlığı", "10", "2500"),
+                ("Arayüz Tasarımı ve Prototip", "1", "18000"),
+                ("Sunucu Kurulum & Bakım", "1", "6500"),
+            ];
+            for (i, (desc, qty, price)) in items.iter().enumerate() {
+                let r = i + 1;
+                put(state, r, 0, desc);
+                put(state, r, 1, qty);
+                put(state, r, 2, price);
+                put(state, r, 3, &format!("=B{}*C{}", r + 1, r + 1));
+            }
+            put(state, 5, 2, "Ara Toplam");
+            put(state, 5, 3, "=TOPLA(D2:D4)");
+            put(state, 6, 2, "KDV (%20)");
+            put(state, 6, 3, "=D6*0.20");
+            put(state, 7, 2, "GENEL TOPLAM");
+            put(state, 7, 3, "=D6+D7");
+            style_row(state, 7, 4, [232, 240, 254], Some([15, 23, 42]));
+            state.wb.sheets[0].set_col_width(0, 250.0);
+            state.wb.sheets[0].set_col_width(1, 80.0);
+            state.wb.sheets[0].set_col_width(2, 140.0);
+            state.wb.sheets[0].set_col_width(3, 140.0);
+            state.selection.set_single(1, 0);
+            state.status_message = "Şablon yüklendi: Fatura / Teklif Tablosu".to_string();
+        }
+        _ => {}
+    }
+    state.wb.sheets[0].finalize_dimensions();
+    state.sync_formula_bar_from_selection();
 }
 
 /// Pencere kapatma isteğini (`X` / `Alt+F4`) yakalar; kaydedilmemiş değişiklik varsa
@@ -220,7 +323,19 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     win_icon::init_app_user_model_id();
-    let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut initial_file: Option<PathBuf> = None;
+    let mut initial_template: Option<String> = None;
+    for arg in std::env::args_os().skip(1) {
+        if let Some(s) = arg.to_str() {
+            if let Some(slug) = s.strip_prefix("--template=") {
+                initial_template = Some(slug.to_string());
+                continue;
+            }
+        }
+        if initial_file.is_none() {
+            initial_file = Some(PathBuf::from(arg));
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!(
@@ -246,7 +361,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AnvilGrid",
         native_options,
-        Box::new(move |cc| Ok(Box::new(AnvilGridApp::new(cc, initial_file)))),
+        Box::new(move |cc| Ok(Box::new(AnvilGridApp::new(cc, initial_file, initial_template)))),
     )
 }
 
