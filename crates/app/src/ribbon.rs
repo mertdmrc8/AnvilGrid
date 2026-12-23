@@ -27,15 +27,22 @@ const FONT_SIZES: &[u8] = &[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48];
 pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     let pal = state.palette();
 
-    // 1. Üst Sekme ve Hızlı Erişim Çubuğu (MS Excel 365)
+    // 1. Birleşik Çerçevesiz Fluent Başlık, Hızlı Erişim, Sekme ve Pencere Kontrol Çubuğu (36px)
     egui::TopBottomPanel::top("excel_title_and_tabs")
-        .exact_height(34.0)
+        .exact_height(36.0)
         .frame(
             Frame::new()
                 .fill(pal.title_bg)
-                .inner_margin(Margin::symmetric(10, 0)),
+                .inner_margin(Margin {
+                    left: 8,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                }),
         )
         .show(ctx, |ui| {
+            let bar_rect = ui.max_rect();
+            let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.horizontal_centered(|ui| {
                 let light_top = state.theme_mode.has_light_title_bar();
                 let top_icon_col = if pal.dark || light_top {
@@ -48,6 +55,23 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 } else {
                     Color32::from_rgb(200, 245, 215)
                 };
+
+                // Mini AnvilGrid marka rozeti
+                let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                let badge_bg = if pal.dark || light_top {
+                    pal.excel_green
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                };
+                ui.painter().rect_filled(badge_r, CornerRadius::same(5), badge_bg);
+                ui.painter().text(
+                    badge_r.center(),
+                    Align2::CENTER_CENTER,
+                    "G",
+                    bold_font(12.0),
+                    Color32::WHITE,
+                );
+                ui.add_space(4.0);
 
                 // Hızlı Erişim: Kaydet, Geri Al, Yinele (boş yığında soluklaştırılır)
                 if top_icon_btn(ui, Icon::Save, top_icon_col, top_acc, "Kaydet (Ctrl+S)").clicked() {
@@ -64,7 +88,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     state.perform_redo();
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 // Excel 365 Sekmeleri
                 let tabs = [
@@ -89,9 +113,29 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 let left_end_x = ui.cursor().min.x;
                 let mut right_min_x = ui.max_rect().max.x;
 
-                // Sağ taraf: Pencere daraldığında asla sol sekmelerin (`Görünüm`) üstüne binmez!
-                // Öğeler öncelik sırasıyla sığdığı kadar çizilir (daralırken sırayla Dosya Adı → RAM → uzun buton kısaltılır).
+                // Sağ taraf: Pencere kontrol düğmeleri (Kapat / Ekranı Kapla / Simge Durumu) en sağa yaslı;
+                // geri kalan öğeler öncelik sırasıyla sığdığı kadar çizilir (asla sol sekmelerle çakışmaz!).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r_win_ctrls = draw_window_control_buttons(
+                        ui,
+                        ctx,
+                        top_icon_col,
+                        light_top,
+                        is_maximized,
+                    );
+                    right_min_x = right_min_x.min(r_win_ctrls.min.x);
+
+                    // Pencere düğmeleri ile uygulama araçları arasında zarif dikey ayırıcı
+                    ui.add_space(4.0);
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        sep_r,
+                        0.0,
+                        top_icon_col.gamma_multiply(0.22),
+                    );
+                    ui.add_space(4.0);
+                    right_min_x = right_min_x.min(sep_r.min.x - 4.0);
+
                     let r_settings = top_icon_btn(
                         ui,
                         Icon::SettingsGear,
@@ -103,32 +147,36 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if r_settings.clicked() {
                         state.settings_open = !state.settings_open;
                     }
-                    let mode_icon = if state.theme_mode.is_dark() {
-                        Icon::ThemeSun
-                    } else {
-                        Icon::ThemeMoon
-                    };
-                    let r_theme = top_icon_btn(
-                        ui,
-                        mode_icon,
-                        top_icon_col,
-                        top_acc,
-                        "Koyu / Açık Mod Hızlı Geçiş (5 Tema için Ayarlar)",
-                    );
-                    right_min_x = right_min_x.min(r_theme.rect.min.x);
-                    if r_theme.clicked() {
-                        state.toggle_theme();
+                    if right_min_x - left_end_x >= 40.0 {
+                        let mode_icon = if state.theme_mode.is_dark() {
+                            Icon::ThemeSun
+                        } else {
+                            Icon::ThemeMoon
+                        };
+                        let r_theme = top_icon_btn(
+                            ui,
+                            mode_icon,
+                            top_icon_col,
+                            top_acc,
+                            "Koyu / Açık Mod Hızlı Geçiş (5 Tema için Ayarlar)",
+                        );
+                        right_min_x = right_min_x.min(r_theme.rect.min.x);
+                        if r_theme.clicked() {
+                            state.toggle_theme();
+                        }
                     }
-                    let r_cmd = top_icon_btn(
-                        ui,
-                        Icon::CommandPalette,
-                        top_icon_col,
-                        top_acc,
-                        "Hızlı Komut Paleti (Ctrl+K)",
-                    );
-                    right_min_x = right_min_x.min(r_cmd.rect.min.x);
-                    if r_cmd.clicked() {
-                        state.command_palette_open = !state.command_palette_open;
+                    if right_min_x - left_end_x >= 40.0 {
+                        let r_cmd = top_icon_btn(
+                            ui,
+                            Icon::CommandPalette,
+                            top_icon_col,
+                            top_acc,
+                            "Hızlı Komut Paleti (Ctrl+K)",
+                        );
+                        right_min_x = right_min_x.min(r_cmd.rect.min.x);
+                        if r_cmd.clicked() {
+                            state.command_palette_open = !state.command_palette_open;
+                        }
                     }
 
                     let rem_after_icons = (right_min_x - left_end_x - 10.0).max(0.0);
@@ -281,11 +329,38 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                     .font(regular_font(12.0))
                                     .color(title_col),
                             )
-                            .truncate(),
+                            .truncate()
+                            .sense(Sense::click_and_drag()),
                         );
+                        if tr.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if tr.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
                         right_min_x = right_min_x.min(tr.rect.min.x);
                     }
                 });
+
+                // Sekmeler ile sağ araçlar arasındaki boş çubuk alanı: sürükle → pencere taşı, çift tık → ekranı kapla!
+                let drag_top = if is_maximized { bar_rect.min.y } else { bar_rect.min.y + 4.0 };
+                if right_min_x > left_end_x + 4.0 {
+                    let drag_rect = Rect::from_min_max(
+                        Pos2::new(left_end_x, drag_top),
+                        Pos2::new(right_min_x, bar_rect.max.y),
+                    );
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        Id::new("anvilgrid_titlebar_drag_area"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+                }
                 state.last_top_bar_bounds = (left_end_x, right_min_x);
             });
         });
@@ -3982,6 +4057,150 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     } else {
         let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{}…", cut)
+    }
+}
+
+/// Sağ üst Fluent pencere kontrol düğmeleri (`−` Simge Durumu, `□`/`❐` Ekranı Kapla/Geri Yükle, `×` Kapat).
+/// `right_to_left` düzeni içinde çağrılır ve kapladığı toplam dikdörtgeni döndürür.
+pub fn draw_window_control_buttons(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    icon_col: Color32,
+    light_top: bool,
+    is_maximized: bool,
+) -> Rect {
+    let prev_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let btn_sz = Vec2::new(36.0, 36.0);
+    let hover_neutral = if light_top {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+    };
+    let close_red = Color32::from_rgb(196, 43, 28);
+
+    // 1. Kapat (`×`) — en sağda
+    let (r_close, resp_close) = ui.allocate_exact_size(btn_sz, Sense::click());
+    if resp_close.hovered() {
+        ui.painter().rect_filled(r_close, 0.0, close_red);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cc = r_close.center();
+    let x_col = if resp_close.hovered() { Color32::WHITE } else { icon_col };
+    let x_st = Stroke::new(1.3_f32, x_col);
+    ui.painter().line_segment([Pos2::new(cc.x - 4.5, cc.y - 4.5), Pos2::new(cc.x + 4.5, cc.y + 4.5)], x_st);
+    ui.painter().line_segment([Pos2::new(cc.x + 4.5, cc.y - 4.5), Pos2::new(cc.x - 4.5, cc.y + 4.5)], x_st);
+    if resp_close.on_hover_text("Kapat (Alt+F4)").clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    // 2. Ekranı Kapla / Geri Yükle (`□` / `❐`)
+    let (r_max, resp_max) = ui.allocate_exact_size(btn_sz, Sense::click());
+    if resp_max.hovered() {
+        ui.painter().rect_filled(r_max, 0.0, hover_neutral);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let mc = r_max.center();
+    let m_st = Stroke::new(1.2_f32, icon_col);
+    if is_maximized {
+        // Üst üste binen çift pencere simgesi (Geri Yükle)
+        let front = Rect::from_center_size(Pos2::new(mc.x - 1.0, mc.y + 1.0), Vec2::splat(7.5));
+        ui.painter().rect_stroke(front, 0.0, m_st, egui::StrokeKind::Inside);
+        ui.painter().line_segment([Pos2::new(front.min.x + 2.0, front.min.y - 2.0), Pos2::new(front.max.x + 2.0, front.min.y - 2.0)], m_st);
+        ui.painter().line_segment([Pos2::new(front.max.x + 2.0, front.min.y - 2.0), Pos2::new(front.max.x + 2.0, front.max.y - 2.0)], m_st);
+    } else {
+        let sq = Rect::from_center_size(mc, Vec2::splat(9.0));
+        ui.painter().rect_stroke(sq, 0.0, m_st, egui::StrokeKind::Inside);
+    }
+    let max_tip = if is_maximized { "Önceki Boyut" } else { "Ekranı Kapla" };
+    if resp_max.on_hover_text(max_tip).clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+    }
+
+    // 3. Simge Durumuna Küçült (`−`)
+    let (r_min, resp_min) = ui.allocate_exact_size(btn_sz, Sense::click());
+    if resp_min.hovered() {
+        ui.painter().rect_filled(r_min, 0.0, hover_neutral);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let nc = r_min.center();
+    ui.painter().line_segment(
+        [Pos2::new(nc.x - 5.0, nc.y), Pos2::new(nc.x + 5.0, nc.y)],
+        Stroke::new(1.25_f32, icon_col),
+    );
+    if resp_min.on_hover_text("Simge Durumuna Küçült").clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
+    ui.spacing_mut().item_spacing.x = prev_spacing;
+    r_min.union(r_close)
+}
+
+/// Çerçevesiz (`with_decorations(false)`) pencerede 8 yönlü kenar/köşe yeniden boyutlandırma.
+pub fn handle_borderless_window_resize(ctx: &egui::Context) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+    let (hover_pos, primary_pressed, any_down) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.any_down(),
+        )
+    });
+    let Some(pos) = hover_pos else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    let edge = 5.0_f32;
+    let corner = 10.0_f32;
+    let left = pos.x <= screen.min.x + edge;
+    let right = pos.x >= screen.max.x - edge;
+    let top = pos.y <= screen.min.y + 3.5;
+    let bottom = pos.y >= screen.max.y - edge;
+    let near_left = pos.x <= screen.min.x + corner;
+    let near_right = pos.x >= screen.max.x - corner;
+    let near_top = pos.y <= screen.min.y + 3.5;
+    let near_bottom = pos.y >= screen.max.y - corner;
+
+    // Sağ üstteki Kapat (`×`) butonuna tıklamayı engellememek için yalnızca en dış 2.5px kenarda NE boyutu ver
+    let in_close_zone = pos.x >= screen.max.x - 36.0 && pos.y <= screen.min.y + 36.0;
+    let dir = if (left && near_top) || (top && near_left) {
+        Some(egui::ResizeDirection::NorthWest)
+    } else if (!in_close_zone && ((right && near_top) || (top && near_right)))
+        || (pos.x >= screen.max.x - 2.5 && pos.y <= screen.min.y + 2.5)
+    {
+        Some(egui::ResizeDirection::NorthEast)
+    } else if (left && near_bottom) || (bottom && near_left) {
+        Some(egui::ResizeDirection::SouthWest)
+    } else if (right && near_bottom) || (bottom && near_right) {
+        Some(egui::ResizeDirection::SouthEast)
+    } else if left {
+        Some(egui::ResizeDirection::West)
+    } else if right && !in_close_zone {
+        Some(egui::ResizeDirection::East)
+    } else if top && !in_close_zone {
+        Some(egui::ResizeDirection::North)
+    } else if bottom {
+        Some(egui::ResizeDirection::South)
+    } else {
+        None
+    };
+
+    if let Some(d) = dir {
+        let cursor = match d {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+            egui::ResizeDirection::East | egui::ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+        };
+        if !any_down || primary_pressed {
+            ctx.set_cursor_icon(cursor);
+        }
+        if primary_pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
     }
 }
 

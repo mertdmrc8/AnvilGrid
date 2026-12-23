@@ -30,9 +30,11 @@ mod imp {
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_ROUND: i32 = 2;
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -249,6 +251,13 @@ mod imp {
                 DWMWA_TEXT_COLOR,
                 (&txt_ref as *const u32) as *const c_void,
                 std::mem::size_of::<u32>() as u32,
+            );
+            let corner_round: i32 = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_round as *const i32) as *const c_void,
+                std::mem::size_of::<i32>() as u32,
             );
             let _ = DwmSetWindowAttribute(
                 hwnd,

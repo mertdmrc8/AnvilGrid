@@ -137,6 +137,9 @@ impl eframe::App for AnvilGridApp {
         // Yeni lazy-load font yüklendiyse GPU font atlasını güncelle
         self.state.fonts.flush_if_dirty(ctx);
 
+        // Çerçevesiz Fluent pencerede 8 yönlü doğal Windows yeniden boyutlandırma kenarları
+        ribbon::handle_borderless_window_resize(ctx);
+
         if self.state.busy_label.is_some() || self.state.updating_now {
             ctx.request_repaint();
         }
@@ -224,6 +227,7 @@ fn main() -> eframe::Result<()> {
             "AnvilGrid v{} — Yüksek Performanslı Elektronik Tablo",
             updater::CURRENT_VERSION
         ))
+        .with_decorations(false)
         .with_inner_size([1360.0, 820.0])
         .with_min_inner_size([920.0, 560.0])
         .with_drag_and_drop(true);
@@ -2848,38 +2852,75 @@ mod ui_smoke_tests {
         theme::apply_excel_theme(&ctx, state.theme_mode);
         run_frame(&ctx, &mut state, vec![]);
 
-        // 1. Ctrl + Fare Tekerleği ile Zoom In / Zoom Out (dikey kaydırma olmadan!)
+        // 1. Ctrl + Fare Tekerleği ile Zoom In / Zoom Out (dikey kaydırma olmadan ve smooth-scroll sızması olmadan!)
         let z0 = state.zoom;
         let _ = run_frame_with_input(
             &ctx,
             &mut state,
             RawInput {
+                time: Some(1.0),
                 modifiers: Modifiers::CTRL,
                 events: vec![Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line,
-                    delta: Vec2::new(0.0, 2.0),
+                    delta: Vec2::new(0.0, 3.0),
                     modifiers: Modifiers::CTRL,
                 }],
                 ..Default::default()
             },
         );
-        assert!(state.zoom > z0, "Ctrl+Tekerlek yukarı yakınlaştırmalı! z0={}, now={}", z0, state.zoom);
+        // Tek çentikten sonra 25 animasyon karesi daha çalıştır: egui smooth_scroll_delta zoom'u %250'ye zıplatmamalı!
+        for k in 1..=25 {
+            let _ = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    time: Some(1.0 + k as f64 * 0.016),
+                    modifiers: Modifiers::CTRL,
+                    events: vec![],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            (state.zoom - (z0 + 0.1)).abs() < 0.001,
+            "Tek Ctrl+Tekerlek çentiği tam +%10 yapmalı (250%'ye zıplamamalı)! z0={}, now={}",
+            z0,
+            state.zoom
+        );
         assert_eq!(state.scroll_y, 0.0, "Ctrl+Tekerlek yakınlaştırırken tabloyu kaydırmamalı!");
         let z1 = state.zoom;
         let _ = run_frame_with_input(
             &ctx,
             &mut state,
             RawInput {
+                time: Some(2.0),
                 modifiers: Modifiers::CTRL,
                 events: vec![Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line,
-                    delta: Vec2::new(0.0, -2.0),
+                    delta: Vec2::new(0.0, -3.0),
                     modifiers: Modifiers::CTRL,
                 }],
                 ..Default::default()
             },
         );
-        assert!(state.zoom < z1, "Ctrl+Tekerlek aşağı uzaklaştırmalı! z1={}, now={}", z1, state.zoom);
+        for k in 1..=15 {
+            let _ = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    time: Some(2.0 + k as f64 * 0.016),
+                    modifiers: Modifiers::CTRL,
+                    events: vec![],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            (state.zoom - (z1 - 0.1)).abs() < 0.001,
+            "Tek Ctrl+Tekerlek aşağı tam -%10 yapmalı! z1={}, now={}",
+            z1,
+            state.zoom
+        );
 
         // 2. [C1] Sayfa silip Ctrl+Z yapınca ASLA çökmemeli + [H15] yinelenen sayfa adı olmamalı!
         let s2 = state.wb.add_sheet(None);

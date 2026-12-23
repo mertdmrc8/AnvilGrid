@@ -267,24 +267,44 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
 
     let response = ui.allocate_rect(grid_outer, Sense::click_and_drag());
 
-    // Fare tekerleği ile kaydırma + Ctrl+Tekerlek ile akıcı yakınlaştırma/uzaklaştırma (%50 - %250)
-    // (Ctrl basılıyken tablo dikey kaymaz; Split View'da `handle_keyboard` ile yalnızca 1 kez uygulanır!)
+    // Fare tekerleği ile kaydırma + Ctrl+Tekerlek ile keskin %10'luk yakınlaştırma/uzaklaştırma (%50 - %250)
+    // ÖNEMLİ: `egui::InputState::zoom_delta()` pürüzsüz kaydırma animasyonu boyunca ~25 kare tekrar tetiklenir
+    // ve tek çentikte %250'ye zıplatır! Bu yüzden doğrudan ham `Event::MouseWheel` / `Event::Zoom` olayları okunur.
     if handle_keyboard && !state.any_modal_open() {
-        let (zd, ctrl_down, raw_y) = ui.input(|i| {
-            (
-                i.zoom_delta(),
-                i.modifiers.ctrl || i.modifiers.command,
-                i.raw_scroll_delta.y,
-            )
+        let (wheel_step, pinch_factor, ctrl_down) = ui.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let mut step = 0.0_f32;
+            let mut pinch: Option<f32> = None;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::MouseWheel { unit, delta, modifiers }
+                        if ctrl || modifiers.ctrl || modifiers.command =>
+                    {
+                        if delta.y.abs() > 0.001 {
+                            match unit {
+                                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                    step += delta.y.signum() * 0.10;
+                                }
+                                egui::MouseWheelUnit::Point => {
+                                    step += (delta.y / 120.0).clamp(-0.15, 0.15);
+                                }
+                            }
+                        }
+                    }
+                    egui::Event::Zoom(f) if (*f - 1.0).abs() > 0.001 => {
+                        pinch = Some(pinch.unwrap_or(1.0) * *f);
+                    }
+                    _ => {}
+                }
+            }
+            (step, pinch, ctrl)
         });
-        if (zd - 1.0).abs() > 0.001 {
-            let step = if zd > 1.0 { 0.1_f32 } else { -0.1_f32 };
-            state.zoom = (((state.zoom + step) * 10.0).round() / 10.0).clamp(0.5, 2.5);
-        } else if ctrl_down && raw_y.abs() > 0.1 {
-            let step = if raw_y > 0.0 { 0.1_f32 } else { -0.1_f32 };
-            state.zoom = (((state.zoom + step) * 10.0).round() / 10.0).clamp(0.5, 2.5);
+        if wheel_step.abs() > 0.0001 {
+            state.zoom = (((state.zoom + wheel_step) * 20.0).round() / 20.0).clamp(0.5, 2.5);
+        } else if let Some(pf) = pinch_factor {
+            state.zoom = (state.zoom * pf).clamp(0.5, 2.5);
         } else if ctrl_down && !ui.ctx().wants_keyboard_input() {
-            // Ctrl+- MS Excel'de satır/hücre silme kısayoludur; çakışmayı önlemek için yalnızca Ctrl+Plus / Ctrl+0 / Ctrl+Wheel kullan!
+            // Ctrl+- satır/hücre silme kısayoludur; çakışmayı önlemek için yalnızca Ctrl+Plus / Ctrl+0 / Ctrl+Wheel kullan!
             if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
                 state.zoom = (((state.zoom + 0.1) * 10.0).round() / 10.0).clamp(0.5, 2.5);
             } else if ui.input(|i| i.key_pressed(egui::Key::Num0)) {
@@ -293,9 +313,14 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         }
     }
     if response.hovered() {
-        let (scroll_delta, modifiers, zd) =
-            ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.zoom_delta()));
-        if modifiers.ctrl || modifiers.command || (zd - 1.0).abs() > 0.001 {
+        let (scroll_delta, modifiers, has_zoom_ev) = ui.input(|i| {
+            let hz = i.events.iter().any(|e| {
+                matches!(e, egui::Event::Zoom(f) if (*f - 1.0).abs() > 0.001)
+                    || matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command)
+            });
+            (i.smooth_scroll_delta, i.modifiers, hz)
+        });
+        if modifiers.ctrl || modifiers.command || has_zoom_ev {
             // Yakınlaştırma sırasında tablo dikey kaymaz!
         } else if modifiers.shift {
             state.scroll_x = (state.scroll_x - (scroll_delta.y + scroll_delta.x) as f64 * 1.5)

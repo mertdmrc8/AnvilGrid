@@ -1,10 +1,10 @@
-# AnvilGrid v8.5.1
+# AnvilGrid v8.5.2
 
 **Anvil Office Suite** ekosisteminin **Saf Native Rust (`egui` / `glow`)** ile geliştirilen, modern şerit arayüzlü ve **ultra düşük RAM tüketimli** yüksek performanslı elektronik tablo uygulaması.
 
 > 1 milyon satır × 10 sütunda yalnızca **~96 MB veri belleği (~99 MB OS RSS)** kullanır; 3-sütunlu AutoFilter **~7 ms**, 50K dağınık satır silme **~49 ms**, LZ4 disk taşmalı `Ctrl+Z` **~180 ms**, 1M satır çoklu sıralama **~106 ms** sürer. 200.000 satır stilli + formüllü `.xlsx` dosyası **~104 ms** içinde standart OOXML uyumuyla kaydedilir.
 
-## Öne Çıkan Özellikler (v8.5.1)
+## Öne Çıkan Özellikler (v8.5.2)
 - **115 Çift Dilli (TR ↔ EN) Canlı Formül Motoru & Tanımlı Adlar:**
   - Finansal (`DEVRESEL_ÖDEME`/`PMT`, `GD`/`FV`, `BD`/`PV`, `NBD`/`NPV`, `TAKSİT_SAYISI`/`NPER`), Matematik & Trigonometri (`TOPLA`, `ALTTOPLAM`, `TAVANAYUVARLA`, `TABANAYUVARLA`, `KUVVET`, `KAREKÖK`, `LN`, `LOG`, `SİN`/`COS`/`TAN`, `ÇARPINIM`, `RASTGELEARADA`), İstatistik (`ORTALAMA`, `ORTANCA`, `BÜYÜK`, `KÜÇÜK`, `RANK`, `STDSAPMA`, `VAR`, `YÜZDEBİRLİK`, `ETOPLA`, `ÇOKETOPLA`, `ÇOKORTALAMAEĞER`, `ÇOKEĞERMAK`, `ÇOKEĞERMİN`), Arama (`DÜŞEYARA`, `YATAYARA`, `ÇAPRAZARA`, `İNDİS`, `KAÇINCI`, `ELEMAN`), Metin (`METNEÇEVİR`, `METİNBİRLEŞTİR`, `SOLDAN`, `SAĞDAN`, `PARÇAAL`, `YERİNEKOY`, `ÖZDEŞ`, `TEMİZ`), Tarih (`BUGÜN`, `ŞİMDİ`, `SERİAY`, `SERİTARİH`, `HAFTANINGÜNÜ`, `TAMİŞGÜNÜ`)
   - Artımlı DAG bağımlılık grafiği, `#CYCLE!` döngü koruması, `Ad Yöneticisi` (`<definedNames>`), canlı otomatik tamamlama, `fx` kataloğu, `Formülleri Göster`, `F4` (`$A$1`) ve `Alt+=`
