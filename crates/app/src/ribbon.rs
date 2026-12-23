@@ -1538,8 +1538,23 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             ui,
             pal,
             Icon::PrintHtml,
+            "Yazdır",
+            "(Ctrl+P)",
+            false,
+            state.print_dialog.open,
+            true,
+            "MS Excel Yazdır penceresini aç (Yazıcı, Yönlendirme, Ölçeklendirme ve Canlı Baskı Önizleme — Ctrl+P)",
+        )
+        .clicked()
+        {
+            state.open_print_dialog();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::Export,
             "HTML Rapor",
-            "Yazdır / PDF",
+            "Kaydet",
             false,
             false,
             true,

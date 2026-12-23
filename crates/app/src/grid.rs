@@ -2656,6 +2656,10 @@ fn handle_grid_keyboard(
         state.save_current_or_prompt(false);
         return;
     }
+    if ctrl && ui.input(|i| i.key_pressed(egui::Key::P)) {
+        state.open_print_dialog();
+        return;
+    }
     if ctrl && ui.input(|i| i.key_pressed(egui::Key::Z)) {
         if state.wb.undo() {
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {

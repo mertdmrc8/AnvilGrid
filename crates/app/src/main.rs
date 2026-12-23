@@ -20,6 +20,7 @@ mod state;
 mod status_bar;
 mod theme;
 mod updater;
+mod win_icon;
 
 use std::path::PathBuf;
 
@@ -79,7 +80,16 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
 
 impl eframe::App for AnvilGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        win_icon::ensure_window_icon_applied();
         handle_close_request(ctx, &mut self.state);
+
+        // Global Ctrl+P: odak nerede olursa olsun Excel Yazdır (Print Preview) penceresini aç!
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P)) {
+            self.state.open_print_dialog();
+        }
+        if self.state.print_dialog.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.state.print_dialog.open = false;
+        }
 
         if self.state.theme_dirty {
             theme::apply_excel_theme(ctx, self.state.theme_mode);
@@ -201,6 +211,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    win_icon::init_app_user_model_id();
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -2530,5 +2541,50 @@ mod ui_smoke_tests {
             p50, p95, max_ms, fp_ms, rss
         );
         assert!(p50 < 16.6, "1M satırda medyan kare süresi 60 FPS (16.6 ms) altında olmalı: {:.2}ms", p50);
+    }
+
+    #[test]
+    fn test_v84_ctrl_p_excel_print_dialog_and_export() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Text("Ürün".into()));
+        state.wb.set_cell_with_undo(0, 0, 1, CellValue::Text("Tutar".into()));
+        state.wb.set_cell_with_undo(0, 1, 0, CellValue::Text("AnvilGrid".into()));
+        state.wb.set_cell_with_undo(0, 1, 1, CellValue::Int(1250));
+
+        // 1. Ctrl+P ile MS Excel Yazdır penceresi açılmalı
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::Key {
+                    key: egui::Key::P,
+                    physical_key: Some(egui::Key::P),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(state.print_dialog.open, "Ctrl+P Excel Yazdır penceresini açmalıydı!");
+
+        // 2. Yatay + Başlıklar + Siyah-Beyaz + Üstbilgi ile önizleme & baskı çıktısı üret!
+        state.wb.sheets[0].page_setup.landscape = true;
+        state.print_dialog.print_headers = true;
+        state.print_dialog.black_and_white = true;
+        state.print_dialog.header_text = "Q4 Finansal Özet".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+
+        let out_path = state.execute_print_now().expect("Yazdırma HTML'i üretilmeliydi");
+        let html = std::fs::read_to_string(&out_path).unwrap();
+        assert!(html.contains("@page { size: A4 landscape;"));
+        assert!(html.contains("<th class=\"xl-hdr\">A</th>"));
+        assert!(html.contains("grayscale(100%)"));
+        assert!(html.contains("Q4 Finansal Özet"));
+        assert!(html.contains("window.print()"));
     }
 }

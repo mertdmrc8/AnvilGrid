@@ -278,7 +278,7 @@ fn launch_elevated_setup(setup_path: &std::path::Path) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let escaped = setup_path.display().to_string().replace('\'', "''");
         let ps_cmd = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS' -Verb RunAs",
+            "Start-Process -FilePath '{}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS' -Verb RunAs",
             escaped
         );
         std::process::Command::new("powershell.exe")

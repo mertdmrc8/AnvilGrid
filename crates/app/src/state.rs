@@ -288,6 +288,45 @@ impl Default for ProtectSheetDialogState {
     }
 }
 
+/// MS Excel 365 Yazdır (`Ctrl+P`) penceresi durumu.
+pub struct PrintDialogState {
+    pub open: bool,
+    pub printers: Vec<String>,
+    pub selected_printer: String,
+    pub copies: u32,
+    /// `0` = Etkin Sayfa, `1` = Tüm Çalışma Kitabı, `2` = Seçim
+    pub scope_idx: u8,
+    /// `0` = Ölçeklendirme Yok (%100), `1` = Tüm Sütunları Tek Sayfaya, `2` = Sayfayı Tek Sayfaya
+    pub scaling_idx: u8,
+    pub print_headers: bool,
+    pub repeat_header_row: bool,
+    pub visible_only: bool,
+    pub black_and_white: bool,
+    pub header_text: String,
+    pub footer_text: String,
+    pub preview_page: usize,
+}
+
+impl Default for PrintDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            printers: Vec::new(),
+            selected_printer: "Varsayılan Yazıcı".to_string(),
+            copies: 1,
+            scope_idx: 0,
+            scaling_idx: 1,
+            print_headers: false,
+            repeat_header_row: true,
+            visible_only: true,
+            black_and_white: false,
+            header_text: String::new(),
+            footer_text: String::new(),
+            preview_page: 0,
+        }
+    }
+}
+
 pub struct PivotDialogState {
     pub open: bool,
     pub row_col: usize,
@@ -639,6 +678,7 @@ pub struct AppState {
     pub insert_cells_dialog: InsertCellsDialogState,
     pub format_cells_dialog: FormatCellsDialogState,
     pub protect_sheet_dialog: ProtectSheetDialogState,
+    pub print_dialog: PrintDialogState,
     /// Son açılan/kaydedilen dosyalar listesi (`Dosya → Son Kullanılanlar`).
     pub recent_files: Vec<PathBuf>,
     /// Çökme / ani kapanma sonrası algılanan Otomatik Kurtarma yedeği.
@@ -780,6 +820,7 @@ impl AppState {
             insert_cells_dialog: InsertCellsDialogState::default(),
             format_cells_dialog: FormatCellsDialogState::default(),
             protect_sheet_dialog: ProtectSheetDialogState::default(),
+            print_dialog: PrintDialogState::default(),
             recent_files: Vec::new(),
             autorecover_prompt: None,
             last_autorecover_save: Instant::now(),
@@ -1782,6 +1823,126 @@ impl AppState {
             }
             Err(e) => {
                 self.status_message = format!("Dışa aktarma hatası: {}", e);
+            }
+        }
+    }
+
+    /// MS Excel 365 Yazdır (`Ctrl+P`) penceresini açar ve kurulu Windows yazıcılarını listeler.
+    pub fn open_print_dialog(&mut self) {
+        if self.editing || self.formula_bar_focused {
+            self.commit_edit();
+        }
+        if self.print_dialog.printers.is_empty() {
+            let mut list = vec!["Varsayılan Yazıcı".to_string()];
+            #[cfg(target_os = "windows")]
+            if !cfg!(test) {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                if let Ok(out) = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "Get-Printer | Select-Object -ExpandProperty Name",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                        let name = ln.trim();
+                        if !name.is_empty() && !list.iter().any(|x| x == name) {
+                            list.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            if !list.iter().any(|x| x.contains("PDF")) {
+                list.push("Microsoft Print to PDF".to_string());
+            }
+            self.print_dialog.printers = list;
+        }
+        let fit = self.wb.active_sheet().page_setup.fit_to_width;
+        if self.print_dialog.scaling_idx == 0 && fit {
+            self.print_dialog.scaling_idx = 1;
+        }
+        self.print_dialog.preview_page = 0;
+        self.print_dialog.open = true;
+    }
+
+    /// Geçerli Yazdır penceresi ayarlarından `ExcelPrintOptions` oluşturur.
+    pub fn build_excel_print_options(&self, auto_print: bool) -> anvilgrid_io::html_export::ExcelPrintOptions {
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let scope = match self.print_dialog.scope_idx {
+            1 => anvilgrid_io::html_export::ExcelPrintScope::EntireWorkbook,
+            2 => {
+                let (vr0, vr1, c0, c1) = self.selection.normalized();
+                let pr0 = sheet.filter.physical_row(vr0).unwrap_or(vr0);
+                let pr1 = sheet.filter.physical_row(vr1).unwrap_or(vr1);
+                anvilgrid_io::html_export::ExcelPrintScope::Selection((
+                    pr0.min(pr1),
+                    c0.min(c1),
+                    pr0.max(pr1),
+                    c0.max(c1),
+                ))
+            }
+            _ => anvilgrid_io::html_export::ExcelPrintScope::ActiveSheet,
+        };
+        let scaling = match self.print_dialog.scaling_idx {
+            0 => anvilgrid_io::html_export::ExcelPrintScaling::NoScaling,
+            2 => anvilgrid_io::html_export::ExcelPrintScaling::FitSheetOnePage,
+            _ => anvilgrid_io::html_export::ExcelPrintScaling::FitAllColumnsOnePage,
+        };
+        anvilgrid_io::html_export::ExcelPrintOptions {
+            scope,
+            scaling,
+            visible_only: self.print_dialog.visible_only,
+            print_gridlines: sheet.page_setup.print_gridlines,
+            print_headers: self.print_dialog.print_headers,
+            repeat_header_row: self.print_dialog.repeat_header_row,
+            black_and_white: self.print_dialog.black_and_white,
+            header_text: self.print_dialog.header_text.clone(),
+            footer_text: self.print_dialog.footer_text.clone(),
+            auto_print,
+        }
+    }
+
+    /// Aktif çalışma kitabını Excel Yazdır ayarlarıyla doğrudan Windows Yazdır önizlemesine gönderir.
+    pub fn execute_print_now(&mut self) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join("AnvilGrid_Print");
+        let _ = std::fs::create_dir_all(&dir);
+        let safe_name: String = self
+            .wb
+            .active_sheet()
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let base = if safe_name.is_empty() { "Sayfa1" } else { &safe_name };
+        let path = dir.join(format!("{}_print.html", base));
+        let opts = self.build_excel_print_options(true);
+        let s_idx = self.wb.active_sheet;
+        match anvilgrid_io::export_excel_print(&self.wb, s_idx, &path, &opts) {
+            Ok(rows) => {
+                #[cfg(target_os = "windows")]
+                if !cfg!(test) {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &path.to_string_lossy()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+                self.status_message = format!(
+                    "Yazdırma hazırlandı ({} satır · {}) — Windows Yazdır penceresi açıldı",
+                    rows, self.print_dialog.selected_printer
+                );
+                Some(path)
+            }
+            Err(e) => {
+                self.status_message = format!("Yazdırma hatası: {}", e);
+                None
             }
         }
     }

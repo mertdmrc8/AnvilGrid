@@ -87,3 +87,13 @@ pub fn export_html_report(
 ) -> Result<usize, IoError> {
     html_export::export_sheet_html(wb, sheet_idx, path, visible_only)
 }
+
+/// MS Excel 365 yazdırma seçenekleriyle (kapsam, ölçekleme, başlıklar, siyah-beyaz, otomatik yazdır) HTML üretir.
+pub fn export_excel_print(
+    wb: &Workbook,
+    sheet_idx: usize,
+    path: &Path,
+    opts: &html_export::ExcelPrintOptions,
+) -> Result<usize, IoError> {
+    html_export::export_excel_print_html(wb, sheet_idx, path, opts)
+}
