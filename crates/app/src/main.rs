@@ -159,14 +159,16 @@ fn apply_cli_template(state: &mut AppState, slug: &str) {
         _ => {}
     }
     state.wb.sheets[0].finalize_dimensions();
+    state.wb.undo_stack.clear();
+    state.wb.mark_clean();
     state.sync_formula_bar_from_selection();
 }
 
 /// Pencere kapatma isteğini (`X` / `Alt+F4`) yakalar; kaydedilmemiş değişiklik varsa
-/// kapatmayı iptal edip MS Excel tarzı "Kaydedilsin mi?" diyaloğunu açar.
+/// kapatmayı iptal edip "Kaydedilsin mi?" diyaloğunu açar.
 fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
     if ctx.input(|i| i.viewport().close_requested()) && !state.allow_close_confirmed {
-        if state.editing || state.formula_bar_focused {
+        if state.editing {
             state.commit_edit();
         }
         if state.settings.prompt_save_on_close && state.wb.has_unsaved_changes() {

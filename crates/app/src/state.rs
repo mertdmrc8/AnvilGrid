@@ -1443,6 +1443,8 @@ impl AppState {
             sh.ensure_dimensions(100, 26);
             self.wb.sheets.push(sh);
         }
+        self.wb.undo_stack.clear();
+        self.wb.mark_clean();
         self.wb.mark_clean();
         self.zoom = (self.settings.default_zoom_pct as f32 / 100.0).clamp(0.5, 2.5);
         self.scroll_x = 0.0;
@@ -3648,6 +3650,8 @@ impl AppState {
                         let cols = wb.active_sheet().col_count();
                         let sheets = wb.sheets.len();
                         self.wb = wb;
+                        self.wb.undo_stack.clear();
+                        self.wb.mark_clean();
                         self.scroll_x = 0.0;
                         self.scroll_y = 0.0;
                         self.selection = Selection::default();
