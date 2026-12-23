@@ -2587,4 +2587,93 @@ mod ui_smoke_tests {
         assert!(html.contains("Q4 Finansal Özet"));
         assert!(html.contains("window.print()"));
     }
+
+    #[test]
+    fn test_v841_print_preview_centered_and_multipage_selection() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // 1. Boş çalışma sayfası asla 4 sayfa göstermemeli — tam 1 temiz sayfa!
+        let blank_opts = state.build_excel_print_options(false);
+        let blank_pages = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, 0, &blank_opts);
+        assert_eq!(blank_pages.len(), 1, "Boş sayfa 1 baskı sayfası olmalıydı!");
+
+        // 2. Dikey ve Yatay modda baskı önizleme kağıdı sahne içine %100 sığmalı ve tam ortalanmalı!
+        state.open_print_dialog();
+        for landscape in [false, true] {
+            state.wb.sheets[0].page_setup.landscape = landscape;
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+            let stage = state
+                .print_dialog
+                .last_stage_rect
+                .expect("Önizleme sahne dikdörtgeni kaydedilmeliydi");
+            let paper = state
+                .print_dialog
+                .last_paper_rect
+                .expect("Önizleme kağıt dikdörtgeni kaydedilmeliydi");
+            assert!(
+                stage.contains_rect(paper),
+                "Kağıt (landscape={}) sahneden taşmamalı! stage={:?}, paper={:?}",
+                landscape,
+                stage,
+                paper
+            );
+            assert!(
+                (paper.center().x - stage.center().x).abs() <= 1.5,
+                "Kağıt yatayda tam ortalanmalı! stage_cx={}, paper_cx={}",
+                stage.center().x,
+                paper.center().x
+            );
+            assert!(
+                (paper.center().y - stage.center().y).abs() <= 1.5,
+                "Kağıt dikeyde tam ortalanmalı! stage_cy={}, paper_cy={}",
+                stage.center().y,
+                paper.center().y
+            );
+            assert!(paper.width() >= 250.0, "Kağıt genişliği makul olmalı: {}", paper.width());
+        }
+
+        // 3. Çoklu sayfa aralığı ayrıştırıcı + gerçek baskı filtrelemesi ("1, 3" -> Sayfa 2 hariç!)
+        assert_eq!(
+            anvilgrid_io::html_export::parse_page_range_spec("1, 3, 5-6", 8).unwrap(),
+            vec![1, 3, 5, 6]
+        );
+        assert_eq!(
+            anvilgrid_io::html_export::format_page_selection(&[1, 2, 3, 5, 7, 8]),
+            "1-3, 5, 7-8"
+        );
+        assert!(anvilgrid_io::html_export::parse_page_range_spec("9", 3).is_err());
+
+        state.wb.sheets[0].page_setup.landscape = false;
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Text("BASLIK_KOLON".into()));
+        for r in 1..=68 {
+            state.wb.set_cell_with_undo(0, r, 0, CellValue::Text(format!("SATIR_{:02}", r)));
+        }
+        state.print_dialog.page_range_mode = 2;
+        state.print_dialog.page_range_text = "1, 3".to_string();
+        let out_path = state.execute_print_now().expect("Çoklu sayfa HTML'i üretilmeliydi");
+        let html = std::fs::read_to_string(&out_path).unwrap();
+        assert!(html.contains("data-page=\"1\""), "Sayfa 1 çıktıda olmalı");
+        assert!(html.contains("data-page=\"3\""), "Sayfa 3 çıktıda olmalı");
+        assert!(!html.contains("data-page=\"2\""), "Sayfa 2 çıktıda olmamalı!");
+        assert!(html.contains("SATIR_01"), "Sayfa 1 satırı olmalı");
+        assert!(html.contains("SATIR_65"), "Sayfa 3 satırı olmalı");
+        assert!(!html.contains("SATIR_35"), "Sayfa 2 satırı (SATIR_35) dışlanmalıydı!");
+
+        // 4. Çoklu Çalışma Sayfası (Sekme) seçimi: Sayfa1 + Sayfa3 seçili, Sayfa2 hariç!
+        state.wb.add_sheet(Some("Sayfa2".into()));
+        state.wb.set_cell_with_undo(1, 0, 0, CellValue::Text("GIZLI_SAYFA2_VERI".into()));
+        state.wb.add_sheet(Some("Sayfa3".into()));
+        state.wb.set_cell_with_undo(2, 0, 0, CellValue::Text("SECILI_SAYFA3_VERI".into()));
+        state.print_dialog.scope_idx = 3;
+        state.print_dialog.page_range_mode = 0;
+        state.print_dialog.selected_sheet_flags = vec![true, false, true];
+        let out2 = state.execute_print_now().expect("Çoklu çalışma sayfası HTML'i üretilmeliydi");
+        let html2 = std::fs::read_to_string(&out2).unwrap();
+        assert!(html2.contains("BASLIK_KOLON"), "Sayfa1 dahil olmalı");
+        assert!(html2.contains("SECILI_SAYFA3_VERI"), "Sayfa3 dahil olmalı");
+        assert!(!html2.contains("GIZLI_SAYFA2_VERI"), "Sayfa2 hariç tutulmalıydı!");
+    }
 }

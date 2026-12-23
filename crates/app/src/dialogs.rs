@@ -2803,21 +2803,51 @@ fn draw_update_dialog(ctx: &egui::Context, state: &mut AppState) {
 }
 
 /// UI/UX Pro Max — MS Excel 365 Yazdır (`Ctrl+P`) Penceresi:
-/// Sol sütunda tüm Excel yazdırma özellikleri (Yazıcı, Kopya, Kapsam, Yönlendirme, Kağıt, Kenar, Ölçek,
-/// Kılavuz, Başlıklar, 1. Satır Yinele, Siyah-Beyaz, Üst/Alt Bilgi); sağda gerçek Dikey/Yatay kağıt canlı önizleme!
+/// Sol sütunda tüm Excel yazdırma özellikleri (Yazıcı, Kopya, Sayfa Aralığı / Çoklu Sayfa Seçimi,
+/// Kapsam & Çoklu Çalışma Sayfası, Yönlendirme, Kağıt, Kenar, Ölçek, Kılavuz, Başlıklar, 1. Satır Yinele,
+/// Siyah-Beyaz, Üst/Alt Bilgi); sağda tam ortalanmış gerçek Dikey/Yatay kağıt canlı önizleme & sayfa seçici!
 fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
     if !state.print_dialog.open {
         return;
     }
+    state.sync_print_sheet_flags();
     let pal = state.palette();
     let mut open = state.print_dialog.open;
     let s_idx = state.wb.active_sheet;
+
+    // Canlı sayfa planını hesapla (hem sol panel aralığı hem sağ önizleme aynı gerçeği kullanır — %100 WYSIWYG)
+    let mut plan_opts = state.build_excel_print_options(false);
+    plan_opts.selected_pages = None;
+    let pages = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, s_idx, &plan_opts);
+    let total_pages = pages.len().max(1);
+    if state.print_dialog.preview_page >= total_pages {
+        state.print_dialog.preview_page = total_pages - 1;
+    }
+
+    // Seçili baskı sayfalarını çöz (1-tabanlı)
+    let custom_parse = if state.print_dialog.page_range_mode == 2 {
+        Some(anvilgrid_io::html_export::parse_page_range_spec(
+            &state.print_dialog.page_range_text,
+            total_pages,
+        ))
+    } else {
+        None
+    };
+    let selected_pages: Vec<usize> = match state.print_dialog.page_range_mode {
+        1 => vec![state.print_dialog.preview_page + 1],
+        2 => match &custom_parse {
+            Some(Ok(v)) => v.clone(),
+            _ => Vec::new(),
+        },
+        _ => (1..=total_pages).collect(),
+    };
+    let can_print = !selected_pages.is_empty();
 
     egui::Window::new("Yazdır — AnvilGrid (Ctrl+P)")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([880.0, 560.0])
+        .fixed_size([884.0, 568.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
@@ -2826,11 +2856,11 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.set_width(348.0);
                     egui::ScrollArea::vertical()
                         .id_salt("anvilgrid_print_settings_scroll")
-                        .max_height(472.0)
+                        .max_height(482.0)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new("Yazıcı ve Kopya")
-                                    .font(bold_font(12.5))
+                                    .font(bold_font(12.2))
                                     .color(pal.excel_green_bright),
                             );
                             ui.add_space(4.0);
@@ -2865,22 +2895,119 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             ui.separator();
                             ui.add_space(6.0);
 
+                            // ── SAYFA ARALIĞI VE ÇOKLU SAYFA SEÇİMİ ──
+                            ui.label(
+                                RichText::new("Sayfa Aralığı ve Seçimi")
+                                    .font(bold_font(12.2))
+                                    .color(pal.excel_green_bright),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if print_pill_btn(
+                                    ui,
+                                    &pal,
+                                    "Tüm Sayfalar",
+                                    state.print_dialog.page_range_mode == 0,
+                                )
+                                .clicked()
+                                {
+                                    state.print_dialog.page_range_mode = 0;
+                                }
+                                if print_pill_btn(
+                                    ui,
+                                    &pal,
+                                    "Geçerli Sayfa",
+                                    state.print_dialog.page_range_mode == 1,
+                                )
+                                .clicked()
+                                {
+                                    state.print_dialog.page_range_mode = 1;
+                                }
+                                if print_pill_btn(
+                                    ui,
+                                    &pal,
+                                    "Özel / Seç",
+                                    state.print_dialog.page_range_mode == 2,
+                                )
+                                .clicked()
+                                {
+                                    state.print_dialog.page_range_mode = 2;
+                                    if state.print_dialog.page_range_text.trim().is_empty() {
+                                        state.print_dialog.page_range_text = if total_pages > 1 {
+                                            format!("1-{}", total_pages)
+                                        } else {
+                                            "1".to_string()
+                                        };
+                                    }
+                                }
+                            });
+
+                            if state.print_dialog.page_range_mode == 2 {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.print_dialog.page_range_text)
+                                        .desired_width(332.0)
+                                        .hint_text(format!("Ör: 1, 3, 5-{} (veya sağdan sayfa tıklayın)", total_pages)),
+                                );
+                                match &custom_parse {
+                                    Some(Ok(v)) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Yazdırılacak ({} sayfa): {}",
+                                                v.len(),
+                                                anvilgrid_io::html_export::format_page_selection(v)
+                                            ))
+                                            .font(crate::theme::regular_font(10.2))
+                                            .color(pal.excel_green_bright),
+                                        );
+                                    }
+                                    Some(Err(err)) => {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(crate::theme::regular_font(10.2))
+                                                .color(Color32::from_rgb(220, 68, 68)),
+                                        );
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                let info = if state.print_dialog.page_range_mode == 1 {
+                                    format!(
+                                        "Yalnızca geçerli sayfa ({} / {}) yazdırılacak.",
+                                        state.print_dialog.preview_page + 1,
+                                        total_pages
+                                    )
+                                } else {
+                                    format!("Toplam {} sayfanın tamamı yazdırılacak.", total_pages)
+                                };
+                                ui.label(
+                                    RichText::new(info)
+                                        .font(crate::theme::regular_font(10.2))
+                                        .color(pal.text_muted),
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
                             ui.label(
                                 RichText::new("Ayarlar (MS Excel)")
-                                    .font(bold_font(12.5))
+                                    .font(bold_font(12.2))
                                     .color(pal.excel_green_bright),
                             );
                             ui.add_space(4.0);
 
-                            // Ne Yazdırılacak (Etkin Sayfa / Tüm Kitap / Seçim)
+                            // Ne Yazdırılacak (Etkin Sayfa / Tüm Kitap / Seçim / Seçili Çalışma Sayfaları)
                             let scope_labels = [
-                                "Etkin Sayfaları Yazdır",
+                                "Etkin Sayfayı Yazdır",
                                 "Tüm Çalışma Kitabını Yazdır",
                                 "Seçimi Yazdır",
+                                "Seçili Çalışma Sayfaları...",
                             ];
                             egui::ComboBox::from_id_salt("anvilgrid_print_scope")
                                 .width(332.0)
-                                .selected_text(scope_labels[state.print_dialog.scope_idx.min(2) as usize])
+                                .selected_text(scope_labels[state.print_dialog.scope_idx.min(3) as usize])
                                 .show_ui(ui, |ui| {
                                     for (i, lbl) in scope_labels.iter().enumerate() {
                                         if ui
@@ -2893,16 +3020,60 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     }
                                 });
 
+                            // Çoklu Çalışma Sayfası (Sekme) Seçici
+                            if state.print_dialog.scope_idx == 3 {
+                                ui.add_space(4.0);
+                                egui::Frame::new()
+                                    .fill(pal.input_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(316.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Çalışma Sayfaları:")
+                                                    .font(bold_font(10.3))
+                                                    .color(pal.text_muted),
+                                            );
+                                            if ui.small_button("Tümü").clicked() {
+                                                for f in &mut state.print_dialog.selected_sheet_flags {
+                                                    *f = true;
+                                                }
+                                            }
+                                            if ui.small_button("Yalnızca Aktif").clicked() {
+                                                for (i, f) in state
+                                                    .print_dialog
+                                                    .selected_sheet_flags
+                                                    .iter_mut()
+                                                    .enumerate()
+                                                {
+                                                    *f = i == s_idx;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (i, sh) in state.wb.sheets.iter().enumerate() {
+                                                if let Some(flag) =
+                                                    state.print_dialog.selected_sheet_flags.get_mut(i)
+                                                {
+                                                    ui.checkbox(flag, &sh.name);
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+
                             ui.add_space(6.0);
                             // Yönlendirme (Dikey / Yatay)
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Yönlendirme:").font(bold_font(11.0)));
                                 let land = state.wb.sheets[s_idx].page_setup.landscape;
-                                if fluent_segmented_tab(ui, &pal, "Dikey", !land).clicked() {
+                                if print_pill_btn(ui, &pal, "Dikey", !land).clicked() {
                                     state.wb.sheets[s_idx].page_setup.landscape = false;
                                     state.wb.dirty = true;
                                 }
-                                if fluent_segmented_tab(ui, &pal, "Yatay", land).clicked() {
+                                if print_pill_btn(ui, &pal, "Yatay", land).clicked() {
                                     state.wb.sheets[s_idx].page_setup.landscape = true;
                                     state.wb.dirty = true;
                                 }
@@ -3043,14 +3214,16 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if fluent_primary_btn(ui, &pal, "Yazdır").clicked() {
-                            state.execute_print_now();
-                            state.print_dialog.open = false;
-                        }
-                        if fluent_secondary_btn(ui, &pal, "HTML / PDF Kaydet").clicked() {
-                            state.print_dialog.open = false;
-                            state.export_html_report_dialog();
-                        }
+                        ui.add_enabled_ui(can_print, |ui| {
+                            if fluent_primary_btn(ui, &pal, "Yazdır").clicked() {
+                                state.execute_print_now();
+                                state.print_dialog.open = false;
+                            }
+                            if fluent_secondary_btn(ui, &pal, "HTML / PDF Kaydet").clicked() {
+                                state.print_dialog.open = false;
+                                state.export_html_report_dialog();
+                            }
+                        });
                         if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
                             state.print_dialog.open = false;
                         }
@@ -3060,6 +3233,8 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                 ui.add_space(10.0);
 
                 // ── SAĞ SÜTUN: Gerçek Dikey / Yatay Kağıt Canlı Baskı Önizlemesi ──
+                // KRİTİK: `horizontal_top` içinde `Frame::show` yatay yerleşimi miras alır;
+                // içini mutlaka `ui.vertical(...)` ile sarmalayarak başlık + kağıt + çoklu sayfa çubuğunu dikey diz!
                 egui::Frame::new()
                     .fill(if pal.dark {
                         Color32::from_rgb(18, 21, 26)
@@ -3070,9 +3245,11 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(494.0, 512.0));
-                        ui.set_max_size(egui::vec2(494.0, 512.0));
-                        draw_excel_live_print_preview(ui, &pal, state);
+                        ui.vertical(|ui| {
+                            ui.set_min_size(egui::vec2(494.0, 520.0));
+                            ui.set_max_size(egui::vec2(494.0, 520.0));
+                            draw_excel_live_print_preview(ui, &pal, state, &pages, &selected_pages);
+                        });
                     });
             });
         });
@@ -3082,89 +3259,211 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-/// Gerçek MS Excel kağıt boyutuna ve yönlendirmesine göre canlı tablo baskı önizlemesi çizer.
+/// UI/UX Pro Max kompakt segment / sayfa seçici hap düğmesi (AnvilGrid Excel Yeşili aksanlı).
+fn print_pill_btn(
+    ui: &mut egui::Ui,
+    pal: &crate::theme::ExcelPalette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let w = (label.chars().count() as f32 * 6.8 + 18.0).max(52.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if active {
+        pal.excel_green
+    } else if resp.hovered() {
+        pal.btn_hover_bg
+    } else {
+        pal.input_bg
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(5), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(5),
+        egui::Stroke::new(
+            1.0_f32,
+            if active {
+                pal.excel_green_bright
+            } else {
+                pal.ribbon_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if active {
+        Color32::WHITE
+    } else {
+        pal.text_primary
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        bold_font(10.6),
+        fg,
+    );
+    resp
+}
+
+/// Sayfa numarasını çoklu seçim kümesine ekler/çıkarır ve `page_range_text` metnini günceller.
+fn toggle_print_page_in_selection(
+    state: &mut AppState,
+    page_num: usize,
+    total_pages: usize,
+    current_selected: &[usize],
+    exclusive_start_from_all: bool,
+) {
+    let mut set: std::collections::BTreeSet<usize> = current_selected.iter().copied().collect();
+    if state.print_dialog.page_range_mode == 0 && exclusive_start_from_all {
+        set.clear();
+        set.insert(page_num);
+    } else if set.contains(&page_num) {
+        if set.len() > 1 {
+            set.remove(&page_num);
+        }
+    } else {
+        set.insert(page_num);
+    }
+    let list: Vec<usize> = set.into_iter().collect();
+    if list.len() == total_pages {
+        state.print_dialog.page_range_mode = 0;
+        state.print_dialog.page_range_text.clear();
+    } else {
+        state.print_dialog.page_range_mode = 2;
+        state.print_dialog.page_range_text = anvilgrid_io::html_export::format_page_selection(&list);
+    }
+}
+
+/// Gerçek MS Excel kağıt boyutuna ve yönlendirmesine göre tam ortalanmış canlı tablo baskı önizlemesi
+/// + etkileşimli çoklu sayfa seçici çubuğu çizer.
 fn draw_excel_live_print_preview(
     ui: &mut egui::Ui,
     pal: &crate::theme::ExcelPalette,
     state: &mut AppState,
+    pages: &[anvilgrid_io::html_export::ExcelPrintPagePlan],
+    selected_pages: &[usize],
 ) {
-    let s_idx = state.wb.active_sheet;
-    let sheet = &state.wb.sheets[s_idx];
-    let ps = &sheet.page_setup;
+    let total_pages = pages.len().max(1);
+    let cur_idx = state.print_dialog.preview_page.min(total_pages - 1);
+    state.print_dialog.preview_page = cur_idx;
+    let plan = &pages[cur_idx];
+    let page_num = plan.global_page_num;
+    let sheet_idx = plan.sheet_idx;
+    let ps = state.wb.sheets[sheet_idx].page_setup.clone();
     let landscape = ps.landscape;
+    let is_selected = selected_pages.contains(&page_num);
 
-    // Kağıt oranını koruyarak önizleme alanına mükemmel sığdır (A4 210x297 veya 297x210)
-    let (paper_w, paper_h) = if landscape {
-        (456.0_f32, 322.0_f32)
-    } else {
-        (312.0_f32, 438.0_f32)
-    };
-
-    let rows_per_page: usize = if landscape { 18 } else { 26 };
-    let vis_total = if state.print_dialog.visible_only {
-        sheet.filter.visible_row_count(sheet.row_count)
-    } else {
-        sheet.row_count
-    };
-    let (r_min, c_min, r_max, c_max) = match state.print_dialog.scope_idx {
-        2 => {
-            let (vr0, vr1, c0, c1) = state.selection.normalized();
-            (vr0.min(vr1), c0.min(c1), vr0.max(vr1), c0.max(c1))
-        }
-        _ => match ps.print_area {
-            Some((r0, c0, r1, c1)) => (r0, c0, r1.min(vis_total.saturating_sub(1)), c1),
-            None => (
-                0,
-                0,
-                vis_total.saturating_sub(1),
-                sheet.col_count().saturating_sub(1),
-            ),
-        },
-    };
-    let effective_rows = if vis_total == 0 {
-        0
-    } else {
-        r_max.saturating_sub(r_min) + 1
-    };
-    let total_pages = (effective_rows.max(1) + rows_per_page - 1) / rows_per_page;
-    let cur_page = state.print_dialog.preview_page.min(total_pages.saturating_sub(1));
-    state.print_dialog.preview_page = cur_page;
-
+    // 1. Üst Önizleme Başlık Çubuğu (tam genişlik 494px)
     ui.horizontal(|ui| {
+        ui.set_width(494.0);
         ui.label(
             RichText::new(format!(
                 "Baskı Önizleme — {} ({} {})",
-                sheet.name,
+                plan.sheet_name,
                 ps.paper_size.label(),
                 if landscape { "Yatay" } else { "Dikey" }
             ))
-            .font(bold_font(11.5))
+            .font(bold_font(11.4))
             .color(pal.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button(">").clicked() && cur_page + 1 < total_pages {
-                state.print_dialog.preview_page = cur_page + 1;
+            // Geçerli sayfayı yazdırma kapsamına dahil et / çıkar hapı
+            let inc_lbl = if is_selected { "Seçili" } else { "Atla" };
+            let (tr, tresp) = ui.allocate_exact_size(egui::vec2(52.0, 22.0), egui::Sense::click());
+            if tresp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tfill = if is_selected {
+                pal.excel_green
+            } else {
+                pal.input_bg
+            };
+            ui.painter()
+                .rect_filled(tr, egui::CornerRadius::same(11), tfill);
+            ui.painter().rect_stroke(
+                tr,
+                egui::CornerRadius::same(11),
+                egui::Stroke::new(
+                    1.0_f32,
+                    if is_selected {
+                        pal.excel_green_bright
+                    } else {
+                        pal.ribbon_border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                tr.center(),
+                egui::Align2::CENTER_CENTER,
+                inc_lbl,
+                bold_font(9.8),
+                if is_selected {
+                    Color32::WHITE
+                } else {
+                    pal.text_muted
+                },
+            );
+            if tresp
+                .on_hover_text("Bu sayfayı yazdırma listesine ekle / çıkar")
+                .clicked()
+            {
+                toggle_print_page_in_selection(state, page_num, total_pages, selected_pages, false);
+            }
+
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(cur_idx + 1 < total_pages, egui::Button::new(">").small())
+                .clicked()
+            {
+                state.print_dialog.preview_page = cur_idx + 1;
             }
             ui.label(
-                RichText::new(format!("Sayfa {} / {}", cur_page + 1, total_pages))
+                RichText::new(format!("Sayfa {} / {}", page_num, total_pages))
                     .font(bold_font(10.5))
                     .color(pal.text_muted),
             );
-            if ui.small_button("<").clicked() && cur_page > 0 {
-                state.print_dialog.preview_page = cur_page - 1;
+            if ui
+                .add_enabled(cur_idx > 0, egui::Button::new("<").small())
+                .clicked()
+            {
+                state.print_dialog.preview_page = cur_idx - 1;
             }
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    // Ortalanmış beyaz kağıt yaprağı
-    let stage_avail = ui.available_size();
-    let (stage_rect, _) = ui.allocate_exact_size(
-        egui::vec2(stage_avail.x, (stage_avail.y - 4.0).max(paper_h + 10.0)),
-        egui::Sense::hover(),
-    );
+    // 2. Ortalanmış Kağıt Önizleme Sahnesi (tam genişlik 494px, sıfır taşma!)
+    let stage_w = 494.0_f32;
+    let stage_h = 446.0_f32;
+    let (stage_rect, _) = ui.allocate_exact_size(egui::vec2(stage_w, stage_h), egui::Sense::hover());
+
+    // Gerçek kağıt en-boy oranı (A4 210:297, A3 297:420, Letter 215.9:279.4)
+    let (raw_w, raw_h) = match ps.paper_size {
+        anvilgrid_core::PaperSize::Letter => (215.9_f32, 279.4_f32),
+        anvilgrid_core::PaperSize::A3 => (297.0_f32, 420.0_f32),
+        anvilgrid_core::PaperSize::A4 => (210.0_f32, 297.0_f32),
+    };
+    let (aspect_w, aspect_h) = if landscape {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    let max_pw = stage_w - 28.0;
+    let max_ph = stage_h - 24.0;
+    let scale_fit = (max_pw / aspect_w).min(max_ph / aspect_h);
+    let paper_w = (aspect_w * scale_fit).round();
+    let paper_h = (aspect_h * scale_fit).round();
     let paper_rect = egui::Rect::from_center_size(stage_rect.center(), egui::vec2(paper_w, paper_h));
+
+    // Telemetri: testler kağıdın sahne içine tam oturduğunu ve ortalandığını doğrular!
+    state.print_dialog.last_stage_rect = Some(stage_rect);
+    state.print_dialog.last_paper_rect = Some(paper_rect);
+
     let painter = ui.painter();
 
     // Yumuşak kağıt gölgesi + bembeyaz sayfa
@@ -3177,14 +3476,21 @@ fn draw_excel_live_print_preview(
     painter.rect_stroke(
         paper_rect,
         egui::CornerRadius::same(2),
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(190, 198, 208)),
+        egui::Stroke::new(
+            1.2_f32,
+            if is_selected {
+                Color32::from_rgb(186, 196, 208)
+            } else {
+                Color32::from_rgb(200, 120, 120)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 
     let pad = match ps.margin_preset {
         anvilgrid_core::MarginPreset::Narrow => 12.0,
         anvilgrid_core::MarginPreset::Normal => 20.0,
-        anvilgrid_core::MarginPreset::Wide => 30.0,
+        anvilgrid_core::MarginPreset::Wide => 28.0,
     };
     let inner = paper_rect.shrink(pad);
 
@@ -3192,13 +3498,13 @@ fn draw_excel_live_print_preview(
     let mut grid_top = inner.min.y;
     if !state.print_dialog.header_text.trim().is_empty() {
         painter.text(
-            egui::pos2(inner.max.x, inner.min.y + 4.0),
+            egui::pos2(inner.max.x, inner.min.y + 3.0),
             egui::Align2::RIGHT_TOP,
             state.print_dialog.header_text.trim(),
             crate::theme::regular_font(7.5),
             Color32::from_rgb(90, 100, 114),
         );
-        grid_top += 14.0;
+        grid_top += 13.0;
     }
     let grid_bottom = if !state.print_dialog.footer_text.trim().is_empty() {
         painter.text(
@@ -3208,16 +3514,23 @@ fn draw_excel_live_print_preview(
             crate::theme::regular_font(7.5),
             Color32::from_rgb(100, 112, 126),
         );
-        inner.max.y - 14.0
+        inner.max.y - 13.0
     } else {
         inner.max.y
     };
 
     let show_hdrs = state.print_dialog.print_headers;
-    let max_cols = (c_max.saturating_sub(c_min) + 1).min(if landscape { 10 } else { 7 }).max(1);
+    let vis_cols = &plan.vis_cols;
+    let display_cols = vis_cols.len().min(if landscape { 10 } else { 7 }).max(1);
     let hdr_col_w = if show_hdrs { 20.0 } else { 0.0 };
-    let cell_w = ((inner.width() - hdr_col_w) / max_cols as f32).max(20.0);
-    let row_h = ((grid_bottom - grid_top) / (rows_per_page + if show_hdrs { 1 } else { 0 }) as f32)
+    let cell_w = ((inner.width() - hdr_col_w) / display_cols as f32).max(18.0);
+    let max_preview_rows = if plan.phys_rows.is_empty() {
+        if landscape { 12 } else { 18 }
+    } else {
+        plan.phys_rows.len().min(if landscape { 18 } else { 26 })
+    };
+    let row_h = ((grid_bottom - grid_top)
+        / (max_preview_rows + if show_hdrs { 1 } else { 0 }) as f32)
         .clamp(10.0, 16.0);
     let grid_stroke = if ps.print_gridlines {
         egui::Stroke::new(0.5_f32, Color32::from_rgb(208, 214, 222))
@@ -3231,98 +3544,253 @@ fn draw_excel_live_print_preview(
     if show_hdrs {
         let corner = egui::Rect::from_min_size(egui::pos2(inner.min.x, y), egui::vec2(hdr_col_w, row_h));
         painter.rect_filled(corner, 0.0, Color32::from_rgb(238, 242, 246));
-        painter.rect_stroke(corner, 0.0, egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)), egui::StrokeKind::Inside);
-        for ci in 0..max_cols {
+        painter.rect_stroke(
+            corner,
+            0.0,
+            egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)),
+            egui::StrokeKind::Inside,
+        );
+        for ci in 0..display_cols {
             let x = inner.min.x + hdr_col_w + ci as f32 * cell_w;
             let hr = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell_w, row_h));
             painter.rect_filled(hr, 0.0, Color32::from_rgb(238, 242, 246));
-            painter.rect_stroke(hr, 0.0, egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                hr,
+                0.0,
+                egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)),
+                egui::StrokeKind::Inside,
+            );
             painter.text(
                 hr.center(),
                 egui::Align2::CENTER_CENTER,
-                col_index_to_letters(c_min + ci),
-                bold_font(7.2),
+                col_index_to_letters(vis_cols[ci]),
+                bold_font(7.0),
                 Color32::from_rgb(51, 65, 85),
             );
         }
         y += row_h;
     }
 
-    let start_vr = r_min + cur_page * rows_per_page;
-    let mut buf = String::with_capacity(32);
-    for ri in 0..rows_per_page {
-        if y + row_h > grid_bottom + 0.5 {
-            break;
-        }
-        let vr = start_vr + ri;
-        if vr > r_max || vr >= vis_total {
-            break;
-        }
-        let pr = if state.print_dialog.visible_only {
-            match sheet.filter.physical_row(vr) {
-                Some(p) => p,
-                None => continue,
+    // Veri satırları (boş sayfadaysa temiz kağıt + kılavuz çizgisi açıksa hafif boş tablo)
+    if plan.phys_rows.is_empty() {
+        if ps.print_gridlines {
+            for ri in 0..max_preview_rows {
+                if y + row_h > grid_bottom + 0.5 {
+                    break;
+                }
+                if show_hdrs {
+                    let rhr = egui::Rect::from_min_size(
+                        egui::pos2(inner.min.x, y),
+                        egui::vec2(hdr_col_w, row_h),
+                    );
+                    painter.rect_filled(rhr, 0.0, Color32::from_rgb(238, 242, 246));
+                    painter.rect_stroke(
+                        rhr,
+                        0.0,
+                        egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rhr.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}", ri + 1),
+                        crate::theme::regular_font(6.8),
+                        Color32::from_rgb(71, 85, 105),
+                    );
+                }
+                for ci in 0..display_cols {
+                    let cr = egui::Rect::from_min_size(
+                        egui::pos2(inner.min.x + hdr_col_w + ci as f32 * cell_w, y),
+                        egui::vec2(cell_w, row_h),
+                    );
+                    painter.rect_stroke(cr, 0.0, grid_stroke, egui::StrokeKind::Inside);
+                }
+                y += row_h;
             }
-        } else {
-            vr
-        };
-        if show_hdrs {
-            let rhr = egui::Rect::from_min_size(egui::pos2(inner.min.x, y), egui::vec2(hdr_col_w, row_h));
-            painter.rect_filled(rhr, 0.0, Color32::from_rgb(238, 242, 246));
-            painter.rect_stroke(rhr, 0.0, egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)), egui::StrokeKind::Inside);
-            painter.text(
-                rhr.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{}", pr + 1),
-                crate::theme::regular_font(7.0),
-                Color32::from_rgb(71, 85, 105),
-            );
         }
-        for ci in 0..max_cols {
-            let c = c_min + ci;
-            let cr = egui::Rect::from_min_size(
-                egui::pos2(inner.min.x + hdr_col_w + ci as f32 * cell_w, y),
-                egui::vec2(cell_w, row_h),
-            );
-            let sid = sheet.get_style_id(pr, c);
-            let st = state.wb.style_table.get(sid);
-            if let Some(bg) = st.bg_color {
-                let col = if bw {
-                    let g = ((bg.r as u16 * 3 + bg.g as u16 * 6 + bg.b as u16) / 10) as u8;
-                    Color32::from_rgb(g.max(220), g.max(220), g.max(220))
-                } else {
-                    Color32::from_rgb(bg.r, bg.g, bg.b)
-                };
-                painter.rect_filled(cr, 0.0, col);
+    } else {
+        let sheet = &state.wb.sheets[sheet_idx];
+        let mut buf = String::with_capacity(32);
+        for &pr in plan.phys_rows.iter().take(max_preview_rows) {
+            if y + row_h > grid_bottom + 0.5 {
+                break;
             }
-            if ps.print_gridlines {
-                painter.rect_stroke(cr, 0.0, grid_stroke, egui::StrokeKind::Inside);
-            }
-            sheet.format_cell_into(pr, c, &state.wb.string_pool, &state.wb.style_table, &mut buf);
-            if !buf.is_empty() {
-                let max_chars = ((cell_w - 4.0) / 4.2).floor().max(2.0) as usize;
-                let txt: String = buf.chars().take(max_chars).collect();
-                let fg = if bw {
-                    Color32::from_rgb(24, 24, 24)
-                } else {
-                    st.font_color
-                        .map(|fc| Color32::from_rgb(fc.r, fc.g, fc.b))
-                        .unwrap_or(Color32::from_rgb(24, 28, 34))
-                };
-                let font = if st.bold {
-                    bold_font(7.3)
-                } else {
-                    crate::theme::regular_font(7.3)
-                };
+            if show_hdrs {
+                let rhr = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, y),
+                    egui::vec2(hdr_col_w, row_h),
+                );
+                painter.rect_filled(rhr, 0.0, Color32::from_rgb(238, 242, 246));
+                painter.rect_stroke(
+                    rhr,
+                    0.0,
+                    egui::Stroke::new(0.5_f32, Color32::from_rgb(190, 198, 208)),
+                    egui::StrokeKind::Inside,
+                );
                 painter.text(
-                    egui::pos2(cr.min.x + 2.5, cr.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    txt,
-                    font,
-                    fg,
+                    rhr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", pr + 1),
+                    crate::theme::regular_font(6.8),
+                    Color32::from_rgb(71, 85, 105),
                 );
             }
+            for ci in 0..display_cols {
+                let c = vis_cols[ci];
+                let cr = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x + hdr_col_w + ci as f32 * cell_w, y),
+                    egui::vec2(cell_w, row_h),
+                );
+                let sid = sheet.get_style_id(pr, c);
+                let st = state.wb.style_table.get(sid);
+                if let Some(bg) = st.bg_color {
+                    let col = if bw {
+                        let g = ((bg.r as u16 * 3 + bg.g as u16 * 6 + bg.b as u16) / 10) as u8;
+                        Color32::from_rgb(g.max(220), g.max(220), g.max(220))
+                    } else {
+                        Color32::from_rgb(bg.r, bg.g, bg.b)
+                    };
+                    painter.rect_filled(cr, 0.0, col);
+                }
+                if ps.print_gridlines {
+                    painter.rect_stroke(cr, 0.0, grid_stroke, egui::StrokeKind::Inside);
+                }
+                sheet.format_cell_into(pr, c, &state.wb.string_pool, &state.wb.style_table, &mut buf);
+                if !buf.is_empty() {
+                    let max_chars = ((cell_w - 4.0) / 4.2).floor().max(2.0) as usize;
+                    let txt: String = buf.chars().take(max_chars).collect();
+                    let fg = if bw {
+                        Color32::from_rgb(24, 24, 24)
+                    } else {
+                        st.font_color
+                            .map(|fc| Color32::from_rgb(fc.r, fc.g, fc.b))
+                            .unwrap_or(Color32::from_rgb(24, 28, 34))
+                    };
+                    let font = if st.bold {
+                        bold_font(7.2)
+                    } else {
+                        crate::theme::regular_font(7.2)
+                    };
+                    painter.text(
+                        egui::pos2(cr.min.x + 2.5, cr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        txt,
+                        font,
+                        fg,
+                    );
+                }
+            }
+            y += row_h;
         }
-        y += row_h;
     }
+
+    // Sayfa yazdırma kapsamı dışındaysa sahne üst köşesinde açık rozet göster
+    if !is_selected {
+        painter.rect_filled(
+            paper_rect,
+            egui::CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+        );
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(paper_rect.center().x, paper_rect.min.y + 18.0),
+            egui::vec2(174.0, 22.0),
+        );
+        painter.rect_filled(badge, egui::CornerRadius::same(11), Color32::from_rgb(185, 56, 56));
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            "Bu sayfa yazdırılmayacak",
+            bold_font(10.0),
+            Color32::WHITE,
+        );
+    }
+
+    ui.add_space(6.0);
+
+    // 3. Alt Çoklu Sayfa Seçici Çubuğu (UI/UX Pro Max — tek tıkla birden fazla sayfa seç!)
+    ui.horizontal(|ui| {
+        ui.set_width(494.0);
+        ui.label(
+            RichText::new("Sayfalar:")
+                .font(bold_font(10.2))
+                .color(pal.text_muted),
+        );
+        egui::ScrollArea::horizontal()
+            .id_salt("anvilgrid_print_page_chips")
+            .max_width(372.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for p in 1..=total_pages {
+                        let p_sel = selected_pages.contains(&p);
+                        let p_cur = p == page_num;
+                        let (cr, cresp) =
+                            ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+                        if cresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fill = if p_sel {
+                            pal.excel_green
+                        } else if cresp.hovered() {
+                            pal.btn_hover_bg
+                        } else {
+                            pal.input_bg
+                        };
+                        let stroke_col = if p_cur {
+                            if pal.dark {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(15, 23, 42)
+                            }
+                        } else if p_sel {
+                            pal.excel_green_bright
+                        } else {
+                            pal.ribbon_border
+                        };
+                        ui.painter()
+                            .rect_filled(cr, egui::CornerRadius::same(5), fill);
+                        ui.painter().rect_stroke(
+                            cr,
+                            egui::CornerRadius::same(5),
+                            egui::Stroke::new(if p_cur { 1.6_f32 } else { 1.0_f32 }, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            cr.center(),
+                            egui::Align2::CENTER_CENTER,
+                            p.to_string(),
+                            bold_font(10.2),
+                            if p_sel {
+                                Color32::WHITE
+                            } else {
+                                pal.text_primary
+                            },
+                        );
+                        let tip = if state.print_dialog.page_range_mode == 0 {
+                            format!("Sayfa {}'i seç (çoklu seçim için diğer sayfalara da tıklayın)", p)
+                        } else if p_sel {
+                            format!("Sayfa {} seçili — kaldırmak için tıklayın", p)
+                        } else {
+                            format!("Sayfa {}'i yazdırmaya ekle", p)
+                        };
+                        if cresp.on_hover_text(tip).clicked() {
+                            state.print_dialog.preview_page = p - 1;
+                            toggle_print_page_in_selection(
+                                state,
+                                p,
+                                total_pages,
+                                selected_pages,
+                                true,
+                            );
+                        }
+                    }
+                });
+            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if state.print_dialog.page_range_mode != 0 && ui.small_button("Tümü").clicked() {
+                state.print_dialog.page_range_mode = 0;
+                state.print_dialog.page_range_text.clear();
+            }
+        });
+    });
 }

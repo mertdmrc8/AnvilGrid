@@ -294,10 +294,14 @@ pub struct PrintDialogState {
     pub printers: Vec<String>,
     pub selected_printer: String,
     pub copies: u32,
-    /// `0` = Etkin Sayfa, `1` = Tüm Çalışma Kitabı, `2` = Seçim
+    /// `0` = Etkin Sayfa, `1` = Tüm Çalışma Kitabı, `2` = Seçim, `3` = Seçili Çalışma Sayfaları
     pub scope_idx: u8,
     /// `0` = Ölçeklendirme Yok (%100), `1` = Tüm Sütunları Tek Sayfaya, `2` = Sayfayı Tek Sayfaya
     pub scaling_idx: u8,
+    /// `0` = Tüm Sayfalar, `1` = Geçerli Sayfa, `2` = Özel / Çoklu Sayfa Seçimi (`1, 3, 5-8`)
+    pub page_range_mode: u8,
+    pub page_range_text: String,
+    pub selected_sheet_flags: Vec<bool>,
     pub print_headers: bool,
     pub repeat_header_row: bool,
     pub visible_only: bool,
@@ -305,6 +309,8 @@ pub struct PrintDialogState {
     pub header_text: String,
     pub footer_text: String,
     pub preview_page: usize,
+    pub last_stage_rect: Option<egui::Rect>,
+    pub last_paper_rect: Option<egui::Rect>,
 }
 
 impl Default for PrintDialogState {
@@ -316,6 +322,9 @@ impl Default for PrintDialogState {
             copies: 1,
             scope_idx: 0,
             scaling_idx: 1,
+            page_range_mode: 0,
+            page_range_text: String::new(),
+            selected_sheet_flags: Vec::new(),
             print_headers: false,
             repeat_header_row: true,
             visible_only: true,
@@ -323,6 +332,8 @@ impl Default for PrintDialogState {
             header_text: String::new(),
             footer_text: String::new(),
             preview_page: 0,
+            last_stage_rect: None,
+            last_paper_rect: None,
         }
     }
 }
@@ -1866,11 +1877,23 @@ impl AppState {
         if self.print_dialog.scaling_idx == 0 && fit {
             self.print_dialog.scaling_idx = 1;
         }
+        self.sync_print_sheet_flags();
         self.print_dialog.preview_page = 0;
         self.print_dialog.open = true;
     }
 
-    /// Geçerli Yazdır penceresi ayarlarından `ExcelPrintOptions` oluşturur.
+    /// Çoklu çalışma sayfası seçim bayraklarını mevcut çalışma kitabının sayfa sayısıyla eşitler.
+    pub fn sync_print_sheet_flags(&mut self) {
+        let n = self.wb.sheets.len();
+        if self.print_dialog.selected_sheet_flags.len() != n {
+            self.print_dialog.selected_sheet_flags = vec![false; n];
+            if self.wb.active_sheet < n {
+                self.print_dialog.selected_sheet_flags[self.wb.active_sheet] = true;
+            }
+        }
+    }
+
+    /// Geçerli Yazdır penceresi ayarlarından `ExcelPrintOptions` oluşturur (sayfa aralığı ve çoklu sayfa seçimi dahil).
     pub fn build_excel_print_options(&self, auto_print: bool) -> anvilgrid_io::html_export::ExcelPrintOptions {
         let s_idx = self.wb.active_sheet;
         let sheet = &self.wb.sheets[s_idx];
@@ -1887,6 +1910,20 @@ impl AppState {
                     c0.max(c1),
                 ))
             }
+            3 => {
+                let chosen: Vec<usize> = self
+                    .print_dialog
+                    .selected_sheet_flags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &on)| if on && i < self.wb.sheets.len() { Some(i) } else { None })
+                    .collect();
+                if chosen.is_empty() {
+                    anvilgrid_io::html_export::ExcelPrintScope::ActiveSheet
+                } else {
+                    anvilgrid_io::html_export::ExcelPrintScope::SelectedSheets(chosen)
+                }
+            }
             _ => anvilgrid_io::html_export::ExcelPrintScope::ActiveSheet,
         };
         let scaling = match self.print_dialog.scaling_idx {
@@ -1894,7 +1931,7 @@ impl AppState {
             2 => anvilgrid_io::html_export::ExcelPrintScaling::FitSheetOnePage,
             _ => anvilgrid_io::html_export::ExcelPrintScaling::FitAllColumnsOnePage,
         };
-        anvilgrid_io::html_export::ExcelPrintOptions {
+        let mut opts = anvilgrid_io::html_export::ExcelPrintOptions {
             scope,
             scaling,
             visible_only: self.print_dialog.visible_only,
@@ -1905,7 +1942,22 @@ impl AppState {
             header_text: self.print_dialog.header_text.clone(),
             footer_text: self.print_dialog.footer_text.clone(),
             auto_print,
-        }
+            selected_pages: None,
+            rows_per_page: 0,
+        };
+        let total_pages = anvilgrid_io::html_export::build_excel_print_pages(&self.wb, s_idx, &opts)
+            .len()
+            .max(1);
+        opts.selected_pages = match self.print_dialog.page_range_mode {
+            1 => Some(vec![self.print_dialog.preview_page.min(total_pages - 1) + 1]),
+            2 => anvilgrid_io::html_export::parse_page_range_spec(
+                &self.print_dialog.page_range_text,
+                total_pages,
+            )
+            .ok(),
+            _ => None,
+        };
+        opts
     }
 
     /// Aktif çalışma kitabını Excel Yazdır ayarlarıyla doğrudan Windows Yazdır önizlemesine gönderir.
@@ -1959,7 +2011,8 @@ impl AppState {
         };
         let t0 = Instant::now();
         let s_idx = self.wb.active_sheet;
-        match anvilgrid_io::export_html_report(&self.wb, s_idx, &path, true) {
+        let opts = self.build_excel_print_options(false);
+        match anvilgrid_io::export_excel_print(&self.wb, s_idx, &path, &opts) {
             Ok(rows) => {
                 #[cfg(target_os = "windows")]
                 {
