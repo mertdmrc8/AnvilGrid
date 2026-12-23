@@ -11,9 +11,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
+
+static FLUENT_ICONS_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn has_fluent_icons() -> bool {
+    FLUENT_ICONS_LOADED.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct FontVariantPaths {
@@ -83,6 +90,10 @@ impl SystemFontManager {
         ctx.set_fonts(font_defs.clone());
         ctx.tessellation_options_mut(|opts| {
             opts.round_text_to_pixels = true;
+            opts.round_line_segments_to_pixels = true;
+            opts.round_rects_to_pixels = true;
+            opts.feathering = true;
+            opts.feathering_size_in_pixels = 0.65;
         });
 
         Self {
@@ -272,6 +283,28 @@ fn build_base_ui_fonts() -> FontDefinitions {
                 .push("ui_symbol".to_owned());
         }
     }
+
+    // Windows 11 Segoe Fluent Icons (yedek: Windows 10 Segoe MDL2 Assets)
+    let mut loaded_icons = false;
+    for path in [
+        "C:\\Windows\\Fonts\\SegoeIcons.ttf",
+        "C:\\Windows\\Fonts\\segmdl2.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.len() > 4096 {
+                fonts
+                    .font_data
+                    .insert("fluent_icons".to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fonts.families.insert(
+                    FontFamily::Name("fluent_icons".into()),
+                    vec!["fluent_icons".to_owned()],
+                );
+                loaded_icons = true;
+                break;
+            }
+        }
+    }
+    FLUENT_ICONS_LOADED.store(loaded_icons, Ordering::Relaxed);
 
     fonts
 }

@@ -92,9 +92,52 @@ pub enum Icon {
     SettingsGear,
 }
 
+fn fluent_glyph(icon: Icon) -> Option<&'static str> {
+    match icon {
+        Icon::OpenFolder => Some("\u{E8B7}"),
+        Icon::Save => Some("\u{E74E}"),
+        Icon::Undo => Some("\u{E7A7}"),
+        Icon::Redo => Some("\u{E7A6}"),
+        Icon::UpdateSync => Some("\u{E72C}"),
+        Icon::Paste => Some("\u{E77F}"),
+        Icon::Cut => Some("\u{E8C6}"),
+        Icon::Copy => Some("\u{E8C8}"),
+        Icon::Search => Some("\u{E721}"),
+        Icon::Filter => Some("\u{E71C}"),
+        Icon::ThemeSun => Some("\u{E706}"),
+        Icon::ThemeMoon => Some("\u{E708}"),
+        Icon::ZoomIn => Some("\u{E8A3}"),
+        Icon::ZoomOut => Some("\u{E71F}"),
+        Icon::PrintHtml => Some("\u{E749}"),
+        Icon::SettingsGear => Some("\u{E713}"),
+        Icon::CancelX => Some("\u{E711}"),
+        Icon::CheckOk => Some("\u{E73E}"),
+        _ => None,
+    }
+}
+
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, accent: Color32) {
-    let c = rect.center();
+    let c = Pos2::new(rect.center().x.round(), rect.center().y.round());
     let s = rect.width().min(rect.height());
+    if crate::fonts::has_fluent_icons() {
+        if let Some(glyph) = fluent_glyph(icon) {
+            let glyph_px = (s * 0.84).round().clamp(11.0, 24.0);
+            let tint = match icon {
+                Icon::UpdateSync => accent,
+                Icon::CancelX => Color32::from_rgb(232, 78, 82),
+                Icon::CheckOk => accent,
+                _ => color,
+            };
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::new(glyph_px, egui::FontFamily::Name("fluent_icons".into())),
+                tint,
+            );
+            return;
+        }
+    }
     let u = (s / 20.0).max(0.6);
     let p = |dx: f32, dy: f32| -> Pos2 {
         Pos2::new((c.x + dx * u).round(), (c.y + dy * u).round())
