@@ -1,10 +1,10 @@
-//! MS Excel 365 Koyu/Açık tema renk paleti ve MS Office 40'lı renk kartelası.
+//! AnvilGrid Koyu/Açık tema renk paleti ve 40'lı renk kartelası.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Style, Ui, Vec2, Visuals};
 use anvilgrid_core::ColorRgb;
 use serde::{Deserialize, Serialize};
 
-/// MS Excel 365 + Modern Tema Seçenekleri (5 tam kalibreli renk paleti).
+/// AnvilGrid Modern Tema Seçenekleri (5 tam kalibreli renk paleti).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -28,7 +28,7 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => "Koyu (Siyah)",
             ThemeMode::DarkGray => "Koyu Gri",
-            ThemeMode::Light => "Renkli (Klasik Excel)",
+            ThemeMode::Light => "Renkli (Anvil Yeşili)",
             ThemeMode::White => "Beyaz (Minimal)",
             ThemeMode::Midnight => "Gece Mavisi",
         }
@@ -36,10 +36,10 @@ impl ThemeMode {
 
     pub fn desc_tr(self) -> &'static str {
         match self {
-            ThemeMode::Dark => "Yüksek kontrastlı modern siyah Excel 365 görünümü",
-            ThemeMode::DarkGray => "MS Excel 365 Koyu Gri — göz yormayan nötr grafit tonlar",
-            ThemeMode::Light => "İmza Excel yeşili üst bar ve aydınlık beyaz çalışma alanı",
-            ThemeMode::White => "MS Excel 365 Beyaz — ultra sade ve minimalist açık tema",
+            ThemeMode::Dark => "Yüksek kontrastlı modern koyu AnvilGrid görünümü",
+            ThemeMode::DarkGray => "Koyu Gri — göz yormayan nötr grafit tonlar",
+            ThemeMode::Light => "İmza Anvil yeşili üst bar ve aydınlık beyaz çalışma alanı",
+            ThemeMode::White => "Beyaz — ultra sade ve minimalist açık tema",
             ThemeMode::Midnight => "Derin lacivert-slate arka plan ve zümrüt yeşili vurgular",
         }
     }
@@ -52,9 +52,30 @@ impl ThemeMode {
     pub fn has_light_title_bar(self) -> bool {
         matches!(self, ThemeMode::White)
     }
+
+    /// Windows 10/11 DWM üst başlık çubuğu renkleri: `(caption_rgb, text_rgb, border_rgb, dark_caption)`.
+    pub fn window_titlebar_colors(self) -> ([u8; 3], [u8; 3], [u8; 3], bool) {
+        let pal = ExcelPalette::for_mode(self);
+        let dark_caption = !self.has_light_title_bar();
+        let text = if dark_caption {
+            if pal.dark {
+                pal.text_primary
+            } else {
+                Color32::WHITE
+            }
+        } else {
+            pal.text_primary
+        };
+        (
+            [pal.title_bg.r(), pal.title_bg.g(), pal.title_bg.b()],
+            [text.r(), text.g(), text.b()],
+            [pal.ribbon_border.r(), pal.ribbon_border.g(), pal.ribbon_border.b()],
+            dark_caption,
+        )
+    }
 }
 
-/// MS Office tarzı 40'lı küratörlü renk paleti (Dolgu, Yazı Tipi ve Kenarlık seçicileri için).
+/// 40'lı küratörlü renk paleti (Dolgu, Yazı Tipi ve Kenarlık seçicileri için).
 pub const OFFICE_COLOR_PALETTE: &[&[ColorRgb]] = &[
     &[
         ColorRgb::new(255, 255, 255),

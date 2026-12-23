@@ -71,7 +71,7 @@ pub enum DefaultSaveFormat {
 impl DefaultSaveFormat {
     pub fn label_tr(self) -> &'static str {
         match self {
-            DefaultSaveFormat::Xlsx => "Excel Çalışma Kitabı (*.xlsx)",
+            DefaultSaveFormat::Xlsx => "Elektronik Tablo Çalışma Kitabı (*.xlsx)",
             DefaultSaveFormat::Csv => "UTF-8 Virgül/Noktalı Virgül Ayrılmış (*.csv)",
         }
     }

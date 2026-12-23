@@ -1905,7 +1905,7 @@ impl AppState {
     pub fn start_open_file_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
-                "Excel & Tablo Dosyaları",
+                "Elektronik Tablo Dosyaları",
                 &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
             )
             .add_filter("Tüm Dosyalar", &["*"])
@@ -1971,8 +1971,8 @@ impl AppState {
             }
             _ => match rfd::FileDialog::new()
                 .set_file_name("kitap.xlsx")
-                .add_filter("Excel Çalışma Kitabı (*.xlsx)", &["xlsx"])
-                .add_filter("CSV (Noktalı Virgül - Türkçe Excel) (*.csv)", &["csv"])
+                .add_filter("Elektronik Tablo Çalışma Kitabı (*.xlsx)", &["xlsx"])
+                .add_filter("CSV (Noktalı Virgül — Türkçe) (*.csv)", &["csv"])
                 .add_filter("TSV (Sekme Ayırmalı) (*.tsv)", &["tsv"])
                 .save_file()
             {
@@ -2005,7 +2005,7 @@ impl AppState {
     pub fn export_visible_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("filtrelenmis_veri.xlsx")
-            .add_filter("Excel Çalışma Kitabı (*.xlsx)", &["xlsx"])
+            .add_filter("Elektronik Tablo Çalışma Kitabı (*.xlsx)", &["xlsx"])
             .add_filter("CSV (*.csv)", &["csv"])
             .save_file()
         else {

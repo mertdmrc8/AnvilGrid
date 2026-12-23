@@ -61,7 +61,7 @@ Name: "{group}\AnvilGrid Kaldır"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"; Tasks: desktopicon
 
 [Registry]
-; "AnvilGrid ile Aç" sağ tık menüsü (mevcut MS Excel varsayılanını bozmadan!)
+; "AnvilGrid ile Aç" sağ tık menüsü (mevcut varsayılan ilişkilendirmeleri bozmadan!)
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu

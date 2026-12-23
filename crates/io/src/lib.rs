@@ -3,7 +3,7 @@
 //! Desteklenen formatlar:
 //! - `.xlsx` / `.xlsm`: DOM oluşturmadan doğrudan sütun motoruna yazan `zip` + `quick-xml` akışı
 //! - `.csv` / `.tsv`: `memmap2` tabanlı hızlı okuma, otomatik ayırıcı ve Türkçe `Windows-1254` / `UTF-8` algılama
-//! - `.xls` / `.xlsb` / `.ods`: `calamine` adaptörü üzerinden geriye dönük Excel & LibreOffice uyumluluğu
+//! - `.xls` / `.xlsb` / `.ods`: `calamine` adaptörü üzerinden geriye dönük klasik elektronik tablo uyumluluğu
 
 pub mod csv_io;
 pub mod html_export;
@@ -26,13 +26,13 @@ pub enum IoError {
     Xml(String),
     #[error("CSV hatası: {0}")]
     Csv(#[from] csv::Error),
-    #[error("Eski Excel/ODS okuma hatası: {0}")]
+    #[error("Eski elektronik tablo/ODS okuma hatası: {0}")]
     Legacy(String),
     #[error("Desteklenmeyen dosya formatı: {0}")]
     UnsupportedFormat(String),
 }
 
-/// Opens any Excel-supported spreadsheet format (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, `.tsv`).
+/// Opens any supported spreadsheet format (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, `.tsv`).
 pub fn open_workbook(path: &Path) -> Result<Workbook, IoError> {
     let ext = path
         .extension()

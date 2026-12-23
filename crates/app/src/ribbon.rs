@@ -398,7 +398,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         state.commit_edit();
                     }
                     let fx_tip = format!(
-                        "İşlev Ekle (fx — {} Türkçe/İngilizce Excel İşlevi)",
+                        "İşlev Ekle (fx — {} Türkçe/İngilizce İşlev)",
                         anvilgrid_formula::FUNCTION_CATALOG.len()
                     );
                     if formula_bar_btn(ui, &pal, Icon::FunctionFx, &fx_tip).clicked() {
@@ -728,9 +728,9 @@ fn draw_color_picker_body(
     ui.set_width(210.0);
 
     let title = if is_fill {
-        "Dolgu Rengi (MS Office)"
+        "Dolgu Rengi"
     } else {
-        "Yazı Tipi Rengi (MS Office)"
+        "Yazı Tipi Rengi"
     };
     ui.label(
         egui::RichText::new(title)
@@ -928,7 +928,7 @@ fn draw_border_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
         (
             Some(ColorRgb::new(33, 115, 70)),
             Color32::from_rgb(33, 115, 70),
-            "Excel Yeşil",
+            "Anvil Yeşili",
         ),
         (
             Some(ColorRgb::new(0, 112, 192)),
@@ -1610,7 +1610,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.print_dialog.open,
             false,
             true,
-            "MS Excel Yazdır penceresini aç (Yazıcı, Yönlendirme, Ölçeklendirme ve Canlı Baskı Önizleme — Ctrl+P)",
+            "Yazdır penceresini aç (Yazıcı, Yönlendirme, Ölçeklendirme ve Canlı Baskı Önizleme — Ctrl+P)",
         )
         .clicked()
         {
@@ -1846,7 +1846,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 
                 if fresp
                     .on_hover_text(format!(
-                        "Yazı Tipi: {} ({} sistem & Office fontu arasından seç)",
+                        "Yazı Tipi: {} ({} sistem yazı tipi arasından seç)",
                         active_st.font_name,
                         state.fonts.family_names.len()
                     ))
@@ -1968,7 +1968,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     Icon::FillBucket(fill_preview),
                     fill_open,
                     "Seçili dolgu rengini uygula",
-                    "40 renkli MS Office dolgu paletini aç",
+                    "40 renkli dolgu paletini aç",
                 );
                 if f_main {
                     let c = state.last_fill_color;
@@ -1992,7 +1992,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                     Icon::FontColor(fc_preview),
                     fc_open,
                     "Seçili yazı rengini uygula",
-                    "40 renkli MS Office yazı rengi paletini aç",
+                    "40 renkli yazı rengi paletini aç",
                 );
                 if fc_main {
                     let c = state.last_font_color;
@@ -2251,7 +2251,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.table_format_dialog.open,
             false,
             true,
-            "Seçili aralığı MS Excel Tablo stiliyle (kalın başlık, zebra şeritler ve filtre) biçimlendir",
+            "Seçili aralığı Tablo stiliyle (kalın başlık, zebra şeritler ve filtre) biçimlendir",
         )
         .clicked()
         {
@@ -2673,7 +2673,7 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             false,
             false,
             true,
-            "Aktif hücreye bugünün tarihini Excel tarih biçiminde ekle",
+            "Aktif hücreye bugünün tarihini standart tarih biçiminde ekle",
         )
         .clicked()
         {
@@ -2903,6 +2903,10 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
 
 fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     ribbon_group(ui, pal, "İşlev Kitaplığı", |ui| {
+        let fx_cat_tip = format!(
+            "{} Türkçe/İngilizce işlev kataloğunu aç (TOPLA, EĞER, DÜŞEYARA, ÇAPRAZARA, ALTTOPLAM...)",
+            anvilgrid_formula::FUNCTION_CATALOG.len()
+        );
         if big_btn(
             ui,
             pal,
@@ -2912,7 +2916,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.fx_dialog_open,
             false,
             true,
-            "71 Türkçe/İngilizce Excel işlev kataloğunu aç (TOPLA, EĞER, DÜŞEYARA, ÇAPRAZARA, ALTTOPLAM...)",
+            &fx_cat_tip,
         )
         .clicked()
         {
@@ -3764,7 +3768,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.settings_open && state.settings_category == crate::settings::SettingsCategory::General,
             false,
             true,
-            "5 MS Excel 365 teması (Koyu, Koyu Gri, Renkli, Beyaz, Gece Mavisi) ve Seçenekler",
+            "5 Anvil Suite teması (Koyu, Koyu Gri, Renkli, Beyaz, Gece Mavisi) ve Seçenekler",
         )
         .clicked()
         {

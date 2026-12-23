@@ -218,7 +218,7 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
 
     section_heading(ui, pal, "Ofis Teması (Görünüm)");
     ui.label(
-        egui::RichText::new("AnvilGrid arayüzü için tercih ettiğiniz MS Excel 365 temasını seçin:")
+        egui::RichText::new("AnvilGrid arayüzü için tercih ettiğiniz temayı seçin:")
             .font(regular_font(11.5))
             .color(pal.text_muted),
     );
@@ -425,7 +425,7 @@ fn draw_formulas_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> b
     if ui
         .checkbox(
             &mut state.settings.turkish_formulas,
-            "Türkçe Excel formül adlarını ve ';' ayırıcısını kullan (TOPLA, EĞER, DÜŞEYARA)",
+            "Türkçe formül adlarını ve ';' ayırıcısını kullan (TOPLA, EĞER, DÜŞEYARA)",
         )
         .changed()
     {

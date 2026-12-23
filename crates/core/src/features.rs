@@ -705,8 +705,8 @@ pub enum TablePreset {
 impl TablePreset {
     pub fn label(self) -> &'static str {
         match self {
-            TablePreset::OfficeBlue => "Office Mavi Tablo",
-            TablePreset::ExcelGreen => "Excel Yeşil Tablo",
+            TablePreset::OfficeBlue => "Klasik Mavi Tablo",
+            TablePreset::ExcelGreen => "Anvil Yeşil Tablo",
             TablePreset::WarmOrange => "Turuncu Tablo",
             TablePreset::SlateGray => "Kurumsal Gri Tablo",
             TablePreset::MidnightDark => "Koyu Antrasit Tablo",

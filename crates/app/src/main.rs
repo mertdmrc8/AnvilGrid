@@ -1,4 +1,4 @@
-//! `AnvilGrid`: Saf Native Rust (`egui` / `glow`) MS Excel 365 arayüzlü, ultra düşük RAM elektronik tablo uygulaması.
+//! `AnvilGrid`: Saf Native Rust (`egui` / `glow`) modern arayüzlü, ultra düşük RAM elektronik tablo uygulaması.
 //!
 //! WebView veya ağır DX12/Vulkan sürücü yığını olmadan hafif OpenGL (`glow`) arka ucu ile
 //! yalnızca ekranda görünür hücreleri keskin sistem fontlarıyla çizer ve GitHub Releases üzerinden güncellenir.
@@ -82,6 +82,8 @@ impl eframe::App for AnvilGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         win_icon::ensure_window_icon_applied();
+        let (tb_bg, tb_txt, tb_brd, tb_dark) = self.state.theme_mode.window_titlebar_colors();
+        win_icon::sync_window_titlebar_theme(tb_bg, tb_txt, tb_brd, tb_dark);
         handle_close_request(ctx, &mut self.state);
 
         // Global Ctrl+P: odak nerede olursa olsun Excel Yazdır (Print Preview) penceresini aç!
@@ -3267,6 +3269,56 @@ mod ui_smoke_tests {
             state.settings_open = true;
             run_frame(&ctx, &mut state, vec![]);
             state.settings_open = false;
+        }
+    }
+
+    #[test]
+    fn test_v851_titlebar_theme_colors_and_zero_brand_strings() {
+        fn rel_lum(rgb: [u8; 3]) -> f64 {
+            let lin = |c: u8| {
+                let s = c as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+        }
+        fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+            let la = rel_lum(a);
+            let lb = rel_lum(b);
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        for &tm in theme::ThemeMode::ALL {
+            let pal = theme::ExcelPalette::for_mode(tm);
+            let (cap, txt, brd, dark) = tm.window_titlebar_colors();
+            assert_eq!(cap, [pal.title_bg.r(), pal.title_bg.g(), pal.title_bg.b()]);
+            assert_eq!(brd, [pal.ribbon_border.r(), pal.ribbon_border.g(), pal.ribbon_border.b()]);
+            assert_eq!(dark, !tm.has_light_title_bar());
+            let cr = contrast(cap, txt);
+            assert!(cr >= 4.5, "{:?} başlık çubuğu kontrastı yetersiz: {:.2}", tm, cr);
+
+            let combined = format!("{} {}", tm.label_tr(), tm.desc_tr()).to_lowercase();
+            for forbidden in ["ms excel", "ms word", "microsoft", "excel", "word", "ms office"] {
+                assert!(!combined.contains(forbidden), "Tema metninde yasaklı ibare '{}': {}", forbidden, combined);
+            }
+        }
+
+        for fmt in [persistence::DefaultSaveFormat::Xlsx, persistence::DefaultSaveFormat::Csv] {
+            let low = fmt.label_tr().to_lowercase();
+            assert!(!low.contains("excel") && !low.contains("word") && !low.contains("microsoft"));
+        }
+        for preset in [
+            anvilgrid_core::TablePreset::OfficeBlue,
+            anvilgrid_core::TablePreset::ExcelGreen,
+            anvilgrid_core::TablePreset::WarmOrange,
+            anvilgrid_core::TablePreset::SlateGray,
+            anvilgrid_core::TablePreset::MidnightDark,
+        ] {
+            let low = preset.label().to_lowercase();
+            assert!(!low.contains("excel") && !low.contains("office"));
+        }
+        for f in anvilgrid_formula::FUNCTION_CATALOG {
+            let low = f.description_tr.to_lowercase();
+            assert!(!low.contains("excel") && !low.contains("microsoft"), "İşlev açıklamasında yasaklı ibare: {}", f.description_tr);
         }
     }
 }
