@@ -1114,30 +1114,98 @@ pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    // Doldurma Tutamacı sürükleme önizleme çerçevesi
+    // Doldurma Tutamacı sürükleme önizleme çerçevesi (kaydırılmış / kısmen görünür aralıklarda bile %100 görünür!)
+    state.last_fill_preview_rect = None;
     if let Some((sr0, sr1, sc0, sc1, tr, tc)) = state.fill_handle_drag {
-        let p_r0 = sr0;
-        let p_r1 = tr.max(sr1);
-        let p_c0 = sc0;
-        let p_c1 = tc.max(sc1);
-        if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
-            visible_cols.iter().find(|(c, _, _)| *c == p_c0).map(|(_, x, _)| *x),
-            visible_cols.iter().find(|(c, _, _)| *c == p_c1).map(|(_, x, w)| *x + *w),
-            visible_rows_layout.iter().find(|(r, _, _)| *r == p_r0).map(|(_, y, _)| *y),
-            visible_rows_layout.iter().find(|(r, _, _)| *r == p_r1).map(|(_, y, h)| *y + *h),
-        ) {
+        let p_r0 = sr0.min(tr);
+        let p_r1 = sr1.max(tr);
+        let p_c0 = sc0.min(tc);
+        let p_c1 = sc1.max(tc);
+
+        let mut fx0: Option<f32> = None;
+        let mut fx1: Option<f32> = None;
+        for &(c, sx, cw) in &visible_cols {
+            if c >= p_c0 && c <= p_c1 {
+                fx0 = Some(fx0.map_or(sx, |m| m.min(sx)));
+                fx1 = Some(fx1.map_or(sx + cw, |m| m.max(sx + cw)));
+            }
+        }
+        let mut fy0: Option<f32> = None;
+        let mut fy1: Option<f32> = None;
+        for &(r, sy, rh) in &visible_rows_layout {
+            if r >= p_r0 && r <= p_r1 {
+                fy0 = Some(fy0.map_or(sy, |m| m.min(sy)));
+                fy1 = Some(fy1.map_or(sy + rh, |m| m.max(sy + rh)));
+            }
+        }
+        // Kaynak satır/sütun viewport dışına kaydıysa görünür kenara kadar uzat!
+        if let (Some(mut x0), Some(mut x1), Some(mut y0), Some(mut y1)) = (fx0, fx1, fy0, fy1) {
+            if let Some(&(first_r, _, _)) = visible_rows_layout.first() {
+                if p_r0 < first_r {
+                    y0 = cells_rect.min.y;
+                }
+            }
+            if let Some(&(last_r, _, _)) = visible_rows_layout.last() {
+                if p_r1 > last_r {
+                    y1 = cells_rect.max.y;
+                }
+            }
+            if let Some(&(first_c, _, _)) = visible_cols.first() {
+                if p_c0 < first_c {
+                    x0 = cells_rect.min.x;
+                }
+            }
+            if let Some(&(last_c, _, _)) = visible_cols.last() {
+                if p_c1 > last_c {
+                    x1 = cells_rect.max.x;
+                }
+            }
             let prect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+            state.last_fill_preview_rect = Some(prect);
             cell_painter.rect_filled(
                 prect,
                 0.0,
-                Color32::from_rgba_unmultiplied(42, 168, 102, 32),
+                Color32::from_rgba_unmultiplied(32, 168, 96, 40),
             );
-            cell_painter.rect_stroke(
-                prect,
-                0.0,
-                Stroke::new(2.0_f32, pal.excel_green_bright),
-                egui::StrokeKind::Inside,
-            );
+            let phase = (ui.input(|i| i.time) * 14.0) as f32;
+            paint_dashed_rect(&cell_painter, prect, pal.excel_green_bright, 2.2, phase);
+
+            // Canlı Excel doldurma ipucu etiketi (eklenen satır/sütun ve aralık önizlemesi)
+            let extra_r = tr.saturating_sub(sr1);
+            let extra_c = tc.saturating_sub(sc1);
+            if extra_r > 0 || extra_c > 0 {
+                let badge_txt = if extra_r > 0 {
+                    format!(
+                        "{}{}:{}{} (+{} satır)",
+                        col_index_to_letters(p_c0),
+                        p_r0 + 1,
+                        col_index_to_letters(p_c1),
+                        p_r1 + 1,
+                        extra_r
+                    )
+                } else {
+                    format!(
+                        "{}{}:{}{} (+{} sütun)",
+                        col_index_to_letters(p_c0),
+                        p_r0 + 1,
+                        col_index_to_letters(p_c1),
+                        p_r1 + 1,
+                        extra_c
+                    )
+                };
+                let bw = (badge_txt.chars().count() as f32 * 6.4 + 16.0).max(96.0);
+                let bx = (prect.max.x + 8.0).min(cells_rect.max.x - bw - 6.0).max(cells_rect.min.x + 4.0);
+                let by = (prect.max.y - 22.0).clamp(cells_rect.min.y + 4.0, cells_rect.max.y - 24.0);
+                let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 20.0));
+                cell_painter.rect_filled(br, 4.0, pal.excel_green);
+                cell_painter.text(
+                    br.center(),
+                    Align2::CENTER_CENTER,
+                    badge_txt,
+                    bold_font(10.2),
+                    Color32::WHITE,
+                );
+            }
         }
     }
 
@@ -1648,23 +1716,65 @@ fn handle_grid_pointer(
         return;
     }
 
-    // Doldurma Tutamacı (Fill Handle) sürükleme kontrolü
+    // Doldurma Tutamacı (Fill Handle) sürükleme kontrolü + kenar otomatik kaydırma!
     if let Some((sr0, sr1, sc0, sc1, mut tr, mut tc)) = state.fill_handle_drag {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if let Some(&(vr, _, _)) = visible_rows_layout
+                let scroll_top = cells_rect.min.y + row_metrics.frozen_h;
+                let scroll_bot = cells_rect.max.y;
+                let scroll_left = cells_rect.min.x + frozen_w;
+                let scroll_right = cells_rect.max.x;
+                let edge_y = 28.0_f32;
+                let edge_x = 34.0_f32;
+
+                if pos.y > scroll_bot - edge_y && state.scroll_y < max_scroll_y {
+                    let depth = (pos.y - (scroll_bot - edge_y)).max(0.0);
+                    let speed = (depth * 0.65 + 6.0).min(110.0) as f64;
+                    state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
+                    ui.ctx().request_repaint();
+                } else if pos.y < scroll_top + edge_y && state.scroll_y > 0.0 {
+                    let depth = ((scroll_top + edge_y) - pos.y).max(0.0);
+                    let speed = (depth * 0.65 + 6.0).min(110.0) as f64;
+                    state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
+                    ui.ctx().request_repaint();
+                }
+                if pos.x > scroll_right - edge_x && state.scroll_x < max_scroll_x {
+                    let depth = (pos.x - (scroll_right - edge_x)).max(0.0);
+                    let speed = (depth * 0.65 + 6.0).min(110.0) as f64;
+                    state.scroll_x = (state.scroll_x + speed).clamp(0.0, max_scroll_x);
+                    ui.ctx().request_repaint();
+                } else if pos.x < scroll_left + edge_x && state.scroll_x > 0.0 {
+                    let depth = ((scroll_left + edge_x) - pos.x).max(0.0);
+                    let speed = (depth * 0.65 + 6.0).min(110.0) as f64;
+                    state.scroll_x = (state.scroll_x - speed).clamp(0.0, max_scroll_x);
+                    ui.ctx().request_repaint();
+                }
+
+                let hit_vr = visible_rows_layout
                     .iter()
                     .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
-                {
-                    tr = vr.max(sr1);
-                }
-                if let Some(&(c, _, _)) = visible_cols
+                    .map(|&(vr, _, _)| vr)
+                    .unwrap_or_else(|| {
+                        let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
+                        let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
+                        idx.min(vis_rows_total.saturating_sub(1))
+                    });
+                tr = hit_vr.max(sr1);
+
+                let hit_c = visible_cols
                     .iter()
                     .find(|&&(_, sx, cw)| pos.x >= sx && pos.x < sx + cw)
-                {
-                    tc = c.max(sc1);
-                }
+                    .map(|&(c, _, _)| c)
+                    .unwrap_or_else(|| {
+                        if pos.x >= scroll_right - edge_x {
+                            visible_cols.last().map(|&(c, _, _)| c).unwrap_or(tc)
+                        } else {
+                            sc1
+                        }
+                    });
+                tc = hit_c.max(sc1);
+
                 // Yalnızca baskın eksene doğru doldur (Excel davranışı)
                 if tr.saturating_sub(sr1) >= tc.saturating_sub(sc1) {
                     tc = sc1;
@@ -1810,19 +1920,28 @@ fn handle_grid_pointer(
     // Aktif hücre / satır başlığı / sütun başlığı sürükleme seçimi
     // (Tüm hover imleç kontrollerinden ÖNCE çalışır → sürüklerken imleç ASLA sapıtmaz/titremez!)
     if state.is_row_header_drag || state.is_col_header_drag || state.is_dragging_selection {
-        ui.ctx().set_cursor_icon(CursorIcon::Default);
+        // MS Excel gibi hücre sürüklemede artı (+), başlık sürüklemede klasik ok imleci!
+        ui.ctx().set_cursor_icon(if state.is_dragging_selection {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        });
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let frozen_h = row_metrics.frozen_h;
                 let scroll_top = cells_rect.min.y + frozen_h;
                 let scroll_bot = cells_rect.max.y;
+                let edge_y = 28.0_f32;
+                let edge_x = 34.0_f32;
                 if !state.is_col_header_drag {
-                    if pos.y > scroll_bot {
-                        let speed = ((pos.y - scroll_bot) * 0.8 + 8.0).min(120.0) as f64;
+                    if pos.y > scroll_bot - edge_y && state.scroll_y < max_scroll_y {
+                        let depth = (pos.y - (scroll_bot - edge_y)).max(0.0);
+                        let speed = (depth * 0.65 + 6.0).min(120.0) as f64;
                         state.scroll_y = (state.scroll_y + speed).clamp(0.0, max_scroll_y);
                         ui.ctx().request_repaint();
-                    } else if pos.y < scroll_top {
-                        let speed = ((scroll_top - pos.y) * 0.8 + 8.0).min(120.0) as f64;
+                    } else if pos.y < scroll_top + edge_y && state.scroll_y > 0.0 {
+                        let depth = ((scroll_top + edge_y) - pos.y).max(0.0);
+                        let speed = (depth * 0.65 + 6.0).min(120.0) as f64;
                         state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
                         ui.ctx().request_repaint();
                     }
@@ -1830,12 +1949,14 @@ fn handle_grid_pointer(
                 if state.is_col_header_drag || state.is_dragging_selection {
                     let scroll_left = cells_rect.min.x + frozen_w;
                     let scroll_right = cells_rect.max.x;
-                    if pos.x > scroll_right {
-                        let speed = ((pos.x - scroll_right) * 0.8 + 8.0).min(120.0) as f64;
+                    if pos.x > scroll_right - edge_x && state.scroll_x < max_scroll_x {
+                        let depth = (pos.x - (scroll_right - edge_x)).max(0.0);
+                        let speed = (depth * 0.65 + 6.0).min(120.0) as f64;
                         state.scroll_x = (state.scroll_x + speed).clamp(0.0, max_scroll_x);
                         ui.ctx().request_repaint();
-                    } else if pos.x < scroll_left && state.scroll_x > 0.0 {
-                        let speed = ((scroll_left - pos.x) * 0.8 + 8.0).min(120.0) as f64;
+                    } else if pos.x < scroll_left + edge_x && state.scroll_x > 0.0 {
+                        let depth = ((scroll_left + edge_x) - pos.x).max(0.0);
+                        let speed = (depth * 0.65 + 6.0).min(120.0) as f64;
                         state.scroll_x = (state.scroll_x - speed).clamp(0.0, max_scroll_x);
                         ui.ctx().request_repaint();
                     }
@@ -1949,16 +2070,21 @@ fn handle_grid_pointer(
         return;
     }
 
-    // 0.5. Izgara üzerindeyken varsayılan ok imlecini netleştir (Formül çubuğundaki I-Beam sızmasın;
-    // ancak formül öneri penceresinin PointingHand imlecini ASLA ezmesin!)
+    // 0.5. MS Excel tarzı imleç: hücre ızgarası üzerinde artı (+), satır/sütun başlıklarında ok!
+    // (Formül çubuğundaki I-Beam sızmaz ve formül öneri penceresinin PointingHand imlecini ASLA ezmez!)
     let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-    let over_ac_global = ui
-        .input(|i| i.pointer.hover_pos())
+    let hover_pos_global = ui.input(|i| i.pointer.hover_pos());
+    let over_ac_global = hover_pos_global
         .zip(state.formula_popup_rect)
         .map(|(p, r)| r.contains(p))
         .unwrap_or(false);
     if response.hovered() && !over_ac_global {
-        ui.ctx().set_cursor_icon(CursorIcon::Default);
+        let over_cells = hover_pos_global.map(|p| cells_rect.contains(p)).unwrap_or(false);
+        ui.ctx().set_cursor_icon(if over_cells {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        });
     }
 
     if crate::formula_ui::formula_can_pick_cell(state, ctrl_down) {
@@ -2036,7 +2162,7 @@ fn handle_grid_pointer(
                 .unwrap_or(false);
             if !over_ac {
                 if let (Some(x1), Some(y1)) = (x1_opt, y1_opt) {
-                    let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(9.0));
+                    let handle_hit = Rect::from_center_size(Pos2::new(x1, y1), Vec2::splat(13.0));
                     if handle_hit.contains(pos) {
                         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                         if ui.input(|i| i.pointer.primary_pressed()) {

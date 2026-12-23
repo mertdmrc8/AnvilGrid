@@ -2895,13 +2895,125 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ── SAYFA ARALIĞI VE ÇOKLU SAYFA SEÇİMİ ──
+                            // ── 2. YAZDIRMA KAPSAMI VE SAYFA SEÇİMİ ──
                             ui.label(
-                                RichText::new("Sayfa Aralığı ve Seçimi")
+                                RichText::new("Yazdırma Kapsamı ve Sayfalar")
                                     .font(bold_font(12.2))
                                     .color(pal.excel_green_bright),
                             );
                             ui.add_space(4.0);
+
+                            // Ne Yazdırılacak (Etiketli, açık ve anlaşılır!)
+                            let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
+                            let sel_ref = format!(
+                                "{}{}:{}{}",
+                                col_index_to_letters(sel_c0),
+                                sel_r0 + 1,
+                                col_index_to_letters(sel_c1),
+                                sel_r1 + 1
+                            );
+                            let active_name = state.wb.sheets[s_idx].name.clone();
+                            let sheet_cnt = state.wb.sheets.len();
+                            let scope_labels = [
+                                format!("Etkin Sayfa ({})", active_name),
+                                format!("Tüm Çalışma Kitabı ({} sayfa)", sheet_cnt),
+                                format!("Seçili Hücreler ({})", sel_ref),
+                                "Seçili Çalışma Sayfaları...".to_string(),
+                            ];
+                            ui.label(
+                                RichText::new("Ne Yazdırılacak:")
+                                    .font(bold_font(10.5))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(2.0);
+                            egui::ComboBox::from_id_salt("anvilgrid_print_scope")
+                                .width(332.0)
+                                .selected_text(&scope_labels[state.print_dialog.scope_idx.min(3) as usize])
+                                .show_ui(ui, |ui| {
+                                    for (i, lbl) in scope_labels.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(state.print_dialog.scope_idx == i as u8, lbl)
+                                            .clicked()
+                                        {
+                                            state.print_dialog.scope_idx = i as u8;
+                                            state.print_dialog.preview_page = 0;
+                                        }
+                                    }
+                                });
+
+                            // Çoklu Çalışma Sayfası (Sekme) Seçici
+                            if state.print_dialog.scope_idx == 3 {
+                                ui.add_space(4.0);
+                                egui::Frame::new()
+                                    .fill(pal.input_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(316.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Dahil Edilecek Sekmeler:")
+                                                    .font(bold_font(10.3))
+                                                    .color(pal.text_muted),
+                                            );
+                                            if ui.small_button("Tümü").clicked() {
+                                                for f in &mut state.print_dialog.selected_sheet_flags {
+                                                    *f = true;
+                                                }
+                                            }
+                                            if ui.small_button("Sadece Aktif").clicked() {
+                                                for (i, f) in state
+                                                    .print_dialog
+                                                    .selected_sheet_flags
+                                                    .iter_mut()
+                                                    .enumerate()
+                                                {
+                                                    *f = i == s_idx;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (i, sh) in state.wb.sheets.iter().enumerate() {
+                                                if let Some(flag) =
+                                                    state.print_dialog.selected_sheet_flags.get_mut(i)
+                                                {
+                                                    ui.checkbox(flag, &sh.name);
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+
+                            // Yalnızca aktif sayfada özel Yazdırma Alanı tanımlıysa sade bir rozet göster
+                            if let Some((pr0, pc0, pr1, pc1)) = state.wb.sheets[s_idx].page_setup.print_area {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Aktif Yazdırma Alanı: {}{}:{}{}",
+                                            col_index_to_letters(pc0),
+                                            pr0 + 1,
+                                            col_index_to_letters(pc1),
+                                            pr1 + 1
+                                        ))
+                                        .font(crate::theme::regular_font(10.2))
+                                        .color(pal.excel_green_bright),
+                                    );
+                                    if ui.small_button("Kaldır").clicked() {
+                                        state.wb.sheets[s_idx].page_setup.print_area = None;
+                                        state.wb.dirty = true;
+                                    }
+                                });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Baskı Sayfaları:")
+                                    .font(bold_font(10.5))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 if print_pill_btn(
                                     ui,
@@ -2978,7 +3090,7 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                         total_pages
                                     )
                                 } else {
-                                    format!("Toplam {} sayfanın tamamı yazdırılacak.", total_pages)
+                                    format!("Toplam {} baskı sayfası yazdırılacak.", total_pages)
                                 };
                                 ui.label(
                                     RichText::new(info)
@@ -2991,83 +3103,15 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             ui.separator();
                             ui.add_space(6.0);
 
+                            // ── 3. SAYFA DÜZENİ VE ÖLÇEKLENDİRME ──
                             ui.label(
-                                RichText::new("Ayarlar (MS Excel)")
+                                RichText::new("Sayfa Düzeni ve Ölçek")
                                     .font(bold_font(12.2))
                                     .color(pal.excel_green_bright),
                             );
                             ui.add_space(4.0);
-
-                            // Ne Yazdırılacak (Etkin Sayfa / Tüm Kitap / Seçim / Seçili Çalışma Sayfaları)
-                            let scope_labels = [
-                                "Etkin Sayfayı Yazdır",
-                                "Tüm Çalışma Kitabını Yazdır",
-                                "Seçimi Yazdır",
-                                "Seçili Çalışma Sayfaları...",
-                            ];
-                            egui::ComboBox::from_id_salt("anvilgrid_print_scope")
-                                .width(332.0)
-                                .selected_text(scope_labels[state.print_dialog.scope_idx.min(3) as usize])
-                                .show_ui(ui, |ui| {
-                                    for (i, lbl) in scope_labels.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(state.print_dialog.scope_idx == i as u8, *lbl)
-                                            .clicked()
-                                        {
-                                            state.print_dialog.scope_idx = i as u8;
-                                            state.print_dialog.preview_page = 0;
-                                        }
-                                    }
-                                });
-
-                            // Çoklu Çalışma Sayfası (Sekme) Seçici
-                            if state.print_dialog.scope_idx == 3 {
-                                ui.add_space(4.0);
-                                egui::Frame::new()
-                                    .fill(pal.input_bg)
-                                    .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width(316.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Çalışma Sayfaları:")
-                                                    .font(bold_font(10.3))
-                                                    .color(pal.text_muted),
-                                            );
-                                            if ui.small_button("Tümü").clicked() {
-                                                for f in &mut state.print_dialog.selected_sheet_flags {
-                                                    *f = true;
-                                                }
-                                            }
-                                            if ui.small_button("Yalnızca Aktif").clicked() {
-                                                for (i, f) in state
-                                                    .print_dialog
-                                                    .selected_sheet_flags
-                                                    .iter_mut()
-                                                    .enumerate()
-                                                {
-                                                    *f = i == s_idx;
-                                                }
-                                            }
-                                        });
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (i, sh) in state.wb.sheets.iter().enumerate() {
-                                                if let Some(flag) =
-                                                    state.print_dialog.selected_sheet_flags.get_mut(i)
-                                                {
-                                                    ui.checkbox(flag, &sh.name);
-                                                }
-                                            }
-                                        });
-                                    });
-                            }
-
-                            ui.add_space(6.0);
-                            // Yönlendirme (Dikey / Yatay)
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Yönlendirme:").font(bold_font(11.0)));
+                                ui.label(RichText::new("Yönlendirme:").font(bold_font(10.8)));
                                 let land = state.wb.sheets[s_idx].page_setup.landscape;
                                 if print_pill_btn(ui, &pal, "Dikey", !land).clicked() {
                                     state.wb.sheets[s_idx].page_setup.landscape = false;
@@ -3080,7 +3124,6 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             });
 
                             ui.add_space(6.0);
-                            // Kağıt Boyutu + Kenar Boşlukları
                             ui.horizontal(|ui| {
                                 let cur_paper = state.wb.sheets[s_idx].page_setup.paper_size;
                                 egui::ComboBox::from_id_salt("anvilgrid_print_paper")
@@ -3117,11 +3160,16 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             });
 
                             ui.add_space(6.0);
-                            // Ölçeklendirme (Excel Scaling)
+                            ui.label(
+                                RichText::new("Ölçeklendirme (Sığdırma):")
+                                    .font(bold_font(10.5))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(2.0);
                             let scale_labels = [
-                                "Ölçeklendirme Yok (%100)",
+                                "Gerçek Boyut (%100 — Sütunlara Böl)",
                                 "Tüm Sütunları Tek Sayfaya Sığdır",
-                                "Sayfayı Tek Sayfaya Sığdır",
+                                "Tüm Sayfayı Tek Kağıda Sığdır (1 Sayfa)",
                             ];
                             egui::ComboBox::from_id_salt("anvilgrid_print_scaling")
                                 .width(332.0)
@@ -3133,6 +3181,7 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                             .clicked()
                                         {
                                             state.print_dialog.scaling_idx = i as u8;
+                                            state.print_dialog.preview_page = 0;
                                             state.wb.sheets[s_idx].page_setup.fit_to_width = i != 0;
                                             state.wb.dirty = true;
                                         }
@@ -3140,28 +3189,45 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 });
 
                             ui.add_space(8.0);
-                            // Excel Baskı Seçenekleri
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // ── 4. GÖRÜNÜM VE BAŞLIK SEÇENEKLERİ ──
+                            ui.label(
+                                RichText::new("Görünüm ve Başlıklar")
+                                    .font(bold_font(12.2))
+                                    .color(pal.excel_green_bright),
+                            );
+                            ui.add_space(4.0);
                             let mut gl = state.wb.sheets[s_idx].page_setup.print_gridlines;
-                            if ui.checkbox(&mut gl, "Kılavuz Çizgilerini Yazdır").changed() {
+                            if ui
+                                .checkbox(&mut gl, "Kılavuz çizgilerini (hücre sınırlarını) yazdır")
+                                .on_hover_text("Kağıtta açık gri hücre sınır çizgilerinin görünmesini sağlar.")
+                                .changed()
+                            {
                                 state.wb.sheets[s_idx].page_setup.print_gridlines = gl;
                                 state.wb.dirty = true;
                             }
                             ui.checkbox(
                                 &mut state.print_dialog.print_headers,
-                                "Satır/Sütun Başlıklarını (A, B, 1, 2) Yazdır",
-                            );
+                                "Satır ve sütun başlıklarını (A, B, 1, 2) göster",
+                            )
+                            .on_hover_text("Her sayfanın üstüne A-B-C, soluna 1-2-3 başlık şeridi ekler.");
                             ui.checkbox(
                                 &mut state.print_dialog.repeat_header_row,
-                                "1. Satırı Her Sayfada Yinele (Üst Başlık)",
-                            );
+                                "1. satırı her sayfada başlık olarak yinele",
+                            )
+                            .on_hover_text("Çok sayfalı tablolarda tablonun ilk satırını 2. ve sonraki sayfalarda otomatik tekrarlar.");
                             ui.checkbox(
                                 &mut state.print_dialog.visible_only,
-                                "Filtrelenmiş / Gizli Satırları Atla",
-                            );
+                                "Gizli ve filtrelenmiş satırları atla",
+                            )
+                            .on_hover_text("Aktif filtre veya gizleme ile saklanan satırları kağıda basmaz.");
                             ui.checkbox(
                                 &mut state.print_dialog.black_and_white,
-                                "Siyah-Beyaz Yazdır",
-                            );
+                                "Siyah-beyaz (gri tonlama) yazdır",
+                            )
+                            .on_hover_text("Renkli hücre dolgularını ve yazı renklerini mürekkep tasarrufu için gri tonlamaya çevirir.");
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -3169,7 +3235,7 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut state.print_dialog.header_text)
                                         .desired_width(268.0)
-                                        .hint_text("İsteğe bağlı üstbilgi..."),
+                                        .hint_text("Sayfa üst sağında görünecek metin..."),
                                 );
                             });
                             ui.horizontal(|ui| {
@@ -3177,36 +3243,8 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut state.print_dialog.footer_text)
                                         .desired_width(268.0)
-                                        .hint_text("İsteğe bağlı altbilgi..."),
+                                        .hint_text("Sayfa alt ortasında görünecek metin..."),
                                 );
-                            });
-
-                            ui.add_space(6.0);
-                            let pa = state.wb.sheets[s_idx].page_setup.print_area;
-                            ui.horizontal(|ui| {
-                                let pa_txt = match pa {
-                                    Some((r0, c0, r1, c1)) => format!(
-                                        "Yazdırma Alanı: {}{}:{}{}",
-                                        col_index_to_letters(c0),
-                                        r0 + 1,
-                                        col_index_to_letters(c1),
-                                        r1 + 1
-                                    ),
-                                    None => "Yazdırma Alanı: Tüm Veri".to_string(),
-                                };
-                                ui.label(RichText::new(pa_txt).color(pal.text_muted).size(10.5));
-                                if ui.small_button("Seçimi Ata").clicked() {
-                                    let (vr0, vr1, c0, c1) = state.selection.normalized();
-                                    let pr0 = state.wb.sheets[s_idx].filter.physical_row(vr0).unwrap_or(vr0);
-                                    let pr1 = state.wb.sheets[s_idx].filter.physical_row(vr1).unwrap_or(vr1);
-                                    state.wb.sheets[s_idx].page_setup.print_area =
-                                        Some((pr0.min(pr1), c0.min(c1), pr0.max(pr1), c0.max(c1)));
-                                    state.wb.dirty = true;
-                                }
-                                if pa.is_some() && ui.small_button("Temizle").clicked() {
-                                    state.wb.sheets[s_idx].page_setup.print_area = None;
-                                    state.wb.dirty = true;
-                                }
                             });
                         });
 
@@ -3521,17 +3559,23 @@ fn draw_excel_live_print_preview(
 
     let show_hdrs = state.print_dialog.print_headers;
     let vis_cols = &plan.vis_cols;
-    let display_cols = vis_cols.len().min(if landscape { 10 } else { 7 }).max(1);
+    // Ölçeklendirmeye göre tüm sütunları veya %100 doğal sütunları birebir göster!
+    let display_cols = vis_cols.len().min(20).max(1);
     let hdr_col_w = if show_hdrs { 20.0 } else { 0.0 };
-    let cell_w = ((inner.width() - hdr_col_w) / display_cols as f32).max(18.0);
+    let cell_w = ((inner.width() - hdr_col_w) / display_cols as f32).max(10.0);
+    let fit_all_one_page = state.print_dialog.scaling_idx == 2;
     let max_preview_rows = if plan.phys_rows.is_empty() {
         if landscape { 12 } else { 18 }
+    } else if fit_all_one_page {
+        plan.phys_rows.len().min(60)
     } else {
         plan.phys_rows.len().min(if landscape { 18 } else { 26 })
     };
+    let min_rh = if fit_all_one_page { 5.0_f32 } else { 9.5_f32 };
     let row_h = ((grid_bottom - grid_top)
         / (max_preview_rows + if show_hdrs { 1 } else { 0 }) as f32)
-        .clamp(10.0, 16.0);
+        .clamp(min_rh, 16.0);
+    let cell_font_sz = (row_h * 0.56).clamp(5.2, 7.6);
     let grid_stroke = if ps.print_gridlines {
         egui::Stroke::new(0.5_f32, Color32::from_rgb(208, 214, 222))
     } else {
@@ -3667,9 +3711,9 @@ fn draw_excel_live_print_preview(
                             .unwrap_or(Color32::from_rgb(24, 28, 34))
                     };
                     let font = if st.bold {
-                        bold_font(7.2)
+                        bold_font(cell_font_sz)
                     } else {
-                        crate::theme::regular_font(7.2)
+                        crate::theme::regular_font(cell_font_sz)
                     };
                     painter.text(
                         egui::pos2(cr.min.x + 2.5, cr.center().y),

@@ -389,19 +389,37 @@ pub fn build_excel_print_pages(
             }
         }
 
-        let total_in_sheet = chunks.len().max(1);
-        for (pi, (rows, rep_hdr)) in chunks.into_iter().enumerate() {
-            all_pages.push(ExcelPrintPagePlan {
-                global_page_num: global_page,
-                sheet_idx: s_idx,
-                sheet_name: sheet.name.clone(),
-                page_in_sheet: pi + 1,
-                total_in_sheet,
-                vis_cols: vis_cols.clone(),
-                phys_rows: rows,
-                has_repeated_header: rep_hdr,
-            });
-            global_page += 1;
+        let col_chunks: Vec<Vec<usize>> = match opts.scaling {
+            ExcelPrintScaling::NoScaling => {
+                let cols_per_page = if ps.landscape { 8 } else { 5 };
+                if vis_cols.len() > cols_per_page {
+                    vis_cols.chunks(cols_per_page).map(|c| c.to_vec()).collect()
+                } else {
+                    vec![vis_cols.clone()]
+                }
+            }
+            ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => {
+                vec![vis_cols.clone()]
+            }
+        };
+
+        let total_in_sheet = (chunks.len() * col_chunks.len()).max(1);
+        let mut sheet_page_i = 0usize;
+        for col_slice in &col_chunks {
+            for (rows, rep_hdr) in &chunks {
+                sheet_page_i += 1;
+                all_pages.push(ExcelPrintPagePlan {
+                    global_page_num: global_page,
+                    sheet_idx: s_idx,
+                    sheet_name: sheet.name.clone(),
+                    page_in_sheet: sheet_page_i,
+                    total_in_sheet,
+                    vis_cols: col_slice.clone(),
+                    phys_rows: rows.clone(),
+                    has_repeated_header: *rep_hdr,
+                });
+                global_page += 1;
+            }
         }
     }
 

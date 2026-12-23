@@ -1899,8 +1899,8 @@ mod ui_smoke_tests {
             );
             assert_eq!(
                 o.platform_output.cursor_icon,
-                egui::CursorIcon::Default,
-                "Hücre içinde imleç kararsızca değişti (dx={}): {:?}",
+                egui::CursorIcon::Crosshair,
+                "Hücre içinde imleç kararlı Excel artı (Crosshair) olmalıydı (dx={}): {:?}",
                 dx,
                 o.platform_output.cursor_icon
             );
@@ -2012,7 +2012,7 @@ mod ui_smoke_tests {
             );
             assert_eq!(
                 o.platform_output.cursor_icon,
-                egui::CursorIcon::Default,
+                egui::CursorIcon::Crosshair,
                 "Sürükleyerek seçim yaparken imleç adım {}'de sapıttı: {:?}",
                 step,
                 o.platform_output.cursor_icon
@@ -2061,8 +2061,8 @@ mod ui_smoke_tests {
             let ic = hover_cursor(&ctx, &mut state, cell_center(r, c));
             assert_eq!(
                 ic,
-                egui::CursorIcon::Default,
-                "Formül çubuğundan ({},{}) hücresine geçince imleç Default olmalıydı, {:?} geldi",
+                egui::CursorIcon::Crosshair,
+                "Formül çubuğundan ({},{}) hücresine geçince imleç Excel artı (Crosshair) olmalıydı, {:?} geldi",
                 r,
                 c,
                 ic
@@ -2141,13 +2141,13 @@ mod ui_smoke_tests {
         let c3_x1 = cells_rect.min.x + 3.0 * col_w;
         let c3_y0 = cells_rect.min.y + 2.0 * row_h;
         let c3_y1 = cells_rect.min.y + 3.0 * row_h;
-        // Hücre içi → Default
-        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y0 + row_h * 0.5)), egui::CursorIcon::Default);
+        // Hücre içi → Excel artı (+) (Crosshair)
+        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y0 + row_h * 0.5)), egui::CursorIcon::Crosshair);
         // Hücre dış kenarı (1.8px şerit) → Move (ve sürüklerken sabit Move)
         let edge_pt = Pos2::new(c3_x0 + col_w * 0.5, c3_y1);
         assert_eq!(hover_cursor(&ctx, &mut state, edge_pt), egui::CursorIcon::Move);
-        // Kenardan 5px içeride → kesinlikle Default (yanlışlıkla taşıma başlatmamalı!)
-        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y1 - 5.0)), egui::CursorIcon::Default);
+        // Kenardan 5px içeride → kesinlikle Crosshair (yanlışlıkla taşıma başlatmamalı!)
+        assert_eq!(hover_cursor(&ctx, &mut state, Pos2::new(c3_x0 + col_w * 0.5, c3_y1 - 5.0)), egui::CursorIcon::Crosshair);
         // Yeşil Doldurma Tutamacı köşesi → Crosshair (sürüklerken tüm karelerde sabit Crosshair)
         let handle_pt = Pos2::new(c3_x1, c3_y1);
         assert_eq!(hover_cursor(&ctx, &mut state, handle_pt), egui::CursorIcon::Crosshair);
@@ -2494,7 +2494,7 @@ mod ui_smoke_tests {
                 },
             );
             frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default);
+            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Crosshair);
         }
 
         // 1M satırda AutoFilter aç + 500K satırı gizle + kaydırma + sürükle-seçim imleç testi
@@ -2517,7 +2517,7 @@ mod ui_smoke_tests {
         for step in 1..=10 {
             let p = Pos2::new(start.x + step as f32 * 20.0, start.y + step as f32 * 22.0);
             let out = run_frame_with_input(&ctx, &mut state, RawInput { events: vec![Event::PointerMoved(p)], ..Default::default() });
-            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default, "1M satırda sürükleme imleci sapıttı!");
+            assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Crosshair, "1M satırda sürükleme imleci sapıttı!");
         }
         run_frame(&ctx, &mut state, vec![Event::PointerButton { pos: Pos2::new(start.x + 200.0, start.y + 220.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
 
@@ -2675,5 +2675,164 @@ mod ui_smoke_tests {
         assert!(html2.contains("BASLIK_KOLON"), "Sayfa1 dahil olmalı");
         assert!(html2.contains("SECILI_SAYFA3_VERI"), "Sayfa3 dahil olmalı");
         assert!(!html2.contains("GIZLI_SAYFA2_VERI"), "Sayfa2 hariç tutulmalıydı!");
+    }
+
+    #[test]
+    fn test_v842_fill_preview_scrolled_edgescroll_plus_cursor_and_print_settings() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // 1. A1:A38 dolu, aşağı kaydırılmış (Satır 1 ekran dışında!) iken doldurma tutamacı önizlemesi görünür olmalı!
+        for r in 0..38 {
+            state.wb.set_cell_with_undo(0, r, 0, CellValue::Int((r + 1) as i64));
+        }
+        state.selection.anchor = crate::state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = crate::state::CellCoord { row: 37, col: 0 };
+        state.scroll_y = 660.0; // Satır 1 tamamen yukarıda, Satır 38 görünür!
+        run_frame(&ctx, &mut state, vec![]);
+        let cells_rect = state.last_cells_rect.expect("cells_rect olmalı");
+
+        // Fare sol tuşu basılıyken doldurma tutamacını aşağı sürükle (Satır 1 ekran dışında!)
+        let drag_pt = Pos2::new(cells_rect.min.x + 50.0, cells_rect.min.y + 260.0);
+        state.fill_handle_drag = Some((0, 37, 0, 0, 41, 0));
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(drag_pt),
+                Event::PointerButton {
+                    pos: drag_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let fill_prev = state
+            .last_fill_preview_rect
+            .expect("Kaynak satır yukarıda ekran dışında kalsa bile doldurma önizlemesi çizilmeli!");
+        assert!(
+            fill_prev.height() >= 60.0 && fill_prev.width() >= 40.0,
+            "Doldurma önizleme dikdörtgeni görünür olmalı: {:?}",
+            fill_prev
+        );
+
+        // 2. Doldurma tutamacı sürüklerken sayfa alt kenarına yaklaşınca otomatik kaydırma çalışmalı!
+        let scroll_before = state.scroll_y;
+        let near_bottom = Pos2::new(cells_rect.min.x + 40.0, cells_rect.max.y - 10.0);
+        for _ in 0..4 {
+            run_frame(&ctx, &mut state, vec![Event::PointerMoved(near_bottom)]);
+        }
+        assert!(
+            state.scroll_y > scroll_before,
+            "Doldurma tutamacı alt kenara gelince otomatik kaymalı! before={}, after={}",
+            scroll_before,
+            state.scroll_y
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: near_bottom,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(state.fill_handle_drag.is_none());
+
+        // 3. Normal hücre sürükle-seçimde sayfa alt kenarına yaklaşınca otomatik kaydırma + Excel artı (+) imleci!
+        state.scroll_y = 0.0;
+        run_frame(&ctx, &mut state, vec![]);
+        let start_pt = Pos2::new(cells_rect.min.x + 50.0, cells_rect.min.y + 30.0);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(start_pt),
+                Event::PointerButton {
+                    pos: start_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let drag_edge = Pos2::new(cells_rect.min.x + 50.0, cells_rect.max.y - 8.0);
+        let mut last_icon = egui::CursorIcon::Default;
+        for _ in 0..4 {
+            let o = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    events: vec![Event::PointerMoved(drag_edge)],
+                    ..Default::default()
+                },
+            );
+            last_icon = o.platform_output.cursor_icon;
+        }
+        assert_eq!(last_icon, egui::CursorIcon::Crosshair, "Hücre seçim imleci Excel artı (+) olmalı!");
+        assert!(state.scroll_y > 0.0, "Seçim sürüklerken alt kenarda otomatik kaydırma olmalı!");
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::PointerButton {
+                pos: drag_edge,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+
+        // 4. Yazdırma Ayarları uçtan uca doğrulama: Ölçeklendirme (100% / Sütunları Sığdır / Tek Sayfa) + Seçili Hücreler!
+        let p_sheet = state.wb.add_sheet(Some("BaskiTest".into()));
+        state.wb.active_sheet = p_sheet;
+        for r in 0..40 {
+            for c in 0..10 {
+                state.wb.set_cell_with_undo(p_sheet, r, c, CellValue::Text(format!("R{}C{}", r + 1, c + 1)));
+            }
+        }
+        state.wb.sheets[p_sheet].page_setup.landscape = false;
+        state.print_dialog.scope_idx = 0;
+        state.print_dialog.page_range_mode = 0;
+
+        state.print_dialog.scaling_idx = 0; // %100 Gerçek Boyut (10 sütun -> 2 yatay sayfa x 2 dikey sayfa = 4 sayfa!)
+        let o100 = state.build_excel_print_options(false);
+        let p100 = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, p_sheet, &o100);
+        assert_eq!(p100.len(), 4, "%100 ölçekte 10 sütunlu 40 satır tam 4 sayfa olmalı");
+
+        state.print_dialog.scaling_idx = 1; // Tüm Sütunları Tek Sayfaya Sığdır (2 sayfa)
+        let ocols = state.build_excel_print_options(false);
+        let pcols = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, p_sheet, &ocols);
+        assert_eq!(pcols.len(), 2, "Tüm sütunlar tek sayfaya sığdırılınca 40 satır 2 sayfa olmalı");
+        assert_eq!(pcols[0].vis_cols.len(), 10, "Tüm 10 sütun tek sayfa genişliğine sığmalı");
+
+        state.print_dialog.scaling_idx = 2; // Tüm Sayfayı Tek Kağıda Sığdır (1 sayfa)
+        let oone = state.build_excel_print_options(false);
+        let pone = anvilgrid_io::html_export::build_excel_print_pages(&state.wb, p_sheet, &oone);
+        assert_eq!(pone.len(), 1, "Tek kağıda sığdır seçeneği 1 sayfa üretmeli!");
+
+        // Seçili Hücreler kapsamı (B2:C4 -> yalnızca o hücreler!)
+        state.selection.anchor = crate::state::CellCoord { row: 1, col: 1 };
+        state.selection.focus = crate::state::CellCoord { row: 3, col: 2 };
+        state.print_dialog.scope_idx = 2;
+        let sel_html_path = state.execute_print_now().expect("Seçim HTML üretilmeli");
+        let sel_html = std::fs::read_to_string(&sel_html_path).unwrap();
+        assert!(sel_html.contains("R2C2") && sel_html.contains("R4C3"));
+        assert!(!sel_html.contains("R1C1") && !sel_html.contains("R10C1"));
+
+        // Açık ve Koyu temada Yazdır penceresi ortalanma + sıfır kırpılma kontrolü
+        state.open_print_dialog();
+        for tm in [theme::ThemeMode::Dark, theme::ThemeMode::Light] {
+            state.theme_mode = tm;
+            state.theme_dirty = true;
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+            let stage = state.print_dialog.last_stage_rect.expect("stage_rect");
+            let paper = state.print_dialog.last_paper_rect.expect("paper_rect");
+            assert!(stage.contains_rect(paper));
+            assert!((paper.center().x - stage.center().x).abs() <= 1.5);
+        }
     }
 }

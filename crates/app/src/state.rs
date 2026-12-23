@@ -718,6 +718,7 @@ pub struct AppState {
     // Doldurma Tutamacı (Fill Handle) ve Veri Doğrulama Liste Açılırı
     /// `(src_r0, src_r1, src_c0, src_c1, target_r, target_c)`
     pub fill_handle_drag: Option<(usize, usize, usize, usize, usize, usize)>,
+    pub last_fill_preview_rect: Option<egui::Rect>,
     pub validation_dropdown_cell: Option<(usize, usize, egui::Pos2)>,
     pub context_menu: Option<ContextMenuState>,
 
@@ -853,6 +854,7 @@ impl AppState {
             allow_close_confirmed: false,
             rename_sheet_modal: None,
             fill_handle_drag: None,
+            last_fill_preview_rect: None,
             validation_dropdown_cell: None,
             context_menu: None,
             cached_stats: SelectionStats::default(),
