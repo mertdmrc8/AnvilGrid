@@ -3004,6 +3004,7 @@ mod ui_smoke_tests {
         run_frame(&ctx, &mut state, vec![]);
 
         // 1. Ctrl + Fare Tekerleği ile Zoom In / Zoom Out (dikey kaydırma olmadan ve smooth-scroll sızması olmadan!)
+        run_frame(&ctx, &mut state, vec![Event::PointerMoved(Pos2::new(400.0, 400.0))]);
         let z0 = state.zoom;
         let _ = run_frame_with_input(
             &ctx,
@@ -3011,11 +3012,14 @@ mod ui_smoke_tests {
             RawInput {
                 time: Some(1.0),
                 modifiers: Modifiers::CTRL,
-                events: vec![Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: Vec2::new(0.0, 3.0),
-                    modifiers: Modifiers::CTRL,
-                }],
+                events: vec![
+                    Event::PointerMoved(Pos2::new(400.0, 400.0)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 3.0),
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -3046,11 +3050,14 @@ mod ui_smoke_tests {
             RawInput {
                 time: Some(2.0),
                 modifiers: Modifiers::CTRL,
-                events: vec![Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: Vec2::new(0.0, -3.0),
-                    modifiers: Modifiers::CTRL,
-                }],
+                events: vec![
+                    Event::PointerMoved(Pos2::new(400.0, 400.0)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -3.0),
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -4206,7 +4213,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4707,7 +4714,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5076,7 +5083,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5457,20 +5464,20 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
-            "https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.2/AnvilGrid-Setup-v9.2.2.exe"
+            "https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.3/AnvilGrid-Setup-v9.2.3.exe"
         ));
         assert!(updater::is_trusted_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc"
         ));
         assert!(!updater::is_trusted_download_url(
-            "http://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.2/AnvilGrid-Setup-v9.2.2.exe"
+            "http://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.3/AnvilGrid-Setup-v9.2.3.exe"
         ));
         assert!(!updater::is_trusted_download_url(
-            "https://evil.example.com/AnvilGrid-Setup-v9.2.2.exe"
+            "https://evil.example.com/AnvilGrid-Setup-v9.2.3.exe"
         ));
 
         use egui::{Event, Modifiers, Pos2};
@@ -5543,7 +5550,474 @@ mod ui_smoke_tests {
         );
         assert!(
             matches!(state.active_ribbon_popup, Some(state::RibbonPopup::BorderMenu(_))),
-            "BorderMenu MUST stay at x=305 in v9.2.2!"
+            "BorderMenu MUST stay at x=305 in v9.2.3!"
+        );
+    }
+
+    #[test]
+    fn test_v923_round7_audit_all_16_fixes() {
+        use anvilgrid_core::sheet::shift_formula_relative_rows;
+        use anvilgrid_core::{
+            cmp_tr_collation, infer_fill_value, infer_fill_value_signed, CellValue, CondFormatKind,
+            CondFormatRule, DataValidation, PivotAgg, PivotSpec, Sheet, ValidationKind, Workbook,
+        };
+        use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
+        use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
+
+        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // === BUG #1: AppState sheet index remapping on duplicate / move / delete ===
+        state.wb.add_sheet(Some("Veri".into()));
+        state.wb.add_sheet(Some("Ozet".into()));
+        // sheets: [0: Sayfa1, 1: Veri, 2: Ozet]
+        state.watch_cells.push(state::WatchEntry::new(2, 0, 0));
+        state.cut_source_range = Some((2, 0, 1, 0, 1));
+        state.formula_origin = Some((2, 0, 0));
+        state.floating_chart_layouts.insert((2, 0), (10.0, 20.0, 300.0, 200.0));
+        state.active_pivot = Some(state::ActivePivotConfig {
+            spec: PivotSpec {
+                source_sheet: 1,
+                row_col: 0,
+                col_col: None,
+                val_col: 1,
+                agg: PivotAgg::Sum,
+                has_header: true,
+            },
+            target_sheet: 2,
+            filter_col: None,
+            filter_value: None,
+        });
+        // Duplicate sheet 0 -> inserted at 1 -> Veri becomes 2, Ozet becomes 3
+        let dup_i = state.duplicate_sheet(0).expect("duplicate_sheet");
+        assert_eq!(dup_i, 1);
+        assert_eq!(state.watch_cells[0].sheet_idx, 3);
+        assert_eq!(state.cut_source_range.unwrap().0, 3);
+        assert_eq!(state.formula_origin.unwrap().0, 3);
+        assert!(state.floating_chart_layouts.contains_key(&(3, 0)));
+        assert_eq!(state.active_pivot.as_ref().unwrap().spec.source_sheet, 2);
+        assert_eq!(state.active_pivot.as_ref().unwrap().target_sheet, 3);
+        // Move sheet 3 left to 2 -> Veri (2) shifts to 3, Ozet (3) moves to 2
+        assert_eq!(state.move_sheet(3, -1), Some(2));
+        assert_eq!(state.watch_cells[0].sheet_idx, 2);
+        assert_eq!(state.cut_source_range.unwrap().0, 2);
+        assert_eq!(state.active_pivot.as_ref().unwrap().spec.source_sheet, 3);
+        assert_eq!(state.active_pivot.as_ref().unwrap().target_sheet, 2);
+        // Delete Ozet (index 2) -> active_pivot invalidated, watch/cut/chart on 2 cleared!
+        assert!(state.delete_sheet(2));
+        assert!(state.active_pivot.is_none());
+        assert!(state.watch_cells.is_empty());
+        assert!(state.cut_source_range.is_none());
+        assert!(state.floating_chart_layouts.is_empty());
+
+        // === BUG #2: OpenedWorkbook clears transient state & invalidates DAG_CACHE ===
+        state.cut_source_range = Some((0, 0, 0, 0, 0));
+        state.floating_chart_layouts.insert((0, 0), (1.0, 2.0, 3.0, 4.0));
+        state.find_dialog.matches.push(anvilgrid_core::FindMatch { row: 0, col: 0 });
+        state.watch_cells.push(state::WatchEntry::new(0, 0, 0));
+        let fresh_wb = Workbook::new_empty();
+        let _ = state.bg_tx.send(state::BgTaskResult::OpenedWorkbook {
+            result: Ok(fresh_wb),
+            elapsed_ms: 1,
+        });
+        state.poll_background_events(&ctx);
+        assert!(state.cut_source_range.is_none());
+        assert!(state.internal_clipboard.is_none());
+        assert!(state.floating_chart_layouts.is_empty());
+        assert!(state.find_dialog.matches.is_empty());
+        assert!(state.watch_cells.is_empty());
+        assert!(state.active_pivot.is_none());
+
+        // === BUG #3: Sheet rename validation, CF/Hyperlink rewrite & delete #REF! ===
+        state.reset_to_new_workbook();
+        state.wb.add_sheet(Some("İstanbul".into()));
+        assert!(state.rename_sheet(0, "").is_err());
+        assert!(state.rename_sheet(0, &"A".repeat(32)).is_err());
+        assert!(state.rename_sheet(0, "Bad:Name").is_err());
+        assert!(state.rename_sheet(0, "Bad/Name").is_err());
+        assert!(state.rename_sheet(0, "'Leading").is_err());
+        assert!(state.rename_sheet(0, "Trailing'").is_err());
+        assert!(
+            state.rename_sheet(0, "istanbul").is_err(),
+            "Turkish case-folded duplicate must be rejected!"
+        );
+        // Formula + CF formula + internal hyperlink referencing sheet 1 ("İstanbul")
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 0, "=İstanbul!A1+1");
+        state.wb.sheets[0].cond_formats.push(CondFormatRule {
+            r0: 0,
+            c0: 0,
+            r1: 0,
+            c1: 0,
+            kind: CondFormatKind::Formula("=İstanbul!A1>0".into()),
+            fill_color: None,
+            text_color: None,
+        });
+        state.wb.sheets[0]
+            .hyperlinks
+            .insert((0, 1), "#İstanbul!B2".into());
+        state.rename_sheet(1, "Ankara 2026").expect("valid rename");
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(0, 0)).map(|s| s.as_str()),
+            Some("='Ankara 2026'!A1+1")
+        );
+        match &state.wb.sheets[0].cond_formats[0].kind {
+            CondFormatKind::Formula(expr) => assert_eq!(expr, "='Ankara 2026'!A1>0"),
+            _ => panic!("expected formula CF"),
+        }
+        assert_eq!(
+            state.wb.sheets[0].hyperlinks.get(&(0, 1)).map(|s| s.as_str()),
+            Some("#'Ankara 2026'!B2")
+        );
+        // Deleting sheet 1 rewrites formula & CF to #REF!
+        assert!(state.delete_sheet(1));
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(0, 0)).map(|s| s.as_str()),
+            Some("=#REF!+1")
+        );
+        match &state.wb.sheets[0].cond_formats[0].kind {
+            CondFormatKind::Formula(expr) => assert_eq!(expr, "=#REF!>0"),
+            _ => panic!("expected formula CF"),
+        }
+
+        // === BUG #4: Undo after blocking a dynamic array spill restores spill cleanly ===
+        state.reset_to_new_workbook();
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 0, "=SEQUENCE(3)");
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(2));
+        // Overwrite spilled cell A2 with "BLOCK" via commit_edit
+        state.selection.set_single(1, 0);
+        state.editing = true;
+        state.edit_buffer = "BLOCK".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool),
+            CellValue::Error("#SPILL!".into())
+        );
+        // Ctrl+Z must restore A2 to Empty and A1 must re-spill 1, 2, 3!
+        state.perform_undo();
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(1));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(2));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool), CellValue::Int(3));
+
+        // === BUG #5: Downstream dependents recalc when spill anchor overwritten + manual cleanup ===
+        state.reset_to_new_workbook();
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 4, "=SEQUENCE(3)"); // E1:E3 = 1, 2, 3
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 5, "=SUM(E2:E3)"); // F1 = 5
+        assert_eq!(state.wb.sheets[0].get_cell(0, 5, &state.wb.string_pool), CellValue::Int(5));
+        // Overwrite E1 with plain number 99 -> E2, E3 clear & F1 recalculates to 0!
+        state.selection.set_single(0, 4);
+        state.editing = true;
+        state.edit_buffer = "99".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(0, 5, &state.wb.string_pool), CellValue::Int(0));
+        // Manual mode anchor overwrite still clears zombie spill cells immediately!
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 4, "=SEQUENCE(3)");
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Int(2));
+        state.settings.calc_mode = crate::persistence::CalcMode::Manual;
+        state.selection.set_single(0, 4);
+        state.editing = true;
+        state.edit_buffer = "77".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Empty);
+        state.settings.calc_mode = crate::persistence::CalcMode::Automatic;
+
+        // === BUG #6: Spill merged-cell / empty spill ownership / col-limit / SEQUENCE limits / FILTER 2D ===
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].merged_ranges.push((1, 0, 1, 1));
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 0, "=SEQUENCE(3)");
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool),
+            CellValue::Error("#SPILL!".into()),
+            "Spill intersecting merged cell must return #SPILL!"
+        );
+        // Column limit guard (16384): spill at col 16382 with width 3 exceeds 16384 -> #SPILL!
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 16_382, "=SEQUENCE(1, 3)");
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 16_382, &state.wb.string_pool),
+            CellValue::Error("#SPILL!".into())
+        );
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 2, "=SEQUENCE(1, 16385)");
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool),
+            CellValue::Error("#NUM!".into())
+        );
+        // FILTER with 2D include (2x2) must return #VALUE!
+        state.wb.sheets[0].set_cell_raw(5, 0, CellValue::Int(1), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(5, 1, CellValue::Int(2), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(6, 0, CellValue::Int(3), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(6, 1, CellValue::Int(4), &mut state.wb.string_pool);
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 8, 0, "=FILTER(A6:B7, A6:B7>1)");
+        assert_eq!(
+            state.wb.sheets[0].get_cell(8, 0, &state.wb.string_pool),
+            CellValue::Error("#VALUE!".into())
+        );
+
+        // === BUG #7: shift_formula_references 3D sheet names & full-col/row ranges ===
+        assert_eq!(shift_formula_references("=SUM(S1:S3!A1)", 1, 1), "=SUM(S1:S3!B2)");
+        assert_eq!(shift_formula_references("=SUM('Sayfa 1'!A:A)", 0, 2), "=SUM('Sayfa 1'!C:C)");
+        assert_eq!(shift_formula_references("=SUM($A:B)", 0, 1), "=SUM($A:C)");
+        assert_eq!(shift_formula_references("=SUM(2:5)", 3, 1), "=SUM(5:8)");
+        assert_eq!(shift_formula_references("=SUM($2:5)", 3, 0), "=SUM($2:8)");
+
+        // === BUG #8: paste_special respects clip.row_phys_origins under filter ===
+        state.reset_to_new_workbook();
+        state.internal_clipboard = Some(state::InternalClipboard {
+            origin: (1, 0),
+            row_phys_origins: vec![1, 5],
+            rows: 2,
+            cols: 1,
+            cells: vec![
+                (CellValue::Int(10), Some("=B2".into()), 0),
+                (CellValue::Int(50), Some("=B6".into()), 0),
+            ],
+            plain_text: "10\n50".into(),
+        });
+        state.selection.set_single(10, 0); // paste to phys rows 10 & 11
+        state.paste_special(state::PasteSpecialMode::FormulasOnly, false);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(10, 0)).map(|s| s.as_str()),
+            Some("=B11")
+        );
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(11, 0)).map(|s| s.as_str()),
+            Some("=B12"),
+            "paste_special must shift row 1 relative to row_phys_origins[1]=5 -> delta=+6!"
+        );
+
+        // === BUG #9: Turkish alphabet collation ÇĞİIÖŞÜ in sort & SORT() ===
+        assert_eq!(cmp_tr_collation("Cam", "Çam"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Çam", "Dam"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Işık", "İzmir"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Samsun", "Şanlıurfa"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Şanlıurfa", "Trabzon"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Urfa", "Üsküdar"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_tr_collation("Üsküdar", "Van"), std::cmp::Ordering::Less);
+        state.reset_to_new_workbook();
+        let words = ["Van", "Çam", "Dam", "İzmir", "Işık", "Cam", "Üsküdar", "Şanlıurfa", "Samsun"];
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Şehir".into()), &mut state.wb.string_pool);
+        for (i, w) in words.iter().enumerate() {
+            state.wb.sheets[0].set_cell_raw(i + 1, 0, CellValue::Text((*w).into()), &mut state.wb.string_pool);
+        }
+        state.wb.sort_sheet(0, 0, true);
+        let sorted: Vec<String> = (1..=words.len())
+            .map(|r| match state.wb.sheets[0].get_cell(r, 0, &state.wb.string_pool) {
+                CellValue::Text(s) => s,
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            sorted,
+            vec!["Cam", "Çam", "Dam", "Işık", "İzmir", "Samsun", "Şanlıurfa", "Üsküdar", "Van"]
+        );
+
+        // === BUG #10: Subtotals Undo & Cross-sheet formula row shifting ===
+        state.reset_to_new_workbook();
+        state.wb.add_sheet(Some("Rapor".into()));
+        state.wb.active_sheet = 0;
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Grup".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("A".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("B".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 1, CellValue::Int(30), &mut state.wb.string_pool);
+        FormulaEngine::set_formula_cell(&mut state.wb, 1, 0, 0, "=Sayfa1!B3"); // points to B=30
+        assert_eq!(state.wb.sheets[1].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(30));
+        state.subtotal_dialog.group_col = 0;
+        state.subtotal_dialog.agg_func_code = 9;
+        state.subtotal_dialog.target_cols = vec![false, true];
+        state.subtotal_dialog.replace_existing = true;
+        let sub_cnt = state.execute_apply_subtotals().expect("apply subtotals");
+        assert_eq!(sub_cnt, 3);
+        // Rapor!A1 must now point to Sayfa1!B4 (still 30!)
+        assert_eq!(state.wb.sheets[1].formulas.get(&(0, 0)).map(|s| s.as_str()), Some("=Sayfa1!B4"));
+        assert_eq!(state.wb.sheets[1].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(30));
+        // Undo subtotals restores pre-subtotal sheet & formula cleanly!
+        state.perform_undo();
+        assert_eq!(state.wb.sheets[1].formulas.get(&(0, 0)).map(|s| s.as_str()), Some("=Sayfa1!B3"));
+        assert_eq!(state.wb.sheets[1].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(30));
+
+        // === BUG #11: execute_data_table guards & Undo ===
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 0, "=A1*2");
+        state.data_table_dialog.formula_cell = "A2".into();
+        state.data_table_dialog.row_input_cell = "A2".into(); // formula cell as input -> reject!
+        state.data_table_dialog.row_values_text = "1, 2, 3".into();
+        state.data_table_dialog.output_start_cell = "D1".into();
+        state.data_table_dialog.use_two_var = false;
+        assert!(state.execute_data_table().is_err());
+        state.data_table_dialog.row_input_cell = "A1".into();
+        state.data_table_dialog.output_start_cell = "A1".into(); // overlaps input -> reject!
+        assert!(state.execute_data_table().is_err());
+        state.data_table_dialog.output_start_cell = "D1".into();
+        assert!(state.execute_data_table().is_ok());
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Int(2));
+        state.perform_undo();
+        assert_eq!(state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool), CellValue::Empty);
+
+        // === BUG #12: shift_formula_relative_rows Turkish identifier, 3D sheet, cross-row ===
+        assert_eq!(shift_formula_relative_rows("=SatışB2+A2", 3), "=SatışB2+A5");
+        assert_eq!(shift_formula_relative_rows("=SUM(S1:S3!A2)+B2", 2), "=SUM(S1:S3!A2)+B4");
+        assert_eq!(shift_formula_relative_rows("=SUM(A2:A10)+B2", 2), "=SUM(A2:A10)+B4");
+        assert_eq!(shift_formula_relative_rows("=SUM(A2:C2)", 2), "=SUM(A4:C4)");
+
+        // === BUG #13: Turkish case-insensitive find_all ===
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("ISPARTA".into()), &mut state.wb.string_pool);
+        assert_eq!(state.wb.find_all(0, "istanbul", false, 10).len(), 1);
+        assert_eq!(state.wb.find_all(0, "ısparta", false, 10).len(), 1);
+
+        // === BUG #14: AutoFill UP/LEFT, single Date +1, Turkish weekdays/months, overflow, validation ===
+        assert_eq!(
+            infer_fill_value(&[CellValue::Date(45000.0)], 2),
+            CellValue::Date(45002.0)
+        );
+        assert_eq!(
+            infer_fill_value(&[CellValue::Text("Pazartesi".into())], 1),
+            CellValue::Text("Salı".into())
+        );
+        assert_eq!(
+            infer_fill_value_signed(&[CellValue::Text("Ocak".into())], -1),
+            CellValue::Text("Aralık".into())
+        );
+        // No u64 overflow panic!
+        assert_eq!(
+            infer_fill_value(&[CellValue::Text("ID-18446744073709551615".into())], 5),
+            CellValue::Text("ID-18446744073709551615".into())
+        );
+        // UP and LEFT drag in apply_fill_handle + validation check
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].set_cell_raw(3, 3, CellValue::Int(100), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(4, 3, CellValue::Int(110), &mut state.wb.string_pool);
+        state.apply_fill_handle((3, 4, 3, 3), 1, 3); // UP to row 1 -> row 2 = 90, row 1 = 80
+        assert_eq!(state.wb.sheets[0].get_cell(2, 3, &state.wb.string_pool), CellValue::Int(90));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 3, &state.wb.string_pool), CellValue::Int(80));
+        state.wb.sheets[0].validations.push(DataValidation {
+            r0: 3,
+            c0: 1,
+            r1: 3,
+            c1: 1,
+            kind: ValidationKind::NumberRange { min: 0.0, max: 50.0 },
+        });
+        state.wb.sheets[0].set_cell_raw(3, 2, CellValue::Int(90), &mut state.wb.string_pool);
+        state.apply_fill_handle((3, 3, 2, 3), 3, 1); // LEFT to col 1 -> 80 rejected by validation!
+        assert_eq!(state.wb.sheets[0].get_cell(3, 1, &state.wb.string_pool), CellValue::Empty);
+
+        // === BUG #15: Goal Seek step-damping on =100/B1 and =SQRT(B1) ===
+        let mut gs_wb = Workbook::new_empty();
+        gs_wb.sheets[0].set_cell_raw(0, 1, CellValue::Float(10.0), &mut gs_wb.string_pool);
+        FormulaEngine::set_formula_cell(&mut gs_wb, 0, 0, 2, "=SQRT(B1)");
+        let (sol_sqrt, _) = goal_seek(&mut gs_wb, 0, 0, 2, 1.0, 0, 1).expect("SQRT goal seek");
+        assert!((sol_sqrt - 1.0).abs() < 1e-4, "sol_sqrt={}", sol_sqrt);
+
+        gs_wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(10.0), &mut gs_wb.string_pool);
+        FormulaEngine::set_formula_cell(&mut gs_wb, 0, 1, 2, "=100/B2");
+        let (sol_div, _) = goal_seek(&mut gs_wb, 0, 1, 2, 100.0, 1, 1).expect("100/B2 goal seek");
+        assert!((sol_div - 1.0).abs() < 1e-4, "sol_div={}", sol_div);
+
+        // === BUG #16: Hidden row/col/sheet keyboard nav & Ctrl+Wheel touchpad/hover ===
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].hidden_rows.insert(1);
+        state.wb.sheets[0].hidden_cols.insert(1);
+        state.wb.sheets.push(Sheet::new("HiddenMid"));
+        state.wb.sheets[1].hidden = true;
+        state.wb.sheets.push(Sheet::new("VisibleEnd"));
+        state.selection.set_single(0, 0);
+        run_frame(&ctx, &mut state, vec![]);
+        // ArrowDown skips hidden row 1 -> lands on row 2
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: Some(egui::Key::ArrowDown),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.selection.anchor.row, 2);
+        // ArrowRight skips hidden col 1 -> lands on col 2
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                events: vec![Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: Some(egui::Key::ArrowRight),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.selection.anchor.col, 2);
+        // Ctrl+PageDown skips hidden sheet 1 -> lands on sheet 2
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::Key {
+                    key: egui::Key::PageDown,
+                    physical_key: Some(egui::Key::PageDown),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.wb.active_sheet, 2);
+        // Touchpad Point Ctrl+Wheel accumulates smoothly when hovered, ignored when NOT hovered
+        state.zoom = 1.0;
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![
+                    Event::PointerMoved(Pos2::new(10.0, 10.0)), // outside grid (in title/ribbon)
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, 2.0),
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!((state.zoom - 1.0).abs() < 1e-6, "Ctrl+Wheel outside grid must not zoom!");
+        for _ in 0..3 {
+            let _ = run_frame_with_input(
+                &ctx,
+                &mut state,
+                RawInput {
+                    modifiers: Modifiers::CTRL,
+                    events: vec![
+                        Event::PointerMoved(Pos2::new(400.0, 400.0)),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, 2.0),
+                            modifiers: Modifiers::CTRL,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            state.zoom > 1.04,
+            "Small touchpad Point deltas must accumulate smoothly without snapping back! zoom={}",
+            state.zoom
         );
     }
 }

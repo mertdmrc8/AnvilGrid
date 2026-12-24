@@ -750,9 +750,7 @@ impl ColumnData {
                 if ids[a] == ids[b] {
                     Ordering::Equal
                 } else {
-                    pool.get(ids[a])
-                        .to_lowercase()
-                        .cmp(&pool.get(ids[b]).to_lowercase())
+                    crate::sheet::cmp_tr_collation(pool.get(ids[a]), pool.get(ids[b]))
                 }
             }
             ColumnData::Mixed { values } => compare_compact(values[a], values[b], pool),
@@ -834,7 +832,7 @@ fn compare_compact(a: CompactValue, b: CompactValue, pool: &StringPool) -> Order
             if x == y {
                 Ordering::Equal
             } else {
-                pool.get(x).to_lowercase().cmp(&pool.get(y).to_lowercase())
+                crate::sheet::cmp_tr_collation(pool.get(x), pool.get(y))
             }
         }
         (CompactValue::Bool(x), CompactValue::Bool(y)) => x.cmp(&y),

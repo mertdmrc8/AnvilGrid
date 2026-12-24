@@ -224,14 +224,19 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         state.zoom = 1.0;
                     }
 
-                    // Etkileşimli Yakınlaştırma Kaydırıcısı (geniş ekranda MS Excel 365 deneyimi)
+                    // Etkileşimli Yakınlaştırma Kaydırıcısı (yalnızca kullanıcı sürüklediğinde 5% adım uygular;
+                    // dokunmatik yüzey hassas yakınlaştırmasını her karede geri yuvarlamaz!)
                     if right_min_x - left_end_x >= 180.0 {
+                        let mut slider_zoom = state.zoom;
                         let sl = ui.add_sized(
                             egui::vec2(68.0, 16.0),
-                            egui::Slider::new(&mut state.zoom, 0.5..=2.5)
+                            egui::Slider::new(&mut slider_zoom, 0.5..=2.5)
                                 .show_value(false)
                                 .step_by(0.05),
                         );
+                        if sl.changed() && (sl.dragged() || sl.drag_stopped() || sl.clicked() || sl.has_focus()) {
+                            state.zoom = slider_zoom;
+                        }
                         right_min_x = right_min_x.min(sl.rect.min.x);
                         if sl.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -555,18 +560,13 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     state.rename_sheet_modal = Some(req);
                 }
                 if let Some(idx) = dup_req {
-                    if let Some(ni) = state.wb.duplicate_sheet(idx) {
-                        state.recalc_if_needed();
-                        state.sync_formula_bar_from_selection();
+                    if let Some(ni) = state.duplicate_sheet(idx) {
                         state.status_message =
                             format!("Sayfa çoğaltıldı: {}", state.wb.sheets[ni].name);
                     }
                 }
                 if let Some((idx, delta)) = move_req {
-                    if state.wb.move_sheet(idx, delta).is_some() {
-                        state.recalc_if_needed();
-                        state.sync_formula_bar_from_selection();
-                    }
+                    let _ = state.move_sheet(idx, delta);
                 }
                 if let Some((idx, col)) = color_req {
                     if let Some(s) = state.wb.sheets.get_mut(idx) {
@@ -591,10 +591,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     state.unhide_sheets_modal_open = true;
                 }
                 if let Some(idx) = del_req {
-                    if state.wb.delete_sheet(idx) {
-                        state.selection = Default::default();
-                        state.recalc_if_needed();
-                        state.sync_formula_bar_from_selection();
+                    if state.delete_sheet(idx) {
                         state.status_message = "Sayfa silindi".to_string();
                     }
                 }

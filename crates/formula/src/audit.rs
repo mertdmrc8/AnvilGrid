@@ -568,9 +568,9 @@ pub fn audit_omitted_adjacent_sum_cells(wb: &Workbook) -> Vec<OmittedSumWarning>
     warnings
 }
 
-/// MS Excel `Durum Çözümlemesi → Hedef Ara (Goal Seek)`:
+/// `Durum Çözümlemesi → Hedef Ara (Goal Seek)`:
 /// `(change_r, change_c)` giriş hücresini değiştirerek `(target_r, target_c)` formül hücresini
-/// `goal_value` hedefine yakınsatır (Sekant / Newton-Raphson çözücü).
+/// `goal_value` hedefine yakınsatır (adım sönümlemeli Sekant / Newton-Raphson çözücü).
 pub fn goal_seek(
     wb: &mut Workbook,
     sheet_idx: usize,
@@ -639,7 +639,7 @@ pub fn goal_seek(
         }
     };
 
-    for iter in 1..=80 {
+    for iter in 1..=120 {
         if f1.abs() < 1e-6 {
             // Tam sayıya çok yakınsa temizle
             let final_x = if (x1 - x1.round()).abs() < 1e-7 {
@@ -659,24 +659,58 @@ pub fn goal_seek(
         }
 
         let df = f1 - f0;
-        let step = if df.abs() < 1e-14 {
+        let mut step = if df.abs() < 1e-14 {
             // Türev sıfıra yakınsa küçük bir dürtme uygula
-            (x1 - x0).signum() * 0.5
+            let dir = if (x1 - x0).abs() > 1e-12 {
+                (x1 - x0).signum()
+            } else {
+                1.0
+            };
+            dir * 0.5
         } else {
             let raw_step = -f1 * (x1 - x0) / df;
             let max_step = (x1.abs() * 10.0).max(1e6);
             raw_step.clamp(-max_step, max_step)
         };
-        let x2 = x1 + step;
-        if !x2.is_finite() {
-            break;
-        }
-        let f2 = match eval_err(wb, x2) {
-            Ok(v) => v,
-            Err(e) => {
-                restore(wb, orig_val);
-                return Err(e);
+
+        // Tanım kümesi hatalarında (`#DIV/0!`, `#NUM!`, sonsuz/NaN) veya artık değer büyüdüğünde
+        // (ör. `=100/B1` asimptot atlamasında) adımı 8 keze kadar yarılayarak sönümle
+        let mut accepted: Option<(f64, f64)> = None;
+        let mut best_fallback: Option<(f64, f64)> = None;
+        let mut last_err: Option<String> = None;
+        for _damp in 0..=8 {
+            let cand_x = x1 + step;
+            if cand_x.is_finite() {
+                match eval_err(wb, cand_x) {
+                    Ok(v) if v.is_finite() => {
+                        if v.abs() < f1.abs() {
+                            accepted = Some((cand_x, v));
+                            break;
+                        }
+                        let is_better = best_fallback
+                            .map(|(_, bv)| v.abs() < bv.abs())
+                            .unwrap_or(true);
+                        if is_better {
+                            best_fallback = Some((cand_x, v));
+                        }
+                    }
+                    Ok(_) => {
+                        last_err = Some("Hedef formül sonlu olmayan bir değer üretti".to_string());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            } else {
+                last_err = Some("Hedef Ara sayısal taşma ile karşılaştı".to_string());
             }
+            step *= 0.5;
+        }
+        let Some((x2, f2)) = accepted.or(best_fallback) else {
+            restore(wb, orig_val);
+            return Err(last_err.unwrap_or_else(|| {
+                "Hedef Ara yakınsamadı — başlangıç değerini veya formülü kontrol edin".to_string()
+            }));
         };
         x0 = x1;
         f0 = f1;

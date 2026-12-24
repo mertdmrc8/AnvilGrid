@@ -2841,6 +2841,10 @@ fn draw_find_replace_dialog(ctx: &egui::Context, state: &mut AppState) {
                     let rep = state.find_dialog.replace_text.clone();
                     let cs = state.find_dialog.case_sensitive;
                     let n = state.wb.replace_all(s_idx, &find, &rep, cs);
+                    if n > 0 {
+                        state.recalc_if_needed();
+                        state.stats_dirty = true;
+                    }
                     state.find_dialog.status = format!("{} hücre değiştirildi", n);
                     state.sync_formula_bar_from_selection();
                 }

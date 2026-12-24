@@ -2197,22 +2197,22 @@ impl Workbook {
         sheet.clear_all_spills();
         let pool = &self.string_pool;
 
-        // Metin sütun anahtarları için `StringPool` küçük harf sıralama derecesini tek seferde
+        // Metin sütun anahtarları için `StringPool` Türkçe alfabe sıralama derecesini tek seferde
         // ön-hesapla → karşılaştırma başına 0 heap tahsisi (1 döngülük `u32` karşılaştırması!)
         let has_text_key = keys.iter().any(|&(c, _)| {
             matches!(sheet.columns.get(c), Some(ColumnData::Text { .. }))
         });
         let text_ranks: Vec<u32> = if has_text_key && !pool.is_empty() {
             let mut order: Vec<u32> = (0..pool.len() as u32).collect();
-            let lowered: Vec<String> = (0..pool.len() as u32)
-                .map(|id| lower_tr_str(pool.get(id)))
-                .collect();
-            order.sort_unstable_by(|&a, &b| lowered[a as usize].cmp(&lowered[b as usize]));
+            order.sort_unstable_by(|&a, &b| cmp_tr_collation(pool.get(a), pool.get(b)));
             let mut ranks = vec![0u32; pool.len()];
-            // Eşit (büyük/küçük harf duyarsız) metinlere AYNI sıralama derecesini ver ki 2./3. anahtar eşitliği bozabilsin!
+            // Eşit (Türkçe büyük/küçük harf duyarsız) metinlere AYNI sıralama derecesini ver ki 2./3. anahtar eşitliği bozabilsin!
             let mut cur_rank = 0u32;
             for (pos, &id) in order.iter().enumerate() {
-                if pos > 0 && lowered[order[pos - 1] as usize] != lowered[id as usize] {
+                if pos > 0
+                    && cmp_tr_collation(pool.get(order[pos - 1]), pool.get(id))
+                        != std::cmp::Ordering::Equal
+                {
                     cur_rank += 1;
                 }
                 ranks[id as usize] = cur_rank;
@@ -3012,6 +3012,20 @@ impl Workbook {
                     }
                 }
             }
+            UndoAction::ReplaceSheetSnapshot {
+                sheet_idx,
+                prev_sheet,
+                prev_all_formulas,
+                prev_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if s < self.sheets.len() {
+                    self.sheets[s] = (**prev_sheet).clone();
+                }
+                self.restore_all_formulas(prev_all_formulas);
+                self.defined_names = prev_defined_names.clone();
+            }
         }
         self.undo_stack.push_redo(action);
         self.bump_formula_version();
@@ -3228,6 +3242,20 @@ impl Workbook {
                     }
                 }
             }
+            UndoAction::ReplaceSheetSnapshot {
+                sheet_idx,
+                after_sheet,
+                after_all_formulas,
+                after_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if s < self.sheets.len() {
+                    self.sheets[s] = (**after_sheet).clone();
+                }
+                self.restore_all_formulas(after_all_formulas);
+                self.defined_names = after_defined_names.clone();
+            }
         }
         self.undo_stack.push_undo_direct(action);
         self.bump_formula_version();
@@ -3412,7 +3440,7 @@ impl Workbook {
         let needle = if case_sensitive {
             query.to_string()
         } else {
-            query.to_lowercase()
+            lower_tr_str(query)
         };
         let mut results = Vec::new();
         let mut buf = String::with_capacity(64);
@@ -3430,7 +3458,7 @@ impl Workbook {
                 let matched = if case_sensitive {
                     buf.contains(&needle)
                 } else {
-                    buf.to_lowercase().contains(&needle)
+                    lower_tr_str(&buf).contains(&needle)
                 };
                 if matched {
                     results.push(FindMatch { row: vr, col: c });
@@ -3502,6 +3530,13 @@ impl Workbook {
                 let old_f = self.sheets[sheet_idx]
                     .formulas
                     .remove(&(pr as u32, c as u32));
+                if old_f.is_some()
+                    || self.sheets[sheet_idx]
+                        .spill_ranges
+                        .contains_key(&(pr as u32, c as u32))
+                {
+                    self.sheets[sheet_idx].clear_spill_for_anchor(pr, c, &mut self.string_pool);
+                }
                 self.sheets[sheet_idx].set_cell_raw(
                     pr,
                     c,
@@ -3514,6 +3549,7 @@ impl Workbook {
                 sheet_idx,
                 changes: full_changes,
             });
+            self.bump_formula_version();
             self.dirty = true;
             if self.sheets[sheet_idx].filter.has_active_rules() {
                 self.recompute_filter(sheet_idx);
@@ -3528,7 +3564,7 @@ impl Workbook {
     }
 }
 
-fn lower_tr_char(ch: char) -> char {
+pub fn lower_tr_char(ch: char) -> char {
     match ch {
         'İ' => 'i',
         'I' => 'ı',
@@ -3537,12 +3573,67 @@ fn lower_tr_char(ch: char) -> char {
         'Ö' => 'ö',
         'Ş' => 'ş',
         'Ü' => 'ü',
+        'A'..='Z' => (ch as u8 + 32) as char,
         other => other.to_lowercase().next().unwrap_or(other),
     }
 }
 
-fn lower_tr_str(s: &str) -> String {
+pub fn lower_tr_str(s: &str) -> String {
     s.chars().map(lower_tr_char).collect()
+}
+
+#[inline]
+fn tr_char_sort_key(ch: char) -> u32 {
+    match lower_tr_char(ch) {
+        'a' => 100,
+        'b' => 101,
+        'c' => 102,
+        'ç' => 103,
+        'd' => 104,
+        'e' => 105,
+        'f' => 106,
+        'g' => 107,
+        'ğ' => 108,
+        'h' => 109,
+        'ı' => 110,
+        'i' => 111,
+        'j' => 112,
+        'k' => 113,
+        'l' => 114,
+        'm' => 115,
+        'n' => 116,
+        'o' => 117,
+        'ö' => 118,
+        'p' => 119,
+        'q' => 120,
+        'r' => 121,
+        's' => 122,
+        'ş' => 123,
+        't' => 124,
+        'u' => 125,
+        'ü' => 126,
+        'v' => 127,
+        'w' => 128,
+        'x' => 129,
+        'y' => 130,
+        'z' => 131,
+        other => {
+            let code = other as u32;
+            if code < ('a' as u32) {
+                code
+            } else {
+                200 + code
+            }
+        }
+    }
+}
+
+/// Tam Türkçe alfabe harmanlaması (`a < b < c < ç < d < e < f < g < ğ < h < ı < i < j < k < l < m < n < o < ö < p < q < r < s < ş < t < u < ü < v < w < x < y < z`,
+/// Türkçe büyük/küçük harf katlaması `İ -> i`, `I -> ı` dahil).
+pub fn cmp_tr_collation(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .map(tr_char_sort_key)
+        .cmp(b.chars().map(tr_char_sort_key))
 }
 
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -3588,177 +3679,286 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
 }
 
 /// Sıralama sırasında bir formüldeki aynı sayfaya ait göreceli satır başvurularını (`A2`, `$A2`)
-/// `delta_row` kadar kaydırır; mutlak satırları (`A$2`, `$A$2`), metin sabitlerini (`"A2"`)
-/// ve başka sayfa başvurularını (`Sayfa2!A2:B5`, `'Satış 2026'!A2`) dokunmadan korur.
+/// `delta_row` kadar kaydırır; mutlak satırları (`A$2`, `$A$2`), metin sabitlerini (`"A2"`),
+/// Türkçe tanımlayıcı bitişiklerini (`SatışB2`), başka sayfa / 3B başvurularını (`S1:S3!A2:B5`,
+/// `'Satış 2026'!A2`) ve satırlar arası dikey aralıkları (`A2:A10`) dokunmadan korur.
 pub fn shift_formula_relative_rows(formula: &str, delta_row: isize) -> String {
     if delta_row == 0 || formula.is_empty() {
         return formula.to_string();
     }
-    let bytes = formula.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 8);
+    let chars: Vec<char> = formula.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(formula.len() + 8);
     let mut i = 0usize;
 
     while i < len {
-        let b = bytes[i];
-        // Metin sabiti ("...") atla (UTF-8 güvenli dilim kopyalama)
-        if b == b'"' {
-            let start = i;
+        let ch = chars[i];
+        // Metin sabiti ("...") atla
+        if ch == '"' {
+            out.push(ch);
             i += 1;
             while i < len {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < len && bytes[i] == b'"' {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&formula[start..i]);
-            continue;
-        }
-        // Tırnaklı sayfa adı ('Sayfa 2'!A1:B5) atla
-        if b == b'\'' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < len && bytes[i] == b'\'' {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if i < len && bytes[i] == b'!' {
+                let c = chars[i];
+                out.push(c);
                 i += 1;
-                i = skip_a1_range_bytes(bytes, i);
+                if c == '"' {
+                    if i < len && chars[i] == '"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-            out.push_str(&formula[start..i]);
             continue;
         }
-        // Önceki karakter tanımlayıcı veya '!' değilse A1 başvurusu adayını dene
-        let prev_is_ident = i > 0
-            && (bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'_'
-                || bytes[i - 1] == b'.'
-                || bytes[i - 1] == b'!');
-        if !prev_is_ident && (b == b'$' || b.is_ascii_alphabetic()) {
-            let start = i;
-            let mut j = i;
-            let col_abs = if j < len && bytes[j] == b'$' {
-                j += 1;
-                true
-            } else {
-                false
-            };
-            let col_start = j;
-            while j < len && bytes[j].is_ascii_alphabetic() && (j - col_start) < 4 {
-                j += 1;
+
+        // Başka sayfa veya 3B sayfa öneki (`Sayfa2!A1:B5`, `S1:S3!A2`, `'Satış 2026'!A2:B5`, `'S1':'S3'!A2`) atla
+        if let Some(end_idx) = try_skip_sheet_prefixed_ref_chars(&chars, i) {
+            for &c in &chars[i..end_idx] {
+                out.push(c);
             }
-            let col_len = j - col_start;
-            if col_len > 0 && col_len <= 3 {
-                let row_abs = if j < len && bytes[j] == b'$' {
-                    j += 1;
-                    true
-                } else {
-                    false
-                };
-                let row_start = j;
-                while j < len && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let row_len = j - row_start;
-                if row_len > 0 {
-                    // Eğer hemen ardından '!' geliyorsa bu bir sayfa adıdır (ör. S1!A1:B2) — tamamını atla!
-                    if j < len && bytes[j] == b'!' {
-                        j += 1;
-                        j = skip_a1_range_bytes(bytes, j);
-                        out.push_str(&formula[start..j]);
-                        i = j;
-                        continue;
-                    }
-                    let next_is_ident = j < len
-                        && (bytes[j].is_ascii_alphanumeric()
-                            || bytes[j] == b'_'
-                            || bytes[j] == b'('
-                            || bytes[j] == b'.');
-                    if !next_is_ident {
-                        if let Ok(row_num) = formula[row_start..j].parse::<isize>() {
-                            if row_num >= 1 && row_num <= 1_048_576 {
-                                if row_abs {
-                                    out.push_str(&formula[start..j]);
+            i = end_idx;
+            continue;
+        }
+
+        // Önceki karakter Unicode tanımlayıcı veya '!' değilse A1 başvurusu adayını dene
+        let prev_is_ident = i > 0
+            && (chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '_' | '.' | '!'));
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            if let Some((col_abs1, col_s1, row_abs1, row_num1, len1)) =
+                parse_a1_ref_chars(&chars[i..])
+            {
+                let after1 = i + len1;
+                let bad_after1 = after1 < len
+                    && (chars[after1].is_alphanumeric()
+                        || matches!(chars[after1], '_' | '(' | '.' | '!'));
+                if !bad_after1 {
+                    // Aralık (`A2:B2` veya `A2:A10`) kontrolü
+                    if after1 < len && chars[after1] == ':' {
+                        if let Some((col_abs2, col_s2, row_abs2, row_num2, len2)) =
+                            parse_a1_ref_chars(&chars[after1 + 1..])
+                        {
+                            let after2 = after1 + 1 + len2;
+                            let bad_after2 = after2 < len
+                                && (chars[after2].is_alphanumeric()
+                                    || matches!(chars[after2], '_' | '(' | '.' | '!'));
+                            if !bad_after2 {
+                                if row_num1 != row_num2 {
+                                    // Satırlar arası dikey aralığı (`A2:A10`) sıralamada bozma!
+                                    for &c in &chars[i..after2] {
+                                        out.push(c);
+                                    }
                                 } else {
-                                    let new_row = row_num + delta_row;
-                                    if new_row < 1 || new_row > 1_048_576 {
+                                    let p1 = format_shifted_row_ref(
+                                        col_abs1, &col_s1, row_abs1, row_num1, delta_row,
+                                    );
+                                    let p2 = format_shifted_row_ref(
+                                        col_abs2, &col_s2, row_abs2, row_num2, delta_row,
+                                    );
+                                    if p1 == "#REF!" || p2 == "#REF!" {
                                         out.push_str("#REF!");
                                     } else {
-                                        if col_abs {
-                                            out.push('$');
-                                        }
-                                        out.push_str(&formula[col_start..col_start + col_len]);
-                                        out.push_str(&new_row.to_string());
+                                        out.push_str(&p1);
+                                        out.push(':');
+                                        out.push_str(&p2);
                                     }
                                 }
-                                i = j;
+                                i = after2;
                                 continue;
                             }
                         }
                     }
+
+                    // Tekil hücre başvurusu
+                    out.push_str(&format_shifted_row_ref(
+                        col_abs1, &col_s1, row_abs1, row_num1, delta_row,
+                    ));
+                    i = after1;
+                    continue;
                 }
             }
-            // Eğer tırnaksız sayfa adı (ör. Sayfa2!A1:B5) ise '!' dahil aralığı atla
-            let mut k = start;
-            while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
-                k += 1;
-            }
-            if k > start && k < len && bytes[k] == b'!' {
-                k += 1;
-                k = skip_a1_range_bytes(bytes, k);
-                out.push_str(&formula[start..k]);
-                i = k;
-                continue;
-            }
         }
-        // UTF-8 çok baytlı karakterleri güvenli biçimde kopyala
-        if let Some(ch) = formula[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+
+        out.push(ch);
+        i += 1;
     }
     out
 }
 
-fn skip_a1_range_bytes(bytes: &[u8], mut i: usize) -> usize {
-    let len = bytes.len();
+fn format_shifted_row_ref(
+    col_abs: bool,
+    col_str: &str,
+    row_abs: bool,
+    row_num: isize,
+    delta_row: isize,
+) -> String {
+    let mut s = String::with_capacity(col_str.len() + 8);
+    if row_abs {
+        if col_abs {
+            s.push('$');
+        }
+        s.push_str(col_str);
+        s.push('$');
+        s.push_str(&row_num.to_string());
+    } else {
+        let new_row = row_num + delta_row;
+        if !(1..=1_048_576).contains(&new_row) {
+            return "#REF!".to_string();
+        }
+        if col_abs {
+            s.push('$');
+        }
+        s.push_str(col_str);
+        s.push_str(&new_row.to_string());
+    }
+    s
+}
+
+fn parse_a1_ref_chars(slice: &[char]) -> Option<(bool, String, bool, isize, usize)> {
+    let mut k = 0usize;
+    let col_abs = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let col_start = k;
+    while k < slice.len() && slice[k].is_ascii_alphabetic() {
+        k += 1;
+    }
+    let col_len = k - col_start;
+    if col_len == 0 || col_len > 3 {
+        return None;
+    }
+    let col_str: String = slice[col_start..k].iter().collect();
+    if !crate::column::letters_to_col_index(&col_str).is_some_and(|c| c < 16_384) {
+        return None;
+    }
+    let row_abs = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let row_start = k;
+    while k < slice.len() && slice[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k == row_start {
+        return None;
+    }
+    let row_str: String = slice[row_start..k].iter().collect();
+    let row_num: isize = row_str.parse().ok()?;
+    if !(1..=1_048_576).contains(&row_num) {
+        return None;
+    }
+    Some((col_abs, col_str, row_abs, row_num, k))
+}
+
+fn try_skip_sheet_prefixed_ref_chars(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    if start >= n {
+        return None;
+    }
+    if start > 0
+        && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '_' | '.' | '!'))
+    {
+        return None;
+    }
+    let mut i = start;
+    // 1. sayfa adı (tırnaklı veya tırnaksız)
+    if chars[i] == '\'' {
+        i += 1;
+        let mut closed = false;
+        while i < n {
+            if chars[i] == '\'' {
+                if i + 1 < n && chars[i + 1] == '\'' {
+                    i += 2;
+                } else {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !closed {
+            return None;
+        }
+    } else if chars[i].is_alphabetic() || chars[i] == '_' {
+        while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+            i += 1;
+        }
+    } else {
+        return None;
+    }
+
+    // Opsiyonel 3B sayfa aralığı (`:S3` veya `:'S 3'`)
+    if i < n && chars[i] == ':' {
+        let colon_pos = i;
+        i += 1;
+        let ok_second = if i < n && chars[i] == '\'' {
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '\'' {
+                    if i + 1 < n && chars[i + 1] == '\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            closed
+        } else if i < n && (chars[i].is_alphabetic() || chars[i] == '_') {
+            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+                i += 1;
+            }
+            true
+        } else {
+            false
+        };
+        if !(ok_second && i < n && chars[i] == '!') {
+            i = colon_pos;
+        }
+    }
+
+    if i < n && chars[i] == '!' {
+        i += 1;
+        i = skip_a1_range_chars(chars, i);
+        return Some(i);
+    }
+    None
+}
+
+fn skip_a1_range_chars(chars: &[char], mut i: usize) -> usize {
+    let len = chars.len();
     for part in 0..2 {
         let start = i;
-        if i < len && bytes[i] == b'$' {
+        if i < len && chars[i] == '$' {
             i += 1;
         }
         let col_s = i;
-        while i < len && bytes[i].is_ascii_alphabetic() {
+        while i < len && chars[i].is_ascii_alphabetic() {
             i += 1;
         }
-        if i < len && bytes[i] == b'$' {
+        if i < len && chars[i] == '$' {
             i += 1;
         }
         let row_s = i;
-        while i < len && bytes[i].is_ascii_digit() {
+        while i < len && chars[i].is_ascii_digit() {
             i += 1;
         }
         if i == col_s && i == row_s {
             return start;
         }
-        if part == 0 && i < len && bytes[i] == b':' {
+        if part == 0 && i < len && chars[i] == ':' {
             i += 1;
         } else {
             break;

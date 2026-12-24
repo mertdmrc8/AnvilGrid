@@ -267,40 +267,47 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
 
     let response = ui.allocate_rect(grid_outer, Sense::click_and_drag());
 
-    // Fare tekerleği ile kaydırma + Ctrl+Tekerlek ile keskin %10'luk yakınlaştırma/uzaklaştırma (%50 - %250)
+    // Fare tekerleği ile kaydırma + Ctrl+Tekerlek ile yakınlaştırma/uzaklaştırma (%50 - %250)
     // ÖNEMLİ: `egui::InputState::zoom_delta()` pürüzsüz kaydırma animasyonu boyunca ~25 kare tekrar tetiklenir
     // ve tek çentikte %250'ye zıplatır! Bu yüzden doğrudan ham `Event::MouseWheel` / `Event::Zoom` olayları okunur.
     if handle_keyboard && !state.any_modal_open() {
-        let (wheel_step, pinch_factor, ctrl_down) = ui.input(|i| {
+        let hovered = response.hovered();
+        let (line_step, point_step, pinch_factor, ctrl_down) = ui.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let mut step = 0.0_f32;
+            let mut l_step = 0.0_f32;
+            let mut p_step = 0.0_f32;
             let mut pinch: Option<f32> = None;
-            for ev in &i.events {
-                match ev {
-                    egui::Event::MouseWheel { unit, delta, modifiers }
-                        if ctrl || modifiers.ctrl || modifiers.command =>
-                    {
-                        if delta.y.abs() > 0.001 {
-                            match unit {
-                                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                                    step += delta.y.signum() * 0.10;
-                                }
-                                egui::MouseWheelUnit::Point => {
-                                    step += (delta.y / 120.0).clamp(-0.15, 0.15);
+            if hovered {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::MouseWheel { unit, delta, modifiers }
+                            if ctrl || modifiers.ctrl || modifiers.command =>
+                        {
+                            if delta.y.abs() > 0.001 {
+                                match unit {
+                                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                        l_step += delta.y.signum() * 0.10;
+                                    }
+                                    egui::MouseWheelUnit::Point => {
+                                        p_step += (delta.y / 120.0).clamp(-0.15, 0.15);
+                                    }
                                 }
                             }
                         }
+                        egui::Event::Zoom(f) if (*f - 1.0).abs() > 0.001 => {
+                            pinch = Some(pinch.unwrap_or(1.0) * *f);
+                        }
+                        _ => {}
                     }
-                    egui::Event::Zoom(f) if (*f - 1.0).abs() > 0.001 => {
-                        pinch = Some(pinch.unwrap_or(1.0) * *f);
-                    }
-                    _ => {}
                 }
             }
-            (step, pinch, ctrl)
+            (l_step, p_step, pinch, ctrl)
         });
-        if wheel_step.abs() > 0.0001 {
-            state.zoom = (((state.zoom + wheel_step) * 20.0).round() / 20.0).clamp(0.5, 2.5);
+        if line_step.abs() > 0.0001 {
+            state.zoom = (((state.zoom + line_step) * 20.0).round() / 20.0).clamp(0.5, 2.5);
+        } else if point_step.abs() > 0.0001 {
+            // Dokunmatik yüzey (Point) küçük artışları kare bazında yuvarlanmadan pürüzsüz birikir
+            state.zoom = (state.zoom + point_step).clamp(0.5, 2.5);
         } else if let Some(pf) = pinch_factor {
             state.zoom = (state.zoom * pf).clamp(0.5, 2.5);
         } else if ctrl_down && !ui.ctx().wants_keyboard_input() {
@@ -2205,10 +2212,23 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         }
                     }
 
-                    if ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
-                    }) {
+                    let shift_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
+                    let plain_enter = !shift_enter
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    if shift_enter {
+                        if state.commit_edit() {
+                            let up = step_visible_row(
+                                state.wb.active_sheet(),
+                                state.selection.anchor.row,
+                                -1,
+                                vis_rows_total,
+                            );
+                            let c = state.selection.anchor.col;
+                            state.selection.set_single(up, c);
+                            state.sync_formula_bar_from_selection();
+                            state.ensure_cell_visible(up, c);
+                        }
+                    } else if plain_enter {
                         if state.commit_edit() {
                             state.advance_selection_after_enter(vis_rows_total, col_count);
                         }
@@ -2328,11 +2348,14 @@ fn handle_grid_pointer(
                     .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
                     .map(|&(vr, _, _)| vr)
                     .unwrap_or_else(|| {
-                        let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
-                        let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
-                        idx.min(vis_rows_total.saturating_sub(1))
+                        if pos.y <= scroll_top + edge_y {
+                            visible_rows_layout.first().map(|&(vr, _, _)| vr).unwrap_or(0)
+                        } else {
+                            let rel_y = (pos.y - scroll_top) as f64 + state.scroll_y;
+                            let (idx, _) = row_metrics.row_at_scroll_y(rel_y);
+                            idx.min(vis_rows_total.saturating_sub(1))
+                        }
                     });
-                tr = hit_vr.max(sr1);
 
                 let hit_c = visible_cols
                     .iter()
@@ -2341,16 +2364,41 @@ fn handle_grid_pointer(
                     .unwrap_or_else(|| {
                         if pos.x >= scroll_right - edge_x {
                             visible_cols.last().map(|&(c, _, _)| c).unwrap_or(tc)
+                        } else if pos.x <= scroll_left + edge_x {
+                            visible_cols.first().map(|&(c, _, _)| c).unwrap_or(0)
                         } else {
                             sc1
                         }
                     });
-                tc = hit_c.max(sc1);
 
-                // Yalnızca baskın eksene doğru doldur (Excel davranışı)
-                if tr.saturating_sub(sr1) >= tc.saturating_sub(sc1) {
+                // Yalnızca baskın eksene doğru doldur (Aşağı, Yukarı, Sağa ve Sola sürükleme destekli)
+                let vert_dist = if hit_vr > sr1 {
+                    hit_vr - sr1
+                } else if hit_vr < sr0 {
+                    sr0 - hit_vr
+                } else {
+                    0
+                };
+                let horiz_dist = if hit_c > sc1 {
+                    hit_c - sc1
+                } else if hit_c < sc0 {
+                    sc0 - hit_c
+                } else {
+                    0
+                };
+                if vert_dist >= horiz_dist {
+                    tr = if hit_vr > sr1 || hit_vr < sr0 {
+                        hit_vr
+                    } else {
+                        sr1
+                    };
                     tc = sc1;
                 } else {
+                    tc = if hit_c > sc1 || hit_c < sc0 {
+                        hit_c
+                    } else {
+                        sc1
+                    };
                     tr = sr1;
                 }
                 state.fill_handle_drag = Some((sr0, sr1, sc0, sc1, tr, tc));
@@ -3624,19 +3672,26 @@ fn handle_grid_keyboard(
         state.stats_dirty = true;
         return;
     }
-    // Ctrl+PageDown / Ctrl+PageUp : Çalışma Sayfaları Arasında Gezinme
+    // Ctrl+PageDown / Ctrl+PageUp : Görünür Çalışma Sayfaları Arasında Gezinme (gizli sayfaları atla!)
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::PageDown)) {
         let total = state.wb.sheets.len();
-        if total > 1 && state.wb.active_sheet + 1 < total {
-            state.wb.active_sheet += 1;
+        if let Some(next_idx) = ((state.wb.active_sheet + 1)..total)
+            .find(|&i| !state.wb.sheets[i].hidden)
+        {
+            state.wb.active_sheet = next_idx;
+            state.reset_transient_interaction_state();
             state.sync_formula_bar_from_selection();
             state.stats_dirty = true;
         }
         return;
     }
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::PageUp)) {
-        if state.wb.active_sheet > 0 {
-            state.wb.active_sheet -= 1;
+        if let Some(prev_idx) = (0..state.wb.active_sheet)
+            .rev()
+            .find(|&i| !state.wb.sheets[i].hidden)
+        {
+            state.wb.active_sheet = prev_idx;
+            state.reset_transient_interaction_state();
             state.sync_formula_bar_from_selection();
             state.stats_dirty = true;
         }
@@ -3842,34 +3897,35 @@ fn handle_grid_keyboard(
         next.row = if ctrl_only {
             jump_row_edge(state, cur.row, cur.col, 1, vis_rows_total)
         } else {
-            (cur.row + 1).min(vis_rows_total.saturating_sub(1))
+            step_visible_row(state.wb.active_sheet(), cur.row, 1, vis_rows_total)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
         next.row = if ctrl_only {
             jump_row_edge(state, cur.row, cur.col, -1, vis_rows_total)
         } else {
-            cur.row.saturating_sub(1)
+            step_visible_row(state.wb.active_sheet(), cur.row, -1, vis_rows_total)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
         next.col = if ctrl_only {
             jump_col_edge(state, cur.row, cur.col, 1, col_count)
         } else {
-            (cur.col + 1).min(col_count.saturating_sub(1))
+            step_visible_col(state.wb.active_sheet(), cur.col, 1, col_count)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
         next.col = if ctrl_only {
             jump_col_edge(state, cur.row, cur.col, -1, col_count)
         } else {
-            cur.col.saturating_sub(1)
+            step_visible_col(state.wb.active_sheet(), cur.col, -1, col_count)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
-        next.col = 0;
+        let sh = state.wb.active_sheet();
+        next.col = first_visible_col(sh, col_count);
         if ctrl_only {
-            next.row = 0;
+            next.row = first_visible_row(sh, vis_rows_total);
         }
         moved = true;
     } else if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::End)) {
@@ -3887,10 +3943,16 @@ fn handle_grid_keyboard(
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         if shift {
-            let up = state.selection.anchor.row.saturating_sub(1);
+            let up = step_visible_row(
+                state.wb.active_sheet(),
+                state.selection.anchor.row,
+                -1,
+                vis_rows_total,
+            );
             let c = state.selection.anchor.col;
             state.selection.set_single(up, c);
             state.sync_formula_bar_from_selection();
+            state.ensure_cell_visible(up, c);
         } else {
             state.advance_selection_after_enter(vis_rows_total, col_count);
         }
@@ -4005,7 +4067,76 @@ pub(crate) fn fit_numeric_cell_for_width(
     ("#".repeat(count), true)
 }
 
-/// MS Excel `Ctrl+Yukarı/Aşağı` veri bloğu kenarına zıplama yardımcısı.
+#[inline]
+fn is_vis_row_hidden(sheet: &anvilgrid_core::Sheet, vr: usize) -> bool {
+    sheet
+        .filter
+        .physical_row(vr)
+        .map(|pr| sheet.hidden_rows.contains(&(pr as u32)))
+        .unwrap_or(false)
+}
+
+fn step_visible_row(
+    sheet: &anvilgrid_core::Sheet,
+    start_vr: usize,
+    dir: isize,
+    vis_total: usize,
+) -> usize {
+    if vis_total == 0 {
+        return 0;
+    }
+    let max_vr = (vis_total - 1) as isize;
+    let mut r = start_vr as isize + dir;
+    while r >= 0 && r <= max_vr {
+        let ru = r as usize;
+        if !is_vis_row_hidden(sheet, ru) {
+            return ru;
+        }
+        r += dir;
+    }
+    start_vr
+}
+
+fn first_visible_row(sheet: &anvilgrid_core::Sheet, vis_total: usize) -> usize {
+    for vr in 0..vis_total {
+        if !is_vis_row_hidden(sheet, vr) {
+            return vr;
+        }
+    }
+    0
+}
+
+fn step_visible_col(
+    sheet: &anvilgrid_core::Sheet,
+    start_col: usize,
+    dir: isize,
+    col_count: usize,
+) -> usize {
+    if col_count == 0 {
+        return 0;
+    }
+    let max_c = (col_count - 1) as isize;
+    let mut c = start_col as isize + dir;
+    while c >= 0 && c <= max_c {
+        let cu = c as usize;
+        if !sheet.hidden_cols.contains(&cu) {
+            return cu;
+        }
+        c += dir;
+    }
+    start_col
+}
+
+fn first_visible_col(sheet: &anvilgrid_core::Sheet, col_count: usize) -> usize {
+    for c in 0..col_count {
+        if !sheet.hidden_cols.contains(&c) {
+            return c;
+        }
+    }
+    0
+}
+
+/// `Ctrl+Yukarı/Aşağı` veri bloğu kenarına zıplama yardımcısı (gizli satırları atlar).
 fn jump_row_edge(
     state: &AppState,
     start_vr: usize,
@@ -4024,8 +4155,7 @@ fn jump_row_edge(
             .and_then(|pr| sheet.columns.get(col).map(|c| !c.is_cell_empty(pr)))
             .unwrap_or(false)
     };
-    let max_vr = vis_total - 1;
-    let next_r = (start_vr as isize + dir).clamp(0, max_vr as isize) as usize;
+    let next_r = step_visible_row(sheet, start_vr, dir, vis_total);
     if next_r == start_vr {
         return start_vr;
     }
@@ -4034,11 +4164,10 @@ fn jump_row_edge(
     let mut r = next_r;
     // Güvenlik sınırı: en fazla 200.000 satır tara
     for _ in 0..200_000 {
-        let nr = r as isize + dir;
-        if nr < 0 || nr > max_vr as isize {
+        let nru = step_visible_row(sheet, r, dir, vis_total);
+        if nru == r {
             return r;
         }
-        let nru = nr as usize;
         if cur_filled && next_filled {
             if !is_filled(nru) {
                 return r;
@@ -4051,7 +4180,7 @@ fn jump_row_edge(
     r
 }
 
-/// MS Excel `Ctrl+Sol/Sağ` veri bloğu kenarına zıplama yardımcısı.
+/// `Ctrl+Sol/Sağ` veri bloğu kenarına zıplama yardımcısı (gizli sütunları atlar).
 fn jump_col_edge(
     state: &AppState,
     vr: usize,
@@ -4073,8 +4202,7 @@ fn jump_col_edge(
             .map(|col| !col.is_cell_empty(pr))
             .unwrap_or(false)
     };
-    let max_c = col_count - 1;
-    let next_c = (start_col as isize + dir).clamp(0, max_c as isize) as usize;
+    let next_c = step_visible_col(sheet, start_col, dir, col_count);
     if next_c == start_col {
         return start_col;
     }
@@ -4082,11 +4210,10 @@ fn jump_col_edge(
     let next_filled = is_filled(next_c);
     let mut c = next_c;
     for _ in 0..16_384 {
-        let nc = c as isize + dir;
-        if nc < 0 || nc > max_c as isize {
+        let ncu = step_visible_col(sheet, c, dir, col_count);
+        if ncu == c {
             return c;
         }
-        let ncu = nc as usize;
         if cur_filled && next_filled {
             if !is_filled(ncu) {
                 return c;

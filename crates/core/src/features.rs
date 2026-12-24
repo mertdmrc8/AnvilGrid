@@ -884,9 +884,96 @@ pub struct SparklineSpec {
 
 /// Doldurma tutamacı (Fill Handle) için akıllı seri değeri üretir:
 /// - 2+ sayısal kaynak varsa aritmetik farkı sürdürür (`10, 20` -> `30, 40`).
-/// - Metin+sayı soneki varsa sayıyı artırır (`SHP-40001` -> `SHP-40002`).
+/// - Tek tarih hücresini gün bazlı artırır (`Date(d)` -> `Date(d + step)`).
+/// - Türkçe gün/ay adlarını döngüsel sürdürür (`Pazartesi..Pazar`, `Pzt..Paz`, `Ocak..Aralık`, `Oca..Ara`).
+/// - Metin+sayı soneki varsa sayıyı taşma-güvenli artırır (`SHP-40001` -> `SHP-40002`).
 /// - Tek kaynakta değeri tekrarlar.
 pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> CellValue {
+    infer_fill_value_signed(source_vals, step_from_start as isize)
+}
+
+const TR_DAYS_FULL: [&str; 7] = [
+    "Pazartesi",
+    "Salı",
+    "Çarşamba",
+    "Perşembe",
+    "Cuma",
+    "Cumartesi",
+    "Pazar",
+];
+const TR_DAYS_SHORT: [&str; 7] = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+const TR_MONTHS_FULL: [&str; 12] = [
+    "Ocak",
+    "Şubat",
+    "Mart",
+    "Nisan",
+    "Mayıs",
+    "Haziran",
+    "Temmuz",
+    "Ağustos",
+    "Eylül",
+    "Ekim",
+    "Kasım",
+    "Aralık",
+];
+const TR_MONTHS_SHORT: [&str; 12] = [
+    "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+];
+
+fn upper_tr_str(s: &str) -> String {
+    s.chars()
+        .map(|ch| match ch {
+            'i' => 'İ',
+            'ı' => 'I',
+            'ç' => 'Ç',
+            'ğ' => 'Ğ',
+            'ö' => 'Ö',
+            'ş' => 'Ş',
+            'ü' => 'Ü',
+            other => other.to_uppercase().next().unwrap_or(other),
+        })
+        .collect()
+}
+
+fn match_tr_cycle(input: &str, step_from_start: isize) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = crate::sheet::lower_tr_str(trimmed);
+    let is_all_upper = trimmed
+        .chars()
+        .any(|c| c.is_alphabetic())
+        && trimmed == upper_tr_str(trimmed);
+    let is_all_lower = trimmed == low;
+
+    for list in [
+        &TR_DAYS_FULL[..],
+        &TR_DAYS_SHORT[..],
+        &TR_MONTHS_FULL[..],
+        &TR_MONTHS_SHORT[..],
+    ] {
+        if let Some(pos) = list
+            .iter()
+            .position(|&item| crate::sheet::lower_tr_str(item) == low)
+        {
+            let next_idx = (pos as isize + step_from_start).rem_euclid(list.len() as isize) as usize;
+            let raw = list[next_idx];
+            return Some(if is_all_upper {
+                upper_tr_str(raw)
+            } else if is_all_lower {
+                crate::sheet::lower_tr_str(raw)
+            } else {
+                raw.to_string()
+            });
+        }
+    }
+    None
+}
+
+/// İleri (`step_from_start >= 0`) veya geri (`step_from_start < 0`, Yukarı/Sol sürükleme) yönlü
+/// akıllı doldurma seri değeri üretir.
+pub fn infer_fill_value_signed(source_vals: &[CellValue], step_from_start: isize) -> CellValue {
     if source_vals.is_empty() {
         return CellValue::Empty;
     }
@@ -902,11 +989,16 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
             .collect();
         if let Some(ns) = nums {
             let all_dates = source_vals.iter().all(|v| matches!(v, CellValue::Date(_)));
-            let delta = ns[ns.len() - 1] - ns[ns.len() - 2];
-            let extra = step_from_start
-                .saturating_add(1)
-                .saturating_sub(source_vals.len()) as f64;
-            let next = ns[ns.len() - 1] + delta * extra;
+            let next = if step_from_start < 0 {
+                let delta = ns[1] - ns[0];
+                ns[0] + delta * (step_from_start as f64)
+            } else {
+                let delta = ns[ns.len() - 1] - ns[ns.len() - 2];
+                let extra = (step_from_start as usize)
+                    .saturating_add(1)
+                    .saturating_sub(source_vals.len()) as f64;
+                ns[ns.len() - 1] + delta * extra
+            };
             if all_dates {
                 return CellValue::Date(next);
             }
@@ -917,9 +1009,15 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
         }
     }
 
-    // 2. Tek eleman metin + sondaki tamsayı (ör. "SHP-40001" -> "SHP-40002")
+    // 2. Tek elemanlı özel seriler: Tarih (+step gün), Türkçe gün/ay adları, Metin+sayı soneki
     if source_vals.len() == 1 {
+        if let CellValue::Date(d) = source_vals[0] {
+            return CellValue::Date(d + step_from_start as f64);
+        }
         if let CellValue::Text(ref s) = source_vals[0] {
+            if let Some(cycled) = match_tr_cycle(s, step_from_start) {
+                return CellValue::Text(cycled);
+            }
             let digit_start = s
                 .char_indices()
                 .rev()
@@ -930,7 +1028,11 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
                 let prefix = &s[..ds];
                 let num_part = &s[ds..];
                 if let Ok(base) = num_part.parse::<u64>() {
-                    let next = base + step_from_start as u64;
+                    let next = if step_from_start >= 0 {
+                        base.saturating_add(step_from_start as u64)
+                    } else {
+                        base.saturating_sub(step_from_start.unsigned_abs() as u64)
+                    };
                     let width = num_part.len();
                     return CellValue::Text(format!("{}{:0width$}", prefix, next, width = width));
                 }
@@ -938,7 +1040,8 @@ pub fn infer_fill_value(source_vals: &[CellValue], step_from_start: usize) -> Ce
         }
     }
 
-    source_vals[step_from_start % source_vals.len()].clone()
+    let idx = step_from_start.rem_euclid(source_vals.len() as isize) as usize;
+    source_vals[idx].clone()
 }
 
 // ======================= TABLO OLARAK BİÇİMLENDİR (v5.0) =======================
@@ -1293,33 +1396,35 @@ pub fn subtotal_func_label(agg_func_code: u8) -> Result<&'static str, String> {
     }
 }
 
-/// Sayfadaki mevcut tüm `=SUBTOTAL(...)` alt toplam özet satırlarını kaldırır.
-/// Silinen özet satır sayısını döndürür.
-pub fn remove_subtotals(wb: &mut Workbook, sheet_idx: usize) -> usize {
+/// Sayfadaki mevcut tüm `=SUBTOTAL(...)` alt toplam özet satırlarını kaldırır ve
+/// silinen sıralı fiziksel satır indekslerini döndürür (formül kaydırma & Undo için).
+pub fn remove_subtotals_tracked(wb: &mut Workbook, sheet_idx: usize) -> Vec<u32> {
     if sheet_idx >= wb.sheets.len() {
-        return 0;
+        return Vec::new();
     }
     let row_count = wb.sheets[sheet_idx].row_count;
     if row_count <= 1 {
-        return 0;
+        return Vec::new();
     }
-    let mut subtotal_rows: AHashSet<usize> = AHashSet::new();
+    let mut subtotal_rows: Vec<u32> = Vec::new();
+    let mut seen: AHashSet<usize> = AHashSet::new();
     for (&(r, _c), formula) in &wb.sheets[sheet_idx].formulas {
-        if r >= 1 {
+        if r >= 1 && (r as usize) < row_count {
             let trimmed = formula.trim().to_ascii_uppercase();
-            if trimmed.starts_with("=SUBTOTAL(") || trimmed.starts_with("=ALTTOPLAM(") {
-                subtotal_rows.insert(r as usize);
+            if (trimmed.starts_with("=SUBTOTAL(") || trimmed.starts_with("=ALTTOPLAM("))
+                && seen.insert(r as usize)
+            {
+                subtotal_rows.push(r);
             }
         }
     }
     if subtotal_rows.is_empty() {
-        return 0;
+        return Vec::new();
     }
+    subtotal_rows.sort_unstable();
     let mut keep = crate::bitmask::BitMask::new_all_true(row_count);
     for &r in &subtotal_rows {
-        if r < row_count {
-            keep.set(r, false);
-        }
+        keep.set(r as usize, false);
     }
     let removed = wb.sheets[sheet_idx].compact_by_keep_mask(&keep);
     if removed > 0 {
@@ -1332,21 +1437,30 @@ pub fn remove_subtotals(wb: &mut Workbook, sheet_idx: usize) -> usize {
         wb.bump_formula_version();
         wb.dirty = true;
     }
-    removed
+    subtotal_rows
 }
 
-/// `Veri → Alt Toplam`: `group_col` sütunundaki ardışık grupların her değişiminde
-/// kalın stilli özet satırı (`"<Grup> Toplam"` / `"<Grup> Ortalama"` / vb.) ve canlı
-/// `=SUBTOTAL(code, C2:C5)` formülleri ekler; en alta kalın `"Genel Toplam"` (veya ilgili işlev)
-/// satırı yerleştirir. Eklenen toplam özet satırı sayısını döndürür.
-pub fn apply_subtotals(
+/// Sayfadaki mevcut tüm `=SUBTOTAL(...)` alt toplam özet satırlarını kaldırır.
+/// Silinen özet satır sayısını döndürür.
+pub fn remove_subtotals(wb: &mut Workbook, sheet_idx: usize) -> usize {
+    remove_subtotals_tracked(wb, sheet_idx).len()
+}
+
+/// `Veri → Alt Toplam`: özet satırlarını ekler ve sırasıyla
+/// `(eklenen_satır_indeksleri, yeni_subtotal_formül_hücreleri)` bilgisini döndürür.
+/// `insert_formulas = false` verildiğinde yeni `=SUBTOTAL(...)` formüllerini henüz `sheet.formulas`
+/// içine yazmaz; böylece çağıran mevcut çapraz-sayfa formüllerini satır kaydırmayla güncelleyip
+/// ardından yeni `=SUBTOTAL(...)` formüllerini dokunulmadan yerleştirebilir.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_subtotals_tracked(
     wb: &mut Workbook,
     sheet_idx: usize,
     group_col: usize,
     agg_func_code: u8,
     target_cols: &[usize],
     replace_existing: bool,
-) -> Result<usize, String> {
+    insert_formulas: bool,
+) -> Result<(Vec<u32>, Vec<usize>, Vec<((u32, u32), String)>), String> {
     if sheet_idx >= wb.sheets.len() {
         return Err("Geçersiz sayfa indeksi".to_string());
     }
@@ -1358,9 +1472,11 @@ pub fn apply_subtotals(
         return Err("En az bir hedef sütun seçilmelidir".to_string());
     }
 
-    if replace_existing {
-        let _ = remove_subtotals(wb, sheet_idx);
-    }
+    let removed_old = if replace_existing {
+        remove_subtotals_tracked(wb, sheet_idx)
+    } else {
+        Vec::new()
+    };
 
     let max_needed_col = cols.iter().copied().max().unwrap_or(0).max(group_col);
     wb.sheets[sheet_idx].ensure_dimensions(2, max_needed_col + 1);
@@ -1449,6 +1565,8 @@ pub fn apply_subtotals(
         }
     }
 
+    let mut inserted_positions: Vec<usize> = Vec::with_capacity(groups.len() + 1);
+    let mut generated_formulas: Vec<((u32, u32), String)> = Vec::new();
     let mut inserted = 0usize;
     for (label, orig_start, orig_end) in groups {
         let cur_start = orig_start + inserted;
@@ -1456,6 +1574,7 @@ pub fn apply_subtotals(
         let insert_pos = cur_end + 1;
 
         wb.sheets[sheet_idx].insert_empty_row(insert_pos);
+        inserted_positions.push(insert_pos);
         let display_group = if label.is_empty() {
             "(Boş)".to_string()
         } else {
@@ -1481,9 +1600,12 @@ pub fn apply_subtotals(
                 col_l,
                 cur_end + 1
             );
-            wb.sheets[sheet_idx]
-                .formulas
-                .insert((insert_pos as u32, tc as u32), formula);
+            if insert_formulas {
+                wb.sheets[sheet_idx]
+                    .formulas
+                    .insert((insert_pos as u32, tc as u32), formula.clone());
+            }
+            generated_formulas.push(((insert_pos as u32, tc as u32), formula));
         }
         wb.sheets[sheet_idx].group_rows(cur_start, cur_end);
         inserted += 1;
@@ -1492,6 +1614,7 @@ pub fn apply_subtotals(
     // En alta Genel Toplam / Genel Özet satırı
     let grand_pos = last_data_row + inserted + 1;
     wb.sheets[sheet_idx].insert_empty_row(grand_pos);
+    inserted_positions.push(grand_pos);
     let grand_label = format!("Genel {}", suffix);
     wb.sheets[sheet_idx].set_cell_raw(
         grand_pos,
@@ -1510,11 +1633,13 @@ pub fn apply_subtotals(
             "=SUBTOTAL({}, {}2:{}{})",
             agg_func_code, col_l, col_l, grand_pos
         );
-        wb.sheets[sheet_idx]
-            .formulas
-            .insert((grand_pos as u32, tc as u32), formula);
+        if insert_formulas {
+            wb.sheets[sheet_idx]
+                .formulas
+                .insert((grand_pos as u32, tc as u32), formula.clone());
+        }
+        generated_formulas.push(((grand_pos as u32, tc as u32), formula));
     }
-    inserted += 1;
 
     wb.sheets[sheet_idx].finalize_dimensions();
     if wb.sheets[sheet_idx].filter.has_active_rules() {
@@ -1522,5 +1647,29 @@ pub fn apply_subtotals(
     }
     wb.bump_formula_version();
     wb.dirty = true;
-    Ok(inserted)
+    Ok((removed_old, inserted_positions, generated_formulas))
+}
+
+/// `Veri → Alt Toplam`: `group_col` sütunundaki ardışık grupların her değişiminde
+/// kalın stilli özet satırı (`"<Grup> Toplam"` / `"<Grup> Ortalama"` / vb.) ve canlı
+/// `=SUBTOTAL(code, C2:C5)` formülleri ekler; en alta kalın `"Genel Toplam"` (veya ilgili işlev)
+/// satırı yerleştirir. Eklenen toplam özet satırı sayısını döndürür.
+pub fn apply_subtotals(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    group_col: usize,
+    agg_func_code: u8,
+    target_cols: &[usize],
+    replace_existing: bool,
+) -> Result<usize, String> {
+    let (_, inserted, _) = apply_subtotals_tracked(
+        wb,
+        sheet_idx,
+        group_col,
+        agg_func_code,
+        target_cols,
+        replace_existing,
+        true,
+    )?;
+    Ok(inserted.len())
 }

@@ -3,8 +3,10 @@
 
 use anvilgrid_core::{col_index_to_letters, letters_to_col_index};
 
-/// Kanonik formüldeki göreli hücre başvurularını `(d_row, d_col)` kadar kaydırır.
-/// `$` ile kilitlenmiş satır veya sütunlara dokunmaz; sınır dışına düşenleri `#REF!` yapar.
+/// Kanonik formüldeki göreli hücre başvurularını (`A1`, `$A1`, `A$1`) ve tam sütun/satır
+/// aralıklarını (`A:B`, `$A:B`, `2:5`, `$2:5`) `(d_row, d_col)` kadar kaydırır.
+/// `$` ile kilitlenmiş satır/sütunlara ve 3B/tırnaklı sayfa öneklerine (`S1:S3!`, `'Sayfa 1'!`)
+/// dokunmaz; sınır dışına düşenleri `#REF!` yapar.
 pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> String {
     if !formula.starts_with('=') || (d_row == 0 && d_col == 0) {
         return formula.to_string();
@@ -14,7 +16,6 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
     let mut out = String::with_capacity(formula.len() + 8);
     let mut i = 0;
     let mut in_string = false;
-    let mut in_quoted_sheet = false;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -31,14 +32,6 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
             i += 1;
             continue;
         }
-        if in_quoted_sheet {
-            out.push(ch);
-            if ch == '\'' {
-                in_quoted_sheet = false;
-            }
-            i += 1;
-            continue;
-        }
 
         if ch == '"' {
             in_string = true;
@@ -46,14 +39,36 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
             i += 1;
             continue;
         }
-        if ch == '\'' {
-            in_quoted_sheet = true;
-            out.push(ch);
-            i += 1;
+
+        // Sayfa öneklerini (3B `S1:S3!`, tırnaklı `'Sayfa 1'!`, `'S 1':'S 3'!` dahil) aynen koru;
+        // ardından gelen hücre/aralık başvurusu bir sonraki adımda kaydırılır.
+        if let Some((raw_prefix, _s1, _s2, consumed)) = try_parse_sheet_prefix_at(&chars, i) {
+            out.push_str(&raw_prefix);
+            i += consumed;
             continue;
         }
 
-        // Olası hücre başvurusu başlangıcı: harf veya '$'
+        // Tek tırnaklı ancak '!' içermeyen parça varsa güvenli kopyala
+        if ch == '\'' {
+            out.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == '\'' {
+                    if i < chars.len() && chars[i] == '\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Olası hücre / tam sütun / tam satır başvurusu başlangıcı
         let prev_is_ident = i > 0
             && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '.');
         if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
@@ -70,6 +85,30 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
                     continue;
                 }
             }
+            if let Some((shifted, consumed)) = try_shift_full_col_range(&chars[i..], d_col) {
+                let after = i + consumed;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&shifted);
+                    i += consumed;
+                    continue;
+                }
+            }
+        }
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_digit()) {
+            if let Some((shifted, consumed)) = try_shift_full_row_range(&chars[i..], d_row) {
+                let after = i + consumed;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&shifted);
+                    i += consumed;
+                    continue;
+                }
+            }
         }
 
         out.push(ch);
@@ -77,6 +116,137 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
     }
 
     out
+}
+
+fn try_shift_full_col_range(slice: &[char], d_col: isize) -> Option<(String, usize)> {
+    let mut k = 0usize;
+    let abs1 = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let c1_start = k;
+    while k < slice.len() && slice[k].is_ascii_alphabetic() {
+        k += 1;
+    }
+    let c1_len = k - c1_start;
+    if c1_len == 0 || c1_len > 3 {
+        return None;
+    }
+    if slice.get(k) != Some(&':') {
+        return None;
+    }
+    let c1_str: String = slice[c1_start..k].iter().collect();
+    let c1_idx = letters_to_col_index(&c1_str)? as isize;
+    if c1_idx >= 16_384 {
+        return None;
+    }
+    k += 1; // ':'
+
+    let abs2 = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let c2_start = k;
+    while k < slice.len() && slice[k].is_ascii_alphabetic() {
+        k += 1;
+    }
+    let c2_len = k - c2_start;
+    if c2_len == 0 || c2_len > 3 {
+        return None;
+    }
+    let c2_str: String = slice[c2_start..k].iter().collect();
+    let c2_idx = letters_to_col_index(&c2_str)? as isize;
+    if c2_idx >= 16_384 {
+        return None;
+    }
+
+    let nc1 = if abs1 { c1_idx } else { c1_idx + d_col };
+    let nc2 = if abs2 { c2_idx } else { c2_idx + d_col };
+    if nc1 < 0 || nc1 >= 16_384 || nc2 < 0 || nc2 >= 16_384 {
+        return Some(("#REF!".to_string(), k));
+    }
+    let mut res = String::with_capacity(k + 2);
+    if abs1 {
+        res.push('$');
+    }
+    res.push_str(&col_index_to_letters(nc1 as usize));
+    res.push(':');
+    if abs2 {
+        res.push('$');
+    }
+    res.push_str(&col_index_to_letters(nc2 as usize));
+    Some((res, k))
+}
+
+fn try_shift_full_row_range(slice: &[char], d_row: isize) -> Option<(String, usize)> {
+    let mut k = 0usize;
+    let abs1 = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let r1_start = k;
+    while k < slice.len() && slice[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k == r1_start || slice.get(k) != Some(&':') {
+        return None;
+    }
+    let r1_str: String = slice[r1_start..k].iter().collect();
+    let r1_1: usize = r1_str.parse().ok()?;
+    if r1_1 == 0 || r1_1 > 1_048_576 {
+        return None;
+    }
+    k += 1; // ':'
+
+    let abs2 = if slice.get(k) == Some(&'$') {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    let r2_start = k;
+    while k < slice.len() && slice[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k == r2_start {
+        return None;
+    }
+    let r2_str: String = slice[r2_start..k].iter().collect();
+    let r2_1: usize = r2_str.parse().ok()?;
+    if r2_1 == 0 || r2_1 > 1_048_576 {
+        return None;
+    }
+
+    let nr1 = if abs1 {
+        (r1_1 - 1) as isize
+    } else {
+        (r1_1 - 1) as isize + d_row
+    };
+    let nr2 = if abs2 {
+        (r2_1 - 1) as isize
+    } else {
+        (r2_1 - 1) as isize + d_row
+    };
+    if nr1 < 0 || nr1 >= 1_048_576 || nr2 < 0 || nr2 >= 1_048_576 {
+        return Some(("#REF!".to_string(), k));
+    }
+    let mut res = String::with_capacity(k + 2);
+    if abs1 {
+        res.push('$');
+    }
+    res.push_str(&(nr1 as usize + 1).to_string());
+    res.push(':');
+    if abs2 {
+        res.push('$');
+    }
+    res.push_str(&(nr2 as usize + 1).to_string());
+    Some((res, k))
 }
 
 /// F4 kısayolu için aktif formüldeki son hücre başvurusunun `$` kilidini döngüsel çevirir:
@@ -520,7 +690,7 @@ pub fn rewrite_sheet_formulas_on_cols_deleted(
 
 // ======================= G04 / G10 / G11: SAYFA-DUYARLI FORMÜL YENİDEN YAZICI =======================
 
-fn eq_sheet_name_tr_shift(a: &str, b: &str) -> bool {
+pub fn eq_sheet_name_tr_shift(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
@@ -688,7 +858,7 @@ fn try_parse_sheet_prefix_at(chars: &[char], start: usize) -> Option<(String, St
 /// G04: Bir formüldeki tüm sayfa adı başvurularını (tırnaklı, tırnaksız ve 3B aralıklar dahil)
 /// `old_name` → `new_name` olarak yeniden yazar; yeni ad boşluk/Türkçe karakter içeriyorsa otomatik tırnaklar.
 pub fn rewrite_formula_on_sheet_rename(formula: &str, old_name: &str, new_name: &str) -> String {
-    if old_name.is_empty() || new_name.is_empty() || eq_sheet_name_tr_shift(old_name, new_name) {
+    if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
         return formula.to_string();
     }
     let chars: Vec<char> = formula.chars().collect();
@@ -753,18 +923,43 @@ pub fn rewrite_formula_on_sheet_rename(formula: &str, old_name: &str, new_name: 
     out
 }
 
-/// G04: Tüm çalışma kitabındaki formüllerde ve tanımlı adlarda (`defined_names`) sayfa adı değişimini yansıtır.
+/// G04: Tüm çalışma kitabındaki formüllerde, koşullu biçimlendirme formüllerinde,
+/// dahili köprülerde (`#Sayfa!A1`) ve tanımlı adlarda (`defined_names`) sayfa adı değişimini yansıtır.
 pub fn rewrite_formulas_on_sheet_rename(
     wb: &mut anvilgrid_core::Workbook,
     old_name: &str,
     new_name: &str,
 ) {
-    if old_name.is_empty() || new_name.is_empty() || eq_sheet_name_tr_shift(old_name, new_name) {
+    if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
         return;
     }
     for sheet in &mut wb.sheets {
         for f in sheet.formulas.values_mut() {
             *f = rewrite_formula_on_sheet_rename(f, old_name, new_name);
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                let had_eq = expr.trim_start().starts_with('=');
+                let temp = if had_eq {
+                    expr.clone()
+                } else {
+                    format!("={}", expr)
+                };
+                let rewritten = rewrite_formula_on_sheet_rename(&temp, old_name, new_name);
+                *expr = if had_eq {
+                    rewritten
+                } else {
+                    rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
+                };
+            }
+        }
+        for url in sheet.hyperlinks.values_mut() {
+            if let Some(rest) = url.strip_prefix('#') {
+                let temp = format!("={}", rest);
+                let rewritten = rewrite_formula_on_sheet_rename(&temp, old_name, new_name);
+                let stripped = rewritten.strip_prefix('=').unwrap_or(&rewritten);
+                *url = format!("#{}", stripped);
+            }
         }
     }
     for val in wb.defined_names.values_mut() {
@@ -775,6 +970,122 @@ pub fn rewrite_formulas_on_sheet_rename(
             format!("={}", val)
         };
         let rewritten = rewrite_formula_on_sheet_rename(&temp, old_name, new_name);
+        *val = if had_eq {
+            rewritten
+        } else {
+            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
+        };
+    }
+    wb.bump_formula_version();
+}
+
+/// Sayfa silindiğinde tek bir formüldeki `deleted_name` sayfasına işaret eden tüm başvuruları
+/// (hücre, aralık, tam sütun/satır, 3B sayfa aralığı uçları dahil) `#REF!` ile değiştirir.
+pub fn rewrite_formula_on_sheet_delete(formula: &str, deleted_name: &str) -> String {
+    if deleted_name.is_empty() || formula.is_empty() {
+        return formula.to_string();
+    }
+    let chars: Vec<char> = formula.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0;
+    let mut in_string = false;
+
+    while i < n {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if ch == '"' {
+                if i + 1 < n && chars[i + 1] == '"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_string = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if let Some((raw_prefix, s1, s2_opt, pref_len)) = try_parse_sheet_prefix_at(&chars, i) {
+            let m1 = eq_sheet_name_tr_shift(&s1, deleted_name);
+            let m2 = s2_opt
+                .as_deref()
+                .map(|s2| eq_sheet_name_tr_shift(s2, deleted_name))
+                .unwrap_or(false);
+            if m1 || m2 {
+                let mut end = i + pref_len;
+                if end < n {
+                    if let Some((_, _, _, _, len1)) = parse_ref_parts(&chars[end..]) {
+                        end += len1;
+                        if end < n && chars[end] == ':' {
+                            if let Some((_, _, _, _, len2)) = parse_ref_parts(&chars[end + 1..]) {
+                                end += 1 + len2;
+                            }
+                        }
+                    } else if let Some((_, len_fc)) = try_shift_full_col_range(&chars[end..], 0) {
+                        end += len_fc;
+                    } else if let Some((_, len_fr)) = try_shift_full_row_range(&chars[end..], 0) {
+                        end += len_fr;
+                    }
+                }
+                out.push_str("#REF!");
+                i = end;
+                continue;
+            } else {
+                out.push_str(&raw_prefix);
+                i += pref_len;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Sayfa silindiğinde kalan tüm sayfalardaki hücre formüllerinde, tanımlı adlarda ve
+/// koşullu biçimlendirme formül kurallarında silinen sayfaya yapılan başvuruları `#REF!` yapar.
+pub fn rewrite_formulas_on_sheet_delete(wb: &mut anvilgrid_core::Workbook, deleted_name: &str) {
+    if deleted_name.is_empty() {
+        return;
+    }
+    for sheet in &mut wb.sheets {
+        for f in sheet.formulas.values_mut() {
+            *f = rewrite_formula_on_sheet_delete(f, deleted_name);
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                let had_eq = expr.trim_start().starts_with('=');
+                let temp = if had_eq {
+                    expr.clone()
+                } else {
+                    format!("={}", expr)
+                };
+                let rewritten = rewrite_formula_on_sheet_delete(&temp, deleted_name);
+                *expr = if had_eq {
+                    rewritten
+                } else {
+                    rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
+                };
+            }
+        }
+    }
+    for val in wb.defined_names.values_mut() {
+        let had_eq = val.trim_start().starts_with('=');
+        let temp = if had_eq {
+            val.clone()
+        } else {
+            format!("={}", val)
+        };
+        let rewritten = rewrite_formula_on_sheet_delete(&temp, deleted_name);
         *val = if had_eq {
             rewritten
         } else {

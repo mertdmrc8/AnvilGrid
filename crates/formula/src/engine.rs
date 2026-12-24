@@ -355,12 +355,25 @@ impl FormulaEngine {
         col: usize,
     ) -> RecalcReport {
         let changed = (sheet_idx, row as u32, col as u32);
-        // Eğer değişen hücre eski bir spill anchor idi ama artık formül değilse, eski taşan hücrelerini temizle
+        // Eğer değişen hücre eski bir spill anchor idi ama artık formül değilse,
+        // temizlemeden ÖNCE eski taşan hücre koordinatlarını topla ki downstream bağımlılar (ör. =SUM(E2:E3)) güncellensin!
+        let mut cleared_spill_cells: Vec<CellAddr> = Vec::new();
         if sheet_idx < wb.sheets.len()
-            && wb.sheets[sheet_idx].spill_ranges.contains_key(&(row as u32, col as u32))
             && !wb.sheets[sheet_idx].formulas.contains_key(&(row as u32, col as u32))
         {
-            wb.sheets[sheet_idx].clear_spill_for_anchor(row, col, &mut wb.string_pool);
+            if let Some(&(er, ec)) = wb.sheets[sheet_idx]
+                .spill_ranges
+                .get(&(row as u32, col as u32))
+            {
+                for r in (row as u32)..=er {
+                    for c in (col as u32)..=ec {
+                        if r != row as u32 || c != col as u32 {
+                            cleared_spill_cells.push((sheet_idx, r, c));
+                        }
+                    }
+                }
+                wb.sheets[sheet_idx].clear_spill_for_anchor(row, col, &mut wb.string_pool);
+            }
         }
 
         // Değişen hücre mevcut bir spill bölgesinin içine düştüyse veya sayfada #SPILL! bekleyen formüller varsa
@@ -387,6 +400,9 @@ impl FormulaEngine {
             let mut affected: AHashSet<CellAddr> = AHashSet::new();
             let mut queue: VecDeque<CellAddr> = VecDeque::new();
             g.collect_direct_dependents(changed, &mut affected, &mut queue);
+            for &cs in &cleared_spill_cells {
+                g.collect_direct_dependents(cs, &mut affected, &mut queue);
+            }
             for &sa in &extra_spill_anchors {
                 if g.parsed.contains_key(&sa) && affected.insert(sa) {
                     queue.push_back(sa);
@@ -410,6 +426,9 @@ impl FormulaEngine {
                     let mut affected: AHashSet<CellAddr> = AHashSet::new();
                     let mut queue: VecDeque<CellAddr> = VecDeque::new();
                     g.collect_direct_dependents(changed, &mut affected, &mut queue);
+                    for &cs in &cleared_spill_cells {
+                        g.collect_direct_dependents(cs, &mut affected, &mut queue);
+                    }
                     for &sa in &extra_spill_anchors {
                         if g.parsed.contains_key(&sa) && affected.insert(sa) {
                             queue.push_back(sa);
@@ -682,27 +701,58 @@ fn execute_eval_plan(
             }
             wb.sheets[s_idx].set_cell_raw(ar, ac, scalar, &mut wb.string_pool);
         } else {
-            // Dinamik dizi (Spill) sonucu: hedef hücrelerde kullanıcı verisi/formülü çakışması var mı?
+            // Dinamik dizi (Spill) sonucu: sayfa sınırı, birleştirilmiş hücre ve kullanıcı verisi/diğer spill çakışması kontrolü
             let anchor = (ar_u32, ac_u32);
-            let mut blocked = false;
-            'check: for dr in 0..rows {
-                for dc in 0..cols {
-                    if dr == 0 && dc == 0 {
-                        continue;
-                    }
-                    let tr = ar + dr;
-                    let tc = ac + dc;
-                    let tk = (tr as u32, tc as u32);
-                    if wb.sheets[s_idx].formulas.contains_key(&tk) {
-                        blocked = true;
-                        break 'check;
-                    }
-                    let owned_by_self = wb.sheets[s_idx].spill_sources.get(&tk) == Some(&anchor);
-                    if !owned_by_self {
-                        let existing = wb.sheets[s_idx].get_cell(tr, tc, &wb.string_pool);
-                        if !existing.is_empty() {
+            let end_r = ar.saturating_add(rows - 1);
+            let end_c = ac.saturating_add(cols - 1);
+            let mut blocked = end_r >= 1_048_576 || end_c >= 16_384;
+            if !blocked && !wb.sheets[s_idx].merged_ranges.is_empty() {
+                let a_r0 = ar as u32;
+                let a_c0 = ac as u32;
+                let a_r1 = end_r as u32;
+                let a_c1 = end_c as u32;
+                if wb.sheets[s_idx]
+                    .merged_ranges
+                    .iter()
+                    .any(|&(mr0, mc0, mr1, mc1)| {
+                        a_r0 <= mr1 && a_r1 >= mr0 && a_c0 <= mc1 && a_c1 >= mc0
+                    })
+                {
+                    blocked = true;
+                }
+            }
+            if !blocked {
+                'check: for dr in 0..rows {
+                    for dc in 0..cols {
+                        if dr == 0 && dc == 0 {
+                            continue;
+                        }
+                        let tr = ar + dr;
+                        let tc = ac + dc;
+                        if tr >= 1_048_576 || tc >= 16_384 {
                             blocked = true;
                             break 'check;
+                        }
+                        let tk = (tr as u32, tc as u32);
+                        if wb.sheets[s_idx].formulas.contains_key(&tk) {
+                            blocked = true;
+                            break 'check;
+                        }
+                        match wb.sheets[s_idx].spill_sources.get(&tk) {
+                            Some(&other) if other != anchor => {
+                                blocked = true;
+                                break 'check;
+                            }
+                            Some(_) => {
+                                // Bu anchor'a ait mevcut taşma hücresi
+                            }
+                            None => {
+                                let existing = wb.sheets[s_idx].get_cell(tr, tc, &wb.string_pool);
+                                if !existing.is_empty() {
+                                    blocked = true;
+                                    break 'check;
+                                }
+                            }
                         }
                     }
                 }

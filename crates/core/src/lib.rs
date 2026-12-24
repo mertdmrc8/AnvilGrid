@@ -23,8 +23,9 @@ pub use column::{
     letters_to_col_index, parse_a1_ref, round_decimal_f64, CellValue, ColumnData,
 };
 pub use features::{
-    apply_subtotals, create_pivot_sheet, flash_fill_column, format_as_table, infer_fill_value,
-    rebuild_pivot_sheet, remove_subtotals, subtotal_func_label, ChartKind, ChartSpec,
+    apply_subtotals, apply_subtotals_tracked, create_pivot_sheet, flash_fill_column,
+    format_as_table, infer_fill_value, infer_fill_value_signed, rebuild_pivot_sheet,
+    remove_subtotals, remove_subtotals_tracked, subtotal_func_label, ChartKind, ChartSpec,
     CondFormatCache, CondFormatKind, CondFormatRule, CondFormatVisual, DataValidation, PivotAgg,
     PivotSpec, ScenarioSpec, SlicerSpec, SparklineKind, SparklineSpec, TablePreset,
     ValidationKind,
@@ -34,8 +35,9 @@ pub use filter::{
     UniqueColumnValues,
 };
 pub use sheet::{
-    ColumnSummary, EmbeddedImage, FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats,
-    Sheet, TableSpec, Workbook, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
+    cmp_tr_collation, lower_tr_char, lower_tr_str, ColumnSummary, EmbeddedImage, FindMatch,
+    MarginPreset, PageSetup, PaperSize, SelectionStats, Sheet, TableSpec, Workbook,
+    DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
 };
 pub use string_pool::StringPool;
 pub use style::{

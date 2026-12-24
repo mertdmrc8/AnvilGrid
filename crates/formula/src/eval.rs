@@ -417,7 +417,7 @@ fn compare_vals(a: &Val, b: &Val) -> std::cmp::Ordering {
                 x.total_cmp(y)
             }
         }
-        (Val::Text(x), Val::Text(y)) => lower_tr_str(x).cmp(&lower_tr_str(y)),
+        (Val::Text(x), Val::Text(y)) => anvilgrid_core::cmp_tr_collation(x, y),
         (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
         // Excel tip sırası: Num < Text < Bool
         (Val::Num(_), Val::Text(_)) | (Val::Num(_), Val::Bool(_)) | (Val::Text(_), Val::Bool(_)) => {
@@ -2186,13 +2186,19 @@ fn eval_sequence(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         None => 1.0,
     };
 
-    let rows = rows_f.trunc() as isize;
-    let cols = cols_f.trunc() as isize;
-    if rows <= 0 || cols <= 0 {
+    if !rows_f.is_finite() || !cols_f.is_finite() {
+        return Val::Error("#NUM!".to_string());
+    }
+    let rows_t = rows_f.trunc();
+    let cols_t = cols_f.trunc();
+    if rows_t <= 0.0 || cols_t <= 0.0 {
         return Val::Error("#CALC!".to_string());
     }
-    let (r_u, c_u) = (rows as usize, cols as usize);
-    if r_u.saturating_mul(c_u) > 100_000 {
+    if rows_t > 1_048_576.0 || cols_t > 16_384.0 {
+        return Val::Error("#NUM!".to_string());
+    }
+    let (r_u, c_u) = (rows_t as usize, cols_t as usize);
+    if r_u > 1_048_576 || c_u > 16_384 || r_u.saturating_mul(c_u) > 100_000 {
         return Val::Error("#NUM!".to_string());
     }
 
@@ -2230,7 +2236,10 @@ fn eval_filter(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
 
     let mut out: Vec<Vec<Val>> = Vec::new();
-    if ir == r_len && (ic == 1 || ic == c_len) {
+    if ir > 1 && ic > 1 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    if ir == r_len && ic == 1 {
         // Satır bazlı filtreleme
         for r in 0..r_len {
             let cond = &inc[r][0];

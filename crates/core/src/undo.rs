@@ -6,7 +6,7 @@ use tempfile::NamedTempFile;
 use crate::column::{CellValue, ColumnData, CompactValue};
 use crate::features::{CondFormatRule, DataValidation, SparklineSpec};
 use crate::filter::ColumnFilterRule;
-use crate::sheet::TableSpec;
+use crate::sheet::{Sheet, TableSpec};
 use crate::style::{RleStyleColumn, StyleId};
 
 /// Satır bazlı yapısal işlemler (Sil / Ekle) için tam meta veri anlık görüntüsü.
@@ -294,6 +294,16 @@ pub enum UndoAction {
         prev_formulas: Vec<((u32, u32), String)>,
         after_formulas: Vec<((u32, u32), String)>,
     },
+    /// Alt Toplam (Subtotals) gibi tüm sayfa yapısını değiştiren işlemler için tam sayfa anlık görüntüsü.
+    ReplaceSheetSnapshot {
+        sheet_idx: usize,
+        prev_sheet: Box<Sheet>,
+        after_sheet: Box<Sheet>,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
 }
 
 impl UndoAction {
@@ -312,7 +322,8 @@ impl UndoAction {
             | Self::DeleteCol { sheet_idx, .. }
             | Self::RenameSheet { sheet_idx, .. }
             | Self::MoveCellsWithFormulas { sheet_idx, .. }
-            | Self::SortSheet { sheet_idx, .. } => *sheet_idx,
+            | Self::SortSheet { sheet_idx, .. }
+            | Self::ReplaceSheetSnapshot { sheet_idx, .. } => *sheet_idx,
         }
     }
 
@@ -331,7 +342,8 @@ impl UndoAction {
             | Self::DeleteCol { sheet_idx, .. }
             | Self::RenameSheet { sheet_idx, .. }
             | Self::MoveCellsWithFormulas { sheet_idx, .. }
-            | Self::SortSheet { sheet_idx, .. } => sheet_idx,
+            | Self::SortSheet { sheet_idx, .. }
+            | Self::ReplaceSheetSnapshot { sheet_idx, .. } => sheet_idx,
         }
     }
     fn remap_inner_on_sheet_deleted(&mut self, deleted_idx: usize) {
@@ -369,6 +381,11 @@ impl UndoAction {
                 ..
             }
             | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
@@ -429,6 +446,11 @@ impl UndoAction {
                 ..
             }
             | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
@@ -493,6 +515,11 @@ impl UndoAction {
                 ..
             }
             | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
@@ -751,6 +778,11 @@ impl UndoStack {
                 UndoAction::SetMergedRanges { old_ranges, new_ranges, .. } => {
                     (old_ranges.capacity() + new_ranges.capacity()) * 16
                 }
+                UndoAction::ReplaceSheetSnapshot {
+                    prev_sheet,
+                    after_sheet,
+                    ..
+                } => prev_sheet.heap_bytes() + after_sheet.heap_bytes(),
                 _ => 64,
             })
             .sum()
