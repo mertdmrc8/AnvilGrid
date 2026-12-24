@@ -16,6 +16,8 @@ pub struct CellRef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeRef {
     pub sheet: Option<String>,
+    /// İsteğe bağlı 3B bitiş sayfası (`Sayfa1:Sayfa3!B2` veya `'Ocak 2026':'Mart 2026'!C2:C5`).
+    pub sheet_end: Option<String>,
     pub r0: usize,
     pub c0: usize,
     pub r1: usize,
@@ -255,6 +257,7 @@ impl Parser {
                             let r1 = (m as usize) - 1;
                             return Ok(Expr::Range(RangeRef {
                                 sheet: None,
+                                sheet_end: None,
                                 r0: r0.min(r1),
                                 c0: 0,
                                 r1: r0.max(r1),
@@ -317,16 +320,65 @@ impl Parser {
                     });
                 }
 
-                // Aralık başvurusu mu? (`A1:B10`, `A:A`, `Sayfa2!A1:B20`)
+                // Aralık başvurusu mu? (`A1:B10`, `A:A`, `Sayfa2!A1:B20`, `Sayfa1:Sayfa3!B2`, `Sayfa1:Sayfa3!C2:C5`)
                 if self.peek() == &Token::Colon {
                     self.advance();
                     let rhs_tok = self.advance();
                     if let Token::Ident(rhs_ident) = rhs_tok {
+                        // 3B sayfa aralığı: `Sayfa1` `:` `Sayfa3!B2` veya `Ocak` `:` `'Mart 2026'!C2` (+ isteğe bağlı `:C5`)
+                        if !ident.contains('!') && rhs_ident.contains('!') {
+                            let sheet_start = unquote_sheet_name(&ident);
+                            let (sheet_end_opt, coord_a) = split_sheet_prefix(&rhs_ident);
+                            let sheet_end = sheet_end_opt.ok_or_else(|| {
+                                format!("Geçersiz 3B sayfa aralığı: {}:{}", ident, rhs_ident)
+                            })?;
+                            if self.peek() == &Token::Colon {
+                                self.advance();
+                                let end_tok = self.advance();
+                                if let Token::Ident(coord_b) = end_tok {
+                                    if let Some(mut range) = parse_coord_range(coord_a, &coord_b) {
+                                        range.sheet = Some(sheet_start);
+                                        range.sheet_end = Some(sheet_end);
+                                        return Ok(Expr::Range(range));
+                                    }
+                                }
+                                return Err(format!("Geçersiz 3B aralık: {}:{}", ident, rhs_ident));
+                            }
+                            let clean_a = coord_a.replace('$', "");
+                            if let Some((r, c)) = parse_a1_ref(&clean_a) {
+                                return Ok(Expr::Range(RangeRef {
+                                    sheet: Some(sheet_start),
+                                    sheet_end: Some(sheet_end),
+                                    r0: r,
+                                    c0: c,
+                                    r1: r,
+                                    c1: c,
+                                }));
+                            }
+                            return Err(format!("Geçersiz 3B hücre başvurusu: {}:{}", ident, rhs_ident));
+                        }
+
                         if let Some(range) = parse_range_tokens(&ident, &rhs_ident) {
                             return Ok(Expr::Range(range));
                         }
                     }
                     return Err(format!("Geçersiz aralık: {}", ident));
+                }
+
+                // Tırnaklı 3B tekil hücre başvurusu (`'Ocak 2026':'Mart 2026'!B2` veya `'Ocak 2026:Mart 2026'!B2`)
+                if let (Some(sh_start), Some(sh_end), coord) = split_sheet_prefix_3d(&ident) {
+                    let clean = coord.replace('$', "");
+                    if let Some((r, c)) = parse_a1_ref(&clean) {
+                        return Ok(Expr::Range(RangeRef {
+                            sheet: Some(sh_start),
+                            sheet_end: Some(sh_end),
+                            r0: r,
+                            c0: c,
+                            r1: r,
+                            c1: c,
+                        }));
+                    }
+                    return Err(format!("Geçersiz 3B hücre başvurusu: {}", ident));
                 }
 
                 // Tekil hücre başvurusu (`$A$1`, `Sayfa2!B5`)
@@ -342,15 +394,69 @@ impl Parser {
     }
 }
 
+fn unquote_sheet_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("''", "'")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `'Ocak 2026':'Mart 2026'`, `'Ocak 2026:Mart 2026'`, `'Ocak 2026':Mart`, `Ocak:Mart`, `'Sayfa 2'` veya `Sayfa2`
+/// biçimindeki sayfa önekini `(başlangıç_sayfa, isteğe_bağlı_bitiş_sayfa)` olarak ayrıştırır.
+fn parse_sheet_spec(sheet_part: &str) -> (String, Option<String>) {
+    let chars: Vec<char> = sheet_part.chars().collect();
+    if chars.is_empty() {
+        return (String::new(), None);
+    }
+    if chars[0] == '\'' {
+        let mut i = 1usize;
+        let mut first = String::new();
+        while i < chars.len() {
+            if chars[i] == '\'' {
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    first.push('\'');
+                    i += 2;
+                } else {
+                    i += 1;
+                    break;
+                }
+            } else {
+                first.push(chars[i]);
+                i += 1;
+            }
+        }
+        if i < chars.len() && chars[i] == ':' {
+            let rest: String = chars[i + 1..].iter().collect();
+            let second = unquote_sheet_name(&rest);
+            return (first, Some(second));
+        }
+        if let Some((a, b)) = first.split_once(':') {
+            return (a.to_string(), Some(b.to_string()));
+        }
+        return (first, None);
+    }
+    if let Some((a, b)) = sheet_part.split_once(':') {
+        return (unquote_sheet_name(a), Some(unquote_sheet_name(b)));
+    }
+    (sheet_part.to_string(), None)
+}
+
+fn split_sheet_prefix_3d(raw: &str) -> (Option<String>, Option<String>, &str) {
+    if let Some(bang) = raw.rfind('!') {
+        let sheet_part = &raw[..bang];
+        let (start, end) = parse_sheet_spec(sheet_part);
+        (Some(start), end, &raw[bang + 1..])
+    } else {
+        (None, None, raw)
+    }
+}
+
 fn split_sheet_prefix(raw: &str) -> (Option<String>, &str) {
     if let Some(bang) = raw.rfind('!') {
         let sheet_part = &raw[..bang];
-        let clean = if sheet_part.starts_with('\'') && sheet_part.ends_with('\'') && sheet_part.len() >= 2
-        {
-            sheet_part[1..sheet_part.len() - 1].replace("''", "'")
-        } else {
-            sheet_part.to_string()
-        };
+        let clean = unquote_sheet_name(sheet_part);
         (Some(clean), &raw[bang + 1..])
     } else {
         (None, raw)
@@ -364,18 +470,15 @@ pub fn parse_cell_token(raw: &str) -> Option<CellRef> {
     Some(CellRef { sheet, row, col })
 }
 
-fn parse_range_tokens(lhs: &str, rhs: &str) -> Option<RangeRef> {
-    let (sheet_l, a) = split_sheet_prefix(lhs);
-    let (sheet_r, b) = split_sheet_prefix(rhs);
-    let sheet = sheet_l.or(sheet_r);
-
+fn parse_coord_range(a: &str, b: &str) -> Option<RangeRef> {
     let clean_a = a.replace('$', "");
     let clean_b = b.replace('$', "");
 
     // Tam sütun aralığı: A:A veya B:D
     if let (Some(c0), Some(c1)) = (letters_to_col_index(&clean_a), letters_to_col_index(&clean_b)) {
         return Some(RangeRef {
-            sheet,
+            sheet: None,
+            sheet_end: None,
             r0: 0,
             c0: c0.min(c1),
             r1: usize::MAX, // değerlendirici sayfanın gerçek row_count'ına kırpar!
@@ -386,10 +489,20 @@ fn parse_range_tokens(lhs: &str, rhs: &str) -> Option<RangeRef> {
     let (r0, c0) = parse_a1_ref(&clean_a)?;
     let (r1, c1) = parse_a1_ref(&clean_b)?;
     Some(RangeRef {
-        sheet,
+        sheet: None,
+        sheet_end: None,
         r0: r0.min(r1),
         c0: c0.min(c1),
         r1: r0.max(r1),
         c1: c0.max(c1),
     })
+}
+
+fn parse_range_tokens(lhs: &str, rhs: &str) -> Option<RangeRef> {
+    let (sheet_l, sheet_end_l, a) = split_sheet_prefix_3d(lhs);
+    let (sheet_r, sheet_end_r, b) = split_sheet_prefix_3d(rhs);
+    let mut range = parse_coord_range(a, b)?;
+    range.sheet = sheet_l.or(sheet_r);
+    range.sheet_end = sheet_end_l.or(sheet_end_r);
+    Some(range)
 }

@@ -184,6 +184,35 @@ fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+/// Pencere genelinde (odak nerede olursa olsun) çalışan global kısayollar (`Ctrl+P`, `Ctrl+Shift+G`).
+fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    // Global Ctrl+P: odak nerede olursa olsun Yazdır (Print Preview) penceresini aç!
+    if !state.print_dialog.open
+        && ctx.input(|i| {
+            i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::P)
+        })
+    {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
+        state.open_print_dialog();
+    }
+    // Global Ctrl+Shift+G: Hızlı Sayfa Seçici (Quick Sheet Switcher — consume_key ile çift tetiklemeyi önler!)
+    if ctx.input_mut(|i| {
+        !i.modifiers.alt
+            && i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::G)
+    }) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
+        state.sheet_picker_open = !state.sheet_picker_open;
+        state.sheet_picker_query.clear();
+    }
+    if state.print_dialog.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.print_dialog.open = false;
+    }
+}
+
 impl eframe::App for AnvilGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -191,19 +220,7 @@ impl eframe::App for AnvilGridApp {
         let (tb_bg, tb_txt, tb_brd, tb_dark) = self.state.theme_mode.window_titlebar_colors();
         win_icon::sync_window_titlebar_theme(tb_bg, tb_txt, tb_brd, tb_dark);
         handle_close_request(ctx, &mut self.state);
-
-        // Global Ctrl+P: odak nerede olursa olsun Yazdır (Print Preview) penceresini aç!
-        if !self.state.print_dialog.open
-            && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P))
-        {
-            self.state.active_ribbon_popup = None;
-            self.state.filter_popup = None;
-            self.state.context_menu = None;
-            self.state.open_print_dialog();
-        }
-        if self.state.print_dialog.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.state.print_dialog.open = false;
-        }
+        handle_global_shortcuts(ctx, &mut self.state);
 
         if self.state.theme_dirty {
             theme::apply_excel_theme(ctx, self.state.theme_mode);
@@ -391,6 +408,7 @@ mod ui_smoke_tests {
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 820.0)));
         let out = ctx.run(input, |ctx| {
             handle_close_request(ctx, state);
+            handle_global_shortcuts(ctx, state);
             if state.theme_dirty {
                 theme::apply_excel_theme(ctx, state.theme_mode);
                 state.theme_dirty = false;
@@ -3820,7 +3838,7 @@ mod ui_smoke_tests {
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
-        assert_eq!(updater::CURRENT_VERSION, "8.9.0");
+        assert!(semver::Version::parse(updater::CURRENT_VERSION).is_ok());
 
         // Hazırlık: Satış verisi (A1:C6)
         state.wb.sheets[0] = anvilgrid_core::Sheet::new("Satislar");
@@ -4093,7 +4111,7 @@ mod ui_smoke_tests {
             state.theme_mode.label_tr(),
             42.5,
         );
-        assert!(md.contains("AnvilGrid v8.9.0"));
+        assert!(md.contains(&format!("AnvilGrid v{}", updater::CURRENT_VERSION)));
         assert!(md.contains("multisampling=0"));
         assert!(md.contains("Hata Bildir"));
         assert!(md.contains("42.5 MB"));
@@ -4177,5 +4195,225 @@ mod ui_smoke_tests {
         for forbidden in ["anvil office suite", "ms word", "ms excel", "ms office", "tugbay"] {
             assert!(!md_low.contains(forbidden), "Yasaklı marka dizesi bulundu: {}", forbidden);
         }
+    }
+
+    #[test]
+    fn test_v900_3d_formulas_subtotals_tab_colors_sheet_switcher_and_multiline_formulabar() {
+        use anvilgrid_core::{CellValue, ColorRgb, Sheet};
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+        assert_eq!(updater::CURRENT_VERSION, "9.0.0");
+
+        // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
+        state.wb.sheets[0] = Sheet::new("Ocak");
+        state.wb.sheets.push(Sheet::new("Subat"));
+        state.wb.sheets.push(Sheet::new("Mart"));
+        state.wb.sheets.push(Sheet::new("Ozet"));
+        for s in 0..4 {
+            state.wb.sheets[s].ensure_dimensions(20, 8);
+        }
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(100), &mut state.wb.string_pool);
+        state.wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(250), &mut state.wb.string_pool);
+        state.wb.sheets[2].set_cell_raw(1, 1, CellValue::Int(400), &mut state.wb.string_pool);
+
+        // 3B formül yaz ve doğrula (Ozet!A1 = 750)
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 3, 0, 0, "=TOPLA(Ocak:Mart!B2)");
+        assert_eq!(state.wb.sheets[3].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(750));
+
+        // Ortadaki sayfa (Subat!B2) değişince 3B formül DAG üzerinden artımlı güncellenmeli
+        state.wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(300), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::recalculate_from(&mut state.wb, 1, 1, 1);
+        assert_eq!(state.wb.sheets[3].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(800));
+
+        // Cross-sheet formula tab picking: Ozet!B2'de `=TOPLA(` düzenlerken Mart sekmesine geç → onaylamadan geçmeli!
+        state.wb.active_sheet = 3;
+        state.selection.set_single(1, 1);
+        state.editing = true;
+        state.edit_buffer = "=TOPLA(".to_string();
+        assert!(state.editing_formula_mode());
+        state.switch_sheet_preserving_formula(2); // Mart sekmesine geç
+        assert_eq!(state.wb.active_sheet, 2, "Formül modunda hedef sayfaya geçmeli");
+        assert!(state.editing_formula_mode(), "Formül modu korunmalı (erken onaylanmamalı!)");
+        assert_eq!(state.formula_origin, Some((3, 1, 1)));
+        // Mart sayfasında B2 hücresine tıkla → `'Mart'!B2` eklenmeli!
+        formula_ui::begin_formula_cell_pick(&mut state, 1, 1, false);
+        assert_eq!(state.edit_buffer, "=TOPLA('Mart'!B2");
+        state.commit_edit();
+        assert_eq!(state.wb.active_sheet, 3, "Onay sonrası kaynak sayfaya (Ozet) dönmeli");
+        assert_eq!(state.wb.sheets[3].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(400));
+
+        // 2. Veri Alt Toplam (`Veri → Alt Toplam` modal + canlı SUBTOTAL + Genel Toplam + Kaldır)
+        let sub_s = state.wb.add_sheet(Some("BolgeSatis".to_string()));
+        state.wb.active_sheet = sub_s;
+        state.wb.sheets[sub_s].set_cell_raw(0, 0, CellValue::Text("Bolge".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(0, 1, CellValue::Text("Adet".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(0, 2, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+        let sub_rows = [
+            ("Marmara", 2i64, 500i64),
+            ("Marmara", 3, 700),
+            ("Ege", 5, 900),
+            ("Ege", 4, 600),
+        ];
+        for (i, (b, a, t)) in sub_rows.iter().enumerate() {
+            state.wb.sheets[sub_s].set_cell_raw(i + 1, 0, CellValue::Text((*b).into()), &mut state.wb.string_pool);
+            state.wb.sheets[sub_s].set_cell_raw(i + 1, 1, CellValue::Int(*a), &mut state.wb.string_pool);
+            state.wb.sheets[sub_s].set_cell_raw(i + 1, 2, CellValue::Int(*t), &mut state.wb.string_pool);
+        }
+        state.selection.set_single(0, 0);
+        state.open_subtotal_dialog();
+        assert!(state.subtotal_dialog.open);
+        assert_eq!(state.subtotal_dialog.group_col, 0);
+        assert_eq!(state.subtotal_dialog.agg_func_code, 9);
+        assert!(state.subtotal_dialog.target_cols[1] && state.subtotal_dialog.target_cols[2]);
+        state.active_tab = RibbonTab::Data;
+        run_frame(&ctx, &mut state, vec![]);
+
+        let added_sub = state.execute_apply_subtotals().expect("Alt toplam uygulanmalı");
+        assert_eq!(added_sub, 3);
+        state.subtotal_dialog.open = false;
+        // Satır 3: Marmara Toplam (Adet=5, Tutar=1200), kalın stil
+        assert_eq!(state.wb.sheets[sub_s].get_cell(3, 0, &state.wb.string_pool), CellValue::Text("Marmara Toplam".into()));
+        assert_eq!(state.wb.sheets[sub_s].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(5));
+        assert_eq!(state.wb.sheets[sub_s].get_cell(3, 2, &state.wb.string_pool), CellValue::Int(1200));
+        let sid_sub = state.wb.sheets[sub_s].get_style_id(3, 0);
+        assert!(state.wb.style_table.get(sid_sub).bold, "Alt toplam satırı kalın olmalı");
+        // Satır 7: Genel Toplam (Adet=14, Tutar=2700 — iç içe SUBTOTAL çift sayım OLMADAN!)
+        assert_eq!(state.wb.sheets[sub_s].get_cell(7, 0, &state.wb.string_pool), CellValue::Text("Genel Toplam".into()));
+        assert_eq!(state.wb.sheets[sub_s].get_cell(7, 1, &state.wb.string_pool), CellValue::Int(14));
+        assert_eq!(state.wb.sheets[sub_s].get_cell(7, 2, &state.wb.string_pool), CellValue::Int(2700));
+        // Alt toplamları kaldır
+        let removed_sub = state.execute_remove_subtotals();
+        assert_eq!(removed_sub, 3);
+        assert_eq!(state.wb.sheets[sub_s].get_cell(4, 2, &state.wb.string_pool), CellValue::Int(600));
+
+        // 3. Sekme Renkleri, Çoğaltma, Gizle/Göster, XLSX Round-Trip & Hızlı Sayfa Seçici (16+ sayfa + Ctrl+Shift+G)
+        let tab_rgb = ColorRgb::new(0, 112, 192);
+        state.wb.sheets[0].tab_color = Some(tab_rgb);
+        let dup_idx = state.wb.duplicate_sheet(0).expect("Sayfa çoğaltılmalı");
+        assert_eq!(state.wb.sheets[dup_idx].tab_color, Some(tab_rgb));
+        assert!(state.wb.hide_sheet(dup_idx), "Birden fazla görünür sayfa varken gizlenebilmeli");
+        assert!(state.wb.sheets[dup_idx].hidden);
+        assert_eq!(state.wb.hidden_sheet_indices(), vec![dup_idx]);
+
+        // XLSX kaydet ve yeniden yükle: tab_color + hidden birebir korunmalı!
+        let tmp_xlsx = std::env::temp_dir().join("anvilgrid_v900_tabcolor_hidden_test.xlsx");
+        anvilgrid_io::xlsx_writer::write_xlsx(&state.wb, &tmp_xlsx).expect("XLSX yazılmalı");
+        let reloaded = anvilgrid_io::xlsx_reader::read_xlsx(&tmp_xlsx).expect("XLSX okunmalı");
+        assert_eq!(reloaded.sheets[0].tab_color, Some(tab_rgb));
+        assert!(reloaded.sheets[dup_idx].hidden);
+        let _ = std::fs::remove_file(&tmp_xlsx);
+
+        // Gizli Sayfaları Göster penceresi + unhide
+        state.unhide_sheets_modal_open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        assert!(state.wb.unhide_sheet(dup_idx));
+        assert!(!state.wb.sheets[dup_idx].hidden);
+        state.unhide_sheets_modal_open = false;
+
+        // 16 sayfalı çalışma kitabında Hızlı Sayfa Seçici (Ctrl+Shift+G) + arama
+        for i in 1..=12 {
+            let idx = state.wb.add_sheet(Some(format!("Bolge_{:02}", i)));
+            if i % 2 == 0 {
+                state.wb.sheets[idx].tab_color = Some(ColorRgb::new(33, 150, 83));
+            }
+        }
+        assert!(state.wb.sheets.len() >= 16);
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let _ = run_frame_with_input(
+            &ctx,
+            &mut state,
+            RawInput {
+                modifiers: ctrl_shift,
+                events: vec![Event::Key {
+                    key: egui::Key::G,
+                    physical_key: Some(egui::Key::G),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(state.sheet_picker_open, "Ctrl+Shift+G hızlı sayfa seçiciyi açmalı!");
+        state.sheet_picker_query = "Bolge_12".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.sheet_picker_open = false;
+        state.sheet_picker_query.clear();
+
+        // 4. Genişletilebilir Çok Satırlı Formül Çubuğu (1 satır ↔ 3 satır) + Tıkla-Kopyala Durum Çubuğu İstatistikleri
+        let sub_s = state
+            .wb
+            .sheets
+            .iter()
+            .position(|s| s.name == "BolgeSatis")
+            .expect("BolgeSatis sayfası bulunmalı");
+        state.wb.active_sheet = sub_s;
+        state.formula_bar_expanded = false;
+        run_frame(&ctx, &mut state, vec![]);
+        state.formula_bar_expanded = true;
+        state.selection.set_single(5, 2);
+        state.formula_bar_focused = true;
+        state.edit_buffer = "=EĞER(\n  C2>400;\n  TOPLA(C2:C5);\n  0\n)".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        state.commit_edit();
+        assert_eq!(state.wb.sheets[sub_s].get_cell(5, 2, &state.wb.string_pool), CellValue::Int(2700));
+        state.formula_bar_expanded = false;
+
+        // Çoklu hücre seçimi (C2:C5 = 500, 700, 900, 600) → Toplam=2700, Ort=675, Sayı=4, Min=500, Maks=900
+        state.selection.anchor = state::CellCoord { row: 1, col: 2 };
+        state.selection.focus = state::CellCoord { row: 4, col: 2 };
+        state.stats_dirty = true;
+        run_frame(&ctx, &mut state, vec![]);
+        assert_eq!(state.cached_stats.count, 4);
+        assert_eq!(state.cached_stats.sum, 2700.0);
+        assert_eq!(state.cached_stats.average, 675.0);
+        assert_eq!(state.cached_stats.min, 500.0);
+        assert_eq!(state.cached_stats.max, 900.0);
+        assert!(
+            state.last_status_bar_bounds.0 <= state.last_status_bar_bounds.1 + 1.0,
+            "Durum çubuğu sol metin ve istatistik hapları çakışmamalı: {:?}",
+            state.last_status_bar_bounds
+        );
+        // Tıkla-Kopyala: durum çubuğundaki "Toplam: 2700" hapına gerçek tıklama → panoya kopyalanmalı!
+        let stat_pill_pos = Pos2::new(state.last_status_bar_bounds.1 + 16.0, 820.0 - 12.0);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(stat_pill_pos),
+                Event::PointerButton {
+                    pos: stat_pill_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(stat_pill_pos),
+                Event::PointerButton {
+                    pos: stat_pill_pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            state.last_copied_stat,
+            Some(("Toplam".to_string(), "2700".to_string())),
+            "Durum çubuğu istatistik hapına tıklamak değeri panoya kopyalamalı!"
+        );
+        assert!(state.status_message.contains("2700"));
     }
 }

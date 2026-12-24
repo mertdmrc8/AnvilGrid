@@ -717,6 +717,30 @@ impl Default for RemoveDupsDialogState {
     }
 }
 
+/// `Veri → Alt Toplam` modal penceresi durumu.
+pub struct SubtotalDialogState {
+    pub open: bool,
+    pub group_col: usize,
+    /// `9=Toplam, 1=Ortalama, 3=Say, 5=Min, 4=Maks`
+    pub agg_func_code: u8,
+    pub target_cols: Vec<bool>,
+    pub replace_existing: bool,
+    pub error_msg: String,
+}
+
+impl Default for SubtotalDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            group_col: 0,
+            agg_func_code: 9,
+            target_cols: Vec::new(),
+            replace_existing: true,
+            error_msg: String::new(),
+        }
+    }
+}
+
 pub struct ColSummaryDialogState {
     pub open: bool,
     pub col: usize,
@@ -786,6 +810,12 @@ pub struct AppState {
     pub formula_popup_rect: Option<egui::Rect>,
     /// Son çizilen hücre ızgarasının ekran alanı (formül çubuğunda fareyle hücre seçimi için odak koruması).
     pub last_cells_rect: Option<egui::Rect>,
+    /// Son çizilen sayfa sekme çubuğunun ekran alanı (formül yazarken sayfa değişiminde odak koruması).
+    pub last_sheet_tab_bar_rect: Option<egui::Rect>,
+    /// Sayfalar arası formül seçerken orijinal formül hücresi: `(origin_sheet_idx, origin_phys_row, origin_col)`.
+    pub formula_origin: Option<(usize, usize, usize)>,
+    /// Çok satırlı (3 satır / 72px) genişletilebilir formül çubuğu durumu.
+    pub formula_bar_expanded: bool,
 
     // Column & row resizing (with initial snapshot for multi-selection & Ctrl+Z Undo!)
     /// `(ana_sütun, başlangıç_x, Vec<(sütun, ilk_genişlik_px)>)`
@@ -812,6 +842,11 @@ pub struct AppState {
     pub text_to_cols_dialog: TextToColsDialogState,
     pub remove_dups_dialog: RemoveDupsDialogState,
     pub col_summary_dialog: ColSummaryDialogState,
+    pub subtotal_dialog: SubtotalDialogState,
+    pub sheet_picker_open: bool,
+    pub sheet_picker_query: String,
+    pub unhide_sheets_modal_open: bool,
+    pub last_copied_stat: Option<(String, String)>,
     pub cond_fmt_dialog: CondFmtDialogState,
     pub cf_manager_dialog: CfManagerDialogState,
     pub formula_eval_dialog: FormulaEvalDialogState,
@@ -958,6 +993,9 @@ impl AppState {
             formula_picking_drag: false,
             formula_popup_rect: None,
             last_cells_rect: None,
+            last_sheet_tab_bar_rect: None,
+            formula_origin: None,
+            formula_bar_expanded: false,
             resizing_col: None,
             resizing_row: None,
             cut_source_range: None,
@@ -973,6 +1011,11 @@ impl AppState {
             text_to_cols_dialog: TextToColsDialogState::default(),
             remove_dups_dialog: RemoveDupsDialogState::default(),
             col_summary_dialog: ColSummaryDialogState::default(),
+            subtotal_dialog: SubtotalDialogState::default(),
+            sheet_picker_open: false,
+            sheet_picker_query: String::new(),
+            unhide_sheets_modal_open: false,
+            last_copied_stat: None,
             cond_fmt_dialog: CondFmtDialogState::default(),
             cf_manager_dialog: CfManagerDialogState::default(),
             formula_eval_dialog: FormulaEvalDialogState::default(),
@@ -1674,17 +1717,115 @@ impl AppState {
         self.stats_dirty = true;
     }
 
+    /// Kullanıcının şu anda `=` ile başlayan canlı bir formül düzenleyip düzenlemediğini döndürür.
+    #[inline]
+    pub fn editing_formula_mode(&self) -> bool {
+        (self.editing || self.formula_bar_focused) && self.edit_buffer.trim_start().starts_with('=')
+    }
+
+    /// Aktif hücre/formül düzenlemesini iptal eder; sayfalar arası formül seçimi aktifse kaynak sayfaya döner.
+    pub fn cancel_edit(&mut self) {
+        self.editing = false;
+        self.formula_bar_focused = false;
+        self.formula_pick_range = None;
+        self.formula_picking_drag = false;
+        self.formula_ac_index = 0;
+        self.formula_ac_last_prefix.clear();
+        self.formula_popup_rect = None;
+        if let Some((orig_s, orig_pr, orig_c)) = self.formula_origin.take() {
+            if orig_s < self.wb.sheets.len() {
+                self.wb.active_sheet = orig_s;
+                let vis_r = self.physical_to_visual_row(orig_s, orig_pr);
+                self.selection.set_single(vis_r, orig_c);
+            }
+        }
+        self.sync_formula_bar_from_selection();
+    }
+
+    fn physical_to_visual_row(&self, sheet_idx: usize, phys_row: usize) -> usize {
+        let sheet = &self.wb.sheets[sheet_idx];
+        if sheet.filter.has_active_rules() {
+            sheet
+                .filter
+                .visible_rows
+                .iter()
+                .position(|&r| r as usize == phys_row)
+                .unwrap_or(0)
+        } else {
+            phys_row
+        }
+    }
+
+    /// Sayfa değiştirir; eğer kullanıcı canlı bir formül (`=...`) düzenliyorsa formülü ONAYLAMADAN
+    /// hedef sayfaya geçer ve tıklanan hücrelerin `'Sayfa2'!B3` olarak eklenmesine izin verir!
+    pub fn switch_sheet_preserving_formula(&mut self, target_idx: usize) {
+        if target_idx >= self.wb.sheets.len() {
+            return;
+        }
+        if self.wb.sheets[target_idx].hidden {
+            self.wb.sheets[target_idx].hidden = false;
+            self.wb.dirty = true;
+        }
+        if self.editing_formula_mode() {
+            if self.formula_origin.is_none() {
+                let orig_s = self.wb.active_sheet;
+                let orig_c = self.selection.anchor;
+                let orig_pr = self.wb.sheets[orig_s]
+                    .filter
+                    .physical_row(orig_c.row)
+                    .unwrap_or(orig_c.row);
+                self.formula_origin = Some((orig_s, orig_pr, orig_c.col));
+            }
+            self.wb.active_sheet = target_idx;
+            self.editing = false;
+            self.formula_bar_focused = true;
+            self.formula_picking_drag = false;
+            self.formula_cursor_to_end = true;
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+            self.stats_dirty = true;
+            return;
+        }
+        self.commit_edit();
+        self.wb.active_sheet = target_idx;
+        self.reset_transient_interaction_state();
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.selection = Default::default();
+        self.audit_arrows.clear();
+        self.sync_formula_bar_from_selection();
+    }
+
     pub fn commit_edit(&mut self) {
         if !self.editing && !self.formula_bar_focused {
             return;
         }
-        let s_idx = self.wb.active_sheet;
-        let c = self.selection.anchor;
-        let phys_row = self.wb.sheets[s_idx]
-            .filter
-            .physical_row(c.row)
-            .unwrap_or(c.row);
-        if self.wb.sheets[s_idx].is_cell_locked(phys_row, c.col) {
+        let origin = self.formula_origin.take();
+        let (s_idx, phys_row, target_col) = if let Some((os, opr, oc)) = origin {
+            if os < self.wb.sheets.len() {
+                self.wb.active_sheet = os;
+                let vis_r = self.physical_to_visual_row(os, opr);
+                self.selection.set_single(vis_r, oc);
+                (os, opr, oc)
+            } else {
+                let s_idx = self.wb.active_sheet;
+                let c = self.selection.anchor;
+                let pr = self.wb.sheets[s_idx]
+                    .filter
+                    .physical_row(c.row)
+                    .unwrap_or(c.row);
+                (s_idx, pr, c.col)
+            }
+        } else {
+            let s_idx = self.wb.active_sheet;
+            let c = self.selection.anchor;
+            let pr = self.wb.sheets[s_idx]
+                .filter
+                .physical_row(c.row)
+                .unwrap_or(c.row);
+            (s_idx, pr, c.col)
+        };
+        if self.wb.sheets[s_idx].is_cell_locked(phys_row, target_col) {
             self.editing = false;
             self.formula_bar_focused = false;
             self.sync_formula_bar_from_selection();
@@ -1695,7 +1836,7 @@ impl AppState {
         }
         let text = self.edit_buffer.clone();
         // Veri Doğrulama kontrolü (Liste / Sayı Aralığı kuralı ihlal edilirse reddet!)
-        if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys_row, c.col) {
+        if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys_row, target_col) {
             if let Err(msg) = dv.validate(&text) {
                 self.status_message = msg;
                 self.editing = false;
@@ -1709,45 +1850,45 @@ impl AppState {
             let new_canon = anvilgrid_formula::normalize_to_canonical_en(&balanced);
             let existing_f = self.wb.sheets[s_idx]
                 .formulas
-                .get(&(phys_row as u32, c.col as u32))
+                .get(&(phys_row as u32, target_col as u32))
                 .cloned();
             if existing_f.as_deref() != Some(new_canon.as_str()) {
-                let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
-                let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
+                let old = self.wb.sheets[s_idx].get_cell(phys_row, target_col, &self.wb.string_pool);
+                let sid = self.wb.sheets[s_idx].get_style_id(phys_row, target_col);
                 let evaluated = anvilgrid_formula::FormulaEngine::set_formula_cell(
                     &mut self.wb,
                     s_idx,
                     phys_row,
-                    c.col,
+                    target_col,
                     &balanced,
                 );
                 let new_f = self.wb.sheets[s_idx]
                     .formulas
-                    .get(&(phys_row as u32, c.col as u32))
+                    .get(&(phys_row as u32, target_col as u32))
                     .cloned();
                 self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
-                    changes: vec![(phys_row, c.col, old, evaluated, sid, sid, existing_f, new_f)],
+                    changes: vec![(phys_row, target_col, old, evaluated, sid, sid, existing_f, new_f)],
                 });
                 self.wb.dirty = true;
             }
         } else {
-            let old = self.wb.sheets[s_idx].get_cell(phys_row, c.col, &self.wb.string_pool);
-            let sid = self.wb.sheets[s_idx].get_style_id(phys_row, c.col);
+            let old = self.wb.sheets[s_idx].get_cell(phys_row, target_col, &self.wb.string_pool);
+            let sid = self.wb.sheets[s_idx].get_style_id(phys_row, target_col);
             let old_f = self.wb.sheets[s_idx]
                 .formulas
-                .remove(&(phys_row as u32, c.col as u32));
+                .remove(&(phys_row as u32, target_col as u32));
             let val = CellValue::parse_user_input(&text);
             if old != val || old_f.is_some() {
                 self.wb.sheets[s_idx].set_cell_raw(
                     phys_row,
-                    c.col,
+                    target_col,
                     val.clone(),
                     &mut self.wb.string_pool,
                 );
                 self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
-                    changes: vec![(phys_row, c.col, old, val, sid, sid, old_f, None)],
+                    changes: vec![(phys_row, target_col, old, val, sid, sid, old_f, None)],
                 });
                 self.wb.dirty = true;
                 self.wb.bump_formula_version();
@@ -1757,7 +1898,7 @@ impl AppState {
                     &mut self.wb,
                     s_idx,
                     phys_row,
-                    c.col,
+                    target_col,
                 );
             }
         }
@@ -1841,6 +1982,9 @@ impl AppState {
             || self.text_to_cols_dialog.open
             || self.remove_dups_dialog.open
             || self.col_summary_dialog.open
+            || self.subtotal_dialog.open
+            || self.sheet_picker_open
+            || self.unhide_sheets_modal_open
     }
 
     /// Herhangi bir modal veya açılır pencere açıksa `true` döndürür (klavye/fare sızıntısını önler).
@@ -1887,6 +2031,9 @@ impl AppState {
             || self.text_to_cols_dialog.open
             || self.remove_dups_dialog.open
             || self.col_summary_dialog.open
+            || self.subtotal_dialog.open
+            || self.sheet_picker_open
+            || self.unhide_sheets_modal_open
             || self.charts_window_open
             || self.validation_dropdown_cell.is_some()
     }
@@ -1913,6 +2060,7 @@ impl AppState {
         self.formula_picking_drag = false;
         self.formula_pick_range = None;
         self.formula_popup_rect = None;
+        self.formula_origin = None;
         // Yeni/açılan kitapta eski Yazdır filtreleri ve kopya sayıları asla sızmamalı!
         self.print_dialog.page_range_mode = 0;
         self.print_dialog.page_range_text.clear();
@@ -5519,6 +5667,84 @@ impl AppState {
         self.font_size_input = clamped.to_string();
         self.status_message = format!("Yazı boyutu {} pt yapıldı", clamped);
         Some(clamped)
+    }
+
+    // ==================== v9.0.0: VERİ ALT TOPLAM (DATA SUBTOTALS) ====================
+
+    /// `Veri → Alt Toplam` modalını aktif sayfanın sütunlarını ve sayısal alanlarını algılayarak açar.
+    pub fn open_subtotal_dialog(&mut self) {
+        self.commit_edit();
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let mut used_cols = 0usize;
+        for c in 0..sheet.col_count() {
+            let has_hdr = !sheet.columns[c].is_cell_empty(0);
+            let has_data = (1..sheet.row_count.min(200)).any(|r| !sheet.columns[c].is_cell_empty(r));
+            if has_hdr || has_data {
+                used_cols = c + 1;
+            }
+        }
+        let col_n = used_cols.max(1);
+        let group_col = self.selection.anchor.col.min(col_n.saturating_sub(1));
+        let mut target_cols = vec![false; col_n];
+        for c in 0..col_n {
+            if c == group_col {
+                continue;
+            }
+            let has_num = (1..sheet.row_count.min(200)).any(|r| sheet.columns[c].get_numeric(r).is_some());
+            if has_num {
+                target_cols[c] = true;
+            }
+        }
+        if !target_cols.iter().any(|&b| b) && col_n > 1 {
+            target_cols[col_n - 1] = true;
+        }
+        self.subtotal_dialog.group_col = group_col;
+        self.subtotal_dialog.agg_func_code = 9;
+        self.subtotal_dialog.target_cols = target_cols;
+        self.subtotal_dialog.replace_existing = true;
+        self.subtotal_dialog.error_msg.clear();
+        self.subtotal_dialog.open = true;
+    }
+
+    /// Alt toplamları uygular ve sayfayı canlı `SUBTOTAL` formülleriyle yeniden hesaplar.
+    pub fn execute_apply_subtotals(&mut self) -> Result<usize, String> {
+        let s_idx = self.wb.active_sheet;
+        let targets: Vec<usize> = self
+            .subtotal_dialog
+            .target_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| if on { Some(i) } else { None })
+            .collect();
+        let count = anvilgrid_core::apply_subtotals(
+            &mut self.wb,
+            s_idx,
+            self.subtotal_dialog.group_col,
+            self.subtotal_dialog.agg_func_code,
+            &targets,
+            self.subtotal_dialog.replace_existing,
+        )?;
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!("Alt Toplam uygulandı: {} özet satırı eklendi", count);
+        Ok(count)
+    }
+
+    /// Sayfadaki tüm alt toplam satırlarını kaldırır ve formülleri yeniden hesaplar.
+    pub fn execute_remove_subtotals(&mut self) -> usize {
+        let s_idx = self.wb.active_sheet;
+        let removed = anvilgrid_core::remove_subtotals(&mut self.wb, s_idx);
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = if removed > 0 {
+            format!("{} alt toplam satırı kaldırıldı", removed)
+        } else {
+            "Kaldırılacak alt toplam satırı bulunamadı".to_string()
+        };
+        removed
     }
 }
 

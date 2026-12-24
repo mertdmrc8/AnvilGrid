@@ -254,8 +254,10 @@ pub struct Sheet {
     pub comments: AHashMap<(u32, u32), String>,
     /// Hücre köprüleri (`https://...` veya dahili `#Sayfa2!A1`).
     pub hyperlinks: AHashMap<(u32, u32), String>,
-    /// Sayfa sekmesi rengi (Excel Tab Color).
+    /// Sayfa sekmesi rengi (Tab Color).
     pub tab_color: Option<ColorRgb>,
+    /// Sayfa gizli mi (`state="hidden"`).
+    pub hidden: bool,
     pub charts: Vec<ChartSpec>,
     /// Sayfa Düzeni & Baskı ayarları (Dikey/Yatay, A4/A3/Letter, Kenar Boşlukları, Yazdırma Alanı).
     pub page_setup: PageSetup,
@@ -310,6 +312,7 @@ impl Sheet {
             comments: AHashMap::new(),
             hyperlinks: AHashMap::new(),
             tab_color: None,
+            hidden: false,
             charts: Vec::new(),
             page_setup: PageSetup::default(),
             row_groups: Vec::new(),
@@ -444,6 +447,7 @@ impl Sheet {
             || !self.images.is_empty()
             || self.protected
             || self.tab_color.is_some()
+            || self.hidden
             || self.freeze_rows > 0
             || self.freeze_cols > 0
             || self.filter.enabled
@@ -1230,12 +1234,53 @@ impl Workbook {
         removed
     }
 
+    /// Görünür (gizli olmayan) sayfa sayısını döndürür.
+    pub fn visible_sheet_count(&self) -> usize {
+        self.sheets.iter().filter(|s| !s.hidden).count()
+    }
+
+    /// Gizli sayfaların indekslerini döndürür.
+    pub fn hidden_sheet_indices(&self) -> Vec<usize> {
+        self.sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| if s.hidden { Some(i) } else { None })
+            .collect()
+    }
+
+    /// Belirtilen sayfayı gizler (en az 1 görünür sayfa kalmalıdır).
+    pub fn hide_sheet(&mut self, idx: usize) -> bool {
+        if idx >= self.sheets.len() || self.sheets[idx].hidden || self.visible_sheet_count() <= 1 {
+            return false;
+        }
+        self.sheets[idx].hidden = true;
+        if self.active_sheet == idx {
+            if let Some(first_vis) = self.sheets.iter().position(|s| !s.hidden) {
+                self.active_sheet = first_vis;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Gizli bir sayfayı yeniden görünür yapar ve aktif sayfa olarak seçer.
+    pub fn unhide_sheet(&mut self, idx: usize) -> bool {
+        if idx >= self.sheets.len() || !self.sheets[idx].hidden {
+            return false;
+        }
+        self.sheets[idx].hidden = false;
+        self.active_sheet = idx;
+        self.dirty = true;
+        true
+    }
+
     /// Belirtilen sayfayı kopyalar ve hemen yanına benzersiz bir isimle ekler.
     pub fn duplicate_sheet(&mut self, idx: usize) -> Option<usize> {
         if idx >= self.sheets.len() {
             return None;
         }
         let mut copy = self.sheets[idx].clone();
+        copy.hidden = false;
         let base = copy.name.clone();
         let mut n = 2usize;
         let mut cand = format!("{} ({})", base, n);
@@ -1248,6 +1293,7 @@ impl Workbook {
         self.sheets.insert(new_idx, copy);
         self.undo_stack.remap_on_sheet_inserted(new_idx);
         self.active_sheet = new_idx;
+        self.bump_formula_version();
         self.dirty = true;
         Some(new_idx)
     }
@@ -1263,20 +1309,29 @@ impl Workbook {
         self.sheets.insert(dest, s);
         self.undo_stack.remap_on_sheet_moved(idx, dest);
         self.active_sheet = dest;
+        self.bump_formula_version();
         self.dirty = true;
         Some(dest)
     }
 
-    /// Belirtilen sayfayı siler (en az 1 sayfa kalır).
+    /// Belirtilen sayfayı siler (en az 1 görünür sayfa kalır).
     pub fn delete_sheet(&mut self, idx: usize) -> bool {
         if self.sheets.len() <= 1 || idx >= self.sheets.len() {
             return false;
         }
+        if !self.sheets[idx].hidden && self.visible_sheet_count() <= 1 {
+            return false;
+        }
         self.sheets.remove(idx);
         self.undo_stack.remap_on_sheet_deleted(idx);
-        if self.active_sheet >= self.sheets.len() {
-            self.active_sheet = self.sheets.len() - 1;
+        if self.active_sheet >= self.sheets.len() || self.sheets[self.active_sheet].hidden {
+            self.active_sheet = self
+                .sheets
+                .iter()
+                .position(|s| !s.hidden)
+                .unwrap_or(self.sheets.len().saturating_sub(1));
         }
+        self.bump_formula_version();
         self.dirty = true;
         true
     }
@@ -1304,6 +1359,7 @@ impl Workbook {
         sheet.ensure_dimensions(100, 26);
         self.sheets.push(sheet);
         self.active_sheet = self.sheets.len() - 1;
+        self.bump_formula_version();
         self.dirty = true;
         self.active_sheet
     }

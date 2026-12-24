@@ -1998,7 +1998,11 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                             .zip(state.formula_popup_rect)
                             .map(|(p, r)| r.contains(p))
                             .unwrap_or(false);
-                        if !over_popup && !resp.has_focus() {
+                        let over_tabs = ptr
+                            .zip(state.last_sheet_tab_bar_rect)
+                            .map(|(p, r)| r.contains(p))
+                            .unwrap_or(false);
+                        if !over_popup && !over_tabs && !resp.has_focus() {
                             resp.request_focus();
                         }
                     }
@@ -2049,12 +2053,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         state.selection.set_single(anchor.row, next_c);
                         state.sync_formula_bar_from_selection();
                     } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        state.editing = false;
-                        state.formula_bar_focused = false;
-                        state.formula_pick_range = None;
-                        state.formula_picking_drag = false;
-                        state.formula_popup_rect = None;
-                        state.sync_formula_bar_from_selection();
+                        state.cancel_edit();
                     }
                 });
         }
@@ -3334,6 +3333,20 @@ fn handle_grid_keyboard(
         state.context_menu = None;
         state.command_palette_open = true;
         state.command_palette_query.clear();
+        return;
+    }
+    // Ctrl+Shift+G : Hızlı Sayfa Seçici (Quick Sheet Switcher)
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::G)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
+        state.sheet_picker_open = !state.sheet_picker_open;
+        state.sheet_picker_query.clear();
+        return;
+    }
+    // Ctrl+Shift+U : Çok Satırlı Formül Çubuğunu Genişlet / Daralt
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
+        state.formula_bar_expanded = !state.formula_bar_expanded;
         return;
     }
     // Ctrl+T : Tablo Olarak Biçimlendir

@@ -69,6 +69,18 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
             state.col_summary_dialog.open = false;
             closed_any = true;
         }
+        if state.subtotal_dialog.open {
+            state.subtotal_dialog.open = false;
+            closed_any = true;
+        }
+        if state.sheet_picker_open {
+            state.sheet_picker_open = false;
+            closed_any = true;
+        }
+        if state.unhide_sheets_modal_open {
+            state.unhide_sheets_modal_open = false;
+            closed_any = true;
+        }
         if state.custom_numfmt_dialog.open {
             state.custom_numfmt_dialog.open = false;
             closed_any = true;
@@ -126,6 +138,9 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_text_to_cols_dialog(ctx, state);
     draw_remove_dups_dialog(ctx, state);
     draw_col_summary_dialog(ctx, state);
+    draw_subtotal_dialog(ctx, state);
+    draw_sheet_picker_popup(ctx, state);
+    draw_unhide_sheets_dialog(ctx, state);
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
     draw_shortcuts_dialog(ctx, state);
@@ -6306,6 +6321,430 @@ fn draw_data_table_dialog(ctx: &egui::Context, state: &mut AppState) {
             Err(e) => {
                 state.data_table_dialog.error_msg = e;
             }
+        }
+    }
+}
+
+// ==================== v9.0.0: VERİ ALT TOPLAM, HIZLI SAYFA SEÇİCİ & GİZLİ SAYFALAR ====================
+
+fn draw_subtotal_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.subtotal_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let s_idx = state.wb.active_sheet;
+    let col_n = state.subtotal_dialog.target_cols.len().max(1);
+
+    let mut col_labels: Vec<String> = Vec::with_capacity(col_n);
+    let mut buf = String::with_capacity(64);
+    for c in 0..col_n {
+        let letters = col_index_to_letters(c);
+        buf.clear();
+        if c < state.wb.sheets[s_idx].col_count() && state.wb.sheets[s_idx].row_count > 0 {
+            state.wb.sheets[s_idx].format_cell_into(
+                0,
+                c,
+                &state.wb.string_pool,
+                &state.wb.style_table,
+                &mut buf,
+            );
+        }
+        let hdr = buf.trim();
+        if hdr.is_empty() {
+            col_labels.push(format!("Sütun {}", letters));
+        } else {
+            col_labels.push(format!("{} — {}", letters, hdr));
+        }
+    }
+
+    const AGG_OPTIONS: [(u8, &str); 5] = [
+        (9, "Toplam"),
+        (1, "Ortalama"),
+        (3, "Say"),
+        (5, "Min"),
+        (4, "Maks"),
+    ];
+
+    let mut open = true;
+    let mut apply_now = false;
+    let mut remove_now = false;
+
+    egui::Window::new("Alt Toplam")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(420.0, 350.0))
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Ardışık grupların her değişiminde canlı SUBTOTAL özet satırı ve Genel Toplam ekler.")
+                    .color(pal.text_muted),
+            );
+            ui.add_space(8.0);
+
+            // 1. Her değişiklikte sütunu
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Her değişiklikte:").font(bold_font(12.0)));
+                let cur_lbl = col_labels
+                    .get(state.subtotal_dialog.group_col)
+                    .cloned()
+                    .unwrap_or_else(|| "Sütun A".to_string());
+                egui::ComboBox::from_id_salt("subtotal_group_col_combo")
+                    .selected_text(cur_lbl)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for (c, lbl) in col_labels.iter().enumerate() {
+                            let resp = ui.selectable_value(
+                                &mut state.subtotal_dialog.group_col,
+                                c,
+                                lbl.as_str(),
+                            );
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // 2. Fonksiyon Kullan
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fonksiyon Kullan:").font(bold_font(12.0)));
+                let cur_fn = AGG_OPTIONS
+                    .iter()
+                    .find(|&&(code, _)| code == state.subtotal_dialog.agg_func_code)
+                    .map(|&(_, name)| name)
+                    .unwrap_or("Toplam");
+                egui::ComboBox::from_id_salt("subtotal_agg_func_combo")
+                    .selected_text(cur_fn)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(code, name) in &AGG_OPTIONS {
+                            let resp = ui.selectable_value(
+                                &mut state.subtotal_dialog.agg_func_code,
+                                code,
+                                name,
+                            );
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Alt toplam eklenecek sütunlar:").font(bold_font(12.0)));
+            ui.add_space(2.0);
+            egui::Frame::new()
+                .fill(pal.tab_bar_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("subtotal_target_cols_scroll")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            for (c, lbl) in col_labels.iter().enumerate() {
+                                if let Some(flag) = state.subtotal_dialog.target_cols.get_mut(c) {
+                                    let resp = ui.checkbox(flag, lbl.as_str());
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                            }
+                        });
+                });
+
+            ui.add_space(6.0);
+            let repl_resp = ui.checkbox(
+                &mut state.subtotal_dialog.replace_existing,
+                "Var olan alt toplamları değiştir",
+            );
+            if repl_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            if !state.subtotal_dialog.error_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&state.subtotal_dialog.error_msg).color(pal.danger_red),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if fluent_danger_btn(ui, &pal, "Alt Toplamları Kaldır").clicked() {
+                    remove_now = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_primary_btn(ui, &pal, "Alt Toplamları Uygula").clicked() {
+                        apply_now = true;
+                    }
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        state.subtotal_dialog.open = false;
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.subtotal_dialog.open = false;
+    }
+    if remove_now {
+        let _ = state.execute_remove_subtotals();
+        state.subtotal_dialog.error_msg.clear();
+        state.subtotal_dialog.open = false;
+    } else if apply_now {
+        match state.execute_apply_subtotals() {
+            Ok(_) => {
+                state.subtotal_dialog.error_msg.clear();
+                state.subtotal_dialog.open = false;
+            }
+            Err(e) => {
+                state.subtotal_dialog.error_msg = e;
+            }
+        }
+    }
+}
+
+fn draw_sheet_picker_popup(ctx: &egui::Context, state: &mut AppState) {
+    if !state.sheet_picker_open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    let mut pick_idx: Option<usize> = None;
+
+    egui::Window::new("Hızlı Sayfa Seçici")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -58.0))
+        .fixed_size(egui::vec2(350.0, 320.0))
+        .show(ctx, |ui| {
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.sheet_picker_query)
+                    .desired_width(ui.available_width())
+                    .hint_text("Sayfa ara... (Ctrl+Shift+G)"),
+            );
+            if state.sheet_picker_query.is_empty() && !search_resp.has_focus() {
+                search_resp.request_focus();
+            }
+
+            let q_low = state.sheet_picker_query.trim().to_lowercase();
+            let matching: Vec<(usize, String, Option<ColorRgb>, usize, bool)> = state
+                .wb
+                .sheets
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| q_low.is_empty() || s.name.to_lowercase().contains(&q_low))
+                .map(|(i, s)| (i, s.name.clone(), s.tab_color, s.row_count, s.hidden))
+                .collect();
+
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(&(first_i, _, _, _, _)) = matching.first() {
+                    pick_idx = Some(first_i);
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} / {} sayfa gösteriliyor",
+                    matching.len(),
+                    state.wb.sheets.len()
+                ))
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("sheet_picker_list_scroll")
+                .max_height(235.0)
+                .show(ui, |ui| {
+                    for (idx, name, tab_color, rows, is_hidden) in &matching {
+                        let is_active = *idx == state.wb.active_sheet;
+                        let (r, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 26.0),
+                            egui::Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if is_active {
+                            ui.painter().rect_filled(
+                                r,
+                                egui::CornerRadius::same(5),
+                                pal.btn_active_bg,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                egui::CornerRadius::same(5),
+                                pal.btn_hover_bg,
+                            );
+                        }
+
+                        // Renkli sekme noktası
+                        let dot_col = tab_color
+                            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                            .unwrap_or(if is_active {
+                                pal.excel_green_bright
+                            } else {
+                                pal.text_muted
+                            });
+                        ui.painter().circle_filled(
+                            egui::Pos2::new(r.min.x + 12.0, r.center().y),
+                            4.5,
+                            dot_col,
+                        );
+
+                        let label_txt = if *is_hidden {
+                            format!("{} (Gizli)", name)
+                        } else {
+                            name.clone()
+                        };
+                        ui.painter().text(
+                            egui::Pos2::new(r.min.x + 24.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label_txt,
+                            if is_active {
+                                bold_font(12.0)
+                            } else {
+                                crate::theme::regular_font(12.0)
+                            },
+                            if is_active {
+                                pal.excel_green_bright
+                            } else if *is_hidden {
+                                pal.text_muted
+                            } else {
+                                pal.text_primary
+                            },
+                        );
+
+                        let row_txt = format!("{} satır", rows);
+                        ui.painter().text(
+                            egui::Pos2::new(r.max.x - 8.0, r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            row_txt,
+                            crate::theme::regular_font(10.5),
+                            pal.text_muted,
+                        );
+
+                        if resp.clicked() {
+                            pick_idx = Some(*idx);
+                        }
+                    }
+                });
+        });
+
+    if !open {
+        state.sheet_picker_open = false;
+    }
+    if let Some(idx) = pick_idx {
+        state.sheet_picker_open = false;
+        state.sheet_picker_query.clear();
+        state.switch_sheet_preserving_formula(idx);
+    }
+}
+
+fn draw_unhide_sheets_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.unhide_sheets_modal_open {
+        return;
+    }
+    let pal = state.palette();
+    let hidden: Vec<(usize, String, Option<ColorRgb>)> = state
+        .wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.hidden)
+        .map(|(i, s)| (i, s.name.clone(), s.tab_color))
+        .collect();
+
+    let mut open = true;
+    let mut unhide_one: Option<usize> = None;
+    let mut unhide_all = false;
+
+    egui::Window::new("Gizli Sayfaları Göster")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(340.0, 240.0))
+        .show(ctx, |ui| {
+            if hidden.is_empty() {
+                ui.label(RichText::new("Gizli sayfa bulunmuyor.").color(pal.text_muted));
+            } else {
+                ui.label(
+                    RichText::new("Yeniden görünür yapmak istediğiniz sayfayı seçin:")
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("unhide_sheets_scroll")
+                    .max_height(145.0)
+                    .show(ui, |ui| {
+                        for (idx, name, tab_col) in &hidden {
+                            ui.horizontal(|ui| {
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::hover());
+                                let dc = tab_col
+                                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                                    .unwrap_or(pal.text_muted);
+                                ui.painter().circle_filled(dot_r.center(), 4.5, dc);
+                                ui.label(RichText::new(name).font(bold_font(12.0)));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if fluent_primary_btn(ui, &pal, "Göster").clicked() {
+                                            unhide_one = Some(*idx);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !hidden.is_empty() && fluent_secondary_btn(ui, &pal, "Tümünü Göster").clicked() {
+                    unhide_all = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
+                        state.unhide_sheets_modal_open = false;
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.unhide_sheets_modal_open = false;
+    }
+    if unhide_all {
+        let count = hidden.len();
+        for (idx, _, _) in hidden {
+            state.wb.unhide_sheet(idx);
+        }
+        state.sync_formula_bar_from_selection();
+        state.status_message = format!("{} gizli sayfa gösterildi", count);
+        state.unhide_sheets_modal_open = false;
+    } else if let Some(idx) = unhide_one {
+        let sname = state.wb.sheets[idx].name.clone();
+        state.wb.unhide_sheet(idx);
+        state.sync_formula_bar_from_selection();
+        state.status_message = format!("Sayfa görünür yapıldı: {}", sname);
+        if state.wb.hidden_sheet_indices().is_empty() {
+            state.unhide_sheets_modal_open = false;
         }
     }
 }

@@ -120,9 +120,16 @@ impl CachedFormulaGraph {
                     }
                 }
                 for rr in &deps.ranges {
-                    if let Some(ts) = resolve_sheet_by_name(wb, rr.sheet.as_deref(), s_idx) {
-                        if ts < range_dependents_by_sheet.len() {
-                            range_dependents_by_sheet[ts].push((rr.r0, rr.r1, rr.c0, rr.c1, addr));
+                    if let Some((s0, s1)) = resolve_sheet_range(
+                        wb,
+                        rr.sheet.as_deref(),
+                        rr.sheet_end.as_deref(),
+                        s_idx,
+                    ) {
+                        for ts in s0..=s1 {
+                            if ts < range_dependents_by_sheet.len() {
+                                range_dependents_by_sheet[ts].push((rr.r0, rr.r1, rr.c0, rr.c1, addr));
+                            }
                         }
                     }
                 }
@@ -463,6 +470,21 @@ fn resolve_sheet_by_name(wb: &Workbook, name: Option<&str>, default_idx: usize) 
     }
 }
 
+fn resolve_sheet_range(
+    wb: &Workbook,
+    start: Option<&str>,
+    end: Option<&str>,
+    default_idx: usize,
+) -> Option<(usize, usize)> {
+    let s0 = resolve_sheet_by_name(wb, start, default_idx)?;
+    if let Some(end_name) = end {
+        let s1 = resolve_sheet_by_name(wb, Some(end_name), default_idx)?;
+        Some((s0.min(s1), s0.max(s1)))
+    } else {
+        Some((s0, s0))
+    }
+}
+
 fn references_sheet(
     wb: &Workbook,
     owner_sheet: usize,
@@ -477,8 +499,10 @@ fn references_sheet(
         }
     }
     for rr in &deps.ranges {
-        if let Some(s) = resolve_sheet_by_name(wb, rr.sheet.as_deref(), owner_sheet) {
-            if s == target_sheet {
+        if let Some((s0, s1)) =
+            resolve_sheet_range(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), owner_sheet)
+        {
+            if target_sheet >= s0 && target_sheet <= s1 {
                 return true;
             }
         }

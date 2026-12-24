@@ -1162,3 +1162,255 @@ pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize)
     }
     Ok(filled)
 }
+
+// ======================= v9.0.0: VERİ ALT TOPLAM (DATA SUBTOTALS) =======================
+
+/// Alt toplam işlev kodunun Türkçe özet etiketini döndürür.
+pub fn subtotal_func_label(agg_func_code: u8) -> Result<&'static str, String> {
+    let base = if agg_func_code >= 100 {
+        agg_func_code - 100
+    } else {
+        agg_func_code
+    };
+    match base {
+        9 => Ok("Toplam"),
+        1 => Ok("Ortalama"),
+        2 | 3 => Ok("Say"),
+        5 => Ok("Min"),
+        4 => Ok("Maks"),
+        6 => Ok("Çarpım"),
+        _ => Err(format!("Desteklenmeyen Alt Toplam işlev kodu: {}", agg_func_code)),
+    }
+}
+
+/// Sayfadaki mevcut tüm `=SUBTOTAL(...)` alt toplam özet satırlarını kaldırır.
+/// Silinen özet satır sayısını döndürür.
+pub fn remove_subtotals(wb: &mut Workbook, sheet_idx: usize) -> usize {
+    if sheet_idx >= wb.sheets.len() {
+        return 0;
+    }
+    let row_count = wb.sheets[sheet_idx].row_count;
+    if row_count <= 1 {
+        return 0;
+    }
+    let mut subtotal_rows: AHashSet<usize> = AHashSet::new();
+    for (&(r, _c), formula) in &wb.sheets[sheet_idx].formulas {
+        if r >= 1 {
+            let trimmed = formula.trim().to_ascii_uppercase();
+            if trimmed.starts_with("=SUBTOTAL(") || trimmed.starts_with("=ALTTOPLAM(") {
+                subtotal_rows.insert(r as usize);
+            }
+        }
+    }
+    if subtotal_rows.is_empty() {
+        return 0;
+    }
+    let mut keep = crate::bitmask::BitMask::new_all_true(row_count);
+    for &r in &subtotal_rows {
+        if r < row_count {
+            keep.set(r, false);
+        }
+    }
+    let removed = wb.sheets[sheet_idx].compact_by_keep_mask(&keep);
+    if removed > 0 {
+        wb.sheets[sheet_idx].row_groups.clear();
+        wb.sheets[sheet_idx].hidden_rows.clear();
+        wb.sheets[sheet_idx].finalize_dimensions();
+        if wb.sheets[sheet_idx].filter.has_active_rules() {
+            wb.recompute_filter(sheet_idx);
+        }
+        wb.bump_formula_version();
+        wb.dirty = true;
+    }
+    removed
+}
+
+/// `Veri → Alt Toplam`: `group_col` sütunundaki ardışık grupların her değişiminde
+/// kalın stilli özet satırı (`"<Grup> Toplam"` / `"<Grup> Ortalama"` / vb.) ve canlı
+/// `=SUBTOTAL(code, C2:C5)` formülleri ekler; en alta kalın `"Genel Toplam"` (veya ilgili işlev)
+/// satırı yerleştirir. Eklenen toplam özet satırı sayısını döndürür.
+pub fn apply_subtotals(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    group_col: usize,
+    agg_func_code: u8,
+    target_cols: &[usize],
+    replace_existing: bool,
+) -> Result<usize, String> {
+    if sheet_idx >= wb.sheets.len() {
+        return Err("Geçersiz sayfa indeksi".to_string());
+    }
+    let suffix = subtotal_func_label(agg_func_code)?;
+    let mut cols: Vec<usize> = target_cols.to_vec();
+    cols.sort_unstable();
+    cols.dedup();
+    if cols.is_empty() {
+        return Err("En az bir hedef sütun seçilmelidir".to_string());
+    }
+
+    if replace_existing {
+        let _ = remove_subtotals(wb, sheet_idx);
+    }
+
+    let max_needed_col = cols.iter().copied().max().unwrap_or(0).max(group_col);
+    wb.sheets[sheet_idx].ensure_dimensions(2, max_needed_col + 1);
+    wb.sheets[sheet_idx].finalize_dimensions();
+
+    // Başlık satırı (satır 0) hariç son dolu veri satırını bul
+    let row_count = wb.sheets[sheet_idx].row_count;
+    let col_count = wb.sheets[sheet_idx].col_count();
+    let mut last_data_row = 0usize;
+    for r in 1..row_count {
+        let mut any_non_empty = false;
+        if group_col < col_count && !wb.sheets[sheet_idx].columns[group_col].is_cell_empty(r) {
+            any_non_empty = true;
+        }
+        if !any_non_empty {
+            for &tc in &cols {
+                if tc < col_count && !wb.sheets[sheet_idx].columns[tc].is_cell_empty(r) {
+                    any_non_empty = true;
+                    break;
+                }
+            }
+        }
+        if any_non_empty {
+            last_data_row = r;
+        }
+    }
+    if last_data_row < 1 {
+        return Err("Alt toplam hesaplanacak veri satırı bulunamadı".to_string());
+    }
+
+    // Ardışık grupları topla: `(grup_etiketi, başlangıç_satırı, bitiş_satırı)`
+    let mut groups: Vec<(String, usize, usize)> = Vec::new();
+    let mut buf = String::with_capacity(64);
+    let mut cur_label: Option<String> = None;
+    let mut cur_start = 1usize;
+
+    for r in 1..=last_data_row {
+        wb.sheets[sheet_idx].format_cell_into(
+            r,
+            group_col,
+            &wb.string_pool,
+            &wb.style_table,
+            &mut buf,
+        );
+        let key = buf.trim().to_string();
+        match &cur_label {
+            None => {
+                cur_label = Some(key);
+                cur_start = r;
+            }
+            Some(prev) if prev == &key => {}
+            Some(prev) => {
+                groups.push((prev.clone(), cur_start, r - 1));
+                cur_label = Some(key);
+                cur_start = r;
+            }
+        }
+    }
+    if let Some(prev) = cur_label {
+        groups.push((prev, cur_start, last_data_row));
+    }
+    if groups.is_empty() {
+        return Err("Gruplanacak veri bulunamadı".to_string());
+    }
+
+    // Özet satırı ve Genel Toplam satırı stilleri
+    let mut sub_style = CellStyle::default();
+    sub_style.bold = true;
+    sub_style.bg_color = Some(ColorRgb::new(237, 244, 240));
+    sub_style.borders.top = BorderLine::Thin;
+    sub_style.borders.bottom = BorderLine::Thin;
+    let sub_sid = wb.style_table.intern(sub_style);
+
+    let mut grand_style = CellStyle::default();
+    grand_style.bold = true;
+    grand_style.bg_color = Some(ColorRgb::new(220, 236, 227));
+    grand_style.borders.top = BorderLine::Medium;
+    grand_style.borders.bottom = BorderLine::Double;
+    let grand_sid = wb.style_table.intern(grand_style);
+
+    // Tablo genişliği (stil boyanacak son sütun)
+    let mut style_end_col = max_needed_col;
+    for c in 0..col_count {
+        if !wb.sheets[sheet_idx].columns[c].is_cell_empty(0) {
+            style_end_col = style_end_col.max(c);
+        }
+    }
+
+    let mut inserted = 0usize;
+    for (label, orig_start, orig_end) in groups {
+        let cur_start = orig_start + inserted;
+        let cur_end = orig_end + inserted;
+        let insert_pos = cur_end + 1;
+
+        wb.sheets[sheet_idx].insert_empty_row(insert_pos);
+        let display_group = if label.is_empty() {
+            "(Boş)".to_string()
+        } else {
+            label
+        };
+        let row_label = format!("{} {}", display_group, suffix);
+        wb.sheets[sheet_idx].set_cell_raw(
+            insert_pos,
+            group_col,
+            CellValue::Text(row_label),
+            &mut wb.string_pool,
+        );
+        for c in 0..=style_end_col {
+            wb.sheets[sheet_idx].set_style_id(insert_pos, c, sub_sid);
+        }
+        for &tc in &cols {
+            let col_l = crate::column::col_index_to_letters(tc);
+            let formula = format!(
+                "=SUBTOTAL({}, {}{}:{}{})",
+                agg_func_code,
+                col_l,
+                cur_start + 1,
+                col_l,
+                cur_end + 1
+            );
+            wb.sheets[sheet_idx]
+                .formulas
+                .insert((insert_pos as u32, tc as u32), formula);
+        }
+        wb.sheets[sheet_idx].group_rows(cur_start, cur_end);
+        inserted += 1;
+    }
+
+    // En alta Genel Toplam / Genel Özet satırı
+    let grand_pos = last_data_row + inserted + 1;
+    wb.sheets[sheet_idx].insert_empty_row(grand_pos);
+    let grand_label = format!("Genel {}", suffix);
+    wb.sheets[sheet_idx].set_cell_raw(
+        grand_pos,
+        group_col,
+        CellValue::Text(grand_label),
+        &mut wb.string_pool,
+    );
+    for c in 0..=style_end_col {
+        wb.sheets[sheet_idx].set_style_id(grand_pos, c, grand_sid);
+    }
+    for &tc in &cols {
+        let col_l = crate::column::col_index_to_letters(tc);
+        // Satır 2..=grand_pos (1-tabanlı: ilk veri satırından son grup özetine kadar;
+        // SUBTOTAL iç içe SUBTOTAL hücrelerini otomatik atladığı için çift sayım olmaz!)
+        let formula = format!(
+            "=SUBTOTAL({}, {}2:{}{})",
+            agg_func_code, col_l, col_l, grand_pos
+        );
+        wb.sheets[sheet_idx]
+            .formulas
+            .insert((grand_pos as u32, tc as u32), formula);
+    }
+    inserted += 1;
+
+    wb.sheets[sheet_idx].finalize_dimensions();
+    if wb.sheets[sheet_idx].filter.has_active_rules() {
+        wb.recompute_filter(sheet_idx);
+    }
+    wb.bump_formula_version();
+    wb.dirty = true;
+    Ok(inserted)
+}

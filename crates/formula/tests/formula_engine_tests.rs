@@ -452,3 +452,121 @@ fn test_v880_dynamic_array_spill_formulas_and_collision() {
     FormulaEngine::set_formula_cell(&mut wb, 0, 0, 4, "=SEQUENCE(1, 2, 10, 5)");
     assert_eq!(num_val(&wb, 0, 2, 4), 25.0);
 }
+
+#[test]
+fn test_v900_3d_cross_sheet_formulas() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Ocak");
+    wb.sheets.push(Sheet::new("Subat"));
+    wb.sheets.push(Sheet::new("Mart"));
+    wb.sheets.push(Sheet::new("Ozet"));
+    for s in 0..4 {
+        wb.sheets[s].ensure_dimensions(20, 8);
+    }
+
+    // Ocak, Subat, Mart sayfalarının B2 ve C2:C4 hücrelerine veriler koy
+    // B2: 10, 20, 30 (toplam=60, ort=20, min=10, max=30, carpim=6000, count=3)
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(20), &mut wb.string_pool);
+    wb.sheets[2].set_cell_raw(1, 1, CellValue::Int(30), &mut wb.string_pool);
+
+    // C2:C4 (satır 1..=3, sütun 2): her sayfada 2 sayı + 1 metin (COUNTA=9, COUNT=6)
+    wb.sheets[0].set_cell_raw(1, 2, CellValue::Int(100), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 2, CellValue::Int(200), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 2, CellValue::Text("Not1".into()), &mut wb.string_pool);
+
+    wb.sheets[1].set_cell_raw(1, 2, CellValue::Int(300), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(2, 2, CellValue::Int(400), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(3, 2, CellValue::Text("Not2".into()), &mut wb.string_pool);
+
+    wb.sheets[2].set_cell_raw(1, 2, CellValue::Int(500), &mut wb.string_pool);
+    wb.sheets[2].set_cell_raw(2, 2, CellValue::Int(600), &mut wb.string_pool);
+    wb.sheets[2].set_cell_raw(3, 2, CellValue::Text("Not3".into()), &mut wb.string_pool);
+
+    // 1. Tüm toplama işlevleri (EN + TR çift dilli!)
+    FormulaEngine::set_formula_cell(&mut wb, 3, 0, 0, "=SUM(Ocak:Mart!B2)");
+    assert_eq!(num_val(&wb, 3, 0, 0), 60.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 1, 0, "=TOPLA(Ocak:Mart!C2:C4)");
+    assert_eq!(num_val(&wb, 3, 1, 0), 2100.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 2, 0, "=ORTALAMA(Ocak:Mart!B2)");
+    assert_eq!(num_val(&wb, 3, 2, 0), 20.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 3, 0, "=BAĞ_DEĞ_SAY(Ocak:Mart!C2:C4)");
+    assert_eq!(num_val(&wb, 3, 3, 0), 6.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 4, 0, "=BAĞ_DEĞ_DOLU_SAY(Ocak:Mart!C2:C4)");
+    assert_eq!(num_val(&wb, 3, 4, 0), 9.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 5, 0, "=MİN(Ocak:Mart!B2)");
+    assert_eq!(num_val(&wb, 3, 5, 0), 10.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 6, 0, "=MAKS(Ocak:Mart!B2)");
+    assert_eq!(num_val(&wb, 3, 6, 0), 30.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 7, 0, "=ÇARPIM(Ocak:Mart!B2)");
+    assert_eq!(num_val(&wb, 3, 7, 0), 6000.0);
+
+    // 2. Artımlı DAG bağımlılık testi: ortadaki sayfa (Subat!B2) değişince Ozet'teki TÜM 3B formüller otomatik güncellenmeli!
+    wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(50), &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 1, 1, 1);
+    assert_eq!(num_val(&wb, 3, 0, 0), 90.0); // 10 + 50 + 30
+    assert_eq!(num_val(&wb, 3, 2, 0), 30.0); // (10+50+30)/3
+    assert_eq!(num_val(&wb, 3, 6, 0), 50.0); // MAX = 50
+    assert_eq!(num_val(&wb, 3, 7, 0), 15000.0); // 10*50*30
+
+    // 3. Boşluklu tırnaklı sayfa adları: 'Ocak 2026':'Mart 2026'!B2 ve 'Ocak 2026:Mart 2026'!B2:C2
+    wb.sheets[0].name = "Ocak 2026".to_string();
+    wb.sheets[1].name = "Şubat 2026".to_string();
+    wb.sheets[2].name = "Mart 2026".to_string();
+    wb.bump_formula_version();
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 0, 1, "=SUM('Ocak 2026':'Mart 2026'!B2)");
+    assert_eq!(num_val(&wb, 3, 0, 1), 90.0);
+
+    FormulaEngine::set_formula_cell(&mut wb, 3, 1, 1, "=TOPLA('Ocak 2026:Mart 2026'!B2:C2)");
+    assert_eq!(num_val(&wb, 3, 1, 1), 90.0 + 100.0 + 300.0 + 500.0);
+
+    // Ortadaki boşluklu sayfa değişince DAG güncellemesi
+    wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(20), &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 1, 1, 1);
+    assert_eq!(num_val(&wb, 3, 0, 1), 60.0);
+
+    // 4. Olmayan sayfa adı → #REF!
+    let err = FormulaEngine::set_formula_cell(&mut wb, 3, 2, 1, "=SUM('Ocak 2026':Nisan!B2)");
+    assert_eq!(err, CellValue::Error("#REF!".to_string()));
+
+    // 5. Veri Alt Toplam (apply_subtotals + nested SUBTOTAL çift sayım koruması + remove_subtotals)
+    let sub_idx = wb.add_sheet(Some("Satislar".to_string()));
+    wb.sheets[sub_idx].set_cell_raw(0, 0, CellValue::Text("Bolge".into()), &mut wb.string_pool);
+    wb.sheets[sub_idx].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+    let data = [
+        ("Marmara", 100i64),
+        ("Marmara", 250),
+        ("Ege", 400),
+        ("Ege", 150),
+    ];
+    for (i, (reg, val)) in data.iter().enumerate() {
+        wb.sheets[sub_idx].set_cell_raw(i + 1, 0, CellValue::Text((*reg).into()), &mut wb.string_pool);
+        wb.sheets[sub_idx].set_cell_raw(i + 1, 1, CellValue::Int(*val), &mut wb.string_pool);
+    }
+    let inserted = anvilgrid_core::apply_subtotals(&mut wb, sub_idx, 0, 9, &[1], true)
+        .expect("Alt toplamlar eklenmeli");
+    assert_eq!(inserted, 3); // Marmara Toplam + Ege Toplam + Genel Toplam
+    FormulaEngine::recalculate_all(&mut wb);
+
+    // Satır 3: Marmara Toplam = 350, Satır 6: Ege Toplam = 550, Satır 7: Genel Toplam = 900 (ASLA 1800 değil!)
+    assert_eq!(wb.sheets[sub_idx].get_cell(3, 0, &wb.string_pool), CellValue::Text("Marmara Toplam".into()));
+    assert_eq!(num_val(&wb, sub_idx, 3, 1), 350.0);
+    assert_eq!(wb.sheets[sub_idx].get_cell(6, 0, &wb.string_pool), CellValue::Text("Ege Toplam".into()));
+    assert_eq!(num_val(&wb, sub_idx, 6, 1), 550.0);
+    assert_eq!(wb.sheets[sub_idx].get_cell(7, 0, &wb.string_pool), CellValue::Text("Genel Toplam".into()));
+    assert_eq!(num_val(&wb, sub_idx, 7, 1), 900.0);
+
+    // Alt toplamları kaldırınca özgün 4 veri satırı + 1 başlık kalmalı
+    let removed = anvilgrid_core::remove_subtotals(&mut wb, sub_idx);
+    assert_eq!(removed, 3);
+    assert_eq!(wb.sheets[sub_idx].get_cell(1, 0, &wb.string_pool), CellValue::Text("Marmara".into()));
+    assert_eq!(wb.sheets[sub_idx].get_cell(4, 0, &wb.string_pool), CellValue::Text("Ege".into()));
+}

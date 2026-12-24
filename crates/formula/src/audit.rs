@@ -40,11 +40,13 @@ pub fn trace_precedents(
         }
     }
     for rr in deps.ranges {
-        let s_idx = resolve_sheet(wb, rr.sheet.as_deref(), sheet_idx);
-        // Aralık için sol-üst köşeyi temsil noktası olarak göster (büyük aralıklarda ok karmaşasını önler)
-        let item = (s_idx, rr.r0, rr.c0);
-        if !out.contains(&item) {
-            out.push(item);
+        let (s0, s1) = resolve_sheet_span(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), sheet_idx);
+        for s_idx in s0..=s1 {
+            // Aralık için sol-üst köşeyi temsil noktası olarak göster (büyük aralıklarda ok karmaşasını önler)
+            let item = (s_idx, rr.r0, rr.c0);
+            if !out.contains(&item) {
+                out.push(item);
+            }
         }
     }
     out
@@ -72,7 +74,9 @@ pub fn trace_dependents(
                     && cr.col == target_col
             });
             let hits_range = deps.ranges.iter().any(|rr| {
-                resolve_sheet(wb, rr.sheet.as_deref(), s_idx) == target_sheet
+                let (s0, s1) = resolve_sheet_span(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), s_idx);
+                target_sheet >= s0
+                    && target_sheet <= s1
                     && target_row >= rr.r0
                     && target_row <= rr.r1
                     && target_col >= rr.c0
@@ -244,6 +248,21 @@ fn resolve_sheet(wb: &Workbook, name: Option<&str>, fallback: usize) -> usize {
     }
 }
 
+fn resolve_sheet_span(
+    wb: &Workbook,
+    start: Option<&str>,
+    end: Option<&str>,
+    fallback: usize,
+) -> (usize, usize) {
+    let s0 = resolve_sheet(wb, start, fallback);
+    if let Some(en) = end {
+        let s1 = resolve_sheet(wb, Some(en), s0);
+        (s0.min(s1), s0.max(s1))
+    } else {
+        (s0, s0)
+    }
+}
+
 // ======================= FORMÜL DEĞERLENDİRME (ADIM ADIM) =======================
 
 /// Formül değerlendirme penceresinde gösterilen tekil hücre veya aralık başvurusu.
@@ -340,8 +359,24 @@ pub fn build_formula_eval_trace(
     }
 
     for rr in &deps.ranges {
-        let label = match &rr.sheet {
-            Some(sn) => format!(
+        let label = match (&rr.sheet, &rr.sheet_end) {
+            (Some(s0), Some(s1)) if rr.r0 == rr.r1 && rr.c0 == rr.c1 => format!(
+                "{}:{}!{}{}",
+                s0,
+                s1,
+                col_index_to_letters(rr.c0),
+                rr.r0 + 1
+            ),
+            (Some(s0), Some(s1)) => format!(
+                "{}:{}!{}{}:{}{}",
+                s0,
+                s1,
+                col_index_to_letters(rr.c0),
+                rr.r0 + 1,
+                col_index_to_letters(rr.c1),
+                rr.r1 + 1
+            ),
+            (Some(sn), None) => format!(
                 "{}!{}{}:{}{}",
                 sn,
                 col_index_to_letters(rr.c0),
@@ -349,7 +384,7 @@ pub fn build_formula_eval_trace(
                 col_index_to_letters(rr.c1),
                 rr.r1 + 1
             ),
-            None => format!(
+            _ => format!(
                 "{}{}:{}{}",
                 col_index_to_letters(rr.c0),
                 rr.r0 + 1,

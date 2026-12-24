@@ -30,7 +30,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 let total_w = ui.available_width();
                 let has_stats = state.cached_stats.count > 1;
                 // Sağ blok için güvenli genişlik ayır → sol durum metni dar pencerede `…` ile kesilir, ASLA çakışmaz!
-                let right_reserve = if has_stats { 480.0_f32 } else { 300.0_f32 }.min(total_w * 0.62);
+                let right_reserve = if has_stats { 560.0_f32 } else { 300.0_f32 }.min(total_w * 0.65);
                 let left_max_w = (total_w - right_reserve - 8.0).max(120.0);
 
                 let left_resp = ui.allocate_ui_with_layout(
@@ -185,28 +185,33 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         right_min_x = right_min_x.min(r_ram.rect.min.x);
                     }
 
-                    if state.cached_stats.count > 1 && right_min_x - left_end_x >= 140.0 {
+                    if state.cached_stats.count > 1 && right_min_x - left_end_x >= 115.0 {
                         ui.separator();
-                        let stat_txt = if state.cached_stats.numeric_count > 0 {
-                            if right_min_x - left_end_x >= 240.0 {
-                                format!(
-                                    "Ortalama: {:.2}   Sayı: {}   Toplam: {:.2}",
-                                    state.cached_stats.average,
-                                    state.cached_stats.count,
-                                    state.cached_stats.sum
-                                )
-                            } else {
-                                format!("Top: {:.2} ({})", state.cached_stats.sum, state.cached_stats.count)
+                        if state.cached_stats.numeric_count > 0 {
+                            let sum_s = format_stat_num(state.cached_stats.sum);
+                            let avg_s = format_stat_num(state.cached_stats.average);
+                            let cnt_s = state.cached_stats.count.to_string();
+                            let min_s = format_stat_num(state.cached_stats.min);
+                            let max_s = format_stat_num(state.cached_stats.max);
+
+                            // Sağdan sola yerleştir: genişlik elverdikçe Maks, Min, Sayı, Ortalama, Toplam görünür (0 çakışma!)
+                            if right_min_x - left_end_x >= 355.0 {
+                                draw_stat_pill(ui, ctx, &pal, "Maks", &max_s, &mut right_min_x, state);
                             }
+                            if right_min_x - left_end_x >= 295.0 {
+                                draw_stat_pill(ui, ctx, &pal, "Min", &min_s, &mut right_min_x, state);
+                            }
+                            if right_min_x - left_end_x >= 230.0 {
+                                draw_stat_pill(ui, ctx, &pal, "Sayı", &cnt_s, &mut right_min_x, state);
+                            }
+                            if right_min_x - left_end_x >= 170.0 {
+                                draw_stat_pill(ui, ctx, &pal, "Ortalama", &avg_s, &mut right_min_x, state);
+                            }
+                            draw_stat_pill(ui, ctx, &pal, "Toplam", &sum_s, &mut right_min_x, state);
                         } else {
-                            format!("Sayı: {}", state.cached_stats.count)
-                        };
-                        let r_st = ui.label(
-                            RichText::new(stat_txt)
-                                .font(regular_font(11.0))
-                                .color(pal.text_primary),
-                        );
-                        right_min_x = right_min_x.min(r_st.rect.min.x);
+                            let cnt_s = state.cached_stats.count.to_string();
+                            draw_stat_pill(ui, ctx, &pal, "Sayı", &cnt_s, &mut right_min_x, state);
+                        }
                     }
                 });
                 state.last_status_bar_bounds = (left_end_x, right_min_x);
@@ -214,8 +219,8 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         });
     }
 
-    // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri
-    egui::TopBottomPanel::bottom("excel_sheet_tabs")
+    // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri + Hızlı Sayfa Seçici
+    let sheet_bar_resp = egui::TopBottomPanel::bottom("excel_sheet_tabs")
         .exact_height(28.0)
         .frame(
             Frame::new()
@@ -225,15 +230,60 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                // Sol uç: Hızlı Sayfa Seçici (`≡` vektör çizgileri — Ctrl+Shift+G)
+                let (pick_rect, pick_resp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                if pick_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if state.sheet_picker_open || pick_resp.hovered() {
+                    let bg = if state.sheet_picker_open {
+                        pal.btn_active_bg
+                    } else {
+                        pal.btn_hover_bg
+                    };
+                    ui.painter()
+                        .rect_filled(pick_rect, CornerRadius::same(4), bg);
+                }
+                let line_col = if state.sheet_picker_open {
+                    pal.excel_green_bright
+                } else {
+                    pal.text_primary
+                };
+                let cx = pick_rect.center().x;
+                let cy = pick_rect.center().y;
+                for dy in [-4.0_f32, 0.0, 4.0] {
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(cx - 5.5, (cy + dy).round()),
+                            egui::Pos2::new(cx + 5.5, (cy + dy).round()),
+                        ],
+                        Stroke::new(1.5_f32, line_col),
+                    );
+                }
+                if pick_resp
+                    .on_hover_text("Tüm Sayfalar / Hızlı Sayfa Seçici (Ctrl+Shift+G)")
+                    .clicked()
+                {
+                    state.sheet_picker_open = !state.sheet_picker_open;
+                    state.sheet_picker_query.clear();
+                }
+
+                ui.add_space(2.0);
+
                 let mut switch_to: Option<usize> = None;
                 let mut rename_req: Option<(usize, String)> = None;
                 let mut dup_req: Option<usize> = None;
                 let mut move_req: Option<(usize, isize)> = None;
+                let mut hide_req: Option<usize> = None;
+                let mut open_unhide = false;
                 let mut del_req: Option<usize> = None;
                 let mut color_req: Option<(usize, Option<anvilgrid_core::ColorRgb>)> = None;
                 let sheet_count = state.wb.sheets.len();
+                let visible_count = state.wb.visible_sheet_count();
+                let hidden_count = sheet_count.saturating_sub(visible_count);
 
-                let max_tabs_w = (ui.available_width() - 36.0).max(160.0);
+                let max_tabs_w = (ui.available_width() - 36.0).max(140.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("excel_sheet_tabs_scroll")
                     .max_width(max_tabs_w)
@@ -241,6 +291,9 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
                             for (idx, sheet) in state.wb.sheets.iter().enumerate() {
+                    if sheet.hidden {
+                        continue;
+                    }
                     let active = idx == state.wb.active_sheet;
                     let text_col = if active {
                         pal.excel_green_bright
@@ -281,20 +334,25 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     );
                     let tpos = egui::Pos2::new(
                         (rect.center().x - galley.size().x * 0.5).round(),
-                        (rect.center().y - galley.size().y * 0.5).round(),
+                        (rect.center().y - galley.size().y * 0.5 - 0.5).round(),
                     );
                     ui.painter().galley(tpos, galley, text_col);
 
-                    let indicator = sheet
-                        .tab_color
-                        .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
-                        .or(if active { Some(pal.excel_green_bright) } else { None });
-                    if let Some(ic) = indicator {
+                    // Renkli sekmelerde keskin 3px alt vurgu şeridi; renksiz aktif sekmede yeşil gösterge
+                    if let Some(tc) = sheet.tab_color {
+                        let ic = egui::Color32::from_rgb(tc.r, tc.g, tc.b);
+                        let bar = egui::Rect::from_min_max(
+                            egui::Pos2::new(rect.min.x + 4.0, rect.max.y - 3.0),
+                            egui::Pos2::new(rect.max.x - 4.0, rect.max.y),
+                        );
+                        ui.painter().rect_filled(bar, CornerRadius::same(1), ic);
+                    } else if active {
                         let bar = egui::Rect::from_min_max(
                             egui::Pos2::new(rect.min.x + 8.0, rect.max.y - 2.5),
                             egui::Pos2::new(rect.max.x - 8.0, rect.max.y - 0.5),
                         );
-                        ui.painter().rect_filled(bar, CornerRadius::same(2), ic);
+                        ui.painter()
+                            .rect_filled(bar, CornerRadius::same(2), pal.excel_green_bright);
                     }
                     if resp.clicked() && !active {
                         switch_to = Some(idx);
@@ -321,21 +379,69 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         }
                         ui.separator();
                         ui.menu_button("Sekme Rengi", |ui| {
-                            for (lbl, col) in [
-                                ("Yeşil", Some(anvilgrid_core::ColorRgb::new(33, 150, 83))),
-                                ("Mavi", Some(anvilgrid_core::ColorRgb::new(68, 114, 196))),
-                                ("Turuncu", Some(anvilgrid_core::ColorRgb::new(237, 125, 49))),
-                                ("Kırmızı", Some(anvilgrid_core::ColorRgb::new(220, 62, 66))),
-                                ("Mor", Some(anvilgrid_core::ColorRgb::new(155, 89, 182))),
-                                ("Renk Yok", None),
-                            ] {
-                                if ui.button(lbl).clicked() {
-                                    color_req = Some((idx, col));
+                            const TAB_SWATCHES: [(&str, anvilgrid_core::ColorRgb); 8] = [
+                                ("Yeşil", anvilgrid_core::ColorRgb::new(33, 150, 83)),
+                                ("Mavi", anvilgrid_core::ColorRgb::new(0, 112, 192)),
+                                ("Lacivert", anvilgrid_core::ColorRgb::new(31, 78, 121)),
+                                ("Turuncu", anvilgrid_core::ColorRgb::new(237, 125, 49)),
+                                ("Altın Sarısı", anvilgrid_core::ColorRgb::new(214, 158, 0)),
+                                ("Kırmızı", anvilgrid_core::ColorRgb::new(220, 62, 66)),
+                                ("Mor", anvilgrid_core::ColorRgb::new(142, 68, 173)),
+                                ("Turkuaz", anvilgrid_core::ColorRgb::new(0, 151, 167)),
+                            ];
+                            for (lbl, rgb) in TAB_SWATCHES {
+                                let (sw_rect, sw_resp) = ui.allocate_exact_size(
+                                    egui::vec2(138.0, 22.0),
+                                    egui::Sense::click(),
+                                );
+                                if sw_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        sw_rect,
+                                        CornerRadius::same(4),
+                                        pal.btn_hover_bg,
+                                    );
+                                }
+                                let box_r = egui::Rect::from_min_size(
+                                    egui::Pos2::new(sw_rect.min.x + 6.0, sw_rect.center().y - 6.0),
+                                    egui::vec2(12.0, 12.0),
+                                );
+                                ui.painter().rect_filled(
+                                    box_r,
+                                    CornerRadius::same(2),
+                                    egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b),
+                                );
+                                ui.painter().text(
+                                    egui::Pos2::new(box_r.max.x + 8.0, sw_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    lbl,
+                                    regular_font(11.5),
+                                    pal.text_primary,
+                                );
+                                if sw_resp.clicked() {
+                                    color_req = Some((idx, Some(rgb)));
                                     ui.close_menu();
                                 }
                             }
+                            ui.separator();
+                            if ui.button("Rengi Temizle").clicked() {
+                                color_req = Some((idx, None));
+                                ui.close_menu();
+                            }
                         });
-                        if sheet_count > 1 {
+                        if visible_count > 1 && ui.button("Sayfayı Gizle").clicked() {
+                            hide_req = Some(idx);
+                            ui.close_menu();
+                        }
+                        if hidden_count > 0
+                            && ui
+                                .button(format!("Gizli Sayfaları Göster... ({})", hidden_count))
+                                .clicked()
+                        {
+                            open_unhide = true;
+                            ui.close_menu();
+                        }
+                        if visible_count > 1 {
                             ui.separator();
                             if ui
                                 .button(RichText::new("Sayfayı Sil").color(pal.danger_red))
@@ -351,14 +457,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     });
 
                 if let Some(idx) = switch_to {
-                    state.commit_edit();
-                    state.wb.active_sheet = idx;
-                    state.reset_transient_interaction_state();
-                    state.scroll_x = 0.0;
-                    state.scroll_y = 0.0;
-                    state.selection = Default::default();
-                    state.audit_arrows.clear();
-                    state.sync_formula_bar_from_selection();
+                    state.switch_sheet_preserving_formula(idx);
                 }
                 if let Some(req) = rename_req {
                     state.rename_sheet_modal = Some(req);
@@ -377,7 +476,23 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     if let Some(s) = state.wb.sheets.get_mut(idx) {
                         s.tab_color = col;
                         state.wb.dirty = true;
+                        state.status_message = if col.is_some() {
+                            format!("Sekme rengi güncellendi: {}", s.name)
+                        } else {
+                            format!("Sekme rengi temizlendi: {}", s.name)
+                        };
                     }
+                }
+                if let Some(idx) = hide_req {
+                    let sname = state.wb.sheets.get(idx).map(|s| s.name.clone()).unwrap_or_default();
+                    if state.wb.hide_sheet(idx) {
+                        state.selection = Default::default();
+                        state.sync_formula_bar_from_selection();
+                        state.status_message = format!("Sayfa gizlendi: {}", sname);
+                    }
+                }
+                if open_unhide {
+                    state.unhide_sheets_modal_open = true;
                 }
                 if let Some(idx) = del_req {
                     if state.wb.delete_sheet(idx) {
@@ -409,6 +524,58 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 }
             });
         });
+    state.last_sheet_tab_bar_rect = Some(sheet_bar_resp.response.rect);
+}
+
+fn draw_stat_pill(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    pal: &crate::theme::ExcelPalette,
+    label: &str,
+    val_str: &str,
+    right_min_x: &mut f32,
+    state: &mut AppState,
+) {
+    let text = format!("{}: {}", label, val_str);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, regular_font(11.0), pal.text_primary);
+    let w = galley.size().x + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::click());
+    *right_min_x = (*right_min_x).min(rect.min.x);
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), pal.btn_hover_bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, pal.ribbon_border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let pos = egui::Pos2::new(
+        (rect.center().x - galley.size().x * 0.5).round(),
+        (rect.center().y - galley.size().y * 0.5).round(),
+    );
+    ui.painter().galley(pos, galley, pal.text_primary);
+    let tip = format!("Panoya kopyalamak için tıklayın: {} = {}", label, val_str);
+    if resp.on_hover_text(tip).clicked() {
+        ctx.copy_text(val_str.to_string());
+        state.last_copied_stat = Some((label.to_string(), val_str.to_string()));
+        state.status_message = format!("Panoya kopyalandı: {} = {}", label, val_str);
+    }
+}
+
+fn format_stat_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{:.2}", v)
+    }
 }
 
 fn format_tr_int(n: usize) -> String {

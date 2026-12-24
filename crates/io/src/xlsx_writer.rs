@@ -212,9 +212,14 @@ fn write_xlsx_internal(
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
         let id = pos + 1;
         let name = escape_xml(&wb.sheets[s_idx].name);
+        let state_attr = if wb.sheets[s_idx].hidden {
+            " state=\"hidden\""
+        } else {
+            ""
+        };
         write!(
             zip,
-            "\n    <sheet name=\"{name}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>"
+            "\n    <sheet name=\"{name}\" sheetId=\"{id}\"{state_attr} r:id=\"rId{id}\"/>"
         )?;
     }
     write!(zip, "\n  </sheets>")?;

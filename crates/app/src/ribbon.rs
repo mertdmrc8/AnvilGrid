@@ -565,10 +565,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 });
         });
 
-    // 3. MS Excel Formül Çubuğu: Ad Kutusu (A1) + [×] [✓] [fx] + Giriş Kutusu
+    // 3. Formül Çubuğu: Ad Kutusu (A1) + [×] [✓] [fx] + Giriş Kutusu (1 satır / 3 satır genişletilebilir) + [▾/▴]
     if state.show_formula_bar {
+        let fb_panel_h = if state.formula_bar_expanded { 78.0 } else { 30.0 };
         egui::TopBottomPanel::top("excel_formula_bar")
-            .exact_height(30.0)
+            .exact_height(fb_panel_h)
             .frame(
                 Frame::new()
                     .fill(pal.formula_bar_bg)
@@ -576,7 +577,12 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                let row_layout = if state.formula_bar_expanded {
+                    egui::Layout::left_to_right(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.with_layout(row_layout, |ui| {
                     let nb_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.name_box_buffer)
                             .desired_width(84.0)
@@ -614,12 +620,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if formula_bar_btn(ui, &pal, Icon::CancelX, "Düzenlemeyi İptal Et (Esc)")
                         .clicked()
                     {
-                        state.editing = false;
-                        state.formula_bar_focused = false;
-                        state.formula_pick_range = None;
-                        state.formula_picking_drag = false;
-                        state.formula_popup_rect = None;
-                        state.sync_formula_bar_from_selection();
+                        state.cancel_edit();
                     }
                     if formula_bar_btn(ui, &pal, Icon::CheckOk, "Değeri Onayla (Enter)").clicked() {
                         state.commit_edit();
@@ -639,13 +640,69 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     let tab_completed =
                         crate::formula_ui::handle_formula_keys_before_textedit(ctx, state, fb_id);
 
-                    let avail_w = (ui.available_width() - 4.0).max(120.0);
-                    let fb_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.edit_buffer)
-                            .id(fb_id)
-                            .desired_width(avail_w)
-                            .font(regular_font(12.0)),
+                    // Çok satırlı modda salt Enter (Alt/Shift olmadan) yeni satır yerine formülü onaylar!
+                    let multiline_enter_commit = state.formula_bar_expanded
+                        && state.formula_bar_focused
+                        && !state.editing
+                        && ctx.input_mut(|i| {
+                            !i.modifiers.alt
+                                && !i.modifiers.shift
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        });
+
+                    let avail_w = (ui.available_width() - 30.0).max(120.0);
+                    let fb_resp = if state.formula_bar_expanded {
+                        let mut out_resp = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("excel_formula_bar_multiline_scroll")
+                            .max_height(70.0)
+                            .show(ui, |ui| {
+                                let r = ui.add_sized(
+                                    Vec2::new(avail_w, 68.0),
+                                    egui::TextEdit::multiline(&mut state.edit_buffer)
+                                        .id(fb_id)
+                                        .desired_width(avail_w)
+                                        .desired_rows(3)
+                                        .font(regular_font(12.0)),
+                                );
+                                out_resp = Some(r);
+                            });
+                        out_resp.unwrap()
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.edit_buffer)
+                                .id(fb_id)
+                                .desired_width(avail_w)
+                                .font(regular_font(12.0)),
+                        )
+                    };
+
+                    // Sağ uçta kompakt ▾ / ▴ çok satırlı formül çubuğu aç/kapa düğmesi
+                    ui.add_space(2.0);
+                    let (exp_rect, exp_resp) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                    if exp_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter()
+                            .rect_filled(exp_rect, CornerRadius::same(4), pal.btn_hover_bg);
+                    }
+                    let exp_glyph = if state.formula_bar_expanded { "▴" } else { "▾" };
+                    ui.painter().text(
+                        exp_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        exp_glyph,
+                        bold_font(12.0),
+                        pal.text_primary,
                     );
+                    let exp_tip = if state.formula_bar_expanded {
+                        "Formül çubuğunu daralt (1 satır — Ctrl+Shift+U)"
+                    } else {
+                        "Formül çubuğunu genişlet (3 satır — Ctrl+Shift+U)"
+                    };
+                    if exp_resp.on_hover_text(exp_tip).clicked() {
+                        state.formula_bar_expanded = !state.formula_bar_expanded;
+                    }
+
                     if !state.editing {
                         crate::formula_ui::apply_cursor_to_end_if_needed(ctx, state, fb_id);
                     }
@@ -693,11 +750,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     }
 
                     // Formül çubuğundayken Enter / Escape / odak kaybı yönetimi
-                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter_pressed = multiline_enter_commit
+                        || (!state.formula_bar_expanded
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if state.formula_bar_focused && !state.editing {
                         if enter_pressed {
                             state.commit_edit();
+                            fb_resp.surrender_focus();
                             let vis_rows = state
                                 .wb
                                 .active_sheet()
@@ -707,14 +767,10 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             let cols = state.wb.active_sheet().col_count().max(26);
                             state.advance_selection_after_enter(vis_rows, cols);
                         } else if esc_pressed {
-                            state.formula_bar_focused = false;
-                            state.editing = false;
-                            state.formula_pick_range = None;
-                            state.formula_picking_drag = false;
-                            state.formula_popup_rect = None;
-                            state.sync_formula_bar_from_selection();
+                            state.cancel_edit();
+                            fb_resp.surrender_focus();
                         } else if fb_resp.lost_focus() && !picked_autocomplete {
-                            // Kullanıcı formül yazarken tabloda hücre/aralık veya öneri tıklıyorsa ONAYLAMA — ızgara seçim eklesin!
+                            // Kullanıcı formül yazarken tabloda hücre/aralık, sayfa sekmesi veya öneri tıklıyorsa ONAYLAMA!
                             let (ptr, ctrl_down) = ui.input(|i| {
                                 (
                                     i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
@@ -729,8 +785,17 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 .zip(state.formula_popup_rect)
                                 .map(|(p, r)| r.contains(p))
                                 .unwrap_or(false);
+                            let over_sheet_tabs = ptr
+                                .zip(state.last_sheet_tab_bar_rect)
+                                .map(|(p, r)| r.contains(p))
+                                .unwrap_or(false);
+                            let over_exp_btn = ptr
+                                .map(|p| exp_rect.expand(4.0).contains(p))
+                                .unwrap_or(false);
                             let keep_for_pick = state.formula_picking_drag
                                 || over_ac
+                                || over_exp_btn
+                                || (over_sheet_tabs && state.editing_formula_mode())
                                 || (over_grid
                                     && crate::formula_ui::formula_can_pick_cell(state, ctrl_down));
                             if !keep_for_pick {
@@ -4436,8 +4501,23 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         }
     });
 
-    // 5. Ana Hat (Satır Gruplandırma / Daralt / Genişlet)
+    // 5. Ana Hat (Satır Gruplandırma / Daralt / Genişlet / Alt Toplam)
     ribbon_group(ui, pal, "Ana Hat", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::AutoSum,
+            "Alt",
+            "Toplam",
+            state.subtotal_dialog.open,
+            false,
+            true,
+            "Seçili gruplama sütunundaki her değişiklikte canlı SUBTOTAL satırları ve Genel Toplam ekle",
+        )
+        .clicked()
+        {
+            state.open_subtotal_dialog();
+        }
         let has_groups = !state.wb.sheets[s_idx].row_groups.is_empty();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);

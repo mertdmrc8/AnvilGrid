@@ -84,13 +84,27 @@ pub fn auto_close_formula_parens(formula: &str) -> String {
     out
 }
 
-/// Formül düzenlerken hücreye tıklandığında başvuru (`A3`) ekler veya aktif başvuruyu günceller.
+/// Sayfa adından Excel uyumlu `'Sayfa2'!` önekini üretir (tek tırnakları `''` olarak kaçar).
+fn format_cross_sheet_prefix(state: &AppState) -> String {
+    if let Some((orig_s, _, _)) = state.formula_origin {
+        if orig_s != state.wb.active_sheet {
+            let escaped = state.wb.sheets[state.wb.active_sheet]
+                .name
+                .replace('\'', "''");
+            return format!("'{}'!", escaped);
+        }
+    }
+    String::new()
+}
+
+/// Formül düzenlerken hücreye tıklandığında başvuru (`A3` veya başka sayfadaysa `'Sayfa2'!A3`) ekler veya aktif başvuruyu günceller.
 /// `ctrl_multi == true` (`Ctrl+Tık` / `Ctrl+Sürükle`) ise önceki başvuruyu korur, araya `;` (veya `,`)
 /// koyar ve yeni çoklu başvuruyu ekler (`=TOPLA(A3:A5;C3:C5`).
 pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize, ctrl_multi: bool) {
     let s_idx = state.wb.active_sheet;
     let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
-    let ref_str = format!("{}{}", col_index_to_letters(col), pr + 1);
+    let prefix = format_cross_sheet_prefix(state);
+    let ref_str = format!("{}{}{}", prefix, col_index_to_letters(col), pr + 1);
 
     if ctrl_multi {
         let insert_at = state
@@ -172,11 +186,13 @@ pub fn extend_formula_cell_pick(state: &mut AppState, target_vr: usize, target_c
         .unwrap_or(target_vr);
     let (r0, r1) = (apr.min(tpr), apr.max(tpr));
     let (c0, c1) = (acol.min(target_col), acol.max(target_col));
+    let prefix = format_cross_sheet_prefix(state);
     let ref_str = if r0 == r1 && c0 == c1 {
-        format!("{}{}", col_index_to_letters(c0), r0 + 1)
+        format!("{}{}{}", prefix, col_index_to_letters(c0), r0 + 1)
     } else {
         format!(
-            "{}{}:{}{}",
+            "{}{}{}:{}{}",
+            prefix,
             col_index_to_letters(c0),
             r0 + 1,
             col_index_to_letters(c1),

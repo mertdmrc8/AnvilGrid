@@ -210,19 +210,50 @@ fn read_cell_ref(cr: &CellRef, ctx: &EvalCtx<'_>) -> Val {
     Val::from_cell_value(sheet.get_cell(cr.row, cr.col, &ctx.wb.string_pool))
 }
 
-fn read_range_bounds(rr: &RangeRef, ctx: &EvalCtx<'_>) -> Result<(usize, usize, usize, usize, usize), String> {
-    let Some(s_idx) = resolve_sheet_idx(rr.sheet.as_deref(), ctx) else {
+fn resolve_sheet_indices(rr: &RangeRef, ctx: &EvalCtx<'_>) -> Result<Vec<usize>, String> {
+    let Some(s0) = resolve_sheet_idx(rr.sheet.as_deref(), ctx) else {
         return Err("#REF!".to_string());
     };
+    if let Some(end_name) = rr.sheet_end.as_deref() {
+        let Some(s1) = resolve_sheet_idx(Some(end_name), ctx) else {
+            return Err("#REF!".to_string());
+        };
+        let (lo, hi) = (s0.min(s1), s0.max(s1));
+        Ok((lo..=hi).collect())
+    } else {
+        Ok(vec![s0])
+    }
+}
+
+fn is_subtotal_formula_cell(sheet: &anvilgrid_core::Sheet, row: usize, col: usize) -> bool {
+    sheet
+        .formulas
+        .get(&(row as u32, col as u32))
+        .map(|f| {
+            let up = f.to_ascii_uppercase();
+            up.contains("SUBTOTAL(") || up.contains("ALTTOPLAM(")
+        })
+        .unwrap_or(false)
+}
+
+fn read_range_bounds_for_sheet(rr: &RangeRef, s_idx: usize, ctx: &EvalCtx<'_>) -> (usize, usize, usize, usize) {
     let sheet = &ctx.wb.sheets[s_idx];
     if sheet.row_count == 0 || sheet.col_count() == 0 {
-        return Ok((s_idx, 1, 0, 1, 0)); // empty
+        return (1, 0, 1, 0); // empty
     }
     let max_r = sheet.row_count.saturating_sub(1);
     let max_c = sheet.col_count().saturating_sub(1);
     let r1 = rr.r1.min(max_r);
     let c1 = rr.c1.min(max_c);
-    Ok((s_idx, rr.r0, r1, rr.c0, c1))
+    (rr.r0, r1, rr.c0, c1)
+}
+
+fn read_range_bounds(rr: &RangeRef, ctx: &EvalCtx<'_>) -> Result<(usize, usize, usize, usize, usize), String> {
+    let Some(s_idx) = resolve_sheet_idx(rr.sheet.as_deref(), ctx) else {
+        return Err("#REF!".to_string());
+    };
+    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+    Ok((s_idx, r0, r1, c0, c1))
 }
 
 fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize) -> bool {
@@ -373,24 +404,39 @@ fn compare_vals(a: &Val, b: &Val) -> std::cmp::Ordering {
     }
 }
 
-/// Argüman listesini (aralıklar dahil) tüm değerler veya yalnızca sayılar olarak gezer.
+/// Argüman listesini (aralıklar ve 3B sayfa aralıkları dahil) tüm değerler olarak gezer.
 fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Result<Vec<Val>, String> {
+    collect_arg_values_ex(args, ctx, skip_hidden, false)
+}
+
+fn collect_arg_values_ex(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    skip_hidden: bool,
+    skip_subtotals: bool,
+) -> Result<Vec<Val>, String> {
     let mut out = Vec::new();
     for arg in args {
         match arg {
             Expr::Range(rr) => {
-                let (s_idx, r0, r1, c0, c1) = read_range_bounds(rr, ctx)?;
-                let sheet = &ctx.wb.sheets[s_idx];
-                if r0 > r1 || c0 > c1 {
-                    continue;
-                }
-                for r in r0..=r1 {
-                    if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                let sheets = resolve_sheet_indices(rr, ctx)?;
+                for s_idx in sheets {
+                    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let sheet = &ctx.wb.sheets[s_idx];
+                    if r0 > r1 || c0 > c1 {
                         continue;
                     }
-                    for c in c0..=c1 {
-                        let cv = sheet.get_cell(r, c, &ctx.wb.string_pool);
-                        out.push(Val::from_cell_value(cv));
+                    for r in r0..=r1 {
+                        if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                            continue;
+                        }
+                        for c in c0..=c1 {
+                            if skip_subtotals && is_subtotal_formula_cell(sheet, r, c) {
+                                continue;
+                            }
+                            let cv = sheet.get_cell(r, c, &ctx.wb.string_pool);
+                            out.push(Val::from_cell_value(cv));
+                        }
                     }
                 }
             }
@@ -404,7 +450,7 @@ fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Re
                     out.push(Val::Error("#REF!".to_string()));
                 } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
                     ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
-                    let sub = collect_arg_values(&[resolved], ctx, skip_hidden);
+                    let sub = collect_arg_values_ex(&[resolved], ctx, skip_hidden, skip_subtotals);
                     ACTIVE_DEFINED_NAMES.with(|stk| {
                         stk.borrow_mut().pop();
                     });
@@ -436,24 +482,39 @@ fn flatten_val_into(v: Val, out: &mut Vec<Val>) {
 }
 
 fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Result<Vec<f64>, String> {
+    collect_numbers_ex(args, ctx, skip_hidden, false)
+}
+
+fn collect_numbers_ex(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    skip_hidden: bool,
+    skip_subtotals: bool,
+) -> Result<Vec<f64>, String> {
     let mut nums = Vec::new();
     for arg in args {
         match arg {
             Expr::Range(rr) => {
-                let (s_idx, r0, r1, c0, c1) = read_range_bounds(rr, ctx)?;
-                let sheet = &ctx.wb.sheets[s_idx];
-                if r0 > r1 || c0 > c1 {
-                    continue;
-                }
-                for r in r0..=r1 {
-                    if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                let sheets = resolve_sheet_indices(rr, ctx)?;
+                for s_idx in sheets {
+                    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let sheet = &ctx.wb.sheets[s_idx];
+                    if r0 > r1 || c0 > c1 {
                         continue;
                     }
-                    for c in c0..=c1 {
-                        if let Some(n) = sheet.columns[c].get_numeric(r) {
-                            nums.push(n);
-                        } else if let CellValue::Error(e) = sheet.get_cell(r, c, &ctx.wb.string_pool) {
-                            return Err(e);
+                    for r in r0..=r1 {
+                        if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                            continue;
+                        }
+                        for c in c0..=c1 {
+                            if skip_subtotals && is_subtotal_formula_cell(sheet, r, c) {
+                                continue;
+                            }
+                            if let Some(n) = sheet.columns[c].get_numeric(r) {
+                                nums.push(n);
+                            } else if let CellValue::Error(e) = sheet.get_cell(r, c, &ctx.wb.string_pool) {
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -468,7 +529,7 @@ fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Resul
                     return Err("#REF!".to_string());
                 } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
                     ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
-                    let sub = collect_numbers(&[resolved], ctx, skip_hidden);
+                    let sub = collect_numbers_ex(&[resolved], ctx, skip_hidden, skip_subtotals);
                     ACTIVE_DEFINED_NAMES.with(|stk| {
                         stk.borrow_mut().pop();
                     });
@@ -1064,35 +1125,35 @@ fn eval_subtotal(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let base = if code >= 100 { code - 100 } else { code };
     let rest = &args[1..];
     match base {
-        1 => match collect_numbers(rest, ctx, skip_hidden) {
+        1 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) if n.is_empty() => Val::Error("#DIV/0!".to_string()),
             Ok(n) => Val::Num(n.iter().sum::<f64>() / n.len() as f64),
             Err(e) => Val::Error(e),
         },
-        2 => match collect_numbers(rest, ctx, skip_hidden) {
+        2 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) => Val::Num(n.len() as f64),
             Err(_) => Val::Num(0.0),
         },
-        3 => match collect_arg_values(rest, ctx, skip_hidden) {
+        3 => match collect_arg_values_ex(rest, ctx, skip_hidden, true) {
             Ok(v) => Val::Num(v.iter().filter(|x| !matches!(x, Val::Empty)).count() as f64),
             Err(e) => Val::Error(e),
         },
-        4 => match collect_numbers(rest, ctx, skip_hidden) {
+        4 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().fold(f64::NEG_INFINITY, f64::max)),
             Err(e) => Val::Error(e),
         },
-        5 => match collect_numbers(rest, ctx, skip_hidden) {
+        5 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().fold(f64::INFINITY, f64::min)),
             Err(e) => Val::Error(e),
         },
-        6 => match collect_numbers(rest, ctx, skip_hidden) {
+        6 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().product()),
             Err(e) => Val::Error(e),
         },
-        9 => match collect_numbers(rest, ctx, skip_hidden) {
+        9 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
             Ok(n) => Val::Num(n.iter().sum()),
             Err(e) => Val::Error(e),
         },

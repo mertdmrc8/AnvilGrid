@@ -64,11 +64,11 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         let entry = archive.by_name("xl/workbook.xml")?;
         parse_workbook_sheets(BufReader::new(entry), &rels, &mut wb)?
     } else {
-        vec![("Sayfa1".to_string(), "xl/worksheets/sheet1.xml".to_string())]
+        vec![("Sayfa1".to_string(), "xl/worksheets/sheet1.xml".to_string(), false)]
     };
 
     // 4. Stream each worksheet directly into columnar storage
-    for (name, xml_path) in sheet_entries {
+    for (name, xml_path, is_hidden) in sheet_entries {
         let lower = xml_path.to_lowercase();
         let resolved = (0..archive.len()).find_map(|i| {
             let n = archive.name_for_index(i)?;
@@ -102,6 +102,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
             &sheet_rels,
             &mut wb,
         )?;
+        sheet.hidden = is_hidden;
         // Varsa sayfanın gerçek Excel Tablolarını (`xl/tables/table*.xml`) ve gömülü görsellerini (`xl/media/*`) yükle!
         load_sheet_tables_and_images(&mut archive, &sheet_rels, &mut sheet);
         wb.sheets.push(sheet);
@@ -112,7 +113,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         s.ensure_dimensions(100, 26);
         wb.sheets.push(s);
     }
-    wb.active_sheet = 0;
+    wb.active_sheet = wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
     wb.mark_clean();
     Ok(wb)
 }
@@ -624,7 +625,7 @@ fn parse_workbook_sheets<R: Read>(
     reader: BufReader<R>,
     rels: &[(String, String)],
     wb: &mut Workbook,
-) -> Result<Vec<(String, String)>, IoError> {
+) -> Result<Vec<(String, String, bool)>, IoError> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::with_capacity(2048);
     let mut sheets = Vec::new();
@@ -636,11 +637,15 @@ fn parse_workbook_sheets<R: Read>(
                 if e.local_name().as_ref() == b"sheet" =>
             {
                 let name = attr_str(e, b"name").unwrap_or_else(|| format!("Sayfa{}", sheets.len() + 1));
+                let is_hidden = matches!(
+                    attr_str(e, b"state").as_deref(),
+                    Some("hidden" | "veryHidden")
+                );
                 let rid = attr_str_local(e, b"id");
                 let target = rid
                     .and_then(|r| rels.iter().find(|(k, _)| k == &r).map(|(_, v)| v.clone()))
                     .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", sheets.len() + 1));
-                sheets.push((name, target));
+                sheets.push((name, target, is_hidden));
             }
             Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"definedName" => {
                 cur_def_name = attr_str(e, b"name");

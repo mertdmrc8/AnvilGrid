@@ -70,7 +70,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        // Tırnaklı sayfa adı başvurusu: 'Sayfa 2'!$A$1
+        // Tırnaklı sayfa adı başvurusu: 'Sayfa 2'!$A$1, 'Ocak 2026:Mart 2026'!B2, 'Ocak 2026':'Mart 2026'!B2
         if ch == '\'' {
             let start = i;
             i += 1;
@@ -84,6 +84,31 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                     }
                 } else {
                     i += 1;
+                }
+            }
+            // 3B tırnaklı sayfa aralığı: 'Ocak 2026':'Mart 2026'!B2 veya 'Ocak 2026':Mart!B2
+            if i < chars.len() && chars[i] == ':' {
+                i += 1;
+                if i < chars.len() && chars[i] == '\'' {
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\'' {
+                            i += 1;
+                            if i < chars.len() && chars[i] == '\'' {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric() || matches!(chars[i], '$' | '_' | '.'))
+                    {
+                        i += 1;
+                    }
                 }
             }
             if i < chars.len() && chars[i] == '!' {
