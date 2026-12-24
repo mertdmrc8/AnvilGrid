@@ -8,6 +8,7 @@
 mod charts;
 mod context_menu;
 mod dialogs;
+mod feedback;
 mod filter_popup;
 mod fonts;
 mod formula_ui;
@@ -695,6 +696,7 @@ mod ui_smoke_tests {
                 value_col: 2,
                 r0: 1,
                 r1: 4,
+                linked_pivot: false,
             });
             state.charts_window_open = true;
             state.active_chart_idx = 0;
@@ -1264,7 +1266,9 @@ mod ui_smoke_tests {
                     | RibbonPopup::FillColor(pos)
                     | RibbonPopup::FontColor(pos)
                     | RibbonPopup::FontPicker(pos)
-                    | RibbonPopup::CellStyles(pos) => pos,
+                    | RibbonPopup::FontSizeMenu(pos)
+                    | RibbonPopup::CellStyles(pos)
+                    | RibbonPopup::CondFormatMenu(pos) => pos,
                 };
                 // Başlığın hemen altındaki ilk seçenek/renk kutusuna tıkla
                 click_at(&ctx, &mut state, Pos2::new(anchor.x + 22.0, anchor.y + 42.0));
@@ -1768,6 +1772,7 @@ mod ui_smoke_tests {
             value_col: 1,
             r0: 1,
             r1: 2,
+            linked_pivot: false,
         });
         // Gerçek 4x4 yeşil PNG görsel üret
         let img_buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([33, 150, 83, 255]));
@@ -3377,6 +3382,7 @@ mod ui_smoke_tests {
             value_col: 1,
             r0: 0,
             r1: 2,
+            linked_pivot: false,
         });
         state.wb.sheets[0].charts.push(ChartSpec {
             title: "G2".into(),
@@ -3385,6 +3391,7 @@ mod ui_smoke_tests {
             value_col: 1,
             r0: 0,
             r1: 2,
+            linked_pivot: false,
         });
         let r0 = (10.0_f32, 10.0_f32, 200.0_f32, 150.0_f32);
         let r1 = (300.0_f32, 40.0_f32, 260.0_f32, 180.0_f32);
@@ -3628,6 +3635,7 @@ mod ui_smoke_tests {
             value_col: 1,
             r0: 0,
             r1: 2,
+            linked_pivot: false,
         });
         state.selected_floating_obj = Some(state::FloatingObjId::Chart(0));
         run_frame(&ctx, &mut state, vec![]);
@@ -3803,5 +3811,371 @@ mod ui_smoke_tests {
         assert!(state.wb.sheets[0].manual_col_breaks.is_empty());
         state.clear_print_area();
         assert_eq!(state.wb.sheets[0].print_area, None);
+    }
+
+    #[test]
+    fn test_v890_slicers_watch_eval_cf_manager_scenarios_data_table_and_feedback() {
+        use anvilgrid_core::{ChartKind, ColorRgb, CondFormatKind, CondFormatRule, MarginPreset};
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        assert_eq!(updater::CURRENT_VERSION, "8.9.0");
+
+        // Hazırlık: Satış verisi (A1:C6)
+        state.wb.sheets[0] = anvilgrid_core::Sheet::new("Satislar");
+        let rows = [
+            ("Sehir", "Kategori", 0i64),
+            ("İstanbul", "Eşarp", 1500),
+            ("Ankara", "Şal", 800),
+            ("İstanbul", "Şal", 1200),
+            ("İzmir", "Eşarp", 450),
+            ("Bursa", "Eşarp", 2100),
+        ];
+        for (r, (city, cat, val)) in rows.iter().enumerate() {
+            state.wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*city).into()), &mut state.wb.string_pool);
+            state.wb.sheets[0].set_cell_raw(r, 1, CellValue::Text((*cat).into()), &mut state.wb.string_pool);
+            if r == 0 {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+            } else {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Int(*val), &mut state.wb.string_pool);
+            }
+        }
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 1A. Veri Dilimleyicileri (Slicers) — ekle, canlı filtrele, temizle, çiz, kaldır
+        let sl_idx = state.add_slicer_for_col(0);
+        assert_eq!(state.wb.sheets[0].slicers.len(), 1);
+        assert_eq!(state.wb.sheets[0].slicers[sl_idx].title, "Sehir");
+        state.toggle_slicer_value(0, sl_idx, "İstanbul");
+        // Başlık + 2 İstanbul satırı = 3 görünür satır
+        assert_eq!(state.wb.sheets[0].filter.visible_row_count(state.wb.sheets[0].row_count), 3);
+        run_frame(&ctx, &mut state, vec![]);
+        state.clear_slicer_selection(0, sl_idx);
+        assert_eq!(state.wb.sheets[0].filter.visible_row_count(state.wb.sheets[0].row_count), 6);
+        state.remove_slicer(0, sl_idx);
+        assert!(state.wb.sheets[0].slicers.is_empty());
+
+        // 1B. Pivot Grafik (PivotChart) — linked_pivot: true & recalculate_active_pivot() ile otomatik güncelleme
+        state.wb.active_sheet = 0;
+        state.open_or_toggle_pivot_panel();
+        let pivot_sheet = state.active_pivot.as_ref().unwrap().target_sheet;
+        let ch_idx = state.add_pivot_chart(ChartKind::Bar).expect("Pivot Grafik eklenmeli");
+        assert!(state.wb.sheets[pivot_sheet].charts[ch_idx].linked_pivot);
+        let init_r1 = state.wb.sheets[pivot_sheet].charts[ch_idx].r1;
+        assert_eq!(init_r1, 4); // 4 şehir: Ankara, Bursa, İstanbul, İzmir (satır 1..=4)
+        // Pivot filtresini Kategori="Şal" yap (yalnızca Ankara ve İstanbul -> 2 satır -> r1=2 olmalı!)
+        if let Some(ref mut cfg) = state.active_pivot {
+            cfg.filter_col = Some(1);
+            cfg.filter_value = Some("Şal".to_string());
+        }
+        assert!(state.recalculate_active_pivot().is_ok());
+        assert_eq!(state.wb.sheets[pivot_sheet].charts.len(), 1, "Pivot Grafik korunmalı");
+        assert!(state.wb.sheets[pivot_sheet].charts[0].linked_pivot);
+        assert_eq!(state.wb.sheets[pivot_sheet].charts[0].r0, 1);
+        assert_eq!(state.wb.sheets[pivot_sheet].charts[0].r1, 2);
+        run_frame(&ctx, &mut state, vec![]);
+        state.pivot_panel_open = false;
+
+        // 2. Hızlı Formül Denetimi: Formülü Değerlendir + İzleme Penceresi
+        state.wb.active_sheet = 0;
+        state.selection.set_single(6, 2); // C7
+        state.editing = true;
+        state.edit_buffer = "=TOPLA(C2:C6)+C2*2".to_string();
+        state.commit_edit();
+        // 1500+800+1200+450+2100 = 6050; + 3000 = 9050
+        assert_eq!(state.wb.sheets[0].get_cell(6, 2, &state.wb.string_pool), CellValue::Int(9050));
+
+        state.open_formula_eval_dialog();
+        assert!(state.formula_eval_dialog.open);
+        let tr = state.formula_eval_dialog.trace.as_ref().unwrap();
+        assert!(!tr.refs.is_empty(), "Başvurulan hücreler/aralıklar listelenmeli");
+        assert!(tr.steps.len() >= 3, "Birden fazla alt ifade adımı üretilmeli");
+        assert_eq!(tr.final_result, "9050");
+        run_frame(&ctx, &mut state, vec![]);
+        state.step_formula_eval();
+        assert_eq!(state.formula_eval_dialog.step_index, 1);
+        state.reset_formula_eval();
+        assert_eq!(state.formula_eval_dialog.step_index, 0);
+        state.formula_eval_dialog.open = false;
+
+        // İzleme Penceresi
+        state.selection.set_single(6, 2);
+        state.add_active_cell_to_watch();
+        assert!(state.watch_window_open);
+        assert_eq!(state.watch_cells, vec![(0, 6, 2)]);
+        run_frame(&ctx, &mut state, vec![]);
+        state.remove_watch_cell(0);
+        assert!(state.watch_cells.is_empty());
+        state.watch_window_open = false;
+
+        // 3. Koşullu Biçimlendirme Kural Yöneticisi + Formül Tabanlı Kural (=$C2>1000) + XLSX expression export
+        let rule_formula = CondFormatRule {
+            r0: 1,
+            c0: 0,
+            r1: 5,
+            c1: 2,
+            kind: CondFormatKind::Formula("=$C2>1000".to_string()),
+            fill_color: Some(ColorRgb::new(198, 239, 206)),
+            text_color: Some(ColorRgb::new(0, 97, 0)),
+        };
+        let rule_text = CondFormatRule {
+            r0: 1,
+            c0: 0,
+            r1: 5,
+            c1: 2,
+            kind: CondFormatKind::Formula("=$A2=\"Ankara\"".to_string()),
+            fill_color: Some(ColorRgb::new(255, 235, 156)),
+            text_color: Some(ColorRgb::new(156, 101, 0)),
+        };
+        state.wb.sheets[0].cond_formats.push(rule_formula.clone());
+        state.wb.sheets[0].cond_formats.push(rule_text.clone());
+
+        // Satır bazlı formül değerlendirme kontrolü:
+        // Satır 1 (C2=1500 > 1000) -> A2 ve C2 için true!
+        assert!(anvilgrid_formula::evaluate_cf_formula_for_cell(&state.wb, 0, &rule_formula, 1, 0));
+        assert!(anvilgrid_formula::evaluate_cf_formula_for_cell(&state.wb, 0, &rule_formula, 1, 2));
+        // Satır 2 (C3=800 <= 1000) -> false, ama $A3="Ankara" -> true!
+        assert!(!anvilgrid_formula::evaluate_cf_formula_for_cell(&state.wb, 0, &rule_formula, 2, 0));
+        assert!(anvilgrid_formula::evaluate_cf_formula_for_cell(&state.wb, 0, &rule_text, 2, 1));
+        // Satır 5 (C6=2100 > 1000) -> true!
+        assert!(anvilgrid_formula::evaluate_cf_formula_for_cell(&state.wb, 0, &rule_formula, 5, 0));
+
+        // Kural Yöneticisi öncelik değiştirme (↑/↓) & modal render
+        state.open_cf_manager();
+        assert!(state.cf_manager_dialog.open);
+        run_frame(&ctx, &mut state, vec![]);
+        state.move_cf_rule_down(0);
+        assert_eq!(state.wb.sheets[0].cond_formats[0].kind, rule_text.kind);
+        state.move_cf_rule_up(1);
+        assert_eq!(state.wb.sheets[0].cond_formats[0].kind, rule_formula.kind);
+        state.cf_manager_dialog.open = false;
+
+        // XLSX expression export + round-trip doğrulaması
+        let tmp_xlsx = std::env::temp_dir().join("anvilgrid_v890_cf_formula_test.xlsx");
+        anvilgrid_io::save_workbook(&state.wb, &tmp_xlsx).expect("XLSX kaydı başarılı olmalı");
+        {
+            let file = std::fs::File::open(&tmp_xlsx).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            let mut sheet_xml = String::new();
+            std::io::Read::read_to_string(
+                &mut archive.by_name("xl/worksheets/sheet1.xml").unwrap(),
+                &mut sheet_xml,
+            )
+            .unwrap();
+            assert!(
+                sheet_xml.contains("<cfRule type=\"expression\""),
+                "OOXML <cfRule type=\"expression\"> yazılmalı"
+            );
+            assert!(
+                sheet_xml.contains("<formula>$C2&gt;1000</formula>"),
+                "CF formülü XML içinde olmalı"
+            );
+        }
+        let reloaded = anvilgrid_io::open_workbook(&tmp_xlsx).expect("XLSX geri okunmalı");
+        assert!(reloaded.sheets[0].cond_formats.iter().any(|r| {
+            matches!(&r.kind, CondFormatKind::Formula(f) if f == "=$C2>1000")
+        }));
+        let _ = std::fs::remove_file(&tmp_xlsx);
+
+        // 4A. Senaryo Yöneticisi (İyimser / Baz / Kötümser + Göster + Özet Rapor Oluştur)
+        let model_idx = state.wb.add_sheet(Some("FinansModel".to_string()));
+        state.wb.active_sheet = model_idx;
+        state.wb.sheets[model_idx].set_cell_raw(0, 0, CellValue::Text("Parametre".into()), &mut state.wb.string_pool);
+        state.wb.sheets[model_idx].set_cell_raw(0, 1, CellValue::Text("Değer".into()), &mut state.wb.string_pool);
+        state.wb.sheets[model_idx].set_cell_raw(1, 0, CellValue::Text("Fiyat".into()), &mut state.wb.string_pool);
+        state.wb.sheets[model_idx].set_cell_raw(1, 1, CellValue::Int(100), &mut state.wb.string_pool); // B2
+        state.wb.sheets[model_idx].set_cell_raw(2, 0, CellValue::Text("Adet".into()), &mut state.wb.string_pool);
+        state.wb.sheets[model_idx].set_cell_raw(2, 1, CellValue::Int(10), &mut state.wb.string_pool); // B3
+        state.wb.sheets[model_idx].set_cell_raw(3, 0, CellValue::Text("Gelir".into()), &mut state.wb.string_pool);
+        state.wb.sheets[model_idx].finalize_dimensions();
+        state.selection.set_single(3, 1); // B4 = B2*B3
+        state.editing = true;
+        state.edit_buffer = "=B2*B3".to_string();
+        state.commit_edit();
+        assert_eq!(state.wb.sheets[model_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(1000));
+
+        assert!(state.save_scenario("Baz".into(), vec![(1, 1, "100".into()), (2, 1, "10".into())]).is_ok());
+        assert!(state.save_scenario("İyimser".into(), vec![(1, 1, "150".into()), (2, 1, "20".into())]).is_ok());
+        assert!(state.save_scenario("Kötümser".into(), vec![(1, 1, "80".into()), (2, 1, "5".into())]).is_ok());
+        assert_eq!(state.wb.sheets[model_idx].scenarios.len(), 3);
+
+        // "İyimser" uygula -> B4 canlı olarak 3000 olmalı!
+        assert!(state.apply_scenario(1).is_ok());
+        assert_eq!(state.wb.sheets[model_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(3000));
+        // "Baz" uygula -> B4 tekrar 1000!
+        assert!(state.apply_scenario(0).is_ok());
+        assert_eq!(state.wb.sheets[model_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(1000));
+
+        // Senaryo Özet Raporu oluştur
+        state.open_scenario_manager();
+        run_frame(&ctx, &mut state, vec![]);
+        state.scenario_dialog.open = false;
+        let sum_idx = state.create_scenario_summary_sheet(&[(3, 1)]).expect("Senaryo Özeti oluşmalı");
+        assert!(state.wb.sheets[sum_idx].name.starts_with("Senaryo Özeti"));
+        // Kaynak sayfa değeri korunmuş olmalı (1000)
+        assert_eq!(state.wb.sheets[model_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(1000));
+
+        // 4B. Veri Tablosu (1 ve 2 Değişkenli Duyarlılık Matrisi) — orijinal girişler korunmalı!
+        state.wb.active_sheet = model_idx;
+        state.data_table_dialog.formula_cell = "B4".to_string();
+        state.data_table_dialog.row_input_cell = "B2".to_string();
+        state.data_table_dialog.row_values_text = "50, 100, 200".to_string();
+        state.data_table_dialog.use_two_var = true;
+        state.data_table_dialog.col_input_cell = "B3".to_string();
+        state.data_table_dialog.col_values_text = "5, 10".to_string();
+        state.data_table_dialog.output_start_cell = "D2".to_string();
+        state.open_data_table_dialog();
+        run_frame(&ctx, &mut state, vec![]);
+        state.data_table_dialog.open = false;
+        let (rw, cw) = state.execute_data_table().expect("2-değişkenli Veri Tablosu oluşmalı");
+        assert_eq!((rw, cw), (3, 2));
+        // D2:F5 -> E3 = 50*5=250, F3 = 50*10=500, F5 = 200*10=2000
+        assert_eq!(state.wb.sheets[model_idx].get_cell(2, 4, &state.wb.string_pool), CellValue::Int(250));
+        assert_eq!(state.wb.sheets[model_idx].get_cell(2, 5, &state.wb.string_pool), CellValue::Int(500));
+        assert_eq!(state.wb.sheets[model_idx].get_cell(4, 5, &state.wb.string_pool), CellValue::Int(2000));
+        // Orijinal girişler (B2=100, B3=10, B4=1000) geri yüklenmiş olmalı!
+        assert_eq!(state.wb.sheets[model_idx].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(100));
+        assert_eq!(state.wb.sheets[model_idx].get_cell(2, 1, &state.wb.string_pool), CellValue::Int(10));
+        assert_eq!(state.wb.sheets[model_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(1000));
+
+        // 5. Cross-Suite Köprü (bridge_last_table.json + AnvilPress'te Aç)
+        let tmp_bridge = std::env::temp_dir().join("anvilgrid_v890_bridge_test.json");
+        let snap = state::BridgeTableSnapshot {
+            source_path: Some("C:\\demo\\butce.xlsx".to_string()),
+            sheet_name: "FinansModel".to_string(),
+            range_a1: "A1:B4".to_string(),
+            rows: vec![vec!["Fiyat".into(), "100".into()], vec!["Gelir".into(), "1000".into()]],
+            updated_at: "unix:1700000000".to_string(),
+        };
+        state::write_bridge_table_snapshot_to(&tmp_bridge, &snap).expect("Köprü JSON yazılmalı");
+        let parsed: state::BridgeTableSnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&tmp_bridge).unwrap()).unwrap();
+        assert_eq!(parsed, snap);
+        let _ = std::fs::remove_file(&tmp_bridge);
+
+        // AnvilPress PDF köprüsü + Print Dialog görsel kenar boşlukları & manuel mm testi
+        let tmp_pdf = std::env::temp_dir().join("anvilgrid_v890_margins_test.pdf");
+        let tmp_html = std::env::temp_dir().join("anvilgrid_v890_margins_test.html");
+        state.wb.sheets[model_idx].page_setup.set_custom_margins_mm(12, 15, 22, 10);
+        assert_eq!(state.wb.sheets[model_idx].page_setup.margin_preset, MarginPreset::Custom);
+        assert_eq!(
+            state.wb.sheets[model_idx].page_setup.effective_margins_mm(),
+            (12.0, 15.0, 22.0, 10.0)
+        );
+        let print_opts = anvilgrid_io::html_export::ExcelPrintOptions {
+            custom_margins_mm: Some((12.0, 15.0, 22.0, 10.0)),
+            ..Default::default()
+        };
+        anvilgrid_io::export_excel_print(&state.wb, model_idx, &tmp_html, &print_opts)
+            .expect("HTML baskı dışa aktarılmalı");
+        let html_str = std::fs::read_to_string(&tmp_html).unwrap();
+        assert!(
+            html_str.contains("margin: 12.0mm 10.0mm 15.0mm 22.0mm"),
+            "Özel 4 yönlü manuel kenar boşluğu CSS @page içine yazılmalı!"
+        );
+        anvilgrid_io::export_excel_pdf(&state.wb, model_idx, &tmp_pdf, &print_opts)
+            .expect("PDF özel kenar boşluklarıyla üretilmeli");
+        assert!(state::open_in_anvilpress(&tmp_pdf).is_ok());
+        state.last_exported_pdf_path = Some(tmp_pdf.clone());
+        state.open_print_dialog();
+        run_frame(&ctx, &mut state, vec![]);
+        state.print_dialog.open = false;
+        let _ = std::fs::remove_file(&tmp_pdf);
+        let _ = std::fs::remove_file(&tmp_html);
+
+        // 6. Sorun Bildir / Geri Bildirim (FeedbackModal + saf Markdown & GitHub URL yardımcıları)
+        let md = feedback::build_feedback_markdown(
+            feedback::FeedbackCategory::Bug,
+            "Pivot Grafik güncelleme testi",
+            "Türkçe karakterler: ğüşıöçİ",
+            true,
+            state.theme_mode.label_tr(),
+            42.5,
+        );
+        assert!(md.contains("AnvilGrid v8.9.0"));
+        assert!(md.contains("multisampling=0"));
+        assert!(md.contains("Hata Bildir"));
+        assert!(md.contains("42.5 MB"));
+        let gh_url = feedback::build_github_issue_url(
+            feedback::FeedbackCategory::Feature,
+            "Özel Şablonlar",
+            "Detaylı açıklama",
+            true,
+            state.theme_mode.label_tr(),
+            38.0,
+        );
+        assert!(gh_url.starts_with("https://github.com/mertdmrc8/AnvilGrid/issues/new?title="));
+        assert!(gh_url.contains("labels=enhancement"));
+        assert!(!gh_url.contains(' '), "URL boşluk içermemeli");
+        state.feedback_dialog.open = true;
+        run_frame(&ctx, &mut state, vec![]);
+        state.feedback_dialog.open = false;
+
+        // 7. Şeritte Elle Yazılabilir Yazı Boyutu (6..=72 + Undo + FontSizeMenu popup)
+        state.active_tab = RibbonTab::Home;
+        state.selection.set_single(0, 0);
+        assert_eq!(state.apply_font_size_text("15"), Some(15));
+        assert_eq!(state.active_cell_style().font_size, 15);
+        assert_eq!(state.apply_font_size_text("99"), Some(72));
+        assert_eq!(state.active_cell_style().font_size, 72);
+        assert_eq!(state.apply_font_size_text("3"), Some(6));
+        assert_eq!(state.active_cell_style().font_size, 6);
+        state.perform_undo();
+        assert_eq!(state.active_cell_style().font_size, 72);
+        state.active_ribbon_popup = Some(RibbonPopup::FontSizeMenu(Pos2::new(260.0, 100.0)));
+        run_frame(&ctx, &mut state, vec![]);
+        state.active_ribbon_popup = None;
+
+        // 8. Varsayılan Program Kayıt Planı (HKCU, 7 uzantı, host registry'ye dokunmaz!)
+        let entries = settings::default_app_registry_entries(std::path::Path::new(
+            r"C:\Program Files\AnvilGrid\AnvilGrid.exe",
+        ));
+        assert!(entries.iter().any(|(k, _, d)| {
+            k == r"HKCU\Software\Classes\AnvilGrid.Spreadsheet\shell\open\command"
+                && d.contains("AnvilGrid.exe")
+                && d.contains("\"%1\"")
+        }));
+        assert!(entries.iter().any(|(k, v, d)| {
+            k == r"HKCU\Software\RegisteredApplications"
+                && v == "AnvilGrid"
+                && d == r"Software\AnvilGrid\Capabilities"
+        }));
+        for ext in [".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".csv", ".tsv"] {
+            assert!(
+                entries.iter().any(|(k, v, _)| {
+                    k == &format!(r"HKCU\Software\Classes\{}\OpenWithProgids", ext)
+                        && v == "AnvilGrid.Spreadsheet"
+                }),
+                "{} OpenWithProgids kaydı eksik!",
+                ext
+            );
+            assert!(
+                entries.iter().any(|(k, v, d)| {
+                    k == r"HKCU\Software\AnvilGrid\Capabilities\FileAssociations"
+                        && v == ext
+                        && d == "AnvilGrid.Spreadsheet"
+                }),
+                "{} FileAssociations kaydı eksik!",
+                ext
+            );
+        }
+
+        // 9. Tüm yeni şerit sekmelerinde ve ayarlar sekmesinde sıfır panik + sıfır yasaklı marka dizesi
+        for tab in [RibbonTab::Home, RibbonTab::Insert, RibbonTab::Formulas, RibbonTab::Data] {
+            state.active_tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+        }
+        state.settings_open = true;
+        state.settings_category = settings::SettingsCategory::General;
+        run_frame(&ctx, &mut state, vec![]);
+        state.settings_category = settings::SettingsCategory::About;
+        run_frame(&ctx, &mut state, vec![]);
+        state.settings_open = false;
+
+        let md_low = md.to_lowercase();
+        for forbidden in ["anvil office suite", "ms word", "ms excel", "ms office", "tugbay"] {
+            assert!(!md_low.contains(forbidden), "Yasaklı marka dizesi bulundu: {}", forbidden);
+        }
     }
 }

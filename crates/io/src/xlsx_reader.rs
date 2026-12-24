@@ -1072,6 +1072,15 @@ fn parse_worksheet<R: Read>(
                                 mid: cur_cf_colors.get(1).copied().unwrap_or(ColorRgb::new(255, 235, 132)),
                                 high: cur_cf_colors.get(2).copied().unwrap_or(ColorRgb::new(99, 190, 123)),
                             }),
+                            "expression" => cur_cf_formulas.first().map(|s| {
+                                let t = s.trim();
+                                let f = if t.starts_with('=') {
+                                    t.to_string()
+                                } else {
+                                    format!("={}", t)
+                                };
+                                CondFormatKind::Formula(f)
+                            }),
                             _ => None,
                         };
                         if let Some(kind) = kind_opt {

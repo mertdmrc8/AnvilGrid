@@ -448,6 +448,45 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
         }
     });
 
+    ui.add_space(12.0);
+    section_heading(ui, pal, "Varsayılan Program");
+    ui.label(
+        egui::RichText::new(
+            "AnvilGrid'i desteklenen elektronik tablo dosya türleri için varsayılan uygulama olarak kaydedin:",
+        )
+        .font(regular_font(11.5))
+        .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        for ext in SUPPORTED_DEFAULT_EXTENSIONS {
+            Frame::new()
+                .fill(pal.grid_bg)
+                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(*ext)
+                            .font(bold_font(10.5))
+                            .color(pal.excel_green_bright),
+                    );
+                });
+        }
+    });
+    ui.add_space(6.0);
+    if fluent_primary_btn(ui, pal, "AnvilGrid'i Varsayılan Program Olarak Ayarla").clicked() {
+        match register_as_default_app() {
+            Ok(msg) => {
+                state.status_message = msg;
+            }
+            Err(err) => {
+                state.status_message = format!("Varsayılan program kaydı hatası: {}", err);
+            }
+        }
+    }
+
     changed
 }
 
@@ -703,13 +742,124 @@ fn draw_about_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool
         changed = true;
     }
     ui.add_space(4.0);
-    if fluent_primary_btn(ui, pal, "Şimdi Güncellemeleri Denetle").clicked() {
-        state.update_status = "GitHub kontrol ediliyor...".to_string();
-        state.update_modal_open = true;
-        updater::check_for_updates_async(state.update_tx.clone(), ui.ctx().clone());
-    }
+    ui.horizontal(|ui| {
+        if fluent_primary_btn(ui, pal, "Şimdi Güncellemeleri Denetle").clicked() {
+            state.update_status = "GitHub kontrol ediliyor...".to_string();
+            state.update_modal_open = true;
+            updater::check_for_updates_async(state.update_tx.clone(), ui.ctx().clone());
+        }
+        if fluent_secondary_btn(ui, pal, "Geri Bildirim / Sorun Bildir").clicked() {
+            state.settings_open = false;
+            state.feedback_dialog.open = true;
+        }
+    });
 
     changed
+}
+
+/// Desteklenen varsayılan dosya uzantıları.
+pub const SUPPORTED_DEFAULT_EXTENSIONS: &[&str] = &[
+    ".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".csv", ".tsv",
+];
+
+/// Belgelenmiş kullanıcı bazlı (`HKCU`) Windows dosya ilişkilendirme kayıt planını üretir (UAC gerektirmez).
+/// Her öğe: `(reg_key, value_name, value_data)` — `value_name` boşsa varsayılan `(Default)` değerdir.
+pub fn default_app_registry_entries(exe_path: &std::path::Path) -> Vec<(String, String, String)> {
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let prog_id = "AnvilGrid.Spreadsheet";
+    let mut entries: Vec<(String, String, String)> = vec![
+        (
+            format!(r"HKCU\Software\Classes\{}", prog_id),
+            String::new(),
+            "AnvilGrid Elektronik Tablo".to_string(),
+        ),
+        (
+            format!(r"HKCU\Software\Classes\{}\DefaultIcon", prog_id),
+            String::new(),
+            format!("\"{}\",0", exe_str),
+        ),
+        (
+            format!(r"HKCU\Software\Classes\{}\shell\open\command", prog_id),
+            String::new(),
+            format!("\"{}\" \"%1\"", exe_str),
+        ),
+        (
+            r"HKCU\Software\AnvilGrid\Capabilities".to_string(),
+            "ApplicationName".to_string(),
+            "AnvilGrid".to_string(),
+        ),
+        (
+            r"HKCU\Software\AnvilGrid\Capabilities".to_string(),
+            "ApplicationDescription".to_string(),
+            "Ultra düşük RAM tüketimli, modern elektronik tablo uygulaması".to_string(),
+        ),
+        (
+            r"HKCU\Software\RegisteredApplications".to_string(),
+            "AnvilGrid".to_string(),
+            r"Software\AnvilGrid\Capabilities".to_string(),
+        ),
+    ];
+
+    for &ext in SUPPORTED_DEFAULT_EXTENSIONS {
+        entries.push((
+            format!(r"HKCU\Software\Classes\{}\OpenWithProgids", ext),
+            prog_id.to_string(),
+            String::new(),
+        ));
+        entries.push((
+            r"HKCU\Software\AnvilGrid\Capabilities\FileAssociations".to_string(),
+            ext.to_string(),
+            prog_id.to_string(),
+        ));
+    }
+
+    entries
+}
+
+/// AnvilGrid'i yalnızca geçerli kullanıcı için (`HKCU`) Windows dosya ilişkilendirmelerine kaydeder
+/// ve resmi Windows Varsayılan Uygulamalar ayar penceresini (`ms-settings:defaultapps`) açar.
+pub fn register_as_default_app() -> Result<String, String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {}", e))?;
+    let entries = default_app_registry_entries(&exe_path);
+    if cfg!(test) {
+        return Ok(format!(
+            "Varsayılan program kayıt planı hazır ({} kayıt)",
+            entries.len()
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for (key, val_name, data) in &entries {
+            let mut cmd = std::process::Command::new("reg.exe");
+            cmd.arg("add").arg(key);
+            if val_name.is_empty() {
+                cmd.arg("/ve");
+            } else {
+                cmd.arg("/v").arg(val_name);
+            }
+            cmd.arg("/t").arg("REG_SZ").arg("/d").arg(data).arg("/f");
+            let status = cmd
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("reg.exe çalıştırılamadı: {}", e))?;
+            if !status.success() {
+                return Err(format!("Kayıt anahtarı yazılamadı: {}", key));
+            }
+        }
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:defaultapps"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        Ok("AnvilGrid kaydedildi — Windows Varsayılan Uygulamalar açıldı".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = entries;
+        Ok("Varsayılan program kaydı yalnızca Windows'ta desteklenir".to_string())
+    }
 }
 
 /// Varsayılan ayarları geri döndürür (dış testler ve reset için yardımcı).

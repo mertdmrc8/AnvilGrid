@@ -14,7 +14,9 @@ use std::path::Path;
 
 use anvilgrid_core::{col_index_to_letters, HAlign, PaperSize, Workbook};
 
-use crate::html_export::{build_excel_print_pages, ExcelPrintOptions, ExcelPrintScaling};
+use crate::html_export::{
+    build_excel_print_pages, resolve_print_margins_mm, ExcelPrintOptions, ExcelPrintScaling,
+};
 use crate::IoError;
 
 const PT_PER_MM: f32 = 72.0 / 25.4;
@@ -66,8 +68,12 @@ pub fn export_excel_print_pdf(
         };
         let page_w = w_mm * PT_PER_MM;
         let page_h = h_mm * PT_PER_MM;
-        let margin = (ps.margin_preset.css_mm() as f32 * PT_PER_MM).clamp(18.0, 72.0);
-        let usable_w = (page_w - margin * 2.0).max(160.0);
+        let (mt_mm, mb_mm, ml_mm, mr_mm) = resolve_print_margins_mm(ps, opts);
+        let margin_top = (mt_mm * PT_PER_MM).clamp(0.0, page_h * 0.35);
+        let margin_bottom = (mb_mm * PT_PER_MM).clamp(0.0, page_h * 0.35);
+        let margin_left = (ml_mm * PT_PER_MM).clamp(0.0, page_w * 0.35);
+        let margin_right = (mr_mm * PT_PER_MM).clamp(0.0, page_w * 0.35);
+        let usable_w = (page_w - margin_left - margin_right).max(160.0);
 
         let mut s = String::with_capacity(16384);
         // Temiz beyaz sayfa zemini
@@ -76,14 +82,14 @@ pub fn export_excel_print_pdf(
             page_w, page_h
         ));
 
-        let mut cur_y = page_h - margin;
+        let mut cur_y = page_h - margin_top;
 
         // Üstbilgi
         let header_line = opts.header_text.trim();
         if !header_line.is_empty() {
             let enc = encode_pdf_tr_bytes(header_line);
             let est_w = header_line.chars().count() as f32 * 4.6;
-            let hx = (page_w - est_w).max(margin) * 0.5;
+            let hx = (margin_left + (usable_w - est_w) * 0.5).max(margin_left);
             s.push_str(&format!(
                 "BT /F2 8.5 Tf 0.30 0.34 0.40 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
                 hx,
@@ -105,7 +111,7 @@ pub fn export_excel_print_pdf(
             };
             s.push_str(&format!(
                 "BT /F2 9.5 Tf 0.12 0.16 0.22 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
-                margin,
+                margin_left,
                 cur_y - 9.0,
                 encode_pdf_tr_bytes(&title)
             ));
@@ -113,7 +119,7 @@ pub fn export_excel_print_pdf(
         }
 
         let footer_reserve = 22.0_f32;
-        let table_avail_h = (cur_y - (margin + footer_reserve)).max(80.0);
+        let table_avail_h = (cur_y - (margin_bottom + footer_reserve)).max(80.0);
 
         // Sütun genişliklerini hesapla (mevcut sayfa genişliğine temiz sığdır)
         let row_hdr_w = if opts.print_headers { 26.0_f32 } else { 0.0 };
@@ -167,9 +173,9 @@ pub fn export_excel_print_pdf(
             let y_bot = cur_y - eff_col_hdr_h;
             s.push_str(&format!(
                 "q 0.93 0.95 0.97 rg {:.2} {:.2} {:.2} {:.2} re f Q\n",
-                margin, y_bot, table_w, eff_col_hdr_h
+                margin_left, y_bot, table_w, eff_col_hdr_h
             ));
-            let mut x = margin;
+            let mut x = margin_left;
             if row_hdr_w > 0.0 {
                 s.push_str(&format!(
                     "q 0.5 w 0.76 0.80 0.85 RG {:.2} {:.2} {:.2} {:.2} re S Q\n",
@@ -200,11 +206,11 @@ pub fn export_excel_print_pdf(
         for (ri, &phys_r) in plan.phys_rows.iter().enumerate() {
             let rh = row_hs[ri];
             let y_bot = cur_y - rh;
-            if y_bot < margin + footer_reserve - 2.0 {
+            if y_bot < margin_bottom + footer_reserve - 2.0 {
                 break;
             }
             total_rows_written += 1;
-            let mut x = margin;
+            let mut x = margin_left;
 
             // Satır numarası başlığı (1, 2, 3...)
             if opts.print_headers {
@@ -327,12 +333,12 @@ pub fn export_excel_print_pdf(
         }
 
         // Altbilgi + Sayfa numarası
-        let footer_y = margin + 6.0;
+        let footer_y = margin_bottom + 6.0;
         let footer_txt = opts.footer_text.trim();
         if !footer_txt.is_empty() {
             s.push_str(&format!(
                 "BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
-                margin,
+                margin_left,
                 footer_y,
                 encode_pdf_tr_bytes(footer_txt)
             ));
@@ -341,7 +347,7 @@ pub fn export_excel_print_pdf(
         let pg_w = pg_lbl.chars().count() as f32 * 4.3;
         s.push_str(&format!(
             "BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
-            (page_w - margin - pg_w).max(margin),
+            (page_w - margin_right - pg_w).max(margin_left),
             footer_y,
             encode_pdf_tr_bytes(&pg_lbl)
         ));

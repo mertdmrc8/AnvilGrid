@@ -58,6 +58,8 @@ pub struct ExcelPrintOptions {
     pub copies: u32,
     /// Seçili hedef yazıcı adı (bilgilendirme / çıktı başlığı için).
     pub printer_name: String,
+    /// İsteğe bağlı manuel kenar boşlukları `(üst, alt, sol, sağ)` milimetre cinsinden (`None` ise `sheet.page_setup`).
+    pub custom_margins_mm: Option<(f32, f32, f32, f32)>,
 }
 
 impl Default for ExcelPrintOptions {
@@ -77,8 +79,25 @@ impl Default for ExcelPrintOptions {
             rows_per_page: 0,
             copies: 1,
             printer_name: String::new(),
+            custom_margins_mm: None,
         }
     }
+}
+
+/// Sayfa ve yazdırma seçeneklerinden etkin `(üst, alt, sol, sağ)` kenar boşluklarını (mm) çözer.
+pub fn resolve_print_margins_mm(
+    ps: &anvilgrid_core::PageSetup,
+    opts: &ExcelPrintOptions,
+) -> (f32, f32, f32, f32) {
+    let (mt, mb, ml, mr) = opts
+        .custom_margins_mm
+        .unwrap_or_else(|| ps.effective_margins_mm());
+    (
+        mt.clamp(0.0, 80.0),
+        mb.clamp(0.0, 80.0),
+        ml.clamp(0.0, 80.0),
+        mr.clamp(0.0, 80.0),
+    )
 }
 
 /// Bir baskı sayfasının kesin planı — hem Canlı Baskı Önizlemesi hem de HTML/PDF çıktısı bunu kullanır (%100 WYSIWYG).
@@ -282,9 +301,9 @@ pub fn compute_sheet_page_capacity(
     } else {
         (raw_w_mm, raw_h_mm)
     };
-    let margin_mm = ps.margin_preset.css_mm() as f32;
-    let usable_w_pt = ((w_mm - margin_mm * 2.0) * 2.8346).max(160.0);
-    let usable_h_pt = ((h_mm - margin_mm * 2.0) * 2.8346).max(160.0);
+    let (mt_mm, mb_mm, ml_mm, mr_mm) = resolve_print_margins_mm(ps, opts);
+    let usable_w_pt = ((w_mm - ml_mm - mr_mm) * 2.8346).max(160.0);
+    let usable_h_pt = ((h_mm - mt_mm - mb_mm) * 2.8346).max(160.0);
 
     let mut reserve_h = 46.0_f32;
     if !opts.header_text.trim().is_empty() {
@@ -299,7 +318,7 @@ pub fn compute_sheet_page_capacity(
     if multi_sheet {
         reserve_h += 22.0;
     }
-    let row_pitch_pt = if ps.landscape { 26.5_f32 } else { 28.0_f32 };
+    let row_pitch_pt = if ps.landscape { 26.0_f32 } else { 26.5_f32 };
     let rpp = ((usable_h_pt - reserve_h).max(110.0) / row_pitch_pt)
         .round()
         .clamp(6.0, 80.0) as usize;
@@ -603,6 +622,7 @@ pub fn export_sheet_html(
         rows_per_page: 0,
         copies: 1,
         printer_name: String::new(),
+        custom_margins_mm: None,
     };
     export_excel_print_html(wb, sheet_idx, path, &opts)
 }
@@ -646,7 +666,8 @@ pub fn export_excel_print_html(
     let ps = &primary_sheet.page_setup;
     let orient = if ps.landscape { "landscape" } else { "portrait" };
     let paper = ps.paper_size.css_name();
-    let margin_mm = ps.margin_preset.css_mm();
+    let (mt_mm, mb_mm, ml_mm, mr_mm) = resolve_print_margins_mm(ps, opts);
+    let page_margin_css = format!("{mt_mm:.1}mm {mr_mm:.1}mm {mb_mm:.1}mm {ml_mm:.1}mm");
     let table_width = match opts.scaling {
         ExcelPrintScaling::NoScaling => "auto",
         ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => "100%",
@@ -740,11 +761,15 @@ pub fn export_excel_print_html(
         } else {
             "1px solid transparent"
         };
+        let (smt, smb, sml, smr) = if distinct_sheets.len() > 1 {
+            sps.effective_margins_mm()
+        } else {
+            resolve_print_margins_mm(sps, opts)
+        };
         per_sheet_page_css.push_str(&format!(
-            "  @page sheet_{si} {{ size: {} {}; margin: {}mm; }}\n  section[data-sheet=\"{si}\"] {{ page: sheet_{si}; }}\n  section[data-sheet=\"{si}\"] td, section[data-sheet=\"{si}\"] th {{ border: {gl_border}; }}\n",
+            "  @page sheet_{si} {{ size: {} {}; margin: {smt:.1}mm {smr:.1}mm {smb:.1}mm {sml:.1}mm; }}\n  section[data-sheet=\"{si}\"] {{ page: sheet_{si}; }}\n  section[data-sheet=\"{si}\"] td, section[data-sheet=\"{si}\"] th {{ border: {gl_border}; }}\n",
             sps.paper_size.css_name(),
             so,
-            sps.margin_preset.css_mm()
         ));
     }
     let default_border = if opts.print_gridlines {
@@ -763,8 +788,8 @@ pub fn export_excel_print_html(
     } else {
         (fit_w_mm, fit_h_mm)
     };
-    let usable_px_w = ((fit_pw - margin_mm as f32 * 2.0) * 3.7795).max(320.0);
-    let usable_px_h = ((fit_ph - margin_mm as f32 * 2.0) * 3.7795).max(320.0);
+    let usable_px_w = ((fit_pw - ml_mm - mr_mm) * 3.7795).max(320.0);
+    let usable_px_h = ((fit_ph - mt_mm - mb_mm) * 3.7795).max(320.0);
 
     writeln!(
         w,
@@ -774,7 +799,7 @@ pub fn export_excel_print_html(
 <meta charset="UTF-8">
 <title>{title} — AnvilGrid Yazdır</title>
 <style>
-  @page {{ size: {paper} {orient}; margin: {margin_mm}mm; }}
+  @page {{ size: {paper} {orient}; margin: {page_margin_css}; }}
 {per_sheet_page_css}  * {{ -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; box-sizing: border-box; }}
   body {{ font-family: 'Segoe UI', Calibri, Arial, sans-serif; margin: 18px; color: #1b1b1b; background: #fff; }}
   .toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding: 8px 14px; background: #f3f6f4; border: 1px solid #d4dfd8; border-radius: 8px; }}

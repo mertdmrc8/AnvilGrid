@@ -8,7 +8,11 @@ pub mod locale;
 pub mod parser;
 pub mod shift;
 
-pub use audit::{audit_sheet_errors, goal_seek, trace_dependents, trace_precedents};
+pub use audit::{
+    audit_sheet_errors, build_formula_eval_trace, evaluate_cf_formula_canonical,
+    evaluate_cf_formula_for_cell, goal_seek, normalize_cf_formula, trace_dependents,
+    trace_precedents, FormulaEvalTrace, FormulaRefItem,
+};
 pub use engine::{FormulaEngine, RecalcReport};
 pub use eval::{eval_expr, EvalCtx, Val};
 pub use locale::{

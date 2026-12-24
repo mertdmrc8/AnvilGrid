@@ -35,6 +35,8 @@ pub enum CondFormatKind {
     },
     /// 3'lü Ok Simge Kümesi (Yeşil ▲ / Kehribar ▶ / Kırmızı ▼ — GridCraft tarzı).
     IconSet3Arrows,
+    /// Formül tabanlı koşullu biçimlendirme kuralı (ör. `=$C2>1000`, `=B2="İstanbul"`).
+    Formula(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +66,7 @@ impl CondFormatRule {
             CondFormatKind::DataBar { .. } => "Veri Çubuğu (Data Bar)".to_string(),
             CondFormatKind::ColorScale3 { .. } => "3 Renkli Isı Ölçeği".to_string(),
             CondFormatKind::IconSet3Arrows => "3'lü Ok Simge Kümesi (▲▶▼)".to_string(),
+            CondFormatKind::Formula(expr) => format!("Formül: {}", expr),
         }
     }
 }
@@ -267,6 +270,9 @@ impl CondFormatCache {
                             });
                         }
                     }
+                }
+                CondFormatKind::Formula(_) => {
+                    // Formül tabanlı kurallar `anvilgrid-formula` motoru ile değerlendirilir.
                 }
             }
         }
@@ -605,6 +611,8 @@ pub fn rebuild_pivot_sheet(
     });
 
     let target_name = wb.sheets[target_sheet].name.clone();
+    let existing_charts = std::mem::take(&mut wb.sheets[target_sheet].charts);
+    let existing_slicers = std::mem::take(&mut wb.sheets[target_sheet].slicers);
     wb.sheets[target_sheet] = Sheet::new(target_name);
     let has_col_group = spec.col_col.is_some();
     let col_list: Vec<String> = col_keys.into_iter().collect();
@@ -669,6 +677,20 @@ pub fn rebuild_pivot_sheet(
     for c in 0..cc {
         wb.sheets[target_sheet].auto_fit_col(c, &wb.string_pool, &wb.style_table);
     }
+    // Özet sayfaya bağlı Pivot Grafikleri ve Dilimleyicileri koru ve aralıklarını güncelle!
+    let data_end_row = wb.sheets[target_sheet].row_count.saturating_sub(2).max(1);
+    let default_val_col = if cc > 1 { 1 } else { 0 };
+    let mut restored_charts = existing_charts;
+    for ch in &mut restored_charts {
+        if ch.linked_pivot {
+            ch.label_col = 0;
+            ch.value_col = default_val_col;
+            ch.r0 = 1;
+            ch.r1 = data_end_row;
+        }
+    }
+    wb.sheets[target_sheet].charts = restored_charts;
+    wb.sheets[target_sheet].slicers = existing_slicers;
     wb.dirty = true;
     Ok(())
 }
@@ -700,6 +722,31 @@ pub struct ChartSpec {
     pub value_col: usize,
     pub r0: usize,
     pub r1: usize,
+    /// `true` ise özet tablo (Pivot) her yeniden hesaplandığında aralık otomatik güncellenir.
+    #[serde(default)]
+    pub linked_pivot: bool,
+}
+
+// ======================= VERİ DİLİMLEYİCİLERİ (SLICERS) =======================
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlicerSpec {
+    pub id: u32,
+    pub title: String,
+    pub col_index: usize,
+    pub selected_values: Vec<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+// ======================= SENARYO YÖNETİCİSİ (WHAT-IF SCENARIOS) =======================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioSpec {
+    pub name: String,
+    pub changes: Vec<(u32, u32, String)>,
 }
 
 // ======================= HÜCRE İÇİ MİNİ GRAFİKLER (SPARKLINES) =======================

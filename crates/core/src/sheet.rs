@@ -7,7 +7,7 @@ static NEXT_WORKBOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::bitmask::BitMask;
 use crate::column::{CellValue, ColumnData, CompactValue};
-use crate::features::{ChartSpec, CondFormatRule, DataValidation};
+use crate::features::{ChartSpec, CondFormatRule, DataValidation, ScenarioSpec, SlicerSpec};
 use crate::filter::{
     extract_unique_values_cascading, ColumnFilterRule, SheetFilter, UniqueColumnValues,
 };
@@ -83,12 +83,13 @@ impl PaperSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum MarginPreset {
     #[default]
     Normal,
     Narrow,
     Wide,
+    Custom,
 }
 
 impl MarginPreset {
@@ -97,24 +98,33 @@ impl MarginPreset {
             MarginPreset::Normal => "Normal",
             MarginPreset::Narrow => "Dar",
             MarginPreset::Wide => "Geniş",
+            MarginPreset::Custom => "Özel",
         }
     }
 
     pub fn css_mm(self) -> u32 {
         match self {
-            MarginPreset::Normal => 12,
-            MarginPreset::Narrow => 6,
-            MarginPreset::Wide => 22,
+            MarginPreset::Normal => 18,
+            MarginPreset::Narrow => 10,
+            MarginPreset::Wide => 25,
+            MarginPreset::Custom => 18,
+        }
+    }
+
+    /// `(üst, alt, sol, sağ)` kenar boşlukları (milimetre).
+    pub fn margins_mm(self) -> (u16, u16, u16, u16) {
+        match self {
+            MarginPreset::Normal => (19, 19, 18, 18),
+            MarginPreset::Narrow => (10, 10, 8, 8),
+            MarginPreset::Wide => (25, 25, 25, 25),
+            MarginPreset::Custom => (19, 19, 18, 18),
         }
     }
 
     /// OOXML `<pageMargins>` inç değerleri `(left/right, top/bottom)`.
     pub fn ooxml_inches(self) -> (f64, f64) {
-        match self {
-            MarginPreset::Normal => (0.7, 0.75),
-            MarginPreset::Narrow => (0.25, 0.75),
-            MarginPreset::Wide => (1.0, 1.0),
-        }
+        let (t, _b, l, _r) = self.margins_mm();
+        (l as f64 / 25.4, t as f64 / 25.4)
     }
 }
 
@@ -124,6 +134,11 @@ pub struct PageSetup {
     pub landscape: bool,
     pub paper_size: PaperSize,
     pub margin_preset: MarginPreset,
+    /// Özel (manuel) kenar boşlukları (milimetre): Üst / Alt / Sol / Sağ.
+    pub margin_top_mm: u16,
+    pub margin_bottom_mm: u16,
+    pub margin_left_mm: u16,
+    pub margin_right_mm: u16,
     pub fit_to_width: bool,
     pub print_gridlines: bool,
     /// İsteğe bağlı yazdırma alanı `(r0, c0, r1, c1)` (0-tabanlı fiziksel koordinat).
@@ -136,10 +151,58 @@ impl Default for PageSetup {
             landscape: false,
             paper_size: PaperSize::A4,
             margin_preset: MarginPreset::Normal,
+            margin_top_mm: 19,
+            margin_bottom_mm: 19,
+            margin_left_mm: 18,
+            margin_right_mm: 18,
             fit_to_width: true,
             print_gridlines: true,
             print_area: None,
         }
+    }
+}
+
+impl PageSetup {
+    /// Etkin `(üst, alt, sol, sağ)` kenar boşluklarını milimetre cinsinden döndürür.
+    pub fn effective_margins_mm(&self) -> (f32, f32, f32, f32) {
+        if self.margin_preset == MarginPreset::Custom {
+            (
+                self.margin_top_mm.min(80) as f32,
+                self.margin_bottom_mm.min(80) as f32,
+                self.margin_left_mm.min(80) as f32,
+                self.margin_right_mm.min(80) as f32,
+            )
+        } else {
+            let (t, b, l, r) = self.margin_preset.margins_mm();
+            (t as f32, b as f32, l as f32, r as f32)
+        }
+    }
+
+    /// Hazır kenar boşluğu şablonunu uygular ve manuel alanları senkronize eder.
+    pub fn apply_margin_preset(&mut self, preset: MarginPreset) {
+        self.margin_preset = preset;
+        if preset != MarginPreset::Custom {
+            let (t, b, l, r) = preset.margins_mm();
+            self.margin_top_mm = t;
+            self.margin_bottom_mm = b;
+            self.margin_left_mm = l;
+            self.margin_right_mm = r;
+        }
+    }
+
+    /// Manuel kenar boşluklarını milimetre cinsinden ayarlar ve şablonu `Custom` yapar.
+    pub fn set_custom_margins_mm(&mut self, top: u16, bottom: u16, left: u16, right: u16) {
+        self.margin_preset = MarginPreset::Custom;
+        self.margin_top_mm = top.min(80);
+        self.margin_bottom_mm = bottom.min(80);
+        self.margin_left_mm = left.min(80);
+        self.margin_right_mm = right.min(80);
+    }
+
+    /// OOXML `<pageMargins>` için `(left, right, top, bottom)` inç değerlerini döndürür.
+    pub fn ooxml_margins_inches(&self) -> (f64, f64, f64, f64) {
+        let (t, b, l, r) = self.effective_margins_mm();
+        (l as f64 / 25.4, r as f64 / 25.4, t as f64 / 25.4, b as f64 / 25.4)
     }
 }
 
@@ -220,6 +283,10 @@ pub struct Sheet {
     pub manual_row_breaks: Vec<u32>,
     /// Kullanıcının eklediği manuel dikey sayfa sonu sütun indeksleri.
     pub manual_col_breaks: Vec<u32>,
+    /// Etkileşimli Veri Dilimleyicileri (Slicers).
+    pub slicers: Vec<SlicerSpec>,
+    /// Ne Olur / Senaryo Yöneticisi senaryoları.
+    pub scenarios: Vec<ScenarioSpec>,
 }
 
 impl Sheet {
@@ -257,6 +324,8 @@ impl Sheet {
             print_area: None,
             manual_row_breaks: Vec::new(),
             manual_col_breaks: Vec::new(),
+            slicers: Vec::new(),
+            scenarios: Vec::new(),
         }
     }
 
@@ -383,6 +452,8 @@ impl Sheet {
             || !self.manual_row_breaks.is_empty()
             || !self.manual_col_breaks.is_empty()
             || !self.spill_ranges.is_empty()
+            || !self.slicers.is_empty()
+            || !self.scenarios.is_empty()
         {
             return false;
         }

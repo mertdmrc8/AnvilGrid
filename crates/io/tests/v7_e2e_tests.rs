@@ -43,6 +43,7 @@ fn test_v7_ooxml_charts_tables_images_and_sheet_protection_roundtrip() {
         value_col: 1,
         r0: 1,
         r1: 3,
+        linked_pivot: false,
     });
 
     // 3. Gömülü PNG Görseli (`xl/media/image1.png`)

@@ -1175,6 +1175,14 @@ fn write_sheet_xml<W: Write>(
                         "<cfRule type=\"iconSet\" priority=\"{priority}\"><iconSet iconSet=\"3Arrows\"><cfvo type=\"percent\" val=\"0\"/><cfvo type=\"percent\" val=\"33\"/><cfvo type=\"percent\" val=\"67\"/></iconSet></cfRule>"
                     )?;
                 }
+                CondFormatKind::Formula(f) => {
+                    let expr = f.trim().strip_prefix('=').unwrap_or(f.trim());
+                    let esc = escape_xml(expr);
+                    write!(
+                        w,
+                        "<cfRule type=\"expression\"{dxf_attr} priority=\"{priority}\"><formula>{esc}</formula></cfRule>"
+                    )?;
+                }
             }
             write!(w, "</conditionalFormatting>")?;
         }
@@ -1240,10 +1248,10 @@ fn write_sheet_xml<W: Write>(
 
     // Sayfa Düzeni & Baskı Ayarları (OOXML XSD sırası: hyperlinks -> pageMargins -> pageSetup)
     if sheet.page_setup != anvilgrid_core::PageSetup::default() {
-        let (lr, tb) = sheet.page_setup.margin_preset.ooxml_inches();
+        let (ml, mr, mt, mb) = sheet.page_setup.ooxml_margins_inches();
         write!(
             w,
-            "\n  <pageMargins left=\"{lr}\" right=\"{lr}\" top=\"{tb}\" bottom=\"{tb}\" header=\"0.3\" footer=\"0.3\"/>"
+            "\n  <pageMargins left=\"{ml:.4}\" right=\"{mr:.4}\" top=\"{mt:.4}\" bottom=\"{mb:.4}\" header=\"0.3\" footer=\"0.3\"/>"
         )?;
         let orient = if sheet.page_setup.landscape {
             "landscape"

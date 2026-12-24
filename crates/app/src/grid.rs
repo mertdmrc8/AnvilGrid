@@ -470,6 +470,24 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
     } else {
         None
     };
+    let cf_formula_rules: Vec<(usize, String)> = state
+        .wb
+        .active_sheet()
+        .cond_formats
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| match &r.kind {
+            anvilgrid_core::CondFormatKind::Formula(raw) => {
+                let norm = anvilgrid_formula::normalize_cf_formula(raw);
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some((idx, norm))
+                }
+            }
+            _ => None,
+        })
+        .collect();
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_comment: Option<(Pos2, String)> = None;
     let cell_painter = ui.painter_at(cells_rect);
@@ -607,7 +625,31 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         &state.wb.style_table,
                         &mut cf_buf,
                     );
-                    let vis = cache.evaluate_cell(sheet, pr, eff_c, num_val, &cf_buf);
+                    let mut vis = cache.evaluate_cell(sheet, pr, eff_c, num_val, &cf_buf);
+                    if !cf_formula_rules.is_empty() {
+                        let s_idx_cf = state.wb.active_sheet;
+                        for &(r_idx, ref canonical) in &cf_formula_rules {
+                            let rule = &sheet.cond_formats[r_idx];
+                            if rule.contains(pr, eff_c)
+                                && anvilgrid_formula::evaluate_cf_formula_canonical(
+                                    &state.wb,
+                                    s_idx_cf,
+                                    canonical,
+                                    rule.r0,
+                                    rule.c0,
+                                    pr,
+                                    eff_c,
+                                )
+                            {
+                                if rule.fill_color.is_some() {
+                                    vis.bg_color = rule.fill_color;
+                                }
+                                if rule.text_color.is_some() {
+                                    vis.text_color = rule.text_color;
+                                }
+                            }
+                        }
+                    }
                     if let Some(bgc) = vis.bg_color {
                         bg = Color32::from_rgb(bgc.r, bgc.g, bgc.b);
                         let lum = 0.299 * bgc.r as f32 + 0.587 * bgc.g as f32 + 0.114 * bgc.b as f32;
@@ -3575,6 +3617,9 @@ fn handle_grid_keyboard(
                 FloatingObjId::Chart(i) => {
                     state.remove_floating_chart(s_idx, i);
                 }
+                FloatingObjId::Slicer(i) => {
+                    state.remove_slicer(s_idx, i);
+                }
             }
             return;
         }
@@ -4047,7 +4092,8 @@ fn handle_floating_objects_pointer(
     let s_idx = state.wb.active_sheet;
     let img_count = state.wb.sheets[s_idx].images.len();
     let chart_count = state.wb.sheets[s_idx].charts.len();
-    if img_count == 0 && chart_count == 0 {
+    let slicer_count = state.wb.sheets[s_idx].slicers.len();
+    if img_count == 0 && chart_count == 0 && slicer_count == 0 {
         state.floating_drag = None;
         return false;
     }
@@ -4099,6 +4145,19 @@ fn handle_floating_objects_pointer(
                             }
                         }
                     }
+                    FloatingObjId::Slicer(i) => {
+                        if i < state.wb.sheets[s_idx].slicers.len() {
+                            let sl = &mut state.wb.sheets[s_idx].slicers[i];
+                            if is_resize {
+                                sl.width = (init_w + dx).clamp(156.0, 420.0);
+                                sl.height = (init_h + dy).clamp(140.0, 560.0);
+                            } else {
+                                sl.x = (init_x + dx).max(0.0);
+                                sl.y = (init_y + dy).max(0.0);
+                            }
+                            state.wb.dirty = true;
+                        }
+                    }
                 }
             }
         } else {
@@ -4112,6 +4171,57 @@ fn handle_floating_objects_pointer(
     };
     if !cells_rect.contains(pos) {
         return false;
+    }
+
+    // En üstte olan Veri Dilimleyicileri (Slicers) için hit-test
+    for i in (0..slicer_count).rev() {
+        let sl = &state.wb.sheets[s_idx].slicers[i];
+        let (ox, oy, w, h) = (sl.x, sl.y, sl.width, sl.height);
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                (cells_rect.min.x + ox * zoom - state.scroll_x as f32).round(),
+                (cells_rect.min.y + oy * zoom - state.scroll_y as f32).round(),
+            ),
+            Vec2::new((w * zoom).round(), (h * zoom).round()),
+        );
+        if !rect.contains(pos) {
+            continue;
+        }
+        let resize_rect = Rect::from_min_max(
+            Pos2::new(rect.max.x - 14.0, rect.max.y - 14.0),
+            rect.max,
+        );
+        let header_drag_rect = Rect::from_min_size(
+            rect.min,
+            Vec2::new((rect.width() - 78.0).max(20.0), 26.0),
+        );
+        let header_btns_rect = Rect::from_min_max(
+            Pos2::new((rect.max.x - 78.0).max(rect.min.x), rect.min.y),
+            Pos2::new(rect.max.x, rect.min.y + 26.0),
+        );
+        if header_btns_rect.contains(pos) {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            return true;
+        }
+        if resize_rect.contains(pos) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+            if ui.input(|inp| inp.pointer.primary_pressed()) {
+                state.selected_floating_obj = Some(FloatingObjId::Slicer(i));
+                state.floating_drag = Some((FloatingObjId::Slicer(i), true, pos, ox, oy, w, h));
+                return true;
+            }
+        } else if header_drag_rect.contains(pos) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            if ui.input(|inp| inp.pointer.primary_pressed()) {
+                state.selected_floating_obj = Some(FloatingObjId::Slicer(i));
+                state.floating_drag = Some((FloatingObjId::Slicer(i), false, pos, ox, oy, w, h));
+                return true;
+            }
+        } else if ui.input(|inp| inp.pointer.primary_pressed()) {
+            state.selected_floating_obj = Some(FloatingObjId::Slicer(i));
+            return true;
+        }
+        return true;
     }
 
     // Üstte olan grafiklerden geriye doğru hit-test
@@ -4233,7 +4343,8 @@ fn draw_floating_objects_overlay(
     let s_idx = state.wb.active_sheet;
     let img_count = state.wb.sheets[s_idx].images.len();
     let chart_count = state.wb.sheets[s_idx].charts.len();
-    if img_count == 0 && chart_count == 0 {
+    let slicer_count = state.wb.sheets[s_idx].slicers.len();
+    if img_count == 0 && chart_count == 0 && slicer_count == 0 {
         return;
     }
 
@@ -4486,6 +4597,277 @@ fn draw_floating_objects_overlay(
     }
     if let Some(idx) = delete_chart_idx {
         state.remove_floating_chart(s_idx, idx);
+    }
+
+    // 3. Etkileşimli Yüzen Veri Dilimleyici (Slicer) Kartları
+    if slicer_count > 0 {
+        let mut toggle_pill: Option<(usize, String)> = None;
+        let mut clear_slicer_idx: Option<usize> = None;
+        let mut remove_slicer_idx: Option<usize> = None;
+
+        for i in 0..slicer_count {
+            let sl = state.wb.sheets[s_idx].slicers[i].clone();
+            let rect = Rect::from_min_size(
+                Pos2::new(
+                    (cells_rect.min.x + sl.x * zoom - state.scroll_x as f32).round(),
+                    (cells_rect.min.y + sl.y * zoom - state.scroll_y as f32).round(),
+                ),
+                Vec2::new((sl.width * zoom).round(), (sl.height * zoom).round()),
+            );
+            if !rect.intersects(cells_rect) {
+                continue;
+            }
+            let is_sel = state.selected_floating_obj == Some(FloatingObjId::Slicer(i));
+            let has_filter = !sl.selected_values.is_empty();
+
+            overlay_painter.rect_filled(rect, 7.0, pal.ribbon_card_bg);
+            overlay_painter.rect_stroke(
+                rect,
+                7.0,
+                Stroke::new(
+                    if is_sel || has_filter { 1.8_f32 } else { 1.0_f32 },
+                    if is_sel || has_filter {
+                        pal.excel_green_bright
+                    } else {
+                        pal.ribbon_border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            let header_h = 26.0_f32;
+            let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
+            overlay_painter.rect_filled(hdr_rect, 6.0, pal.header_bg);
+
+            let title_text = if has_filter {
+                format!("{} ({})", sl.title, sl.selected_values.len())
+            } else {
+                sl.title.clone()
+            };
+            let title_clip = Rect::from_min_max(
+                hdr_rect.min,
+                Pos2::new((hdr_rect.max.x - 76.0).max(hdr_rect.min.x + 16.0), hdr_rect.max.y),
+            );
+            overlay_painter
+                .with_clip_rect(title_clip.intersect(cells_rect))
+                .text(
+                    Pos2::new(hdr_rect.min.x + 8.0, hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &title_text,
+                    bold_font(11.0),
+                    pal.text_primary,
+                );
+
+            // Sağ üst: "Temizle" + "×" düğmeleri
+            let close_btn = Rect::from_min_size(
+                Pos2::new(hdr_rect.max.x - 22.0, hdr_rect.min.y + 4.0),
+                Vec2::new(18.0, 18.0),
+            );
+            let clear_btn = Rect::from_min_size(
+                Pos2::new(hdr_rect.max.x - 72.0, hdr_rect.min.y + 4.0),
+                Vec2::new(46.0, 18.0),
+            );
+            if cells_rect.contains(clear_btn.center()) {
+                let clr_resp = ui
+                    .interact(clear_btn, ui.id().with(("fl_sl_clr", s_idx, sl.id)), Sense::click())
+                    .on_hover_text("Dilimleyici filtresini temizle");
+                if clr_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                overlay_painter.rect_filled(
+                    clear_btn,
+                    3.0,
+                    if clr_resp.hovered() {
+                        pal.btn_hover_bg
+                    } else if has_filter {
+                        pal.excel_green.gamma_multiply(0.25)
+                    } else {
+                        pal.ribbon_card_bg
+                    },
+                );
+                overlay_painter.text(
+                    clear_btn.center(),
+                    Align2::CENTER_CENTER,
+                    "Temizle",
+                    regular_font(9.5),
+                    if has_filter {
+                        pal.excel_green_bright
+                    } else {
+                        pal.text_muted
+                    },
+                );
+                if clr_resp.clicked() {
+                    clear_slicer_idx = Some(i);
+                }
+            }
+            if cells_rect.contains(close_btn.center()) {
+                let cls_resp = ui
+                    .interact(close_btn, ui.id().with(("fl_sl_cls", s_idx, sl.id)), Sense::click())
+                    .on_hover_text("Dilimleyiciyi Kaldır");
+                if cls_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                overlay_painter.rect_filled(
+                    close_btn,
+                    3.0,
+                    if cls_resp.hovered() {
+                        pal.danger_red
+                    } else {
+                        pal.ribbon_card_bg
+                    },
+                );
+                overlay_painter.text(
+                    close_btn.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    bold_font(11.5),
+                    if cls_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        pal.text_muted
+                    },
+                );
+                if cls_resp.clicked() {
+                    remove_slicer_idx = Some(i);
+                }
+            }
+
+            // Benzersiz sütun değerlerini çıkar (en fazla 120 değer, başlık satırını atlayarak)
+            let distinct_vals = {
+                let sh = &state.wb.sheets[s_idx];
+                let start_r = if sh.row_count > 1 {
+                    (sh.filter.header_row + 1).min(sh.row_count)
+                } else {
+                    0
+                };
+                let uniq = anvilgrid_core::extract_unique_values_cascading(
+                    sl.col_index,
+                    &sh.columns,
+                    &sh.styles,
+                    &sh.filter.rules,
+                    start_r,
+                    sh.row_count,
+                    &state.wb.string_pool,
+                    &state.wb.style_table,
+                    120,
+                );
+                let mut vals: Vec<(String, usize)> = uniq.items;
+                if uniq.blank_count > 0 {
+                    vals.push(("(Boş)".to_string(), uniq.blank_count));
+                }
+                vals
+            };
+
+            let body_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + 6.0, rect.min.y + header_h + 5.0),
+                Pos2::new(rect.max.x - 6.0, rect.max.y - 10.0),
+            )
+            .intersect(cells_rect);
+
+            if body_rect.width() > 36.0 && body_rect.height() > 24.0 {
+                let mut child_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                child_ui.set_clip_rect(body_rect);
+                egui::ScrollArea::vertical()
+                    .id_salt(("slicer_scroll", s_idx, sl.id))
+                    .max_height(body_rect.height())
+                    .auto_shrink([false, false])
+                    .show(&mut child_ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if distinct_vals.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Bu sütunda veri yok")
+                                    .font(regular_font(10.5))
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            let pill_w = (body_rect.width() - 10.0).max(60.0);
+                            for (val, count) in &distinct_vals {
+                                let is_active = sl.selected_values.iter().any(|v| v == val);
+                                let (pr, presp) = ui.allocate_exact_size(
+                                    Vec2::new(pill_w, 22.0),
+                                    Sense::click(),
+                                );
+                                if presp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let fill = if is_active {
+                                    pal.excel_green
+                                } else if presp.hovered() {
+                                    pal.btn_hover_bg
+                                } else {
+                                    pal.input_bg
+                                };
+                                ui.painter().rect_filled(pr, 4.0, fill);
+                                ui.painter().rect_stroke(
+                                    pr,
+                                    4.0,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if is_active {
+                                            pal.excel_green_bright
+                                        } else {
+                                            pal.ribbon_border
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let txt_col = if is_active {
+                                    Color32::WHITE
+                                } else {
+                                    pal.text_primary
+                                };
+                                let cnt_col = if is_active {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                                } else {
+                                    pal.text_muted
+                                };
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pr.min,
+                                        Pos2::new((pr.max.x - 32.0).max(pr.min.x + 12.0), pr.max.y),
+                                    ))
+                                    .text(
+                                        Pos2::new(pr.min.x + 7.0, pr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        val,
+                                        if is_active {
+                                            bold_font(10.5)
+                                        } else {
+                                            regular_font(10.5)
+                                        },
+                                        txt_col,
+                                    );
+                                ui.painter().text(
+                                    Pos2::new(pr.max.x - 6.0, pr.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    format!("{}", count),
+                                    regular_font(9.5),
+                                    cnt_col,
+                                );
+                                if presp.clicked() {
+                                    toggle_pill = Some((i, val.clone()));
+                                }
+                            }
+                        }
+                    });
+            }
+
+            // Sağ alt boyutlandırma tutamacı
+            let grip = Rect::from_center_size(rect.right_bottom(), Vec2::splat(8.0));
+            overlay_painter.rect_filled(grip, 2.0, pal.excel_green_bright);
+        }
+
+        if let Some((idx, val)) = toggle_pill {
+            state.toggle_slicer_value(s_idx, idx, &val);
+        } else if let Some(idx) = clear_slicer_idx {
+            state.clear_slicer_selection(s_idx, idx);
+        } else if let Some(idx) = remove_slicer_idx {
+            state.remove_slicer(s_idx, idx);
+        }
     }
 }
 
