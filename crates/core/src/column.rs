@@ -843,26 +843,29 @@ fn compare_compact(a: CompactValue, b: CompactValue, pool: &StringPool) -> Order
 }
 
 fn format_number(val: f64, exact_int: Option<i64>, fmt: Option<&NumberFormat>, out: &mut String) {
+    let val = if val == 0.0 { 0.0 } else { val };
     match fmt.unwrap_or(&NumberFormat::General) {
         NumberFormat::Integer => {
-            format_grouped_number(val.round(), 0, '.', ',', out);
+            format_grouped_number(round_decimal_f64(val, 0, 0), 0, '.', ',', out);
         }
         NumberFormat::Decimal2 => {
-            format_grouped_number(val, 2, '.', ',', out);
+            format_grouped_number(round_decimal_f64(val, 2, 0), 2, '.', ',', out);
         }
         NumberFormat::Percent => {
-            let _ = write!(out, "{:.1}%", val * 100.0);
+            let pct = round_decimal_f64(val * 100.0, 1, 0);
+            let _ = write!(out, "{:.1}%", if pct == 0.0 { 0.0 } else { pct });
         }
         NumberFormat::CurrencyTry => {
-            format_grouped_number(val, 2, '.', ',', out);
+            format_grouped_number(round_decimal_f64(val, 2, 0), 2, '.', ',', out);
             out.push_str(" ₺");
         }
         NumberFormat::CurrencyUsd => {
-            if val < 0.0 {
+            let r = round_decimal_f64(val, 2, 0);
+            if r < 0.0 {
                 out.push('-');
             }
             out.push('$');
-            format_grouped_number(val.abs(), 2, ',', '.', out);
+            format_grouped_number(r.abs(), 2, ',', '.', out);
         }
         NumberFormat::DateIso | NumberFormat::DateTr => {
             format_excel_date(val, fmt, out);
@@ -874,11 +877,195 @@ fn format_number(val: f64, exact_int: Option<i64>, fmt: Option<&NumberFormat>, o
         NumberFormat::General => {
             if let Some(i) = exact_int {
                 let _ = write!(out, "{}", i);
-            } else if val.fract() == 0.0 && val.abs() < 1e15 {
-                let _ = write!(out, "{}", val as i64);
             } else {
-                let _ = write!(out, "{}", val);
+                format_general_float(val, out);
             }
+        }
+    }
+}
+
+/// Standart 15 anlamlı basamaklı ondalık yuvarlama (IEEE-754 ikili taşma artıklarını temizler).
+/// `dir`: `0` = ROUND (yarımda sıfırdan uzağa), `1` = ROUNDUP (sıfırdan uzağa), `-1` = ROUNDDOWN (sıfıra doğru).
+pub fn round_decimal_f64(n: f64, digits: i32, dir: i8) -> f64 {
+    if !n.is_finite() || n == 0.0 {
+        return if n == 0.0 { 0.0 } else { n };
+    }
+    if digits < -308 {
+        return 0.0;
+    }
+    let neg = n.is_sign_negative();
+    let abs = n.abs();
+
+    // 15 anlamlı ondalık basamağa normalize et (Excel IEEE-754 ondalık snap kuralı)
+    let sci = format!("{:.14e}", abs);
+    let Some((mant_str, exp_str)) = sci.split_once('e') else {
+        return n;
+    };
+    let Ok(mut exp) = exp_str.parse::<i32>() else {
+        return n;
+    };
+    let mut digs: Vec<u8> = mant_str
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| b - b'0')
+        .collect();
+    if digs.is_empty() {
+        return 0.0;
+    }
+
+    let keep_count = exp.saturating_add(digits).saturating_add(1);
+    if keep_count >= digs.len() as i32 {
+        // Tüm 15 anlamlı basamak hedef basamağın solunda/üstünde: 15 basamağa snap edilmiş değeri döndür
+        let res = build_f64_from_digits(neg, &digs, exp);
+        return if res == 0.0 { 0.0 } else { res };
+    }
+
+    if keep_count <= 0 {
+        let round_up = match dir {
+            0 => keep_count == 0 && digs[0] >= 5,
+            1 => digs.iter().any(|&d| d != 0),
+            _ => false,
+        };
+        if !round_up {
+            return 0.0;
+        }
+        let target_exp = -digits;
+        let s = if neg {
+            format!("-1e{}", target_exp)
+        } else {
+            format!("1e{}", target_exp)
+        };
+        let res = s.parse::<f64>().unwrap_or(0.0);
+        return if res == 0.0 { 0.0 } else { res };
+    }
+
+    let k = keep_count as usize;
+    let round_up = match dir {
+        0 => digs[k] >= 5,
+        1 => digs[k..].iter().any(|&d| d != 0),
+        _ => false,
+    };
+
+    digs.truncate(k);
+    if round_up {
+        let mut carry = true;
+        for idx in (0..digs.len()).rev() {
+            if digs[idx] < 9 {
+                digs[idx] += 1;
+                carry = false;
+                break;
+            } else {
+                digs[idx] = 0;
+            }
+        }
+        if carry {
+            digs.insert(0, 1);
+            exp += 1;
+        }
+    }
+
+    let res = build_f64_from_digits(neg, &digs, exp);
+    if res == 0.0 {
+        0.0
+    } else {
+        res
+    }
+}
+
+fn build_f64_from_digits(neg: bool, digs: &[u8], exp: i32) -> f64 {
+    if digs.is_empty() || digs.iter().all(|&d| d == 0) {
+        return 0.0;
+    }
+    let mut s = String::with_capacity(digs.len() + 12);
+    if neg {
+        s.push('-');
+    }
+    s.push((b'0' + digs[0]) as char);
+    if digs.len() > 1 {
+        s.push('.');
+        for &d in &digs[1..] {
+            s.push((b'0' + d) as char);
+        }
+    }
+    let _ = write!(s, "e{}", exp);
+    s.parse::<f64>().unwrap_or(0.0)
+}
+
+/// Genel (`General`) sayı biçiminde `f64` değerini ikili kuyruk artıkları (`184959.49999999997`, `-1021.9000000000001`, `-0.0`)
+/// olmadan temiz 15 anlamlı basamaklı ondalık olarak yazar.
+pub fn format_general_float(val: f64, out: &mut String) {
+    if !val.is_finite() {
+        let _ = write!(out, "{}", val);
+        return;
+    }
+    if val == 0.0 {
+        out.push('0');
+        return;
+    }
+    let neg = val.is_sign_negative();
+    let abs = val.abs();
+    let sci = format!("{:.14e}", abs);
+    let Some((mant_str, exp_str)) = sci.split_once('e') else {
+        let _ = write!(out, "{}", val);
+        return;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        let _ = write!(out, "{}", val);
+        return;
+    };
+    let mut digs: Vec<u8> = mant_str
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| b - b'0')
+        .collect();
+    while digs.len() > 1 && *digs.last().unwrap() == 0 {
+        digs.pop();
+    }
+    if digs.iter().all(|&d| d == 0) {
+        out.push('0');
+        return;
+    }
+    if neg {
+        out.push('-');
+    }
+    // Çok büyük (>= 1e15) veya çok küçük (< 1e-5) sayılarda bilimsel gösterim kullan
+    if exp >= 15 || exp < -5 {
+        out.push((b'0' + digs[0]) as char);
+        if digs.len() > 1 {
+            out.push('.');
+            for &d in &digs[1..] {
+                out.push((b'0' + d) as char);
+            }
+        }
+        let _ = write!(out, "E{:+03}", exp);
+        return;
+    }
+    if exp >= 0 {
+        let int_len = (exp as usize) + 1;
+        if int_len >= digs.len() {
+            for &d in &digs {
+                out.push((b'0' + d) as char);
+            }
+            for _ in 0..(int_len - digs.len()) {
+                out.push('0');
+            }
+        } else {
+            for &d in &digs[..int_len] {
+                out.push((b'0' + d) as char);
+            }
+            out.push('.');
+            for &d in &digs[int_len..] {
+                out.push((b'0' + d) as char);
+            }
+        }
+    } else {
+        out.push_str("0.");
+        let leading_zeros = (-exp - 1) as usize;
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        for &d in &digs {
+            out.push((b'0' + d) as char);
         }
     }
 }
@@ -891,23 +1078,46 @@ fn format_grouped_number(
     decimal_sep: char,
     out: &mut String,
 ) {
+    format_grouped_number_padded(val, decimals, 1, thousands_sep, decimal_sep, true, out);
+}
+
+fn format_grouped_number_padded(
+    val: f64,
+    decimals: usize,
+    min_int_digits: usize,
+    thousands_sep: char,
+    decimal_sep: char,
+    use_thousands: bool,
+    out: &mut String,
+) {
     if !val.is_finite() {
         let _ = write!(out, "{}", val);
         return;
     }
-    let neg = val < 0.0;
-    let abs = val.abs();
+    let rounded = round_decimal_f64(val, decimals as i32, 0);
+    let neg = rounded.is_sign_negative() && rounded != 0.0;
+    let abs = rounded.abs();
     let raw = format!("{:.*}", decimals, abs);
-    let (int_part, frac_part) = match raw.split_once('.') {
+    let (raw_int, frac_part) = match raw.split_once('.') {
         Some((i, f)) => (i, Some(f)),
         None => (raw.as_str(), None),
+    };
+    let int_part = if raw_int.len() < min_int_digits {
+        let mut padded = String::with_capacity(min_int_digits);
+        for _ in 0..(min_int_digits - raw_int.len()) {
+            padded.push('0');
+        }
+        padded.push_str(raw_int);
+        padded
+    } else {
+        raw_int.to_string()
     };
     if neg {
         out.push('-');
     }
     let len = int_part.len();
     for (idx, ch) in int_part.chars().enumerate() {
-        if idx > 0 && (len - idx) % 3 == 0 {
+        if use_thousands && idx > 0 && (len - idx) % 3 == 0 {
             out.push(thousands_sep);
         }
         out.push(ch);
@@ -943,11 +1153,8 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
         (sections.first().copied().unwrap_or(pattern), val, false)
     };
     if section.is_empty() || section.eq_ignore_ascii_case("General") {
-        let base = if eff_val.fract() == 0.0 && eff_val.abs() < 1e15 {
-            format!("{}", eff_val as i64)
-        } else {
-            format!("{}", eff_val)
-        };
+        let mut base = String::new();
+        format_general_float(eff_val, &mut base);
         return if wrap_parens { format!("({})", base) } else { base };
     }
 
@@ -1011,30 +1218,46 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
         ""
     };
     let use_thousands = clean.contains(',');
-    let dec = clean
-        .split('.')
-        .nth(1)
+    let (int_pat, frac_pat) = match clean.split_once('.') {
+        Some((ip, fp)) => (ip, Some(fp)),
+        None => (clean.as_str(), None),
+    };
+    let min_int_zeros = int_pat.chars().filter(|&c| c == '0').count().max(1);
+    let dec = frac_pat
         .map(|p| p.chars().take_while(|c| *c == '0' || *c == '#').count())
         .unwrap_or(0);
 
     let mut out = String::with_capacity(24);
     if !prefix_sym.is_empty() {
-        if eff_val < 0.0 {
+        let r = round_decimal_f64(eff_val, dec as i32, 0);
+        if r < 0.0 {
             out.push('-');
         }
         out.push_str(prefix_sym);
-        if use_thousands {
-            format_grouped_number(eff_val.abs(), dec, ',', '.', &mut out);
-        } else {
-            let _ = write!(out, "{:.*}", dec, eff_val.abs());
-        }
+        format_grouped_number_padded(
+            r.abs(),
+            dec,
+            min_int_zeros,
+            ',',
+            '.',
+            use_thousands,
+            &mut out,
+        );
     } else {
-        if use_thousands {
-            let (tsep, dsep) = if suffix_sym.contains('₺') { ('.', ',') } else { (',', '.') };
-            format_grouped_number(eff_val, dec, tsep, dsep, &mut out);
+        let (tsep, dsep) = if suffix_sym.contains('₺') {
+            ('.', ',')
         } else {
-            let _ = write!(out, "{:.*}", dec, eff_val);
-        }
+            (',', '.')
+        };
+        format_grouped_number_padded(
+            eff_val,
+            dec,
+            min_int_zeros,
+            tsep,
+            dsep,
+            use_thousands,
+            &mut out,
+        );
         out.push_str(suffix_sym);
     }
     if wrap_parens {

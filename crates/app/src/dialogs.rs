@@ -521,8 +521,8 @@ fn draw_cond_fmt_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.horizontal(|ui| {
                 if fluent_primary_btn(ui, &pal, "Kural Ekle").clicked() {
                     let s_idx = state.wb.active_sheet;
-                    let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                    let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                    let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(r0);
+                    let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(r1);
                     let parse_f = |s: &str| {
                         s.trim()
                             .parse::<f64>()
@@ -677,8 +677,8 @@ fn draw_validation_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.horizontal(|ui| {
                 if fluent_primary_btn(ui, &pal, "Doğrulamayı Uygula").clicked() {
                     let s_idx = state.wb.active_sheet;
-                    let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                    let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                    let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(r0);
+                    let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(r1);
                     let kind = if state.validation_dialog.is_list {
                         let items: Vec<String> = state
                             .validation_dialog
@@ -1237,25 +1237,44 @@ fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                 ui.label("Ad:       ");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.name_manager_dialog.new_name)
-                        .hint_text("KDV_ORANI")
+                        .hint_text("Örn: KDV_ORANI")
                         .desired_width(140.0),
                 );
                 ui.label("Başvuru:");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.name_manager_dialog.new_ref)
-                        .hint_text("Sayfa1!$B$2:$B$100")
+                        .hint_text("Sayfa1!$B$2:$B$100 veya 0,20")
                         .desired_width(190.0),
                 );
             });
+            if !state.name_manager_dialog.error_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&state.name_manager_dialog.error_msg).color(pal.danger_red),
+                );
+            }
             ui.add_space(6.0);
-            if fluent_primary_btn(ui, &pal, "Adı Ekle / Güncelle").clicked() {
-                let nm = state.name_manager_dialog.new_name.trim().to_string();
-                let rf = state.name_manager_dialog.new_ref.trim().to_string();
-                if !nm.is_empty() && !rf.is_empty() {
-                    state.wb.set_defined_name(nm.clone(), rf);
-                    anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
-                    state.name_manager_dialog.new_name.clear();
-                    state.status_message = format!("Tanımlı ad kaydedildi: {}", nm.to_uppercase());
+            let can_add = !state.name_manager_dialog.new_name.trim().is_empty()
+                && !state.name_manager_dialog.new_ref.trim().is_empty();
+            let add_resp = ui.add_enabled_ui(can_add, |ui| {
+                fluent_primary_btn(ui, &pal, "Adı Ekle / Güncelle")
+            });
+            if can_add && add_resp.inner.clicked() {
+                let raw_nm = state.name_manager_dialog.new_name.clone();
+                let raw_rf = state.name_manager_dialog.new_ref.clone();
+                match crate::state::validate_and_normalize_defined_name(&raw_nm, &raw_rf) {
+                    Ok((norm_name, norm_ref)) => {
+                        state.wb.set_defined_name(norm_name.clone(), norm_ref);
+                        anvilgrid_formula::FormulaEngine::invalidate_cache();
+                        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                        state.name_manager_dialog.new_name.clear();
+                        state.name_manager_dialog.error_msg.clear();
+                        state.sync_formula_bar_from_selection();
+                        state.status_message = format!("Tanımlı ad kaydedildi: {}", norm_name);
+                    }
+                    Err(e) => {
+                        state.name_manager_dialog.error_msg = e;
+                    }
                 }
             }
             ui.separator();
@@ -1284,7 +1303,9 @@ fn draw_name_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                 });
                 if let Some(rm) = to_remove {
                     state.wb.remove_defined_name(&rm);
+                    anvilgrid_formula::FormulaEngine::invalidate_cache();
                     anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                    state.sync_formula_bar_from_selection();
                 }
             }
         });
@@ -1325,7 +1346,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                         let s_idx = state.wb.active_sheet;
                         let mut changes = Vec::new();
                         for vr in vis_rows {
-                            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                            let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
                             let old_h = state.wb.sheets[s_idx].row_height(pr);
                             state.wb.sheets[s_idx].set_row_height(pr, h);
                             let new_h = state.wb.sheets[s_idx].row_height(pr);
@@ -1349,7 +1370,7 @@ fn draw_row_height_dialog(ctx: &egui::Context, state: &mut AppState) {
                     let s_idx = state.wb.active_sheet;
                     let mut changes = Vec::new();
                     for vr in vis_rows {
-                        let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                        let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
                         let old_h = state.wb.sheets[s_idx].row_height(pr);
                         state.wb.sheets[s_idx].set_row_height(pr, anvilgrid_core::DEFAULT_ROW_HEIGHT);
                         let new_h = state.wb.sheets[s_idx].row_height(pr);
@@ -1467,8 +1488,8 @@ fn draw_table_format_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.add_space(4.0);
                     if fluent_primary_btn(ui, &pal, "Tablo Uygula").clicked() {
                         let s_idx = state.wb.active_sheet;
-                        let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                        let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                        let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(r0);
+                        let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(r1);
                         let rows = format_as_table(
                             &mut state.wb,
                             s_idx,
@@ -1638,31 +1659,83 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                     match (t_ref, c_ref, goal_v) {
                         (Some((tr, tc)), Some((cr, cc)), Ok(gv)) => {
                             let s_idx = state.wb.active_sheet;
+                            let orig_val = state.wb.sheets[s_idx].get_cell(cr, cc, &state.wb.string_pool);
+                            let mut orig_disp = String::new();
+                            state.wb.sheets[s_idx].format_cell_into(
+                                cr,
+                                cc,
+                                &state.wb.string_pool,
+                                &state.wb.style_table,
+                                &mut orig_disp,
+                            );
+                            if orig_disp.trim().is_empty() {
+                                orig_disp = "0".to_string();
+                            }
                             match anvilgrid_formula::goal_seek(&mut state.wb, s_idx, tr, tc, gv, cr, cc) {
                                 Ok((sol, iters)) => {
-                                    state.sync_formula_bar_from_selection();
+                                    // G07: Önce eski değeri geri koyup kullanıcıya "Önceki değer → Önerilen değer" önizlemesi göster;
+                                    // "Uygula" tıklandığında tek adanmış Undo kaydıyla uygula!
+                                    state.wb.sheets[s_idx].set_cell_raw(
+                                        cr,
+                                        cc,
+                                        orig_val.clone(),
+                                        &mut state.wb.string_pool,
+                                    );
+                                    anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                                    let mut sol_str = String::new();
+                                    anvilgrid_core::format_general_float(
+                                        anvilgrid_core::round_decimal_f64(sol, 4, 0),
+                                        &mut sol_str,
+                                    );
                                     let msg = format!(
-                                        "Çözüm bulundu: {} = {:.4} ({} adımda)",
+                                        "{}: {} → {} ({} adımda) — Onaylamak için \"Uygula\"ya basın",
                                         state.goal_seek_dialog.change_ref.to_uppercase(),
-                                        sol,
+                                        orig_disp.trim(),
+                                        sol_str,
                                         iters
                                     );
-                                    state.goal_seek_dialog.result_msg = msg.clone();
-                                    state.status_message = msg;
+                                    state.goal_seek_dialog.pending_apply =
+                                        Some((s_idx, cr, cc, orig_val, sol, iters));
+                                    state.goal_seek_dialog.result_msg = msg;
                                 }
                                 Err(e) => {
+                                    state.goal_seek_dialog.pending_apply = None;
                                     state.goal_seek_dialog.result_msg = e;
                                 }
                             }
                         }
                         _ => {
+                            state.goal_seek_dialog.pending_apply = None;
                             state.goal_seek_dialog.result_msg =
                                 "Lütfen geçerli hücre adresleri (ör. C5, B2) ve sayısal hedef girin."
                                     .to_string();
                         }
                     }
                 }
+                if let Some((ps, pcr, pcc, orig_v, sol, iters)) =
+                    state.goal_seek_dialog.pending_apply.clone()
+                {
+                    if fluent_primary_btn(ui, &pal, "Uygula").clicked() {
+                        state.apply_goal_seek_solution_with_undo(ps, pcr, pcc, orig_v, sol);
+                        let mut sol_str = String::new();
+                        anvilgrid_core::format_general_float(
+                            anvilgrid_core::round_decimal_f64(sol, 4, 0),
+                            &mut sol_str,
+                        );
+                        let msg = format!(
+                            "Hedef Ara uygulandı: {}{} = {} ({} adımda, Ctrl+Z ile geri alınabilir)",
+                            col_index_to_letters(pcc),
+                            pcr + 1,
+                            sol_str,
+                            iters
+                        );
+                        state.goal_seek_dialog.pending_apply = None;
+                        state.goal_seek_dialog.result_msg = msg.clone();
+                        state.status_message = msg;
+                    }
+                }
                 if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
+                    state.goal_seek_dialog.pending_apply = None;
                     state.goal_seek_dialog.open = false;
                 }
             });
@@ -1713,8 +1786,11 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
             }
         });
     if let Some((r, c)) = jump_to {
-        state.selection.set_single(r, c);
-        state.scroll_y = (r as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
+        let s_idx = state.wb.active_sheet;
+        let vr = state.physical_to_visual_row(s_idx, r);
+        state.selection.set_single(vr, c);
+        // G21: Hem yatay (sütun N gibi) hem dikey kaydırma yaparak hatalı hücreyi görünür kıl!
+        state.ensure_cell_visible(vr, c);
         state.sync_formula_bar_from_selection();
         state.error_audit_dialog.open = false;
     } else if !open {
@@ -2260,6 +2336,7 @@ fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
         "Koşullu",
         "Mantıksal",
         "Arama",
+        "Dinamik Dizi",
         "Metin",
         "Tarih",
         "Bilgi",
@@ -2290,25 +2367,27 @@ fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
                     });
             });
             ui.add_space(6.0);
-            let q = state.fx_search.trim().to_lowercase();
+            let q = anvilgrid_formula::normalize_tr_search(state.fx_search.trim());
             let filtered: Vec<&anvilgrid_formula::FuncMeta> = anvilgrid_formula::FUNCTION_CATALOG
                 .iter()
                 .filter(|m| {
                     (state.fx_category == "Tümü" || m.category == state.fx_category)
                         && (q.is_empty()
-                            || m.tr.to_lowercase().contains(&q)
-                            || m.en.to_lowercase().contains(&q)
-                            || m.description_tr.to_lowercase().contains(&q))
+                            || anvilgrid_formula::normalize_tr_search(m.tr).contains(&q)
+                            || anvilgrid_formula::normalize_tr_search(m.en).contains(&q)
+                            || anvilgrid_formula::normalize_tr_search(m.description_tr).contains(&q))
                 })
                 .collect();
 
-            ui.label(
-                RichText::new(format!(
+            let count_lbl = if filtered.is_empty() {
+                "0 işlev bulundu — arama terimini veya kategoriyi değiştirin.".to_string()
+            } else {
+                format!(
                     "{} işlev bulundu (tıklayınca formül çubuğuna eklenir)",
                     filtered.len()
-                ))
-                .color(pal.text_muted),
-            );
+                )
+            };
+            ui.label(RichText::new(count_lbl).color(pal.text_muted));
             ui.add_space(4.0);
 
             egui::ScrollArea::vertical()
@@ -2541,7 +2620,7 @@ fn jump_to_current_match(state: &mut AppState) {
         .cloned()
     {
         state.selection.set_single(m.row, m.col);
-        state.scroll_y = (m.row as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
+        state.ensure_cell_visible(m.row, m.col);
         state.sync_formula_bar_from_selection();
     }
 }
@@ -2596,7 +2675,14 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
             });
 
             ui.horizontal(|ui| {
+                let prev_use2 = state.sort_dialog.use_col2;
                 ui.checkbox(&mut state.sort_dialog.use_col2, "2. Düzey:");
+                // G19: Yeni düzey eklendiğinde kullanılmayan ilk sütunu otomatik seç!
+                if !prev_use2 && state.sort_dialog.use_col2 {
+                    if let Some(unused) = (0..col_count).find(|&c| c != state.sort_dialog.col) {
+                        state.sort_dialog.col2 = unused;
+                    }
+                }
                 if state.sort_dialog.use_col2 {
                     let cur2 = state.sort_dialog.col2.min(col_count - 1);
                     egui::ComboBox::from_id_salt("sort_col2_select")
@@ -2614,7 +2700,15 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
 
             if state.sort_dialog.use_col2 {
                 ui.horizontal(|ui| {
+                    let prev_use3 = state.sort_dialog.use_col3;
                     ui.checkbox(&mut state.sort_dialog.use_col3, "3. Düzey:");
+                    if !prev_use3 && state.sort_dialog.use_col3 {
+                        if let Some(unused) = (0..col_count)
+                            .find(|&c| c != state.sort_dialog.col && c != state.sort_dialog.col2)
+                        {
+                            state.sort_dialog.col3 = unused;
+                        }
+                    }
                     if state.sort_dialog.use_col3 {
                         let cur3 = state.sort_dialog.col3.min(col_count - 1);
                         egui::ComboBox::from_id_salt("sort_col3_select")
@@ -2836,18 +2930,8 @@ fn draw_remove_dups_dialog(ctx: &egui::Context, state: &mut AppState) {
             .enumerate()
             .filter_map(|(i, &sel)| if sel { Some(i) } else { None })
             .collect();
-        let t0 = std::time::Instant::now();
-        let removed = state
-            .wb
-            .remove_duplicates(s_idx, &cols, state.remove_dups_dialog.has_header);
-        state.sync_formula_bar_from_selection();
-        state.refresh_ram_usage();
-        state.status_message = format!(
-            "{} yinelenen satır kaldırıldı ({} ms) — RAM: {:.0} MB",
-            removed,
-            t0.elapsed().as_millis(),
-            state.last_ram_mb
-        );
+        let has_hdr = state.remove_dups_dialog.has_header;
+        let _ = state.execute_remove_duplicates(s_idx, &cols, has_hdr);
     }
 }
 
@@ -2927,9 +3011,8 @@ fn draw_rename_sheet_dialog(ctx: &egui::Context, state: &mut AppState) {
                     if (fluent_primary_btn(ui, &pal, "Kaydet").clicked() || enter_ok)
                         && !name.trim().is_empty()
                     {
-                        if let Some(s) = state.wb.sheets.get_mut(idx) {
-                            s.name = name.trim().to_string();
-                            state.wb.dirty = true;
+                        if let Err(e) = state.rename_sheet(idx, &name) {
+                            state.status_message = e;
                         }
                         keep = false;
                     }
@@ -3180,8 +3263,8 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             // Ne Yazdırılacak (Etiketli, açık ve anlaşılır — filtre aktifse fiziksel satır sayısı gösterilir!)
                             let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
                             let sel_ref = if state.wb.sheets[s_idx].filter.has_active_rules() {
-                                let pr0 = state.wb.sheets[s_idx].filter.physical_row(sel_r0).unwrap_or(sel_r0);
-                                let pr1 = state.wb.sheets[s_idx].filter.physical_row(sel_r1).unwrap_or(sel_r1);
+                                let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(sel_r0);
+                                let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(sel_r1);
                                 format!(
                                     "{}{}:{}{} ({} satır)",
                                     col_index_to_letters(sel_c0),
@@ -5040,6 +5123,61 @@ pub fn draw_pivot_fields_panel(ctx: &egui::Context, state: &mut AppState) {
                     if ui.checkbox(&mut cfg.spec.has_header, "1. satır başlık satırı").changed() {
                         changed = true;
                     }
+                    // Madde 8: Pivot sayfasında bağlı Pivot Grafik ve birden fazla değer sütunu varsa seri seçici göster
+                    if cfg.target_sheet < state.wb.sheets.len() {
+                        let tgt_sh = &state.wb.sheets[cfg.target_sheet];
+                        let tgt_cols = tgt_sh.col_count();
+                        if tgt_cols > 2 && tgt_sh.charts.iter().any(|ch| ch.linked_pivot) {
+                            let mut cur_val_col = tgt_sh
+                                .charts
+                                .iter()
+                                .find(|ch| ch.linked_pivot)
+                                .map(|ch| ch.value_col)
+                                .unwrap_or(1)
+                                .min(tgt_cols - 1);
+                            let mut series_lbls: Vec<(usize, String)> = Vec::new();
+                            let mut hbuf = String::new();
+                            for c in 1..tgt_cols {
+                                tgt_sh.format_cell_into(
+                                    0,
+                                    c,
+                                    &state.wb.string_pool,
+                                    &state.wb.style_table,
+                                    &mut hbuf,
+                                );
+                                let lbl = if hbuf.trim().is_empty() {
+                                    format!("Sütun {}", col_index_to_letters(c))
+                                } else {
+                                    hbuf.trim().to_string()
+                                };
+                                series_lbls.push((c, lbl));
+                            }
+                            let cur_txt = series_lbls
+                                .iter()
+                                .find(|(c, _)| *c == cur_val_col)
+                                .map(|(_, l)| l.clone())
+                                .unwrap_or_else(|| "Seri 1".to_string());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Grafik Serisi:").font(bold_font(10.5)));
+                                egui::ComboBox::from_id_salt("pp_chart_series_col")
+                                    .selected_text(cur_txt)
+                                    .width(ui.available_width() - 4.0)
+                                    .show_ui(ui, |ui| {
+                                        for (c, lbl) in &series_lbls {
+                                            if ui.selectable_value(&mut cur_val_col, *c, lbl).clicked() {
+                                                for ch in &mut state.wb.sheets[cfg.target_sheet].charts {
+                                                    if ch.linked_pivot {
+                                                        ch.value_col = *c;
+                                                    }
+                                                }
+                                                state.wb.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if fluent_primary_btn(ui, &pal, "Yenile").clicked() {
@@ -5099,9 +5237,7 @@ fn draw_custom_numfmt_dialog(ctx: &egui::Context, state: &mut AppState) {
     let sample_val = {
         let sh = state.wb.active_sheet();
         let pr = sh
-            .filter
-            .physical_row(state.selection.anchor.row)
-            .unwrap_or(state.selection.anchor.row);
+            .visual_to_physical_row(state.selection.anchor.row);
         sh.columns
             .get(state.selection.anchor.col)
             .and_then(|c| c.get_numeric(pr))
@@ -5805,7 +5941,16 @@ fn draw_watch_window(ctx: &egui::Context, state: &mut AppState) {
     let mut remove_idx: Option<usize> = None;
     let mut jump_target: Option<(usize, usize, usize)> = None;
 
-    egui::Window::new("İzleme Penceresi — AnvilGrid")
+    // G12: İzleme Penceresi başlığında aktif çalışma kitabının dosya adını göster
+    let wb_title = state
+        .wb
+        .file_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Kitap1");
+    egui::Window::new(format!("İzleme Penceresi — {}", wb_title))
+        .id(egui::Id::new("anvilgrid_watch_window"))
         .open(&mut open)
         .default_size([520.0, 230.0])
         .min_width(400.0)
@@ -5946,7 +6091,9 @@ fn draw_watch_window(ctx: &egui::Context, state: &mut AppState) {
     if let Some((si, pr, col)) = jump_target {
         if si < state.wb.sheets.len() {
             state.wb.active_sheet = si;
-            state.selection.set_single(pr, col);
+            let vr = state.physical_to_visual_row(si, pr);
+            state.selection.set_single(vr, col);
+            state.ensure_cell_visible(vr, col);
             state.sync_formula_bar_from_selection();
         }
     }
@@ -6021,12 +6168,45 @@ fn draw_scenario_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                 if ui.small_button("Sil").clicked() {
                                                     delete_idx = Some(i);
                                                 }
-                                                if fluent_primary_btn(ui, &pal, "Göster").clicked() {
+                                                if fluent_primary_btn(ui, &pal, "Sayfaya Uygula").clicked() {
                                                     apply_idx = Some(i);
                                                 }
                                             },
                                         );
                                     });
+                                    // G16: Her senaryo kartında açık önizleme (`Hareket!D20: 10 → 20`) göster
+                                    let sheet_name = &state.wb.sheets[s_idx].name;
+                                    let mut cur_buf = String::new();
+                                    let mut preview_parts: Vec<String> = Vec::new();
+                                    for &(cr, cc, ref target_v) in sc.changes.iter().take(4) {
+                                        state.wb.sheets[s_idx].format_cell_into(
+                                            cr as usize,
+                                            cc as usize,
+                                            &state.wb.string_pool,
+                                            &state.wb.style_table,
+                                            &mut cur_buf,
+                                        );
+                                        let cur_s = if cur_buf.trim().is_empty() {
+                                            "(Boş)"
+                                        } else {
+                                            cur_buf.trim()
+                                        };
+                                        preview_parts.push(format!(
+                                            "{}!{}{}: {} → {}",
+                                            sheet_name,
+                                            col_index_to_letters(cc as usize),
+                                            cr + 1,
+                                            cur_s,
+                                            target_v
+                                        ));
+                                    }
+                                    if !preview_parts.is_empty() {
+                                        ui.label(
+                                            RichText::new(preview_parts.join("  |  "))
+                                                .font(crate::theme::regular_font(10.0))
+                                                .color(pal.text_muted),
+                                        );
+                                    }
                                 });
                             ui.add_space(3.0);
                         }

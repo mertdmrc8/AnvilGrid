@@ -102,7 +102,7 @@ fn format_cross_sheet_prefix(state: &AppState) -> String {
 /// koyar ve yeni çoklu başvuruyu ekler (`=TOPLA(A3:A5;C3:C5`).
 pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize, ctrl_multi: bool) {
     let s_idx = state.wb.active_sheet;
-    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
     let prefix = format_cross_sheet_prefix(state);
     let ref_str = format!("{}{}{}", prefix, col_index_to_letters(col), pr + 1);
 
@@ -179,11 +179,8 @@ pub fn extend_formula_cell_pick(state: &mut AppState, target_vr: usize, target_c
         return;
     }
     let s_idx = state.wb.active_sheet;
-    let apr = state.wb.sheets[s_idx].filter.physical_row(avr).unwrap_or(avr);
-    let tpr = state.wb.sheets[s_idx]
-        .filter
-        .physical_row(target_vr)
-        .unwrap_or(target_vr);
+    let apr = state.wb.sheets[s_idx].visual_to_physical_row(avr);
+    let tpr = state.wb.sheets[s_idx].visual_to_physical_row(target_vr);
     let (r0, r1) = (apr.min(tpr), apr.max(tpr));
     let (c0, c1) = (acol.min(target_col), acol.max(target_col));
     let prefix = format_cross_sheet_prefix(state);

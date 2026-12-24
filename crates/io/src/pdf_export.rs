@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use anvilgrid_core::{col_index_to_letters, HAlign, PaperSize, Workbook};
+use anvilgrid_core::{col_index_to_letters, round_decimal_f64, HAlign, NumberFormat, PaperSize, Workbook};
 
 use crate::html_export::{
     build_excel_print_pages, resolve_print_margins_mm, ExcelPrintOptions, ExcelPrintScaling,
@@ -288,11 +288,19 @@ pub fn export_excel_print_pdf(
                         (0.08, 0.11, 0.16)
                     };
 
-                    // Hücre genişliğine göre metni taşmadan kırp
+                    // Hücre genişliğine göre metni taşmadan kırp (G02: sayısal hücrelerde eksi/basamak asla sessizce kırpılmaz!)
                     let pad_x = 3.0_f32;
                     let inner_w = (cw - pad_x * 2.0).max(6.0);
                     let max_chars = ((inner_w / (fpt * 0.52)).floor() as usize).max(1);
-                    let display = truncate_pdf_cell(text, max_chars);
+                    let display = if is_num {
+                        let raw_num = sheet
+                            .columns
+                            .get(c)
+                            .and_then(|col| col.get_numeric(phys_r));
+                        fit_pdf_numeric_cell(text, raw_num, &st.num_fmt, max_chars)
+                    } else {
+                        truncate_pdf_cell(text, max_chars)
+                    };
                     let est_w = display.chars().count() as f32 * fpt * 0.50;
 
                     let tx = match st.h_align {
@@ -481,6 +489,52 @@ fn write_pdf_document(path: &Path, pages: &[(f32, f32, String)]) -> Result<(), I
     )?;
     w.flush()?;
     Ok(())
+}
+
+fn fit_pdf_numeric_cell(
+    text: &str,
+    raw_num: Option<f64>,
+    fmt: &NumberFormat,
+    max_chars: usize,
+) -> String {
+    let single = text.replace(['\r', '\n'], " ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    if matches!(fmt, NumberFormat::General) {
+        if let Some(val) = raw_num {
+            if val.is_finite() {
+                if let Some((int_part, frac_part)) = single.split_once('.') {
+                    if int_part.chars().count() <= max_chars {
+                        let avail_dec = max_chars
+                            .saturating_sub(int_part.chars().count())
+                            .saturating_sub(1);
+                        let max_dec = frac_part.chars().count().min(avail_dec);
+                        for d in (0..=max_dec).rev() {
+                            let r = round_decimal_f64(val, d as i32, 0);
+                            let cand = if d == 0 {
+                                format!("{:.0}", if r == 0.0 { 0.0 } else { r })
+                            } else {
+                                format!("{:.*}", d, if r == 0.0 { 0.0 } else { r })
+                            };
+                            if cand.chars().count() <= max_chars {
+                                return cand;
+                            }
+                        }
+                    }
+                }
+                for prec in [2usize, 1, 0] {
+                    let cand = format!("{:.*}E", prec, val);
+                    let _ = cand;
+                    let sci = format!("{:.*e}", prec, val).to_uppercase();
+                    if sci.chars().count() <= max_chars {
+                        return sci;
+                    }
+                }
+            }
+        }
+    }
+    "#".repeat(max_chars.max(1))
 }
 
 fn truncate_pdf_cell(s: &str, max_chars: usize) -> String {

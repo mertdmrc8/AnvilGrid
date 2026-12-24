@@ -70,6 +70,50 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
                     }
                 }
 
+                // Madde 8: Birden fazla veri sütunu varsa (özellikle Pivot Grafikler) seri sütun seçicisi!
+                let sheet_cols = state.wb.sheets[s_idx].col_count();
+                if sheet_cols > 2 {
+                    ui.separator();
+                    let cur_vc = state.wb.sheets[s_idx].charts[state.active_chart_idx]
+                        .value_col
+                        .min(sheet_cols - 1);
+                    let mut cur_lbl = String::new();
+                    state.wb.sheets[s_idx].format_cell_into(
+                        0,
+                        cur_vc,
+                        &state.wb.string_pool,
+                        &state.wb.style_table,
+                        &mut cur_lbl,
+                    );
+                    if cur_lbl.trim().is_empty() {
+                        cur_lbl = format!("Sütun {}", anvilgrid_core::col_index_to_letters(cur_vc));
+                    }
+                    egui::ComboBox::from_id_salt("chart_panel_series_select")
+                        .selected_text(format!("Seri: {}", cur_lbl.trim()))
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            let mut hbuf = String::new();
+                            for c in 1..sheet_cols {
+                                state.wb.sheets[s_idx].format_cell_into(
+                                    0,
+                                    c,
+                                    &state.wb.string_pool,
+                                    &state.wb.style_table,
+                                    &mut hbuf,
+                                );
+                                let lbl = if hbuf.trim().is_empty() {
+                                    format!("Sütun {}", anvilgrid_core::col_index_to_letters(c))
+                                } else {
+                                    hbuf.trim().to_string()
+                                };
+                                if ui.selectable_label(cur_vc == c, lbl).clicked() {
+                                    state.wb.sheets[s_idx].charts[state.active_chart_idx].value_col = c;
+                                    state.wb.dirty = true;
+                                }
+                            }
+                        });
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Grafiği Sil").clicked() {
                         delete_active = true;

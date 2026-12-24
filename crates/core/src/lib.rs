@@ -19,8 +19,8 @@ pub mod undo;
 pub use ahash::{AHashMap, AHashSet};
 pub use bitmask::BitMask;
 pub use column::{
-    col_index_to_letters, format_excel_date, format_with_excel_pattern, letters_to_col_index,
-    parse_a1_ref, CellValue, ColumnData,
+    col_index_to_letters, format_excel_date, format_general_float, format_with_excel_pattern,
+    letters_to_col_index, parse_a1_ref, round_decimal_f64, CellValue, ColumnData,
 };
 pub use features::{
     apply_subtotals, create_pivot_sheet, flash_fill_column, format_as_table, infer_fill_value,

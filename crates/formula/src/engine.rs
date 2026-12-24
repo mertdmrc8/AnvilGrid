@@ -18,7 +18,7 @@ use anvilgrid_core::{CellValue, Workbook};
 
 use crate::eval::{eval_expr, EvalCtx};
 use crate::locale::normalize_to_canonical_en;
-use crate::parser::{collect_dependencies, parse_formula, Expr, FormulaDeps};
+use crate::parser::{collect_dependencies_with_wb, parse_formula, Expr, FormulaDeps};
 
 /// Çalışma kitabı genelinde benzersiz hücre adresi: `(sheet_idx, row, col)`.
 pub type CellAddr = (usize, u32, u32);
@@ -42,7 +42,7 @@ struct CacheKey {
     formula_version: u64,
     total_formulas: usize,
     sheet_names_hash: u64,
-    defined_names_len: usize,
+    defined_names_hash: u64,
 }
 
 /// Önbelleğe alınmış çalışma kitabı AST + bağımlılık grafiği.
@@ -73,12 +73,18 @@ fn compute_cache_key(wb: &Workbook) -> CacheKey {
         total_formulas += sh.formulas.len();
         sh.name.hash(&mut h);
     }
+    let mut nh = AHasher::default();
+    wb.defined_names.len().hash(&mut nh);
+    for (k, v) in &wb.defined_names {
+        k.hash(&mut nh);
+        v.hash(&mut nh);
+    }
     CacheKey {
         wb_id: wb.id,
         formula_version: wb.formula_version,
         total_formulas,
         sheet_names_hash: h.finish(),
-        defined_names_len: wb.defined_names.len(),
+        defined_names_hash: nh.finish(),
     }
 }
 
@@ -103,7 +109,7 @@ impl CachedFormulaGraph {
                 let expr = parse_formula(raw);
                 let mut deps = FormulaDeps::default();
                 if let Ok(ref e) = expr {
-                    collect_dependencies(e, &mut deps);
+                    collect_dependencies_with_wb(e, wb, &mut deps);
                 }
                 if deps.is_volatile {
                     volatile_formulas.push(addr);

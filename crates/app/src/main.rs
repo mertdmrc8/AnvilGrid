@@ -4205,7 +4205,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.0.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.1.0");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4415,5 +4415,292 @@ mod ui_smoke_tests {
             "Durum çubuğu istatistik hapına tıklamak değeri panoya kopyalamalı!"
         );
         assert!(state.status_message.contains("2700"));
+    }
+
+    #[test]
+    fn test_v910_qa_audit_app_g02_to_g23_and_pivot_slicer() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // ==================== G02: Grid Narrow Numeric Overflow Never Clips Minus Sign ====================
+        // Sabit 7px/karakter ölçümle: "-1021.90" = 8*7 = 56px, kullanılabilir 38px -> "#####" (asla pozitif kırpma yok!)
+        let (disp_neg, over_neg) =
+            grid::fit_numeric_cell_for_width("-1.021,90", Some(-1021.9), false, 38.0, |s| {
+                s.chars().count() as f32 * 7.0
+            });
+        assert!(over_neg);
+        assert!(disp_neg.chars().all(|c| c == '#') && !disp_neg.is_empty());
+        // General formatta ondalık azaltma (eksi işareti korunur!): "-12.3456" (56px) -> 42px => "-12.35" (42px)
+        let (disp_gen, over_gen) =
+            grid::fit_numeric_cell_for_width("-12.3456", Some(-12.3456), true, 42.0, |s| {
+                s.chars().count() as f32 * 7.0
+            });
+        assert!(!over_gen);
+        assert_eq!(disp_gen, "-12.35");
+
+        // ==================== G06: Empty Area Below Active Filter Never Overwrites Hidden Rows ====================
+        state.wb.sheets[0] = anvilgrid_core::Sheet::new("FiltreTest");
+        state.wb.sheets[0].ensure_dimensions(15, 4);
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kod".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Ad".into()), &mut state.wb.string_pool);
+        for r in 1..15 {
+            state.wb.sheets[0].set_cell_raw(r, 0, CellValue::Text(format!("K{r}")), &mut state.wb.string_pool);
+            state.wb.sheets[0].set_cell_raw(r, 1, CellValue::Text(format!("Satir{r}")), &mut state.wb.string_pool);
+        }
+        let mut allowed = anvilgrid_core::AHashSet::new();
+        allowed.insert("K10".to_string());
+        state.wb.set_column_filter(
+            0,
+            0,
+            Some(anvilgrid_core::ColumnFilterRule {
+                allowed_values: Some(allowed),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        // Sadece başlık (0) ve fiziksel satır 10 (K10) görünür!
+        assert_eq!(state.wb.sheets[0].filter.visible_rows, vec![0, 10]);
+        // Filtre altındaki görsel satırlar (vr = 2, 3, 4) ASLA gizli fiziksel satır 2, 3, 4'e veya tekrar 10'a eşlenmemeli!
+        assert_eq!(state.wb.sheets[0].visual_to_physical_row(0), 0);
+        assert_eq!(state.wb.sheets[0].visual_to_physical_row(1), 10);
+        assert_eq!(state.wb.sheets[0].visual_to_physical_row(2), 15);
+        assert_eq!(state.wb.sheets[0].visual_to_physical_row(3), 16);
+        // Görsel satır 3, sütun 1 (filtre altındaki boş alan) üzerine yaz -> gizli satır 3 (K3) bozulmamalı!
+        state.selection.set_single(3, 1);
+        state.editing = true;
+        state.edit_buffer = "YeniNot".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(
+            state.wb.sheets[0].get_cell(3, 1, &state.wb.string_pool),
+            CellValue::Text("Satir3".into()),
+            "G06: Filtre altındaki boş alana yazmak gizli satırı asla bozmamalı!"
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(16, 1, &state.wb.string_pool),
+            CellValue::Text("YeniNot".into())
+        );
+        state.wb.clear_all_filters(0);
+
+        // ==================== G04: Sheet Rename + 1-Step Undo ====================
+        state.wb.add_sheet(Some("Kontrol".to_string()));
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 1, 0, 0, "=COUNTA(FiltreTest!A2:A15)");
+        state.rename_sheet(0, "Aralık Satış").expect("Yeniden adlandırma başarılı olmalı");
+        assert_eq!(
+            state.wb.sheets[1].formulas.get(&(0, 0)).map(|s| s.as_str()),
+            Some("=COUNTA('Aralık Satış'!A2:A15)")
+        );
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[0].name, "FiltreTest");
+        assert_eq!(
+            state.wb.sheets[1].formulas.get(&(0, 0)).map(|s| s.as_str()),
+            Some("=COUNTA(FiltreTest!A2:A15)")
+        );
+
+        // ==================== G07: Goal Seek Dedicated Undo ====================
+        state.wb.active_sheet = 1;
+        state.wb.sheets[1].set_cell_raw(1, 5, CellValue::Int(999), &mut state.wb.string_pool); // F2
+        state.wb.sheets[1].set_cell_raw(2, 1, CellValue::Int(10), &mut state.wb.string_pool);  // B3
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 1, 2, 2, "=B3*5");   // C3 = 50
+        // Önce F2'yi undo kaydıyla değiştir
+        state.wb.set_cell_with_undo(1, 1, 5, CellValue::Int(777));
+        let old_b3 = state.wb.sheets[1].get_cell(2, 1, &state.wb.string_pool);
+        let (sol, _) = anvilgrid_formula::goal_seek(&mut state.wb, 1, 2, 2, 100.0, 2, 1).unwrap();
+        assert!((sol - 20.0).abs() < 1e-6);
+        state.apply_goal_seek_solution_with_undo(1, 2, 1, old_b3, sol);
+        assert_eq!(state.wb.sheets[1].columns[1].get_numeric(2), Some(20.0));
+        // 1 Ctrl+Z sadece Goal Seek'i geri almalı, F2 = 777 korunmalı!
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[1].columns[1].get_numeric(2), Some(10.0));
+        assert_eq!(state.wb.sheets[1].get_cell(1, 5, &state.wb.string_pool), CellValue::Int(777));
+
+        // ==================== G08 & G14: Validation Stay-on-Invalid & Paste Special Validation ====================
+        state.wb.sheets[1].validations.push(anvilgrid_core::DataValidation {
+            r0: 1,
+            c0: 4,
+            r1: 1,
+            c1: 4,
+            kind: anvilgrid_core::ValidationKind::NumberRange {
+                min: 0.0,
+                max: 100_000.0,
+            },
+        });
+        state.wb.sheets[1].set_cell_raw(1, 4, CellValue::Int(500), &mut state.wb.string_pool); // E2 = 500
+        state.selection.set_single(1, 4);
+        state.formula_bar_focused = true;
+        state.edit_buffer = "250000".to_string();
+        assert!(!state.commit_edit(), "G08: Geçersiz değer commit_edit() == false döndürmeli");
+        assert_eq!(state.wb.sheets[1].get_cell(1, 4, &state.wb.string_pool), CellValue::Int(500));
+        assert!(
+            state.status_message.contains("E2 için 0 ile 100.000 arasında bir sayı girin"),
+            "G08 mesajı: {}",
+            state.status_message
+        );
+        // Sonraki geçerli girişte hata mesajı temizlenmeli
+        state.formula_bar_focused = true;
+        state.edit_buffer = "1200".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(state.status_message, "Hazır");
+        assert_eq!(state.wb.sheets[1].get_cell(1, 4, &state.wb.string_pool), CellValue::Int(1200));
+
+        // G14: Paste Special ValuesOnly geçersiz değeri doğrulanmış E2'ye yazmamalı!
+        state.wb.sheets[1].set_cell_raw(5, 4, CellValue::Int(999_999), &mut state.wb.string_pool);
+        state.selection.set_single(5, 4);
+        state.copy_selection_to_clipboard();
+        state.selection.set_single(1, 4);
+        state.paste_special(state::PasteSpecialMode::ValuesOnly, false);
+        assert_eq!(
+            state.wb.sheets[1].get_cell(1, 4, &state.wb.string_pool),
+            CellValue::Int(1200),
+            "G14: Özel Yapıştır geçersiz değeri E2'ye yazmamalı!"
+        );
+
+        // ==================== G09: Structural Undo for DeleteCol & InsertCol ====================
+        let col_idx = state.wb.add_sheet(Some("SutunUndo".to_string()));
+        state.wb.active_sheet = col_idx;
+        state.wb.sheets[col_idx].set_cell_raw(0, 0, CellValue::Text("A".into()), &mut state.wb.string_pool);
+        state.wb.sheets[col_idx].set_cell_raw(0, 1, CellValue::Text("Silinecek".into()), &mut state.wb.string_pool);
+        state.wb.sheets[col_idx].set_cell_raw(1, 1, CellValue::Int(42), &mut state.wb.string_pool);
+        state.wb.sheets[col_idx].set_cell_raw(0, 2, CellValue::Text("C".into()), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, col_idx, 1, 2, "=B2*2");
+        let cols_before = state.wb.sheets[col_idx].col_count();
+        assert_eq!(state.delete_cols_range(1, 1), 1);
+        assert_eq!(state.wb.sheets[col_idx].col_count(), cols_before - 1);
+        assert!(state.perform_undo(), "G09: Sütun silme Ctrl+Z ile geri alınmalı!");
+        assert_eq!(state.wb.sheets[col_idx].col_count(), cols_before);
+        assert_eq!(state.wb.sheets[col_idx].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(42));
+        assert_eq!(
+            state.wb.sheets[col_idx].formulas.get(&(1, 2)).map(|s| s.as_str()),
+            Some("=B2*2")
+        );
+        assert_eq!(state.wb.sheets[col_idx].get_cell(1, 2, &state.wb.string_pool), CellValue::Int(84));
+
+        // ==================== G10: Cut & Paste Formula Redirect + 1-Step Undo ====================
+        state.wb.sheets[col_idx].set_cell_raw(3, 1, CellValue::Int(12), &mut state.wb.string_pool); // B4
+        state.wb.sheets[col_idx].set_cell_raw(3, 2, CellValue::Int(52), &mut state.wb.string_pool); // C4
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, col_idx, 3, 3, "=B4*C4"); // D4 = 624
+        state.move_cell_block((3, 3, 1, 1), 3, 6); // B4 -> G4
+        assert_eq!(
+            state.wb.sheets[col_idx].formulas.get(&(3, 3)).map(|s| s.as_str()),
+            Some("=G4*C4")
+        );
+        assert_eq!(state.wb.sheets[col_idx].get_cell(3, 3, &state.wb.string_pool), CellValue::Int(624));
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[col_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(12));
+        assert_eq!(
+            state.wb.sheets[col_idx].formulas.get(&(3, 3)).map(|s| s.as_str()),
+            Some("=B4*C4")
+        );
+
+        // ==================== G17 & G18: Remove Duplicates Ignores Empty Rows & Remaps Formulas ====================
+        let dup_idx = state.wb.add_sheet(Some("Tekrar".to_string()));
+        state.wb.active_sheet = dup_idx;
+        state.wb.sheets[dup_idx].set_cell_raw(0, 0, CellValue::Text("Kod".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(0, 1, CellValue::Text("Fiyat".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(0, 2, CellValue::Text("KDVli".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(1, 0, CellValue::Text("U1".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(1, 1, CellValue::Int(100), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, dup_idx, 1, 2, "=B2*2");
+        // Satır 2: U1 tekrarı!
+        state.wb.sheets[dup_idx].set_cell_raw(2, 0, CellValue::Text("U1".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(2, 1, CellValue::Int(100), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, dup_idx, 2, 2, "=B3*2");
+        // Satır 3: U2 (hayatta kalacak -> yeni satır 2 olacak, formülü =B3*2 olmalı ve 500 hesaplamalı!)
+        state.wb.sheets[dup_idx].set_cell_raw(3, 0, CellValue::Text("U2".into()), &mut state.wb.string_pool);
+        state.wb.sheets[dup_idx].set_cell_raw(3, 1, CellValue::Int(250), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, dup_idx, 3, 2, "=B4*2");
+        // Satır 4..100 tamamen boş -> ASLA tekrar sayılmamalı!
+        let (total_non_empty, removed, kept) = state.execute_remove_duplicates(dup_idx, &[0], true);
+        assert_eq!((total_non_empty, removed, kept), (3, 1, 2));
+        assert!(state.status_message.contains("3 dolu kayıttan 1 tekrar kaldırıldı. 2 kayıt kaldı."));
+        assert_eq!(
+            state.wb.sheets[dup_idx].formulas.get(&(2, 2)).map(|s| s.as_str()),
+            Some("=B3*2")
+        );
+        assert_eq!(state.wb.sheets[dup_idx].get_cell(2, 2, &state.wb.string_pool), CellValue::Int(500));
+
+        // ==================== G19: Quick Sort Reversible Undo ====================
+        state.wb.sort_sheet(dup_idx, 1, false); // Z->A: 250 önce, 100 sonra
+        assert_eq!(state.wb.sheets[dup_idx].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(250));
+        assert!(state.perform_undo(), "G19: Hızlı sıralama 1 Ctrl+Z ile geri alınmalı!");
+        assert_eq!(state.wb.sheets[dup_idx].get_cell(1, 1, &state.wb.string_pool), CellValue::Int(100));
+
+        // ==================== G16: Live Formulas in Scenario Summary ====================
+        state.save_scenario("Yuksek".to_string(), vec![(1, 1, "300".to_string())]).unwrap();
+        let sum_idx = state.create_scenario_summary_sheet(&[(1, 2)]).unwrap();
+        // Satır 0 başlıkta kaynak sayfa adı bulunmalı
+        let hdr0 = state.wb.sheets[sum_idx].get_cell(0, 0, &state.wb.string_pool);
+        if let CellValue::Text(s) = hdr0 {
+            assert!(s.contains("Tekrar"));
+        } else {
+            panic!("Senaryo özet başlığı metin olmalı");
+        }
+        // "Güncel Değer" sütunu (sütun 1, satır 3) CANLI formül içermeli!
+        let live_f = state.wb.sheets[sum_idx].formulas.get(&(3, 1)).cloned().unwrap_or_default();
+        assert_eq!(live_f, "=Tekrar!B2");
+        assert_eq!(state.wb.sheets[sum_idx].get_cell(3, 1, &state.wb.string_pool), CellValue::Int(100));
+
+        // ==================== G21: Error Check Horizontal Scroll ====================
+        state.scroll_x = 0.0;
+        state.ensure_cell_visible(1, 13); // N2
+        assert!(state.scroll_x > 0.0, "G21: N2 sütunu için yatay scroll_x > 0 olmalı!");
+
+        // ==================== G23: Name Manager Validation & Turkish 0,20 ====================
+        assert_eq!(
+            state::validate_and_normalize_defined_name("KDV_ORANI", "0,20"),
+            Ok(("KDV_ORANI".to_string(), "0.20".to_string()))
+        );
+        assert!(state::validate_and_normalize_defined_name("", "0,20").is_err());
+        assert!(state::validate_and_normalize_defined_name("KDV", "SUM(").is_err());
+
+        // ==================== G12: Watch Window Shift & Clear on New Workbook ====================
+        state.wb.active_sheet = dup_idx;
+        state.watch_cells = vec![(dup_idx, 5, 2)];
+        state.insert_rows_at(2, 2);
+        assert_eq!(state.watch_cells, vec![(dup_idx, 7, 2)]);
+        state.reset_to_new_workbook();
+        assert!(state.watch_cells.is_empty(), "G12: Yeni kitapta İzleme Penceresi temizlenmeli!");
+
+        // ==================== Item 8: Pivot Average Empty "—", Descriptive Title, Open-Canvas Slicer ====================
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Bolge".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Ay".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("Satis".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Ege".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("Ocak".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 2, CellValue::Float(100.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Marmara".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("Subat".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 2, CellValue::Float(200.0), &mut state.wb.string_pool);
+        let pspec = anvilgrid_core::PivotSpec {
+            source_sheet: 0,
+            row_col: 0,
+            col_col: Some(1),
+            val_col: 2,
+            agg: anvilgrid_core::PivotAgg::Average,
+            has_header: true,
+        };
+        let p_idx = anvilgrid_core::create_pivot_sheet(&mut state.wb, &pspec).unwrap();
+        // Ege x Subat kesişimi boş -> Ortalama modunda "—" olmalı!
+        assert_eq!(
+            state.wb.sheets[p_idx].get_cell(1, 2, &state.wb.string_pool),
+            CellValue::Text("—".into())
+        );
+        state.active_pivot = Some(state::ActivePivotConfig {
+            target_sheet: p_idx,
+            spec: pspec,
+            filter_col: None,
+            filter_value: None,
+        });
+        let ch_idx = state.add_pivot_chart(anvilgrid_core::ChartKind::Bar).unwrap();
+        assert_eq!(state.wb.sheets[p_idx].charts[ch_idx].title, "Bolge bazında Satis");
+        let chart_layout = state.floating_chart_layouts.get(&(p_idx, ch_idx)).copied().unwrap();
+        let sl_idx = state.add_slicer_for_col(0);
+        let slicer = &state.wb.sheets[p_idx].slicers[sl_idx];
+        assert!(
+            slicer.x >= chart_layout.0 + chart_layout.2,
+            "Dilimleyici grafiğin üstüne binmemeli: slicer.x={} chart_right={}",
+            slicer.x,
+            chart_layout.0 + chart_layout.2
+        );
     }
 }

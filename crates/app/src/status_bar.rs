@@ -50,12 +50,33 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                                 .truncate(),
                             );
                         } else if sheet.filter.has_active_rules() {
-                            let total = sheet.row_count.saturating_sub(sheet.filter.header_row + 1);
+                            // Madde 8: Pivot sayfasında "Genel Toplam" satırını filtre kayıt sayısından hariç tut!
+                            let last_is_grand_total = if sheet.row_count > 1 && sheet.col_count() > 0 {
+                                let mut gt_buf = String::new();
+                                sheet.format_cell_into(
+                                    sheet.row_count - 1,
+                                    0,
+                                    &state.wb.string_pool,
+                                    &state.wb.style_table,
+                                    &mut gt_buf,
+                                );
+                                gt_buf.trim().eq_ignore_ascii_case("Genel Toplam")
+                            } else {
+                                false
+                            };
+                            let gt_phys = sheet.row_count.saturating_sub(1) as u32;
+                            let gt_in_vis = last_is_grand_total
+                                && sheet.filter.visible_rows.contains(&gt_phys);
+                            let total = sheet
+                                .row_count
+                                .saturating_sub(sheet.filter.header_row + 1)
+                                .saturating_sub(usize::from(last_is_grand_total));
                             let found = sheet
                                 .filter
                                 .visible_rows
                                 .len()
-                                .saturating_sub(sheet.filter.header_row + 1);
+                                .saturating_sub(sheet.filter.header_row + 1)
+                                .saturating_sub(usize::from(gt_in_vis));
                             let sel_rows = state.selected_visual_rows().len();
                             let sel_hint = if sel_rows > 1 {
                                 format!(
@@ -354,11 +375,20 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         ui.painter()
                             .rect_filled(bar, CornerRadius::same(2), pal.excel_green_bright);
                     }
-                    if resp.clicked() && !active {
-                        switch_to = Some(idx);
+                    let mut clicked_tab_now: Option<usize> = None;
+                    if resp.clicked() {
+                        clicked_tab_now = Some(idx);
+                        if !active {
+                            switch_to = Some(idx);
+                        }
                     }
-                    if resp.double_clicked() {
+                    // G04: Hızlıca farklı sekmeler arasında tıklarken yanlışlıkla yeniden adlandırmayı önle —
+                    // çift tık yalnızca ilk ve ikinci tık AYNI sekme üzerinde olduğunda yeniden adlandırma açar!
+                    if resp.double_clicked() && state.last_clicked_sheet_tab == Some(idx) {
                         rename_req = Some((idx, sheet.name.clone()));
+                    }
+                    if let Some(cidx) = clicked_tab_now {
+                        state.last_clicked_sheet_tab = Some(cidx);
                     }
                     resp.context_menu(|ui| {
                         if ui.button("Yeniden Adlandır").clicked() {

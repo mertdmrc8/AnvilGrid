@@ -19,6 +19,7 @@ pub struct FuncMeta {
 pub const FUNCTION_CATALOG: &[FuncMeta] = &[
     // Matematik & İstatistik
     FuncMeta { en: "SUM", tr: "TOPLA", category: "Matematik", syntax_tr: "TOPLA(sayı1; [sayı2]; ...)", syntax_en: "SUM(number1, [number2], ...)", description_tr: "Verilen hücre veya aralıktaki sayıların toplamını hesaplar." },
+    FuncMeta { en: "SUMSQ", tr: "TOPKARE", category: "Matematik", syntax_tr: "TOPKARE(sayı1; [sayı2]; ...)", syntax_en: "SUMSQ(number1, [number2], ...)", description_tr: "Bağımsız değişkenlerin karelerinin toplamını döndürür." },
     FuncMeta { en: "SUBTOTAL", tr: "ALTTOPLAM", category: "Matematik", syntax_tr: "ALTTOPLAM(işlev_sayısı; başvuru1; ...)", syntax_en: "SUBTOTAL(function_num, ref1, ...)", description_tr: "Filtrelenmiş listede yalnızca görünür satırlar üzerinde toplama/ortalama/sayma yapar (ör. 109 = TOPLA)." },
     FuncMeta { en: "AVERAGE", tr: "ORTALAMA", category: "İstatistik", syntax_tr: "ORTALAMA(sayı1; [sayı2]; ...)", syntax_en: "AVERAGE(number1, [number2], ...)", description_tr: "Sayısal değerlerin aritmetik ortalamasını döndürür." },
     FuncMeta { en: "COUNT", tr: "SAY", category: "İstatistik", syntax_tr: "SAY(değer1; [değer2]; ...)", syntax_en: "COUNT(value1, [value2], ...)", description_tr: "Aralıktaki sayı içeren hücrelerin sayısını döndürür." },
@@ -68,6 +69,8 @@ pub const FUNCTION_CATALOG: &[FuncMeta] = &[
     FuncMeta { en: "SEQUENCE", tr: "SIRALI", category: "Dinamik Dizi", syntax_tr: "SIRALI(satırlar; [sütunlar]; [başlangıç]; [adım])", syntax_en: "SEQUENCE(rows, [columns], [start], [step])", description_tr: "Ardışık sayılardan oluşan dinamik bir matris (spill) üretir." },
     FuncMeta { en: "INDEX", tr: "İNDİS", category: "Arama", syntax_tr: "İNDİS(dizi; satır_sayısı; [sütun_sayısı])", syntax_en: "INDEX(array, row_num, [col_num])", description_tr: "Aralıktaki belirli satır ve sütun kesişimindeki değeri döndürür." },
     FuncMeta { en: "MATCH", tr: "KAÇINCI", category: "Arama", syntax_tr: "KAÇINCI(aranan; aralık; [eşleştir_tür])", syntax_en: "MATCH(lookup_value, lookup_array, [match_type])", description_tr: "Değerin aralık içindeki 1-tabanlı konumunu döndürür." },
+    FuncMeta { en: "INDIRECT", tr: "DOLAYLI", category: "Arama", syntax_tr: "DOLAYLI(başvuru_metni; [a1])", syntax_en: "INDIRECT(ref_text, [a1])", description_tr: "Metin dizesiyle belirtilen hücre veya aralık başvurusunu dinamik olarak döndürür." },
+    FuncMeta { en: "OFFSET", tr: "KAYDIR", category: "Arama", syntax_tr: "KAYDIR(başvuru; satırlar; sütunlar; [yükseklik]; [genişlik])", syntax_en: "OFFSET(reference, rows, cols, [height], [width])", description_tr: "Verilen başvurudan belirli satır ve sütun uzaklığındaki hücre/aralığı döndürür." },
     FuncMeta { en: "ROW", tr: "SATIR", category: "Arama", syntax_tr: "SATIR([başvuru])", syntax_en: "ROW([reference])", description_tr: "Başvurunun satır numarasını döndürür." },
     FuncMeta { en: "COLUMN", tr: "SÜTUN", category: "Arama", syntax_tr: "SÜTUN([başvuru])", syntax_en: "COLUMN([reference])", description_tr: "Başvurunun sütun numarasını döndürür." },
     FuncMeta { en: "ROWS", tr: "SATIRSAY", category: "Arama", syntax_tr: "SATIRSAY(aralık)", syntax_en: "ROWS(array)", description_tr: "Aralıktaki satır sayısını döndürür." },
@@ -106,8 +109,14 @@ pub const FUNCTION_CATALOG: &[FuncMeta] = &[
     FuncMeta { en: "ISLOGICAL", tr: "EMANTIKSALSA", category: "Bilgi", syntax_tr: "EMANTIKSALSA(değer)", syntax_en: "ISLOGICAL(value)", description_tr: "Değer DOĞRU/YANLIŞ mantıksal türü ise DOĞRU döndürür." },
     FuncMeta { en: "ISFORMULA", tr: "EFORMÜLSE", category: "Bilgi", syntax_tr: "EFORMÜLSE(başvuru)", syntax_en: "ISFORMULA(reference)", description_tr: "Hücrede canlı bir formül varsa DOĞRU döndürür." },
 
-    // Finansal (v4.0)
+    // Finansal (v4.0 & v9.1)
     FuncMeta { en: "PMT", tr: "DEVRESEL_ÖDEME", category: "Finansal", syntax_tr: "DEVRESEL_ÖDEME(oran; dönem_sayısı; bd; [gd]; [tür])", syntax_en: "PMT(rate, nper, pv, [fv], [type])", description_tr: "Sabit faiz ve ödemeli kredi taksit tutarını hesaplar." },
+    FuncMeta { en: "RATE", tr: "FAİZ_ORANI", category: "Finansal", syntax_tr: "FAİZ_ORANI(dönem_sayısı; devresel_ödeme; bd; [gd]; [tür]; [tahmin])", syntax_en: "RATE(nper, pmt, pv, [fv], [type], [guess])", description_tr: "Bir yatırım veya kredinin dönem başına faiz oranını hesaplar." },
+    FuncMeta { en: "IPMT", tr: "FAİZTUTARI", category: "Finansal", syntax_tr: "FAİZTUTARI(oran; dönem; dönem_sayısı; bd; [gd]; [tür])", syntax_en: "IPMT(rate, per, nper, pv, [fv], [type])", description_tr: "Belirli bir dönemdeki faiz ödemesi tutarını hesaplar." },
+    FuncMeta { en: "PPMT", tr: "ANA_PARA_ÖDEMESİ", category: "Finansal", syntax_tr: "ANA_PARA_ÖDEMESİ(oran; dönem; dönem_sayısı; bd; [gd]; [tür])", syntax_en: "PPMT(rate, per, nper, pv, [fv], [type])", description_tr: "Belirli bir dönemdeki anapara ödemesi tutarını hesaplar." },
+    FuncMeta { en: "SLN", tr: "DA", category: "Finansal", syntax_tr: "DA(maliyet; hurda; ömür)", syntax_en: "SLN(cost, salvage, life)", description_tr: "Bir varlığın tek dönemlik doğrusal (eşit paylı) amortismanını hesaplar." },
+    FuncMeta { en: "DB", tr: "AZALANBAKİYE", category: "Finansal", syntax_tr: "AZALANBAKİYE(maliyet; hurda; ömür; dönem; [ay])", syntax_en: "DB(cost, salvage, life, period, [month])", description_tr: "Sabit azalan bakiye yöntemiyle belirli dönem amortismanını hesaplar." },
+    FuncMeta { en: "DDB", tr: "ÇİFTAZALANBAKİYE", category: "Finansal", syntax_tr: "ÇİFTAZALANBAKİYE(maliyet; hurda; ömür; dönem; [çarpan])", syntax_en: "DDB(cost, salvage, life, period, [factor])", description_tr: "Çift azalan bakiye yöntemiyle hızlandırılmış amortisman hesaplar." },
     FuncMeta { en: "FV", tr: "GD", category: "Finansal", syntax_tr: "GD(oran; dönem_sayısı; devresel_ödeme; [bd]; [tür])", syntax_en: "FV(rate, nper, pmt, [pv], [type])", description_tr: "Bir yatırımın gelecekteki değerini hesaplar." },
     FuncMeta { en: "PV", tr: "BD", category: "Finansal", syntax_tr: "BD(oran; dönem_sayısı; devresel_ödeme; [gd]; [tür])", syntax_en: "PV(rate, nper, pmt, [fv], [type])", description_tr: "Bir yatırımın bugünkü değerini hesaplar." },
     FuncMeta { en: "NPV", tr: "NBD", category: "Finansal", syntax_tr: "NBD(oran; değer1; [değer2]; ...)", syntax_en: "NPV(rate, value1, [value2], ...)", description_tr: "Nakit akışlarının net bugünkü değerini hesaplar." },
@@ -176,6 +185,27 @@ pub fn to_upper_tr(s: &str) -> String {
     out
 }
 
+/// Türkçe aksan duyarsız arama normalleştiricisi (`ç→c, ğ→g, ı/İ/I→i, ö→o, ş→s, ü→u`).
+pub fn normalize_tr_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'ç' | 'Ç' => out.push('c'),
+            'ğ' | 'Ğ' => out.push('g'),
+            'ı' | 'I' | 'İ' | 'i' => out.push('i'),
+            'ö' | 'Ö' => out.push('o'),
+            'ş' | 'Ş' => out.push('s'),
+            'ü' | 'Ü' => out.push('u'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Türkçe veya İngilizce fonksiyon adını kanonik İngilizce adına çevirir.
 pub fn resolve_canonical_func_name(name: &str) -> String {
     let up_en = name.to_ascii_uppercase();
@@ -207,6 +237,17 @@ pub fn resolve_canonical_func_name(name: &str) -> String {
         "BENZERSİZ" | "BENZERSIZ" => return "UNIQUE".to_string(),
         "SIRALA" => return "SORT".to_string(),
         "SIRALI" => return "SEQUENCE".to_string(),
+        "FAİZ_ORANI" | "FAIZ_ORANI" => return "RATE".to_string(),
+        "FAİZTUTARI" | "FAIZTUTARI" => return "IPMT".to_string(),
+        "ANA_PARA_ÖDEMESİ" | "ANA_PARA_ODEMESI" | "ANAPARA_ÖDEMESİ" | "ANAPARA_ODEMESI" => {
+            return "PPMT".to_string();
+        }
+        "DA" => return "SLN".to_string(),
+        "AZALANBAKİYE" | "AZALANBAKIYE" => return "DB".to_string(),
+        "ÇİFTAZALANBAKİYE" | "CIFTAZALANBAKIYE" => return "DDB".to_string(),
+        "DOLAYLI" => return "INDIRECT".to_string(),
+        "KAYDIR" => return "OFFSET".to_string(),
+        "TOPKARE" => return "SUMSQ".to_string(),
         _ => {}
     }
 
@@ -480,21 +521,17 @@ pub fn format_formula_for_display(canonical_en: &str, turkish: bool) -> String {
     out
 }
 
-/// Otomatik tamamlama için ön ekle eşleşen fonksiyonları döndürür.
+/// Otomatik tamamlama için ön ekle eşleşen fonksiyonları döndürür (Türkçe aksan duyarsız).
 pub fn autocomplete_functions(prefix: &str, turkish: bool, limit: usize) -> Vec<&'static FuncMeta> {
     if prefix.is_empty() {
         return Vec::new();
     }
-    let p_en = prefix.to_ascii_uppercase();
-    let p_tr = to_upper_tr(prefix);
+    let p_norm = normalize_tr_search(prefix);
     let mut matches: Vec<&'static FuncMeta> = FUNCTION_CATALOG
         .iter()
         .filter(|m| {
-            if turkish {
-                m.tr.starts_with(&p_tr) || m.en.starts_with(&p_en)
-            } else {
-                m.en.starts_with(&p_en) || m.tr.starts_with(&p_tr)
-            }
+            normalize_tr_search(m.tr).starts_with(&p_norm)
+                || normalize_tr_search(m.en).starts_with(&p_norm)
         })
         .collect();
     matches.sort_by_key(|m| if turkish { m.tr } else { m.en });

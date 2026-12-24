@@ -570,3 +570,217 @@ fn test_v900_3d_cross_sheet_formulas() {
     assert_eq!(wb.sheets[sub_idx].get_cell(1, 0, &wb.string_pool), CellValue::Text("Marmara".into()));
     assert_eq!(wb.sheets[sub_idx].get_cell(4, 0, &wb.string_pool), CellValue::Text("Ege".into()));
 }
+
+#[test]
+fn test_v910_qa_audit_g01_g04_g05_g10_g11_g13_g20_g22_and_9_functions() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Hareket");
+    wb.sheets.push(Sheet::new("Kontrol"));
+    wb.sheets[0].ensure_dimensions(2500, 16);
+    wb.sheets[1].ensure_dimensions(60, 16);
+
+    // ==================== G01: Half-Cent Decimal Rounding & IEEE-754 Snap ====================
+    // F00019 & F00391 + yarım kuruş testleri
+    let rounding_cases: &[(&str, f64)] = &[
+        ("=ROUND(125.03*10*0.75, 2)", 937.73),
+        ("=ROUND(-10*184.67*0.95, 2)", -1754.37),
+        ("=ROUND(1.005, 2)", 1.01),
+        ("=ROUND(-1.005, 2)", -1.01),
+        ("=ROUND(1.015, 2)", 1.02),
+        ("=ROUND(1.025, 2)", 1.03),
+        ("=ROUND(-1.015, 2)", -1.02),
+        ("=ROUND(-1.025, 2)", -1.03),
+        ("=ROUND(1005/1000, 2)", 1.01),
+        ("=ROUND(15, -1)", 20.0),
+        ("=ROUND(-15, -1)", -20.0),
+        ("=ROUND(9.995, 2)", 10.0),
+        ("=ROUNDUP(1.001, 2)", 1.01),
+        ("=ROUNDDOWN(-1.999, 2)", -1.99),
+        ("=NPV(10%, 110, 121) - 200", 0.0),
+    ];
+    for (idx, &(formula, expected)) in rounding_cases.iter().enumerate() {
+        FormulaEngine::set_formula_cell(&mut wb, 1, idx, 0, formula);
+        let got = num_val(&wb, 1, idx, 0);
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "G01 hatası: {} => {} (beklenen {})",
+            formula,
+            got,
+            expected
+        );
+    }
+    // General float display cleanup
+    let mut gbuf = String::new();
+    anvilgrid_core::format_general_float(184959.49999999997, &mut gbuf);
+    assert_eq!(gbuf, "184959.5");
+    gbuf.clear();
+    anvilgrid_core::format_general_float(-1021.9000000000001, &mut gbuf);
+    assert_eq!(gbuf, "-1021.9");
+    gbuf.clear();
+    anvilgrid_core::format_general_float(-0.0, &mut gbuf);
+    assert_eq!(gbuf, "0");
+
+    // ==================== G05: TEXT() Zero-Padding ====================
+    let text_cases: &[(&str, &str)] = &[
+        ("=TEXT(34,\"00000\")", "00034"),
+        ("=TEXT(7,\"00000\")", "00007"),
+        ("=TEXT(0,\"00000\")", "00000"),
+        ("=TEXT(123456,\"00000\")", "123456"),
+        ("=TEXT(1.2,\"000.00\")", "001.20"),
+    ];
+    for (idx, &(formula, expected)) in text_cases.iter().enumerate() {
+        FormulaEngine::set_formula_cell(&mut wb, 1, idx, 1, formula);
+        assert_eq!(
+            wb.sheets[1].get_cell(idx, 1, &wb.string_pool),
+            CellValue::Text(expected.to_string()),
+            "G05 hatası: {}",
+            formula
+        );
+    }
+
+    // ==================== 9 New Functions + Turkish Aliases & Accent Search ====================
+    // D2:D5 = [10, 20, 30, 40] (row 1..=4, col 3 on Kontrol)
+    for (i, v) in [10i64, 20, 30, 40].iter().enumerate() {
+        wb.sheets[1].set_cell_raw(1 + i, 3, CellValue::Int(*v), &mut wb.string_pool);
+    }
+    let func9_cases: &[(&str, f64)] = &[
+        ("=ROUND(RATE(12,0,-10000,11268.25),4)", 0.01),
+        ("=YUVARLA(FAİZ_ORANI(12;0;-10000;11268,25);4)", 0.01),
+        ("=ROUND(IPMT(0.01,1,12,12000),2)", -120.0),
+        ("=YUVARLA(FAİZTUTARI(0,01;1;12;12000);2)", -120.0),
+        ("=ROUND(PPMT(0.01,1,12,12000),2)", -946.19),
+        ("=YUVARLA(ANA_PARA_ÖDEMESİ(0,01;1;12;12000);2)", -946.19),
+        ("=SLN(10000,1000,5)", 1800.0),
+        ("=DA(10000;1000;5)", 1800.0),
+        ("=ROUND(DB(10000,1000,5,1),2)", 3690.0),
+        ("=YUVARLA(AZALANBAKİYE(10000;1000;5;1);2)", 3690.0),
+        ("=DDB(10000,1000,5,1)", 4000.0),
+        ("=ÇİFTAZALANBAKİYE(10000;1000;5;1)", 4000.0),
+        ("=SUM(INDIRECT(\"D2:D5\"))", 100.0),
+        ("=INDIRECT(\"D2\")", 10.0),
+        ("=IFERROR(INDIRECT(\"D2\"),\"Bulunamadı\")", 10.0),
+        ("=TOPLA(DOLAYLI(\"D2:D5\"))", 100.0),
+        ("=SUM(OFFSET(D2,0,0,4,1))", 100.0),
+        ("=OFFSET(D2,1,0)", 20.0),
+        ("=TOPLA(KAYDIR(D2;0;0;4;1))", 100.0),
+        ("=SUMSQ(D2:D5)", 3000.0),
+        ("=TOPKARE(D2:D5)", 3000.0),
+        ("=ROUND(SQRT(SUMSQ(D2:D5)),2)", 54.77),
+    ];
+    for (idx, &(formula, expected)) in func9_cases.iter().enumerate() {
+        FormulaEngine::set_formula_cell(&mut wb, 1, idx, 5, formula);
+        let got = num_val(&wb, 1, idx, 5);
+        assert!(
+            (got - expected).abs() < 1e-9,
+            "9-fonksiyon hatası: {} => {} (beklenen {})",
+            formula,
+            got,
+            expected
+        );
+    }
+    // Türkçe aksan duyarsız katalog araması: "duseyara" -> DÜŞEYARA
+    let ac = anvilgrid_formula::autocomplete_functions("duseyara", true, 5);
+    assert!(ac.iter().any(|m| m.en == "VLOOKUP" && m.tr == "DÜŞEYARA"));
+
+    // ==================== G11 & G04 & G13: Cross-Sheet Insert, Rename & Trace Precedents ====================
+    // Hareket!L2:L2401 (col 11, rows 1..=2400) doldur
+    for r in 1..=2400 {
+        wb.sheets[0].set_cell_raw(r, 11, CellValue::Int(10), &mut wb.string_pool);
+    }
+    wb.sheets[0].set_cell_raw(2400, 11, CellValue::Int(3555), &mut wb.string_pool);
+    // Kontrol!B16 (row 15, col 1) = SUM(Hareket!L2:L2401)
+    FormulaEngine::set_formula_cell(&mut wb, 1, 15, 1, "=SUM(Hareket!L2:L2401)");
+    assert_eq!(num_val(&wb, 1, 15, 1), 2399.0 * 10.0 + 3555.0);
+
+    // G13: Cross-sheet trace precedents
+    let precs = anvilgrid_formula::trace_precedents_detailed(&wb, 1, 15, 1);
+    assert_eq!(precs.len(), 1);
+    assert!(precs[0].is_cross_sheet);
+    assert_eq!(precs[0].display_ref(), "Hareket!L2:L2401");
+
+    // G11: Insert row 4 (index 3) on Hareket -> Kontrol!B16 must expand to L2:L2402!
+    wb.sheets[0].insert_empty_row(3);
+    anvilgrid_formula::rewrite_workbook_formulas_on_rows_inserted(&mut wb, 0, 3, 1);
+    FormulaEngine::recalculate_all(&mut wb);
+    assert_eq!(
+        wb.sheets[1].formulas.get(&(15, 1)).map(|s| s.as_str()),
+        Some("=SUM(Hareket!L2:L2402)")
+    );
+    assert_eq!(num_val(&wb, 1, 15, 1), 2399.0 * 10.0 + 3555.0);
+
+    // G04: Rename Hareket -> "Aralık Satış" updates Kontrol!B16 and defined_names!
+    wb.set_defined_name("BAKIYELER", "Hareket!$D$2:$D$5");
+    wb.sheets[0].name = "Aralık Satış".to_string();
+    anvilgrid_formula::rewrite_formulas_on_sheet_rename(&mut wb, "Hareket", "Aralık Satış");
+    FormulaEngine::recalculate_all(&mut wb);
+    assert_eq!(
+        wb.sheets[1].formulas.get(&(15, 1)).map(|s| s.as_str()),
+        Some("=SUM('Aralık Satış'!L2:L2402)")
+    );
+    assert_eq!(num_val(&wb, 1, 15, 1), 2399.0 * 10.0 + 3555.0);
+    assert_eq!(
+        wb.defined_names.get("BAKIYELER").map(|s| s.as_str()),
+        Some("'Aralık Satış'!$D$2:$D$5")
+    );
+
+    // ==================== G22: Defined Names DAG Dependencies + Turkish 0,20 ====================
+    wb.sheets[0].set_cell_raw(1, 3, CellValue::Int(100), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 3, CellValue::Int(200), &mut wb.string_pool);
+    FormulaEngine::set_formula_cell(&mut wb, 1, 20, 1, "=SUM(BAKIYELER)");
+    assert_eq!(num_val(&wb, 1, 20, 1), 300.0);
+    // Edit 'Aralık Satış'!D2 via recalculate_from -> Kontrol!B21 MUST recalculate immediately!
+    wb.sheets[0].set_cell_raw(1, 3, CellValue::Int(500), &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 0, 1, 3);
+    assert_eq!(num_val(&wb, 1, 20, 1), 700.0);
+
+    // Turkish decimal comma in defined name
+    wb.set_defined_name("KDV_ORANI", "0,20");
+    FormulaEngine::set_formula_cell(&mut wb, 1, 21, 1, "=100*KDV_ORANI");
+    assert_eq!(num_val(&wb, 1, 21, 1), 20.0);
+
+    // ==================== G20: SUMIF/SUMIFS/AVERAGEIF/AVERAGEIFS Error Propagation ====================
+    wb.sheets[1].set_cell_raw(30, 0, CellValue::Text("A".into()), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(31, 0, CellValue::Text("A".into()), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(32, 0, CellValue::Text("B".into()), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(30, 1, CellValue::Int(50), &mut wb.string_pool);
+    FormulaEngine::set_formula_cell(&mut wb, 1, 31, 1, "=1/0"); // #DIV/0!
+    wb.sheets[1].set_cell_raw(32, 1, CellValue::Int(75), &mut wb.string_pool);
+
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 1, 33, 1, "=SUMIF(A31:A33,\"A\",B31:B33)"),
+        CellValue::Error("#DIV/0!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 1, 34, 1, "=SUMIFS(B31:B33,A31:A33,\"A\")"),
+        CellValue::Error("#DIV/0!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 1, 35, 1, "=AVERAGEIF(A31:A33,\"A\",B31:B33)"),
+        CellValue::Error("#DIV/0!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 1, 36, 1, "=AVERAGEIFS(B31:B33,A31:A33,\"A\")"),
+        CellValue::Error("#DIV/0!".to_string())
+    );
+    // Non-matching row "B" still succeeds (75)!
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 1, 37, 1, "=SUMIF(A31:A33,\"B\",B31:B33)"),
+        CellValue::Int(75)
+    );
+
+    // ==================== G10: Cut & Paste Formula Redirect ====================
+    wb.sheets[1].set_cell_raw(40, 1, CellValue::Int(12), &mut wb.string_pool); // B41
+    wb.sheets[1].set_cell_raw(40, 2, CellValue::Int(52), &mut wb.string_pool); // C41
+    FormulaEngine::set_formula_cell(&mut wb, 1, 40, 3, "=B41*C41"); // D41 = 624
+    assert_eq!(num_val(&wb, 1, 40, 3), 624.0);
+    // Move B41 -> G41 (row 40, col 6)
+    wb.sheets[1].set_cell_raw(40, 6, CellValue::Int(12), &mut wb.string_pool);
+    wb.sheets[1].set_cell_raw(40, 1, CellValue::Empty, &mut wb.string_pool);
+    anvilgrid_formula::redirect_formulas_on_move(&mut wb, 1, 40, 1, 40, 1, 1, 40, 6);
+    FormulaEngine::recalculate_all(&mut wb);
+    assert_eq!(
+        wb.sheets[1].formulas.get(&(40, 3)).map(|s| s.as_str()),
+        Some("=G41*C41")
+    );
+    assert_eq!(num_val(&wb, 1, 40, 3), 624.0);
+}

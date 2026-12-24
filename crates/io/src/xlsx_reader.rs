@@ -7,8 +7,9 @@ use quick_xml::Reader;
 use zip::ZipArchive;
 
 use anvilgrid_core::{
-    parse_a1_ref, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb, CondFormatKind,
-    CondFormatRule, DataValidation, HAlign, NumberFormat, Sheet, StyleId, ValidationKind, Workbook,
+    parse_a1_ref, AHashSet, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb,
+    ColumnFilterRule, CondFormatKind, CondFormatRule, DataValidation, FilterCondition, HAlign,
+    NumberFormat, ScenarioSpec, Sheet, StyleId, ValidationKind, Workbook,
 };
 
 use crate::IoError;
@@ -747,6 +748,22 @@ fn parse_worksheet<R: Read>(
         std::collections::HashMap::new();
     let mut cur_f_shared_si: Option<usize> = None;
 
+    // G03: AutoFilter `<filterColumn>` / `<filters>` / `<customFilters>` okuma durumu
+    let mut in_autofilter = false;
+    let mut af_start_col: usize = 0;
+    let mut cur_filter_col: Option<usize> = None;
+    let mut in_filters = false;
+    let mut cur_filter_vals: AHashSet<String> = AHashSet::new();
+    let mut cur_filter_blanks = false;
+    let mut in_custom_filters = false;
+    let mut cur_custom_and = false;
+    let mut cur_custom_conds: Vec<(String, String)> = Vec::new();
+
+    // G15: `<scenarios>` okuma durumu
+    let mut in_scenarios = false;
+    let mut cur_scenario_name: Option<String> = None;
+    let mut cur_scenario_changes: Vec<(u32, u32, String)> = Vec::new();
+
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
@@ -841,8 +858,61 @@ fn parse_worksheet<R: Read>(
                     sheet.filter.enabled = true;
                     if let Some(ref_str) = attr_str(e, b"ref") {
                         let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
-                        if let Some((r, _)) = parse_a1_ref(first_part) {
+                        if let Some((r, c)) = parse_a1_ref(first_part) {
                             sheet.filter.header_row = r;
+                            af_start_col = c;
+                        }
+                    }
+                }
+                b"filters" if in_autofilter && cur_filter_col.is_some() => {
+                    let blank = attr_str(e, b"blank").as_deref() == Some("1");
+                    if blank {
+                        if let Some(col) = cur_filter_col {
+                            sheet.filter.rules.insert(
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: Some(AHashSet::new()),
+                                    include_blanks: true,
+                                    condition: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                b"filter" if in_filters => {
+                    if let Some(val) = attr_str(e, b"val") {
+                        cur_filter_vals.insert(val);
+                    }
+                }
+                b"customFilter" if in_custom_filters => {
+                    let op = attr_str(e, b"operator").unwrap_or_else(|| "equal".to_string());
+                    let val = attr_str(e, b"val").unwrap_or_default();
+                    cur_custom_conds.push((op, val));
+                }
+                b"dynamicFilter" if in_autofilter && cur_filter_col.is_some() => {
+                    if let Some(col) = cur_filter_col {
+                        let cond = match attr_str(e, b"type").as_deref() {
+                            Some("aboveAverage") => Some(FilterCondition::AboveAverage),
+                            Some("belowAverage") => Some(FilterCondition::BelowAverage),
+                            _ => None,
+                        };
+                        if let Some(c) = cond {
+                            sheet.filter.rules.insert(
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: None,
+                                    include_blanks: false,
+                                    condition: Some(c),
+                                },
+                            );
+                        }
+                    }
+                }
+                b"inputCells" if in_scenarios && cur_scenario_name.is_some() => {
+                    if let Some(ref_str) = attr_str(e, b"r") {
+                        if let Some((r, c)) = parse_a1_ref(&ref_str) {
+                            let val = attr_str(e, b"val").unwrap_or_default();
+                            cur_scenario_changes.push((r as u32, c as u32, val));
                         }
                     }
                 }
@@ -891,11 +961,54 @@ fn parse_worksheet<R: Read>(
             },
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
                 b"autoFilter" => {
+                    in_autofilter = true;
                     sheet.filter.enabled = true;
                     if let Some(ref_str) = attr_str(e, b"ref") {
                         let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
-                        if let Some((r, _)) = parse_a1_ref(first_part) {
+                        if let Some((r, c)) = parse_a1_ref(first_part) {
                             sheet.filter.header_row = r;
+                            af_start_col = c;
+                        }
+                    }
+                }
+                b"filterColumn" if in_autofilter => {
+                    cur_filter_col = attr_usize(e, b"colId").map(|id| af_start_col + id);
+                    cur_filter_vals.clear();
+                    cur_filter_blanks = false;
+                    cur_custom_conds.clear();
+                }
+                b"filters" if in_autofilter && cur_filter_col.is_some() => {
+                    in_filters = true;
+                    cur_filter_vals.clear();
+                    cur_filter_blanks = attr_str(e, b"blank").as_deref() == Some("1");
+                }
+                b"filter" if in_filters => {
+                    if let Some(val) = attr_str(e, b"val") {
+                        cur_filter_vals.insert(val);
+                    }
+                }
+                b"customFilters" if in_autofilter && cur_filter_col.is_some() => {
+                    in_custom_filters = true;
+                    cur_custom_and = attr_str(e, b"and").as_deref() == Some("1");
+                    cur_custom_conds.clear();
+                }
+                b"customFilter" if in_custom_filters => {
+                    let op = attr_str(e, b"operator").unwrap_or_else(|| "equal".to_string());
+                    let val = attr_str(e, b"val").unwrap_or_default();
+                    cur_custom_conds.push((op, val));
+                }
+                b"scenarios" => {
+                    in_scenarios = true;
+                }
+                b"scenario" if in_scenarios => {
+                    cur_scenario_name = attr_str(e, b"name");
+                    cur_scenario_changes.clear();
+                }
+                b"inputCells" if in_scenarios && cur_scenario_name.is_some() => {
+                    if let Some(ref_str) = attr_str(e, b"r") {
+                        if let Some((r, c)) = parse_a1_ref(&ref_str) {
+                            let val = attr_str(e, b"val").unwrap_or_default();
+                            cur_scenario_changes.push((r as u32, c as u32, val));
                         }
                     }
                 }
@@ -1033,6 +1146,57 @@ fn parse_worksheet<R: Read>(
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                 b"row" => {
                     cur_row += 1;
+                }
+                b"filters" if in_filters => {
+                    in_filters = false;
+                    if let Some(col) = cur_filter_col {
+                        if !cur_filter_vals.is_empty() || cur_filter_blanks {
+                            sheet.filter.rules.insert(
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: Some(std::mem::take(&mut cur_filter_vals)),
+                                    include_blanks: cur_filter_blanks,
+                                    condition: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                b"customFilters" if in_custom_filters => {
+                    in_custom_filters = false;
+                    if let Some(col) = cur_filter_col {
+                        if let Some(cond) =
+                            parse_ooxml_custom_filters(&cur_custom_conds, cur_custom_and)
+                        {
+                            sheet.filter.rules.insert(
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: None,
+                                    include_blanks: false,
+                                    condition: Some(cond),
+                                },
+                            );
+                        }
+                    }
+                    cur_custom_conds.clear();
+                }
+                b"filterColumn" if in_autofilter => {
+                    cur_filter_col = None;
+                }
+                b"autoFilter" if in_autofilter => {
+                    in_autofilter = false;
+                    cur_filter_col = None;
+                }
+                b"scenario" if in_scenarios => {
+                    if let Some(name) = cur_scenario_name.take() {
+                        sheet.scenarios.push(ScenarioSpec {
+                            name,
+                            changes: std::mem::take(&mut cur_scenario_changes),
+                        });
+                    }
+                }
+                b"scenarios" if in_scenarios => {
+                    in_scenarios = false;
                 }
                 b"conditionalFormatting" => cf_sqref = None,
                 b"formula" if in_cf_formula => in_cf_formula = false,
@@ -1268,7 +1432,62 @@ fn parse_worksheet<R: Read>(
     } else {
         sheet.finalize_dimensions();
     }
+    // G03: Yüklenen aktif AutoFilter kriterlerini uygula; filtre nedeniyle `hidden="1"` olan
+    // satırları manuel `hidden_rows` kümesinden çıkar ki "Filtreyi Temizle" tüm satırları geri göstersin!
+    if sheet.filter.has_active_rules() {
+        sheet.filter.recompute(
+            sheet.row_count,
+            &sheet.columns,
+            &sheet.styles,
+            &wb.string_pool,
+            &wb.style_table,
+        );
+        let hdr = sheet.filter.header_row;
+        let vis_mask = &sheet.filter.visible_mask;
+        sheet
+            .hidden_rows
+            .retain(|&r| (r as usize) <= hdr || vis_mask.get(r as usize));
+    }
     Ok(sheet)
+}
+
+fn parse_ooxml_custom_filters(conds: &[(String, String)], is_and: bool) -> Option<FilterCondition> {
+    if is_and && conds.len() == 2 {
+        let (op1, v1) = &conds[0];
+        let (op2, v2) = &conds[1];
+        if op1 == "greaterThanOrEqual" && op2 == "lessThanOrEqual" {
+            if let (Ok(a), Ok(b)) = (v1.parse::<f64>(), v2.parse::<f64>()) {
+                return Some(FilterCondition::Between(a, b));
+            }
+        }
+    }
+    let (op, val) = conds.first()?;
+    match op.as_str() {
+        "greaterThan" => val.parse::<f64>().ok().map(FilterCondition::GreaterThan),
+        "greaterThanOrEqual" => val.parse::<f64>().ok().map(FilterCondition::GreaterOrEqual),
+        "lessThan" => val.parse::<f64>().ok().map(FilterCondition::LessThan),
+        "lessThanOrEqual" => val.parse::<f64>().ok().map(FilterCondition::LessOrEqual),
+        "notEqual" => {
+            if val.is_empty() {
+                Some(FilterCondition::IsNotBlank)
+            } else if val.starts_with('*') && val.ends_with('*') && val.len() >= 2 {
+                Some(FilterCondition::NotContains(val[1..val.len() - 1].to_string()))
+            } else {
+                Some(FilterCondition::NotEquals(val.clone()))
+            }
+        }
+        _ => {
+            if val.starts_with('*') && val.ends_with('*') && val.len() >= 2 {
+                Some(FilterCondition::Contains(val[1..val.len() - 1].to_string()))
+            } else if let Some(rest) = val.strip_suffix('*') {
+                Some(FilterCondition::StartsWith(rest.to_string()))
+            } else if let Some(rest) = val.strip_prefix('*') {
+                Some(FilterCondition::EndsWith(rest.to_string()))
+            } else {
+                Some(FilterCondition::Equals(val.clone()))
+            }
+        }
+    }
 }
 
 fn resolve_cell_coords(

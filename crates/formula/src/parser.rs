@@ -67,6 +67,7 @@ pub enum Expr {
 pub struct FormulaDeps {
     pub cells: Vec<CellRef>,
     pub ranges: Vec<RangeRef>,
+    pub names: Vec<String>,
     pub is_volatile: bool,
     pub uses_subtotal: bool,
 }
@@ -75,8 +76,9 @@ pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
     match expr {
         Expr::Cell(c) => out.cells.push(c.clone()),
         Expr::Range(r) => out.ranges.push(r.clone()),
-        Expr::Name(_) => {
-            // Tanımlı adlar hücreye/aralığa işaret edebilir; her yeniden hesaplamada güncel kalması için volatile işaretle
+        Expr::Name(n) => {
+            out.names.push(n.clone());
+            // Tanımlı adlar hücreye/aralığa işaret edebilir; doğrudan çağrılarda volatile kalsın
             out.is_volatile = true;
         }
         Expr::Unary(_, e) => collect_dependencies(e, out),
@@ -85,7 +87,10 @@ pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
             collect_dependencies(r, out);
         }
         Expr::Call { name, args } => {
-            if matches!(name.as_str(), "TODAY" | "NOW" | "RAND" | "RANDBETWEEN") {
+            if matches!(
+                name.as_str(),
+                "TODAY" | "NOW" | "RAND" | "RANDBETWEEN" | "INDIRECT" | "OFFSET"
+            ) {
                 out.is_volatile = true;
             }
             if name == "SUBTOTAL" {
@@ -93,6 +98,67 @@ pub fn collect_dependencies(expr: &Expr, out: &mut FormulaDeps) {
             }
             for a in args {
                 collect_dependencies(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// G22: `Expr::Name` tanımlı adlarını `wb.defined_names` üzerinden gerçek hücre/aralık bağımlılıklarına
+/// özyinelemeli (döngü korumalı) olarak açarak DAG ve denetim araçlarının doğru kenarlar kurmasını sağlar.
+pub fn collect_dependencies_with_wb(
+    expr: &Expr,
+    wb: &anvilgrid_core::Workbook,
+    out: &mut FormulaDeps,
+) {
+    let mut visited = std::collections::HashSet::new();
+    collect_deps_recursive(expr, wb, out, &mut visited);
+}
+
+fn collect_deps_recursive(
+    expr: &Expr,
+    wb: &anvilgrid_core::Workbook,
+    out: &mut FormulaDeps,
+    visited_names: &mut std::collections::HashSet<String>,
+) {
+    match expr {
+        Expr::Cell(c) => out.cells.push(c.clone()),
+        Expr::Range(r) => out.ranges.push(r.clone()),
+        Expr::Name(n) => {
+            let key = n.trim().to_uppercase();
+            out.names.push(key.clone());
+            if visited_names.insert(key.clone()) {
+                if let Some(target) = wb.defined_names.get(&key) {
+                    let raw = if target.trim_start().starts_with('=') {
+                        target.clone()
+                    } else {
+                        format!("={}", target)
+                    };
+                    let canon = crate::locale::normalize_to_canonical_en(&raw);
+                    if let Ok(resolved_expr) = parse_formula(&canon) {
+                        collect_deps_recursive(&resolved_expr, wb, out, visited_names);
+                    }
+                }
+                visited_names.remove(&key);
+            }
+        }
+        Expr::Unary(_, e) => collect_deps_recursive(e, wb, out, visited_names),
+        Expr::Binary(_, l, r) => {
+            collect_deps_recursive(l, wb, out, visited_names);
+            collect_deps_recursive(r, wb, out, visited_names);
+        }
+        Expr::Call { name, args } => {
+            if matches!(
+                name.as_str(),
+                "TODAY" | "NOW" | "RAND" | "RANDBETWEEN" | "INDIRECT" | "OFFSET"
+            ) {
+                out.is_volatile = true;
+            }
+            if name == "SUBTOTAL" {
+                out.uses_subtotal = true;
+            }
+            for a in args {
+                collect_deps_recursive(a, wb, out, visited_names);
             }
         }
         _ => {}

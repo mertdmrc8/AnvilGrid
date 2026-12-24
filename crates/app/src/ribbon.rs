@@ -749,23 +749,33 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         }
                     }
 
-                    // Formül çubuğundayken Enter / Escape / odak kaybı yönetimi
-                    let enter_pressed = multiline_enter_commit
-                        || (!state.formula_bar_expanded
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    // G08: Formül çubuğundayken Enter / Escape / odak kaybı yönetimi
+                    // `consume_key` ile Enter tuşunu tüketerek aynı karede grid'in 2. kez aşağı ilerlemesini (F2→F4) önle!
+                    let enter_pressed = if state.formula_bar_focused && !state.editing {
+                        multiline_enter_commit
+                            || (!state.formula_bar_expanded
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
+                                }))
+                    } else {
+                        false
+                    };
                     let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if state.formula_bar_focused && !state.editing {
                         if enter_pressed {
-                            state.commit_edit();
+                            let committed = state.commit_edit();
                             fb_resp.surrender_focus();
-                            let vis_rows = state
-                                .wb
-                                .active_sheet()
-                                .filter
-                                .visible_row_count(state.wb.active_sheet().row_count)
-                                .max(50);
-                            let cols = state.wb.active_sheet().col_count().max(26);
-                            state.advance_selection_after_enter(vis_rows, cols);
+                            if committed {
+                                let vis_rows = state
+                                    .wb
+                                    .active_sheet()
+                                    .filter
+                                    .visible_row_count(state.wb.active_sheet().row_count)
+                                    .max(50);
+                                let cols = state.wb.active_sheet().col_count().max(26);
+                                state.advance_selection_after_enter(vis_rows, cols);
+                            }
                         } else if esc_pressed {
                             state.cancel_edit();
                             fb_resp.surrender_focus();
@@ -2812,9 +2822,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             let anchor_pr = state
                 .wb
                 .active_sheet()
-                .filter
-                .physical_row(state.selection.anchor.row)
-                .unwrap_or(state.selection.anchor.row);
+                .visual_to_physical_row(state.selection.anchor.row);
             let is_merged = state
                 .wb
                 .active_sheet()
@@ -3512,7 +3520,7 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             let s_idx = state.wb.active_sheet;
             let vr = state.selection.anchor.row;
             let col = state.selection.anchor.col;
-            let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+            let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
             let serial = today_excel_serial();
             state
                 .wb
@@ -3661,9 +3669,7 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
         });
 
         let active_pr = state.wb.sheets[s_idx]
-            .filter
-            .physical_row(state.selection.anchor.row)
-            .unwrap_or(state.selection.anchor.row) as u32;
+            .visual_to_physical_row(state.selection.anchor.row) as u32;
         let active_col_u32 = state.selection.anchor.col as u32;
         let has_break_here = state.wb.sheets[s_idx].manual_row_breaks.contains(&active_pr)
             || state.wb.sheets[s_idx].manual_col_breaks.contains(&active_col_u32);
@@ -4534,8 +4540,8 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             .clicked()
             {
                 let (r0, r1, _, _) = state.selection.normalized();
-                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(r0);
+                let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(r1);
                 state.wb.sheets[s_idx].group_rows(pr0, pr1);
                 state.wb.dirty = true;
                 state.status_message = format!("Satır {}-{} gruplandırıldı", pr0.min(pr1) + 1, pr0.max(pr1) + 1);
@@ -4553,8 +4559,8 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             .clicked()
             {
                 let (r0, r1, _, _) = state.selection.normalized();
-                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                let pr0 = state.wb.sheets[s_idx].visual_to_physical_row(r0);
+                let pr1 = state.wb.sheets[s_idx].visual_to_physical_row(r1);
                 let removed = state.wb.sheets[s_idx].ungroup_rows(pr0, pr1);
                 if removed > 0 {
                     state.wb.dirty = true;
@@ -4602,7 +4608,7 @@ fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
     let vr = state.selection.anchor.row;
     let col = state.selection.anchor.col;
-    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
     let has_note = state.wb.sheets[s_idx]
         .comments
         .contains_key(&(pr as u32, col as u32));
@@ -4945,7 +4951,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 fn insert_row_above_selection(state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
     let vr = state.selection.anchor.row;
-    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
     state.insert_rows_at(pr, 1);
 }
 

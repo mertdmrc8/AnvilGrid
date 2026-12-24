@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::NamedTempFile;
 
-use crate::column::{CellValue, CompactValue};
-use crate::style::StyleId;
+use crate::column::{CellValue, ColumnData, CompactValue};
+use crate::features::{CondFormatRule, DataValidation};
+use crate::style::{RleStyleColumn, StyleId};
 
 /// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
 const SPILL_TO_DISK_ROW_THRESHOLD: usize = 20_000;
@@ -194,11 +196,76 @@ pub enum UndoAction {
         prev_formulas: Vec<((u32, u32), String)>,
         /// Satır silindikten ve formüller kaydırıldıktan sonraki sayfa formülleri (Ctrl+Y Redo için).
         after_formulas: Vec<((u32, u32), String)>,
+        /// Çapraz sayfa formülleri ve tanımlı adlar (G11).
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
     },
     InsertRow {
         sheet_idx: usize,
         at_row: usize,
         count: usize,
+        prev_formulas: Vec<((u32, u32), String)>,
+        after_formulas: Vec<((u32, u32), String)>,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
+    /// G09: Yapısal Sütun Ekleme için tam geri alma kaydı (tüm sayfaların formülleri + tanımlı adlar).
+    InsertCol {
+        sheet_idx: usize,
+        at_col: usize,
+        count: usize,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
+    /// G09: Yapısal Sütun Silme için tam geri alma kaydı (sütun verisi, stilleri, genişliği, meta verileri ve tüm formüller).
+    DeleteCol {
+        sheet_idx: usize,
+        at_col: usize,
+        col_data: ColumnData,
+        col_styles: RleStyleColumn,
+        col_width: f32,
+        was_hidden: bool,
+        prev_comments: Vec<((u32, u32), String)>,
+        prev_hyperlinks: Vec<((u32, u32), String)>,
+        prev_validations: Vec<DataValidation>,
+        prev_cond_formats: Vec<CondFormatRule>,
+        prev_merged_ranges: Vec<(u32, u32, u32, u32)>,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
+    /// G04: Sayfa yeniden adlandırma + tüm sayfalardaki yeniden yazılan formüllerin 1 adımda geri alınması.
+    RenameSheet {
+        sheet_idx: usize,
+        old_name: String,
+        new_name: String,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
+    /// G10: Kes & Yapıştır sonrası kaynak/hedef hücreler + yönlendirilen tüm formüllerin 1 adımda geri alınması.
+    MoveCellsWithFormulas {
+        sheet_idx: usize,
+        cell_changes: Vec<(usize, usize, usize, CellValue, CellValue, StyleId, StyleId)>,
+        prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        prev_defined_names: BTreeMap<String, String>,
+        after_defined_names: BTreeMap<String, String>,
+    },
+    /// G19: Hızlı ve Çok Seviyeli Sıralama için 1 adımda tamamen geri alınabilir permütasyon kaydı.
+    SortSheet {
+        sheet_idx: usize,
+        perm: Vec<u32>,
+        old_sort_state: Option<(usize, bool)>,
+        new_sort_state: Option<(usize, bool)>,
         prev_formulas: Vec<((u32, u32), String)>,
         after_formulas: Vec<((u32, u32), String)>,
     },
@@ -215,7 +282,12 @@ impl UndoAction {
             | Self::SetColWidths { sheet_idx, .. }
             | Self::SetMergedRanges { sheet_idx, .. }
             | Self::DeleteRows { sheet_idx, .. }
-            | Self::InsertRow { sheet_idx, .. } => *sheet_idx,
+            | Self::InsertRow { sheet_idx, .. }
+            | Self::InsertCol { sheet_idx, .. }
+            | Self::DeleteCol { sheet_idx, .. }
+            | Self::RenameSheet { sheet_idx, .. }
+            | Self::MoveCellsWithFormulas { sheet_idx, .. }
+            | Self::SortSheet { sheet_idx, .. } => *sheet_idx,
         }
     }
 
@@ -229,7 +301,12 @@ impl UndoAction {
             | Self::SetColWidths { sheet_idx, .. }
             | Self::SetMergedRanges { sheet_idx, .. }
             | Self::DeleteRows { sheet_idx, .. }
-            | Self::InsertRow { sheet_idx, .. } => sheet_idx,
+            | Self::InsertRow { sheet_idx, .. }
+            | Self::InsertCol { sheet_idx, .. }
+            | Self::DeleteCol { sheet_idx, .. }
+            | Self::RenameSheet { sheet_idx, .. }
+            | Self::MoveCellsWithFormulas { sheet_idx, .. }
+            | Self::SortSheet { sheet_idx, .. } => sheet_idx,
         }
     }
 }
@@ -334,6 +411,42 @@ impl UndoStack {
                 UndoAction::DeleteRows { after_formulas, .. }
                 | UndoAction::InsertRow { after_formulas, .. } => {
                     *after_formulas = formulas;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// En son yapısal kaydın (satır/sütun ekle-sil) tüm sayfalardaki formül ve tanımlı ad sonrası durumunu kaydeder.
+    pub fn set_last_after_all_formulas(
+        &mut self,
+        all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
+        defined_names: BTreeMap<String, String>,
+    ) {
+        if let Some(last) = self.undo.last_mut() {
+            match last {
+                UndoAction::DeleteRows {
+                    after_all_formulas,
+                    after_defined_names,
+                    ..
+                }
+                | UndoAction::InsertRow {
+                    after_all_formulas,
+                    after_defined_names,
+                    ..
+                }
+                | UndoAction::InsertCol {
+                    after_all_formulas,
+                    after_defined_names,
+                    ..
+                }
+                | UndoAction::DeleteCol {
+                    after_all_formulas,
+                    after_defined_names,
+                    ..
+                } => {
+                    *after_all_formulas = all_formulas;
+                    *after_defined_names = defined_names;
                 }
                 _ => {}
             }

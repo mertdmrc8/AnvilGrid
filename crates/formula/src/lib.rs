@@ -11,19 +11,26 @@ pub mod shift;
 pub use audit::{
     audit_sheet_errors, build_formula_eval_trace, evaluate_cf_formula_canonical,
     evaluate_cf_formula_for_cell, goal_seek, normalize_cf_formula, trace_dependents,
-    trace_precedents, FormulaEvalTrace, FormulaRefItem,
+    trace_precedents, trace_precedents_detailed, FormulaEvalTrace, FormulaRefItem, PrecedentDetail,
 };
 pub use engine::{FormulaEngine, RecalcReport};
 pub use eval::{eval_expr, EvalCtx, Val};
 pub use locale::{
-    autocomplete_functions, display_func_name, format_formula_for_display,
+    autocomplete_functions, display_func_name, format_formula_for_display, normalize_tr_search,
     normalize_to_canonical_en, resolve_canonical_func_name, FuncMeta, FUNCTION_CATALOG,
 };
-pub use parser::{collect_dependencies, parse_formula, CellRef, Expr, FormulaDeps, RangeRef};
+pub use parser::{
+    collect_dependencies, collect_dependencies_with_wb, parse_formula, CellRef, Expr, FormulaDeps,
+    RangeRef,
+};
 pub use shift::{
-    extract_formula_ref_highlights, rewrite_formula_on_cols_deleted,
-    rewrite_formula_on_cols_inserted, rewrite_formula_on_rows_deleted,
-    rewrite_formula_on_rows_inserted, rewrite_sheet_formulas_on_cols_deleted,
-    rewrite_sheet_formulas_on_cols_inserted, rewrite_sheet_formulas_on_rows_deleted,
-    rewrite_sheet_formulas_on_rows_inserted, shift_formula_references, toggle_last_ref_absolute,
+    extract_formula_ref_highlights, format_sheet_prefix, redirect_formulas_on_move,
+    rewrite_formula_on_cols_deleted, rewrite_formula_on_cols_inserted,
+    rewrite_formula_on_rows_deleted, rewrite_formula_on_rows_inserted,
+    rewrite_formula_on_sheet_rename, rewrite_formulas_on_sheet_rename,
+    rewrite_sheet_formulas_on_cols_deleted, rewrite_sheet_formulas_on_cols_inserted,
+    rewrite_sheet_formulas_on_rows_deleted, rewrite_sheet_formulas_on_rows_inserted,
+    rewrite_workbook_formulas_on_cols_deleted, rewrite_workbook_formulas_on_cols_inserted,
+    rewrite_workbook_formulas_on_rows_deleted, rewrite_workbook_formulas_on_rows_inserted,
+    shift_formula_references, toggle_last_ref_absolute,
 };

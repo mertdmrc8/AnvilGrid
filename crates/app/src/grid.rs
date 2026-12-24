@@ -39,7 +39,7 @@ impl RowMetrics {
         let mut frozen_rows = Vec::with_capacity(freeze_rows);
         let mut frozen_h = 0.0_f32;
         for fr in 0..freeze_rows.min(vis_rows_total) {
-            let pr = sheet.filter.physical_row(fr).unwrap_or(fr);
+            let pr = sheet.visual_to_physical_row(fr);
             let rh = Self::row_pixel_height(sheet, pr, zoom, default_row_h);
             if rh > 0.0 {
                 frozen_rows.push((fr, frozen_h, rh));
@@ -385,7 +385,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         let max_emitted = visible_row_slots + 64;
         let mut emitted = 0usize;
         while vr < vis_rows_total && cur_y <= cells_rect.max.y && emitted < max_emitted {
-            let pr = sheet.filter.physical_row(vr).unwrap_or(vr);
+            let pr = sheet.visual_to_physical_row(vr);
             let rh = RowMetrics::row_pixel_height(sheet, pr, zoom, row_h);
             if rh > 0.0 {
                 let sy = cur_y.round();
@@ -868,14 +868,60 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     let clipped = row_painter.with_clip_rect(
                         rect.shrink2(Vec2::new(2.0, 1.0)).intersect(row_painter.clip_rect()),
                     );
+                    let mut numeric_overflow_full: Option<String> = None;
                     let galley = if wrap_text {
                         let wrap_w = (rect.width() - right_pad - 6.0).max(16.0);
                         clipped.layout(text_buf.clone(), fid, fg, wrap_w)
                     } else if text_buf.contains('\n') {
                         clipped.layout(text_buf.clone(), fid, fg, f32::INFINITY)
+                    } else if is_num && !state.show_formulas {
+                        // G02: Sayısal hücrede eksi işareti veya baş basamaklar ASLA sessizce kırpılmaz!
+                        let avail_w = (rect.width() - right_pad - 4.0).max(8.0);
+                        let raw_g = clipped.layout_no_wrap(text_buf.clone(), fid.clone(), fg);
+                        if raw_g.size().x <= avail_w {
+                            raw_g
+                        } else {
+                            let (raw_num, is_general) = {
+                                let sheet = state.wb.active_sheet();
+                                let sid = sheet.get_style_id(pr, eff_c);
+                                let is_gen = matches!(
+                                    state.wb.style_table.get(sid).num_fmt,
+                                    anvilgrid_core::NumberFormat::General
+                                );
+                                let rn = if eff_c < sheet.col_count() && pr < sheet.row_count {
+                                    sheet.columns[eff_c].get_numeric(pr)
+                                } else {
+                                    None
+                                };
+                                (rn, is_gen)
+                            };
+                            let (fitted, overflowed) = fit_numeric_cell_for_width(
+                                &text_buf,
+                                raw_num,
+                                is_general,
+                                avail_w,
+                                |s| clipped.layout_no_wrap(s.to_string(), fid.clone(), fg).size().x,
+                            );
+                            if overflowed {
+                                numeric_overflow_full = Some(text_buf.clone());
+                            }
+                            clipped.layout_no_wrap(fitted, fid, fg)
+                        }
                     } else {
                         clipped.layout_no_wrap(text_buf.clone(), fid, fg)
                     };
+                    if let Some(full_val) = numeric_overflow_full {
+                        if ui.rect_contains_pointer(rect) {
+                            egui::show_tooltip_at_pointer(
+                                ui.ctx(),
+                                ui.layer_id(),
+                                egui::Id::new(("num_overflow_tip", pr, eff_c)),
+                                |ui| {
+                                    ui.label(full_val);
+                                },
+                            );
+                        }
+                    }
                     let gsize = galley.size();
                     let text_y = if gsize.y > rect.height() - 4.0 {
                         (rect.min.y + 2.0).round()
@@ -1061,35 +1107,117 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         );
     }
 
-    // Formül Denetleme Okları (`Etkileyenleri İzle` = Mavi, `Bağımlıları İzle` = Turuncu)
+    // G13: Formül Denetleme Okları (`Etkileyenleri İzle` = Mavi, `Bağımlıları İzle` = Turuncu)
+    // Okları rakamların ortasından değil hücrelerin alt kenarı boyunca çiz!
     if !state.audit_arrows.is_empty() {
-        let cell_center = |phys_r: usize, col: usize| -> Option<Pos2> {
+        let cell_bottom_anchor = |phys_r: usize, col: usize, is_source: bool| -> Option<Pos2> {
             let sheet = state.wb.active_sheet();
             let &(_, sx, cw) = visible_cols.iter().find(|(c, _, _)| *c == col)?;
             let &(_, sy, rh) = visible_rows_layout
                 .iter()
                 .find(|(vr, _, _)| sheet.filter.physical_row(*vr) == Some(phys_r))?;
-            Some(Pos2::new(sx + cw * 0.5, sy + rh * 0.5))
+            let ax = if is_source {
+                sx + (cw * 0.22).min(16.0)
+            } else {
+                sx + (cw * 0.78).max(cw - 16.0)
+            };
+            Some(Pos2::new(ax, sy + rh - 2.5))
         };
         for &((r0, c0), (r1, c1), is_dep) in &state.audit_arrows {
-            if let (Some(p0), Some(p1)) = (cell_center(r0, c0), cell_center(r1, c1)) {
+            if let (Some(p0), Some(p1)) = (
+                cell_bottom_anchor(r0, c0, true),
+                cell_bottom_anchor(r1, c1, false),
+            ) {
                 let arrow_col = if is_dep {
                     Color32::from_rgb(245, 148, 48)
                 } else {
                     Color32::from_rgb(56, 139, 253)
                 };
-                cell_painter.circle_filled(p0, 3.8, arrow_col);
-                cell_painter.line_segment([p0, p1], Stroke::new(1.8_f32, arrow_col));
+                cell_painter.circle_filled(p0, 3.5, arrow_col);
+                cell_painter.line_segment([p0, p1], Stroke::new(1.6_f32, arrow_col));
                 let dir = (p1 - p0).normalized();
                 let perp = Vec2::new(-dir.y, dir.x);
-                let tip = p1 - dir * 3.0;
-                let left = tip - dir * 8.0 + perp * 4.0;
-                let right = tip - dir * 8.0 - perp * 4.0;
+                let tip = p1 - dir * 2.0;
+                let left = tip - dir * 7.5 + perp * 3.5;
+                let right = tip - dir * 7.5 - perp * 3.5;
                 cell_painter.add(egui::Shape::convex_polygon(
                     vec![tip, left, right],
                     arrow_col,
                     Stroke::NONE,
                 ));
+            }
+        }
+    }
+
+    // G13: Çapraz sayfa etkileyenler/bağımlılar şeridi (tıklayınca ilgili sayfa ve aralığa gider)
+    if !state.cross_sheet_precedents.is_empty() {
+        let banner_pos = Pos2::new((cells_rect.max.x - 350.0).max(cells_rect.min.x + 8.0), cells_rect.min.y + 8.0);
+        let mut jump_prec: Option<anvilgrid_formula::PrecedentDetail> = None;
+        let mut close_banner = false;
+        let items = state.cross_sheet_precedents.clone();
+        egui::Area::new(egui::Id::new("cross_sheet_precedents_banner"))
+            .fixed_pos(banner_pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(pal.ribbon_card_bg)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 139, 253)))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(330.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Çapraz Sayfa Başvuruları")
+                                    .font(bold_font(11.0))
+                                    .color(Color32::from_rgb(56, 139, 253)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let xbtn = ui.small_button("×");
+                                if xbtn.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if xbtn.clicked() {
+                                    close_banner = true;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for d in &items {
+                                let lbl = d.display_ref();
+                                let btn = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(lbl)
+                                            .font(bold_font(10.5))
+                                            .color(pal.text_primary),
+                                    )
+                                    .fill(pal.btn_hover_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                                    .corner_radius(egui::CornerRadius::same(4)),
+                                );
+                                if btn.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if btn.clicked() {
+                                    jump_prec = Some(d.clone());
+                                }
+                            }
+                        });
+                    });
+            });
+        if close_banner {
+            state.cross_sheet_precedents.clear();
+        } else if let Some(d) = jump_prec {
+            if d.sheet_idx < state.wb.sheets.len() {
+                state.wb.active_sheet = d.sheet_idx;
+                let vr0 = state.physical_to_visual_row(d.sheet_idx, d.r0);
+                let vr1 = state.physical_to_visual_row(d.sheet_idx, d.r1);
+                state.selection.anchor = CellCoord { row: vr0, col: d.c0 };
+                state.selection.focus = CellCoord { row: vr1, col: d.c1 };
+                state.ensure_cell_visible(vr0, d.c0);
+                state.sync_formula_bar_from_selection();
+                state.status_message = format!("Gidildi: {}", d.display_ref());
             }
         }
     }
@@ -1236,7 +1364,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             }
         }
         for &(vr, sy, _rh) in &visible_rows_layout {
-            let pr = sheet_ref.filter.physical_row(vr).unwrap_or(vr);
+            let pr = sheet_ref.visual_to_physical_row(vr);
             let is_manual_row = sheet_ref.manual_row_breaks.contains(&(pr as u32));
             if is_manual_row {
                 cell_painter.line_segment(
@@ -1260,9 +1388,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
     {
         let sheet_ref = state.wb.active_sheet();
         let anchor_pr = sheet_ref
-            .filter
-            .physical_row(state.selection.anchor.row)
-            .unwrap_or(state.selection.anchor.row);
+            .visual_to_physical_row(state.selection.anchor.row);
         if let Some((sr0, sc0, sr1, sc1)) =
             sheet_ref.spill_region_for(anchor_pr, state.selection.anchor.col)
         {
@@ -1463,9 +1589,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         let anchor_pr = state
             .wb
             .active_sheet()
-            .filter
-            .physical_row(state.selection.anchor.row)
-            .unwrap_or(state.selection.anchor.row);
+            .visual_to_physical_row(state.selection.anchor.row);
         let anchor_col = state.selection.anchor.col;
         let has_list_dv = matches!(
             state
@@ -1865,7 +1989,8 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                 Stroke::new(1.0_f32, pal.header_border),
             );
 
-            let phys_num = state.wb.active_sheet().filter.physical_row(vr).unwrap_or(vr) + 1;
+            // G06: Aktif filtre altındaki boş satırlar ASLA gizli satır numaralarını tekrarlamaz!
+            let phys_num = state.wb.active_sheet().visual_to_physical_row(vr) + 1;
             let text_col = if has_active_filter && vr > header_row {
                 pal.filter_row_blue
             } else if in_sel {
@@ -2044,14 +2169,21 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         }
                     }
 
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        state.commit_edit();
-                        state.advance_selection_after_enter(vis_rows_total, col_count);
-                    } else if !inline_ac_accepted && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-                        state.commit_edit();
-                        let next_c = (anchor.col + 1).min(col_count.saturating_sub(1));
-                        state.selection.set_single(anchor.row, next_c);
-                        state.sync_formula_bar_from_selection();
+                    if ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
+                    }) {
+                        if state.commit_edit() {
+                            state.advance_selection_after_enter(vis_rows_total, col_count);
+                        }
+                    } else if !inline_ac_accepted
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                    {
+                        if state.commit_edit() {
+                            let next_c = (anchor.col + 1).min(col_count.saturating_sub(1));
+                            state.selection.set_single(anchor.row, next_c);
+                            state.sync_formula_bar_from_selection();
+                        }
                     } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         state.cancel_edit();
                     }
@@ -2709,14 +2841,14 @@ fn handle_grid_pointer(
                 if (pos.y - (sy + rh)).abs() <= 4.0 {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                     let s_idx = state.wb.active_sheet;
-                    let pr = state.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
                     if response.double_clicked() {
                         let target_rows: Vec<usize> =
                             if state.is_full_row_selection && state.is_visual_row_selected(vr) {
                                 state
                                     .selected_visual_rows()
                                     .into_iter()
-                                    .map(|r| state.wb.sheets[s_idx].filter.physical_row(r).unwrap_or(r))
+                                    .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
                                     .collect()
                             } else {
                                 vec![pr]
@@ -2752,7 +2884,7 @@ fn handle_grid_pointer(
                                 state
                                     .selected_visual_rows()
                                     .into_iter()
-                                    .map(|r| state.wb.sheets[s_idx].filter.physical_row(r).unwrap_or(r))
+                                    .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
                                     .collect()
                             } else {
                                 vec![pr]
@@ -2809,7 +2941,7 @@ fn handle_grid_pointer(
                 .iter()
                 .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
             {
-                let pr = state.wb.active_sheet().filter.physical_row(vr).unwrap_or(vr);
+                let pr = state.wb.active_sheet().visual_to_physical_row(vr);
                 if pos.x < cells_rect.min.x {
                     if !state.is_visual_row_selected(vr) {
                         state.selected_extra_rows.clear();
@@ -3409,7 +3541,7 @@ fn handle_grid_keyboard(
         };
         let s_idx = state.wb.active_sheet;
         let anchor = state.selection.anchor;
-        let pr = state.wb.sheets[s_idx].filter.physical_row(anchor.row).unwrap_or(anchor.row);
+        let pr = state.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
         state.wb.set_cell_with_undo(s_idx, pr, anchor.col, CellValue::Text(text.clone()));
         state.sync_formula_bar_from_selection();
         state.status_message = format!("Eklendi: {}", text);
@@ -3422,7 +3554,7 @@ fn handle_grid_keyboard(
         if state.is_full_row_selection {
             let (r0, r1, _, _) = state.selection.normalized();
             let s_idx = state.wb.active_sheet;
-            let pr = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+            let pr = state.wb.sheets[s_idx].visual_to_physical_row(r0);
             state.insert_rows_at(pr, r1 - r0 + 1);
         } else if state.is_full_col_selection {
             let (_, _, c0, c1) = state.selection.normalized();
@@ -3606,7 +3738,7 @@ fn handle_grid_keyboard(
     if ui.input(|i| i.key_pressed(egui::Key::F2)) {
         let s_idx = state.wb.active_sheet;
         let anchor = state.selection.anchor;
-        let pr = state.wb.sheets[s_idx].filter.physical_row(anchor.row).unwrap_or(anchor.row);
+        let pr = state.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
         if state.wb.sheets[s_idx].is_cell_locked(pr, anchor.col) {
             state.status_message =
                 "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
@@ -3726,9 +3858,7 @@ fn handle_grid_keyboard(
             let next_pr = state
                 .wb
                 .active_sheet()
-                .filter
-                .physical_row(next.row)
-                .unwrap_or(next.row);
+                .visual_to_physical_row(next.row);
             let next_rh = RowMetrics::row_pixel_height(state.wb.active_sheet(), next_pr, zoom, row_h)
                 .max(row_h) as f64;
             let view_h = (cells_rect.height() - row_metrics.frozen_h).max(1.0) as f64;
@@ -3767,6 +3897,55 @@ fn handle_grid_keyboard(
         state.editing = true;
         state.formula_cursor_to_end = true;
     }
+}
+
+/// G02: Sayısal hücre metninin kullanılabilir genişliğe sığmasını sağlar; eksi işareti veya
+/// baş basamakları ASLA sessizce kırpmaz! Genel biçimde ondalık azaltır veya bilimsel gösterime
+/// geçer; yine de sığmazsa (veya özel/para biçimindeyse) hücre genişliğini dolduran `###` döndürür.
+pub(crate) fn fit_numeric_cell_for_width(
+    text: &str,
+    raw_num: Option<f64>,
+    is_general: bool,
+    avail_w: f32,
+    measure: impl Fn(&str) -> f32,
+) -> (String, bool) {
+    if measure(text) <= avail_w {
+        return (text.to_string(), false);
+    }
+    if is_general {
+        if let Some(val) = raw_num {
+            if val.is_finite() {
+                if !text.contains('E') && !text.contains('e') {
+                    if let Some((int_part, frac_part)) = text.split_once('.') {
+                        if measure(int_part) <= avail_w {
+                            let start_d = frac_part.chars().count().saturating_sub(1);
+                            for d in (0..=start_d).rev() {
+                                let r = anvilgrid_core::round_decimal_f64(val, d as i32, 0);
+                                let clean = if r == 0.0 { 0.0 } else { r };
+                                let cand = if d == 0 {
+                                    format!("{:.0}", clean)
+                                } else {
+                                    format!("{:.*}", d, clean)
+                                };
+                                if measure(&cand) <= avail_w {
+                                    return (cand, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                for prec in [2usize, 1, 0] {
+                    let sci = format!("{:.*e}", prec, val).to_uppercase();
+                    if measure(&sci) <= avail_w {
+                        return (sci, false);
+                    }
+                }
+            }
+        }
+    }
+    let hash_w = measure("#").max(4.0);
+    let count = ((avail_w / hash_w).floor() as usize).max(1);
+    ("#".repeat(count), true)
 }
 
 /// MS Excel `Ctrl+Yukarı/Aşağı` veri bloğu kenarına zıplama yardımcısı.

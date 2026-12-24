@@ -7,7 +7,8 @@ use zip::{CompressionMethod, ZipWriter};
 
 use anvilgrid_core::{
     col_index_to_letters, CellStyle, ChartKind, ChartSpec, ColorRgb, ColumnData, CondFormatKind,
-    EmbeddedImage, HAlign, NumberFormat, Sheet, TableSpec, ValidationKind, Workbook,
+    EmbeddedImage, FilterCondition, HAlign, NumberFormat, Sheet, TableSpec, ValidationKind,
+    Workbook,
 };
 
 use crate::IoError;
@@ -757,7 +758,8 @@ fn write_sheet_xml<W: Write>(
     let mut rbuf = ryu::Buffer::new();
     let has_formulas = !visible_only && !sheet.formulas.is_empty();
     let has_row_heights = !visible_only && !sheet.row_heights.is_empty();
-    let has_hidden_rows = !visible_only && !sheet.hidden_rows.is_empty();
+    let has_filter_hidden = !visible_only && sheet.filter.has_active_rules();
+    let has_hidden_rows = !visible_only && (!sheet.hidden_rows.is_empty() || has_filter_hidden);
     let col_has_styles: Vec<bool> = (0..col_count)
         .map(|c| sheet.styles.get(c).map(|s| !s.is_empty()).unwrap_or(false))
         .collect();
@@ -827,7 +829,11 @@ fn write_sheet_xml<W: Write>(
         } else {
             None
         };
-        let is_hidden_row = has_hidden_rows && sheet.hidden_rows.contains(&(phys_row as u32));
+        let is_filtered_out = has_filter_hidden
+            && phys_row > sheet.filter.header_row
+            && !sheet.filter.visible_mask.get(phys_row);
+        let is_hidden_row = has_hidden_rows
+            && (sheet.hidden_rows.contains(&(phys_row as u32)) || is_filtered_out);
         if !has_any && custom_ht.is_none() && !is_hidden_row {
             continue;
         }
@@ -1063,7 +1069,7 @@ fn write_sheet_xml<W: Write>(
     }
     write!(w, "</sheetData>")?;
 
-    // Sayfa Koruması (OOXML XSD sırası: sheetData -> sheetProtection -> autoFilter)
+    // Sayfa Koruması (OOXML XSD sırası: sheetData -> sheetProtection -> scenarios -> autoFilter)
     if !visible_only && sheet.protected {
         write!(
             w,
@@ -1071,6 +1077,31 @@ fn write_sheet_xml<W: Write>(
         )?;
     }
 
+    // G15: Senaryo Yöneticisi (<scenarios>)
+    if !visible_only && !sheet.scenarios.is_empty() {
+        write!(w, "\n  <scenarios current=\"0\" show=\"0\">")?;
+        for sc in &sheet.scenarios {
+            write!(
+                w,
+                "\n    <scenario name=\"{}\" count=\"{}\" locked=\"0\" hidden=\"0\">",
+                escape_xml(&sc.name),
+                sc.changes.len()
+            )?;
+            for &(r, c, ref val) in &sc.changes {
+                let cell_ref = format!("{}{}", col_index_to_letters(c as usize), r + 1);
+                write!(
+                    w,
+                    "<inputCells r=\"{}\" val=\"{}\"/>",
+                    cell_ref,
+                    escape_xml(val)
+                )?;
+            }
+            write!(w, "</scenario>")?;
+        }
+        write!(w, "\n  </scenarios>")?;
+    }
+
+    // G03: AutoFilter kriterleri (<filterColumn> / <filters> / <customFilters>)
     if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 && (visible_only || table_count == 0)
     {
         let last_col = &col_letters[col_count - 1];
@@ -1079,10 +1110,8 @@ fn write_sheet_xml<W: Write>(
         } else {
             (sheet.filter.header_row + 1).min(row_iter_len)
         };
-        write!(
-            w,
-            "\n  <autoFilter ref=\"A{hdr_row_1}:{last_col}{row_iter_len}\"/>"
-        )?;
+        let ref_str = format!("A{hdr_row_1}:{last_col}{row_iter_len}");
+        write_autofilter_xml(w, sheet, &ref_str, visible_only, 0)?;
     }
 
     if !visible_only && !sheet.merged_ranges.is_empty() {
@@ -1320,7 +1349,7 @@ fn write_table_xml<W: Write>(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{table_id}\" name=\"{final_name}\" displayName=\"{final_name}\" ref=\"{ref_str}\" totalsRowShown=\"0\">"
     )?;
     if tbl.has_filter {
-        write!(w, "\n  <autoFilter ref=\"{ref_str}\"/>")?;
+        write_autofilter_xml(w, sheet, &ref_str, false, tbl.c0)?;
     }
     write!(w, "\n  <tableColumns count=\"{col_cnt}\">")?;
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1525,6 +1554,112 @@ fn write_chart_xml<W: Write>(
 </c:chartSpace>"#
     )?;
     Ok(())
+}
+
+fn write_autofilter_xml<W: Write>(
+    w: &mut W,
+    sheet: &Sheet,
+    ref_str: &str,
+    visible_only: bool,
+    col_offset: usize,
+) -> std::io::Result<()> {
+    if !visible_only && sheet.filter.has_active_rules() {
+        write!(w, "\n  <autoFilter ref=\"{ref_str}\">")?;
+        for (&col_idx, rule) in &sheet.filter.rules {
+            if !rule.is_active() || col_idx < col_offset {
+                continue;
+            }
+            let rel_col = col_idx - col_offset;
+            write!(w, "\n    <filterColumn colId=\"{rel_col}\">")?;
+            if let Some(ref allowed) = rule.allowed_values {
+                let blank_attr = if rule.include_blanks {
+                    " blank=\"1\""
+                } else {
+                    ""
+                };
+                let mut vals: Vec<&String> = allowed.iter().collect();
+                vals.sort();
+                if vals.is_empty() {
+                    write!(w, "<filters{blank_attr}/>")?;
+                } else {
+                    write!(w, "<filters{blank_attr}>")?;
+                    for v in vals {
+                        write!(w, "<filter val=\"{}\"/>", escape_xml(v))?;
+                    }
+                    write!(w, "</filters>")?;
+                }
+            } else if let Some(ref cond) = rule.condition {
+                write_filter_condition_xml(w, cond)?;
+            }
+            write!(w, "</filterColumn>")?;
+        }
+        write!(w, "\n  </autoFilter>")?;
+    } else {
+        write!(w, "\n  <autoFilter ref=\"{ref_str}\"/>")?;
+    }
+    Ok(())
+}
+
+fn write_filter_condition_xml<W: Write>(w: &mut W, cond: &FilterCondition) -> std::io::Result<()> {
+    match cond {
+        FilterCondition::Equals(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"equal\" val=\"{}\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::NotEquals(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"notEqual\" val=\"{}\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::Contains(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"equal\" val=\"*{}*\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::NotContains(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"notEqual\" val=\"*{}*\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::StartsWith(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"equal\" val=\"{}*\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::EndsWith(s) => write!(
+            w,
+            "<customFilters><customFilter operator=\"equal\" val=\"*{}\"/></customFilters>",
+            escape_xml(s)
+        ),
+        FilterCondition::GreaterThan(v) => write!(
+            w,
+            "<customFilters><customFilter operator=\"greaterThan\" val=\"{v}\"/></customFilters>"
+        ),
+        FilterCondition::GreaterOrEqual(v) => write!(
+            w,
+            "<customFilters><customFilter operator=\"greaterThanOrEqual\" val=\"{v}\"/></customFilters>"
+        ),
+        FilterCondition::LessThan(v) => write!(
+            w,
+            "<customFilters><customFilter operator=\"lessThan\" val=\"{v}\"/></customFilters>"
+        ),
+        FilterCondition::LessOrEqual(v) => write!(
+            w,
+            "<customFilters><customFilter operator=\"lessThanOrEqual\" val=\"{v}\"/></customFilters>"
+        ),
+        FilterCondition::Between(lo, hi) => write!(
+            w,
+            "<customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{lo}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{hi}\"/></customFilters>"
+        ),
+        FilterCondition::AboveAverage => write!(w, "<dynamicFilter type=\"aboveAverage\"/>"),
+        FilterCondition::BelowAverage => write!(w, "<dynamicFilter type=\"belowAverage\"/>"),
+        FilterCondition::IsBlank => write!(w, "<filters blank=\"1\"/>"),
+        FilterCondition::IsNotBlank => write!(
+            w,
+            "<customFilters><customFilter operator=\"notEqual\" val=\"\"/></customFilters>"
+        ),
+    }
 }
 
 fn escape_xml(s: &str) -> String {

@@ -332,6 +332,23 @@ impl Sheet {
         }
     }
 
+    /// G06: Görsel satır indeksini kesin fiziksel satır indeksine eşler.
+    /// Aktif filtre varken filtre sonucunun altındaki boş satırlar asla gizli fiziksel
+    /// satırlara düşmez; her zaman `self.row_count + (visual_row - visible_rows.len())` adresine gider.
+    #[inline]
+    pub fn visual_to_physical_row(&self, visual_row: usize) -> usize {
+        if self.filter.has_active_rules() {
+            let vis_len = self.filter.visible_rows.len();
+            if visual_row < vis_len {
+                self.filter.visible_rows[visual_row] as usize
+            } else {
+                self.row_count + (visual_row - vis_len)
+            }
+        } else {
+            visual_row
+        }
+    }
+
     /// Etkin yazdırma alanını döndürür (`sheet.print_area` öncelikli, yoksa `page_setup.print_area`).
     pub fn effective_print_area(&self) -> Option<(usize, usize, usize, usize)> {
         self.print_area
@@ -865,7 +882,7 @@ impl Sheet {
         self.row_count += 1;
     }
 
-    /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül anahtarlarını sağa kaydırır).
+    /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül/meta verileri sağa kaydırır).
     pub fn insert_empty_col(&mut self, at_col: usize) {
         let pos = at_col.min(self.columns.len());
         self.columns.insert(pos, ColumnData::new_empty(self.row_count));
@@ -878,9 +895,59 @@ impl Sheet {
                 self.formulas.insert((r, nc), f);
             }
         }
+        if !self.comments.is_empty() {
+            let old = std::mem::take(&mut self.comments);
+            for ((r, c), txt) in old {
+                let nc = if (c as usize) >= pos { c + 1 } else { c };
+                self.comments.insert((r, nc), txt);
+            }
+        }
+        if !self.hyperlinks.is_empty() {
+            let old = std::mem::take(&mut self.hyperlinks);
+            for ((r, c), url) in old {
+                let nc = if (c as usize) >= pos { c + 1 } else { c };
+                self.hyperlinks.insert((r, nc), url);
+            }
+        }
+        if !self.hidden_cols.is_empty() {
+            let old = std::mem::take(&mut self.hidden_cols);
+            for c in old {
+                self.hidden_cols.insert(if c >= pos { c + 1 } else { c });
+            }
+        }
+        if !self.filter.rules.is_empty() {
+            let old = std::mem::take(&mut self.filter.rules);
+            for (c, rule) in old {
+                self.filter.rules.insert(if c >= pos { c + 1 } else { c }, rule);
+            }
+        }
+        for dv in &mut self.validations {
+            if dv.c0 >= pos {
+                dv.c0 += 1;
+            }
+            if dv.c1 >= pos {
+                dv.c1 += 1;
+            }
+        }
+        for cf in &mut self.cond_formats {
+            if cf.c0 >= pos {
+                cf.c0 += 1;
+            }
+            if cf.c1 >= pos {
+                cf.c1 += 1;
+            }
+        }
+        for mr in &mut self.merged_ranges {
+            if mr.1 as usize >= pos {
+                mr.1 += 1;
+            }
+            if mr.3 as usize >= pos {
+                mr.3 += 1;
+            }
+        }
     }
 
-    /// Belirtilen sütunu siler (en az 1 sütun bırakır; sağındaki formül anahtarlarını sola kaydırır).
+    /// Belirtilen sütunu siler (en az 1 sütun bırakır; sağındaki formül ve meta verileri sola kaydırır).
     pub fn delete_col(&mut self, col: usize) -> bool {
         if self.columns.len() <= 1 || col >= self.columns.len() {
             return false;
@@ -892,7 +959,16 @@ impl Sheet {
         if col < self.col_widths.len() {
             self.col_widths.remove(col);
         }
-        self.filter.rules.remove(&col);
+        if !self.filter.rules.is_empty() {
+            let old = std::mem::take(&mut self.filter.rules);
+            for (c, rule) in old {
+                if c < col {
+                    self.filter.rules.insert(c, rule);
+                } else if c > col {
+                    self.filter.rules.insert(c - 1, rule);
+                }
+            }
+        }
         if !self.formulas.is_empty() {
             let old = std::mem::take(&mut self.formulas);
             for ((r, c), f) in old {
@@ -904,6 +980,75 @@ impl Sheet {
                 }
             }
         }
+        if !self.comments.is_empty() {
+            let old = std::mem::take(&mut self.comments);
+            for ((r, c), txt) in old {
+                let cu = c as usize;
+                if cu < col {
+                    self.comments.insert((r, c), txt);
+                } else if cu > col {
+                    self.comments.insert((r, c - 1), txt);
+                }
+            }
+        }
+        if !self.hyperlinks.is_empty() {
+            let old = std::mem::take(&mut self.hyperlinks);
+            for ((r, c), url) in old {
+                let cu = c as usize;
+                if cu < col {
+                    self.hyperlinks.insert((r, c), url);
+                } else if cu > col {
+                    self.hyperlinks.insert((r, c - 1), url);
+                }
+            }
+        }
+        if !self.hidden_cols.is_empty() {
+            let old = std::mem::take(&mut self.hidden_cols);
+            for c in old {
+                if c < col {
+                    self.hidden_cols.insert(c);
+                } else if c > col {
+                    self.hidden_cols.insert(c - 1);
+                }
+            }
+        }
+        self.validations.retain_mut(|dv| {
+            if dv.c0 == col && dv.c1 == col {
+                return false;
+            }
+            if dv.c0 > col {
+                dv.c0 -= 1;
+            }
+            if dv.c1 >= col {
+                dv.c1 = dv.c1.saturating_sub(1);
+            }
+            dv.c0 <= dv.c1
+        });
+        self.cond_formats.retain_mut(|cf| {
+            if cf.c0 == col && cf.c1 == col {
+                return false;
+            }
+            if cf.c0 > col {
+                cf.c0 -= 1;
+            }
+            if cf.c1 >= col {
+                cf.c1 = cf.c1.saturating_sub(1);
+            }
+            cf.c0 <= cf.c1
+        });
+        let col_u32 = col as u32;
+        self.merged_ranges.retain_mut(|mr| {
+            if mr.1 == col_u32 && mr.3 == col_u32 {
+                return false;
+            }
+            if mr.1 > col_u32 {
+                mr.1 -= 1;
+            }
+            if mr.3 >= col_u32 {
+                mr.3 = mr.3.saturating_sub(1);
+            }
+            mr.1 <= mr.3 && (mr.0 != mr.2 || mr.1 != mr.3)
+        });
         true
     }
 
@@ -1506,22 +1651,41 @@ impl Workbook {
         )
     }
 
+    /// Tüm sayfalardaki formüllerin anlık görüntüsünü alır (çapraz sayfa Undo/Redo için).
+    pub fn snapshot_all_formulas(&self) -> Vec<(usize, Vec<((u32, u32), String)>)> {
+        self.sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(si, sh)| {
+                if sh.formulas.is_empty() {
+                    None
+                } else {
+                    Some((si, sh.formulas.iter().map(|(&k, v)| (k, v.clone())).collect()))
+                }
+            })
+            .collect()
+    }
+
+    /// `snapshot_all_formulas` ile alınan formül haritalarını tüm sayfalara geri yükler.
+    pub fn restore_all_formulas(&mut self, snap: &[(usize, Vec<((u32, u32), String)>)]) {
+        for sh in &mut self.sheets {
+            sh.formulas.clear();
+        }
+        for (si, entries) in snap {
+            if let Some(sh) = self.sheets.get_mut(*si) {
+                sh.formulas = entries.iter().cloned().collect();
+            }
+        }
+    }
+
     pub fn sort_sheet(&mut self, sheet_idx: usize, col: usize, ascending: bool) {
-        let has_header = self.sheets[sheet_idx].filter.enabled || self.sheets[sheet_idx].row_count > 1;
-        self.sheets[sheet_idx].sort_by_column(
-            col,
-            ascending,
-            has_header,
-            &self.string_pool,
-            &self.style_table,
-        );
-        self.bump_formula_version();
-        self.dirty = true;
+        let has_header =
+            self.sheets[sheet_idx].filter.enabled || self.sheets[sheet_idx].row_count > 1;
+        self.sort_sheet_multi(sheet_idx, &[(col, ascending)], has_header);
     }
 
     /// Çok seviyeli paralel MS Excel sıralaması (`rayon::par_sort_unstable_by` + sıfır
-    /// `String` tahsisli ön-hesaplı metin sıralama tablosu; sütun yeniden dizimi sıralı
-    /// yapıldığı için ek RAM sıçraması oluşturmaz).
+    /// `String` tahsisli ön-hesaplı metin sıralama tablosu; G19 tam geri alınabilir Undo destekli).
     pub fn sort_sheet_multi(
         &mut self,
         sheet_idx: usize,
@@ -1531,29 +1695,28 @@ impl Workbook {
         if keys.is_empty() || sheet_idx >= self.sheets.len() {
             return;
         }
-        if keys.len() == 1 {
-            self.sheets[sheet_idx].sort_by_column(
-                keys[0].0,
-                keys[0].1,
-                has_header,
-                &self.string_pool,
-                &self.style_table,
-            );
-            self.bump_formula_version();
-            self.dirty = true;
-            return;
-        }
 
-        let sheet = &mut self.sheets[sheet_idx];
-        let start = if has_header && sheet.row_count > 1 {
-            1
+        let start = if has_header && self.sheets[sheet_idx].row_count > 1 {
+            if self.sheets[sheet_idx].filter.enabled {
+                (self.sheets[sheet_idx].filter.header_row + 1).min(self.sheets[sheet_idx].row_count)
+            } else {
+                1
+            }
         } else {
             0
         };
-        if sheet.row_count <= start + 1 {
+        if self.sheets[sheet_idx].row_count <= start + 1 {
             return;
         }
 
+        let old_sort_state = self.sheets[sheet_idx].filter.sort_state;
+        let prev_formulas: Vec<((u32, u32), String)> = self.sheets[sheet_idx]
+            .formulas
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+
+        let sheet = &mut self.sheets[sheet_idx];
         let pool = &self.string_pool;
 
         // Metin sütun anahtarları için `StringPool` küçük harf sıralama derecesini tek seferde
@@ -1640,9 +1803,22 @@ impl Workbook {
         }
         sheet.remap_row_metadata_on_sort(&perm);
         sheet.filter.sort_state = Some(keys[0]);
+        let after_formulas: Vec<((u32, u32), String)> = sheet
+            .formulas
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
         if sheet.filter.has_active_rules() {
             self.recompute_filter(sheet_idx);
         }
+        self.undo_stack.push(UndoAction::SortSheet {
+            sheet_idx,
+            perm,
+            old_sort_state,
+            new_sort_state: Some(keys[0]),
+            prev_formulas,
+            after_formulas,
+        });
         self.bump_formula_version();
         self.dirty = true;
     }
@@ -1723,6 +1899,16 @@ impl Workbook {
         } else {
             Vec::new()
         };
+        let prev_all_formulas = if record_undo {
+            self.snapshot_all_formulas()
+        } else {
+            Vec::new()
+        };
+        let prev_defined_names = if record_undo {
+            self.defined_names.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
 
         let pending_undo_storage = if record_undo {
             // Sıfır `String` klonlamalı + akışlı LZ4 disk tamponlu Undo kaydı (500K satırda <4 MB geçici RAM!)
@@ -1762,12 +1948,18 @@ impl Workbook {
             } else {
                 Vec::new()
             };
+            let after_all_formulas = self.snapshot_all_formulas();
+            let after_defined_names = self.defined_names.clone();
             self.undo_stack.push(UndoAction::DeleteRows {
                 sheet_idx,
                 deleted_indices: deleted_sorted,
                 storage,
                 prev_formulas,
                 after_formulas,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
             });
         }
         if deleted > 0 {
@@ -1780,19 +1972,43 @@ impl Workbook {
         deleted
     }
 
-    /// Excel "Yinelenenleri Kaldır" (Remove Duplicates) across specified columns.
-    pub fn remove_duplicates(&mut self, sheet_idx: usize, cols: &[usize], has_header: bool) -> usize {
+    /// G18: "Yinelenenleri Kaldır" — tamamen boş satırları asla tekrar saymaz ve silmez.
+    /// Dönen değer: `(toplam_dolu_kayıt, kaldırılan_tekrar_sayısı, kalan_dolu_kayıt, silinen_fiziksel_satırlar)`.
+    pub fn remove_duplicates_detailed(
+        &mut self,
+        sheet_idx: usize,
+        cols: &[usize],
+        has_header: bool,
+    ) -> (usize, usize, usize, Vec<u32>) {
         let sheet = &self.sheets[sheet_idx];
-        if sheet.row_count <= 1 || cols.is_empty() {
-            return 0;
+        if sheet.row_count == 0 || cols.is_empty() {
+            return (0, 0, 0, Vec::new());
         }
         let start = if has_header { 1 } else { 0 };
+        if start >= sheet.row_count {
+            return (0, 0, 0, Vec::new());
+        }
+        let col_count = sheet.col_count();
         let mut seen: AHashSet<String> = AHashSet::new();
         let mut dup_rows = Vec::new();
+        let mut total_non_empty = 0usize;
         let mut key = String::with_capacity(128);
         let mut cell_buf = String::with_capacity(64);
 
         for r in start..sheet.row_count {
+            let mut row_has_any_data = false;
+            for c in 0..col_count {
+                if !sheet.columns[c].is_cell_empty(r)
+                    || sheet.formulas.contains_key(&(r as u32, c as u32))
+                {
+                    row_has_any_data = true;
+                    break;
+                }
+            }
+            if !row_has_any_data {
+                continue;
+            }
+            total_non_empty += 1;
             key.clear();
             for (i, &c) in cols.iter().enumerate() {
                 if i > 0 {
@@ -1805,7 +2021,14 @@ impl Workbook {
                 dup_rows.push(r as u32);
             }
         }
-        self.delete_rows_by_indices(sheet_idx, &dup_rows, true)
+        let removed = self.delete_rows_by_indices(sheet_idx, &dup_rows, true);
+        let kept = total_non_empty.saturating_sub(removed);
+        (total_non_empty, removed, kept, dup_rows)
+    }
+
+    /// Excel "Yinelenenleri Kaldır" (Remove Duplicates) across specified columns.
+    pub fn remove_duplicates(&mut self, sheet_idx: usize, cols: &[usize], has_header: bool) -> usize {
+        self.remove_duplicates_detailed(sheet_idx, cols, has_header).1
     }
 
     /// Excel "Metni Sütunlara Dönüştür": seçili sütunu ayırıcıya göre bölerek sağa yeni sütunlar açar.
@@ -2126,13 +2349,18 @@ impl Workbook {
                 sheet_idx,
                 storage,
                 prev_formulas,
+                prev_all_formulas,
+                prev_defined_names,
                 ..
             } => {
                 let s = *sheet_idx;
                 if let Ok(rows) = storage.load() {
                     self.restore_deleted_rows(s, rows);
                 }
-                if !prev_formulas.is_empty() {
+                if !prev_all_formulas.is_empty() {
+                    self.restore_all_formulas(prev_all_formulas);
+                    self.defined_names = prev_defined_names.clone();
+                } else if !prev_formulas.is_empty() {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
                 }
             }
@@ -2141,6 +2369,8 @@ impl Workbook {
                 at_row,
                 count,
                 prev_formulas,
+                prev_all_formulas,
+                prev_defined_names,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -2148,8 +2378,140 @@ impl Workbook {
                     .map(|r| r as u32)
                     .collect();
                 self.delete_rows_by_indices(s, &rows, false);
-                if !prev_formulas.is_empty() {
+                if !prev_all_formulas.is_empty() {
+                    self.restore_all_formulas(prev_all_formulas);
+                    self.defined_names = prev_defined_names.clone();
+                } else if !prev_formulas.is_empty() {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
+                }
+            }
+            UndoAction::InsertCol {
+                sheet_idx,
+                at_col,
+                count,
+                prev_all_formulas,
+                prev_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                for _ in 0..(*count).max(1) {
+                    self.sheets[s].delete_col(*at_col);
+                }
+                if !prev_all_formulas.is_empty() {
+                    self.restore_all_formulas(prev_all_formulas);
+                }
+                self.defined_names = prev_defined_names.clone();
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::DeleteCol {
+                sheet_idx,
+                at_col,
+                col_data,
+                col_styles,
+                col_width,
+                was_hidden,
+                prev_comments,
+                prev_hyperlinks,
+                prev_validations,
+                prev_cond_formats,
+                prev_merged_ranges,
+                prev_all_formulas,
+                prev_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                let pos = (*at_col).min(self.sheets[s].columns.len());
+                self.sheets[s].columns.insert(pos, col_data.clone());
+                self.sheets[s].styles.insert(pos, col_styles.clone());
+                self.sheets[s].col_widths.insert(pos, *col_width);
+                if !self.sheets[s].hidden_cols.is_empty() || *was_hidden {
+                    let old = std::mem::take(&mut self.sheets[s].hidden_cols);
+                    for c in old {
+                        self.sheets[s].hidden_cols.insert(if c >= pos { c + 1 } else { c });
+                    }
+                    if *was_hidden {
+                        self.sheets[s].hidden_cols.insert(pos);
+                    }
+                }
+                self.sheets[s].comments = prev_comments.iter().cloned().collect();
+                self.sheets[s].hyperlinks = prev_hyperlinks.iter().cloned().collect();
+                self.sheets[s].validations = prev_validations.clone();
+                self.sheets[s].cond_formats = prev_cond_formats.clone();
+                self.sheets[s].merged_ranges = prev_merged_ranges.clone();
+                self.restore_all_formulas(prev_all_formulas);
+                self.defined_names = prev_defined_names.clone();
+                self.sheets[s].finalize_dimensions();
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::RenameSheet {
+                sheet_idx,
+                old_name,
+                prev_all_formulas,
+                prev_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if s < self.sheets.len() {
+                    self.sheets[s].name = old_name.clone();
+                }
+                self.restore_all_formulas(prev_all_formulas);
+                self.defined_names = prev_defined_names.clone();
+            }
+            UndoAction::MoveCellsWithFormulas {
+                cell_changes,
+                prev_all_formulas,
+                prev_defined_names,
+                ..
+            } => {
+                for (si, r, c, old_val, _, old_sid, _) in cell_changes.iter().rev() {
+                    if *si < self.sheets.len() {
+                        self.sheets[*si].set_cell_raw(*r, *c, old_val.clone(), &mut self.string_pool);
+                        self.sheets[*si].set_style_id(*r, *c, *old_sid);
+                    }
+                }
+                self.restore_all_formulas(prev_all_formulas);
+                self.defined_names = prev_defined_names.clone();
+                for si in 0..self.sheets.len() {
+                    if self.sheets[si].filter.has_active_rules() {
+                        self.recompute_filter(si);
+                    }
+                }
+            }
+            UndoAction::SortSheet {
+                sheet_idx,
+                perm,
+                old_sort_state,
+                prev_formulas,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if perm.len() == self.sheets[s].row_count {
+                    let mut inv = vec![0u32; perm.len()];
+                    for (new_r, &old_r) in perm.iter().enumerate() {
+                        if (old_r as usize) < inv.len() {
+                            inv[old_r as usize] = new_r as u32;
+                        }
+                    }
+                    let sh = &mut self.sheets[s];
+                    for c in &mut sh.columns {
+                        if c.len() < sh.row_count {
+                            c.resize_empty(sh.row_count);
+                        }
+                        c.reorder(&inv);
+                    }
+                    for st in &mut sh.styles {
+                        st.reorder(&inv);
+                    }
+                    sh.remap_row_metadata_on_sort(&inv);
+                    sh.formulas = prev_formulas.iter().cloned().collect();
+                    sh.filter.sort_state = *old_sort_state;
+                    if sh.filter.has_active_rules() {
+                        self.recompute_filter(s);
+                    }
                 }
             }
         }
@@ -2232,12 +2594,17 @@ impl Workbook {
                 sheet_idx,
                 deleted_indices,
                 after_formulas,
+                after_all_formulas,
+                after_defined_names,
                 ..
             } => {
                 let s = *sheet_idx;
                 let idxs = deleted_indices.clone();
                 self.delete_rows_by_indices(s, &idxs, false);
-                if !after_formulas.is_empty() || !self.sheets[s].formulas.is_empty() {
+                if !after_all_formulas.is_empty() {
+                    self.restore_all_formulas(after_all_formulas);
+                    self.defined_names = after_defined_names.clone();
+                } else if !after_formulas.is_empty() || !self.sheets[s].formulas.is_empty() {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
                 }
             }
@@ -2246,14 +2613,115 @@ impl Workbook {
                 at_row,
                 count,
                 after_formulas,
+                after_all_formulas,
+                after_defined_names,
                 ..
             } => {
                 let s = *sheet_idx;
                 for _ in 0..(*count).max(1) {
                     self.sheets[s].insert_empty_row(*at_row);
                 }
-                if !after_formulas.is_empty() {
+                if !after_all_formulas.is_empty() {
+                    self.restore_all_formulas(after_all_formulas);
+                    self.defined_names = after_defined_names.clone();
+                } else if !after_formulas.is_empty() {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
+                }
+            }
+            UndoAction::InsertCol {
+                sheet_idx,
+                at_col,
+                count,
+                after_all_formulas,
+                after_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                for _ in 0..(*count).max(1) {
+                    self.sheets[s].insert_empty_col(*at_col);
+                }
+                if !after_all_formulas.is_empty() {
+                    self.restore_all_formulas(after_all_formulas);
+                }
+                self.defined_names = after_defined_names.clone();
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::DeleteCol {
+                sheet_idx,
+                at_col,
+                after_all_formulas,
+                after_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                self.sheets[s].delete_col(*at_col);
+                self.restore_all_formulas(after_all_formulas);
+                self.defined_names = after_defined_names.clone();
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
+            }
+            UndoAction::RenameSheet {
+                sheet_idx,
+                new_name,
+                after_all_formulas,
+                after_defined_names,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if s < self.sheets.len() {
+                    self.sheets[s].name = new_name.clone();
+                }
+                self.restore_all_formulas(after_all_formulas);
+                self.defined_names = after_defined_names.clone();
+            }
+            UndoAction::MoveCellsWithFormulas {
+                cell_changes,
+                after_all_formulas,
+                after_defined_names,
+                ..
+            } => {
+                for (si, r, c, _, new_val, _, new_sid) in cell_changes.iter() {
+                    if *si < self.sheets.len() {
+                        self.sheets[*si].set_cell_raw(*r, *c, new_val.clone(), &mut self.string_pool);
+                        self.sheets[*si].set_style_id(*r, *c, *new_sid);
+                    }
+                }
+                self.restore_all_formulas(after_all_formulas);
+                self.defined_names = after_defined_names.clone();
+                for si in 0..self.sheets.len() {
+                    if self.sheets[si].filter.has_active_rules() {
+                        self.recompute_filter(si);
+                    }
+                }
+            }
+            UndoAction::SortSheet {
+                sheet_idx,
+                perm,
+                new_sort_state,
+                after_formulas,
+                ..
+            } => {
+                let s = *sheet_idx;
+                if perm.len() == self.sheets[s].row_count {
+                    let sh = &mut self.sheets[s];
+                    for c in &mut sh.columns {
+                        if c.len() < sh.row_count {
+                            c.resize_empty(sh.row_count);
+                        }
+                        c.reorder(perm);
+                    }
+                    for st in &mut sh.styles {
+                        st.reorder(perm);
+                    }
+                    sh.remap_row_metadata_on_sort(perm);
+                    sh.formulas = after_formulas.iter().cloned().collect();
+                    sh.filter.sort_state = *new_sort_state;
+                    if sh.filter.has_active_rules() {
+                        self.recompute_filter(s);
+                    }
                 }
             }
         }

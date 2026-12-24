@@ -63,7 +63,8 @@ impl Val {
     pub fn into_cell_value(self) -> CellValue {
         match self {
             Val::Empty => CellValue::Int(0), // Boş hücreye başvuran `=A1` 0 gösterir
-            Val::Num(n) => {
+            Val::Num(raw_n) => {
+                let n = if raw_n == 0.0 { 0.0 } else { raw_n };
                 if !n.is_finite() {
                     CellValue::Error("#NUM!".to_string())
                 } else if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 && n.abs() < 1e15 {
@@ -312,12 +313,25 @@ fn eval_defined_name_guarded(name: &str, ctx: &EvalCtx<'_>) -> Val {
 fn resolve_defined_name_expr(name: &str, ctx: &EvalCtx<'_>) -> Option<Expr> {
     let key = name.trim().to_uppercase();
     let target = ctx.wb.defined_names.get(&key)?;
-    let formula = if target.starts_with('=') {
-        target.clone()
+    let trimmed = target.trim();
+    let formula = if trimmed.starts_with('=') {
+        trimmed.to_string()
     } else {
-        format!("={}", target)
+        format!("={}", trimmed)
     };
-    crate::parser::parse_formula(&formula).ok()
+    let canonical = crate::locale::normalize_to_canonical_en(&formula);
+    crate::parser::parse_formula(&canonical).ok()
+}
+
+#[inline]
+fn snap_additive_cancellation(a: f64, b: f64, res: f64) -> f64 {
+    if a != 0.0 && b != 0.0 && res.abs() <= 1e-12 * a.abs().max(b.abs()) {
+        0.0
+    } else if res == 0.0 {
+        0.0
+    } else {
+        res
+    }
 }
 
 fn eval_binary(op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalCtx<'_>) -> Val {
@@ -340,9 +354,12 @@ fn eval_binary(op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalCtx<'_>) -> Val {
                 return Val::Error("#VALUE!".to_string());
             };
             match op {
-                BinaryOp::Add => Val::Num(a + b),
-                BinaryOp::Sub => Val::Num(a - b),
-                BinaryOp::Mul => Val::Num(a * b),
+                BinaryOp::Add => Val::Num(snap_additive_cancellation(a, b, a + b)),
+                BinaryOp::Sub => Val::Num(snap_additive_cancellation(a, b, a - b)),
+                BinaryOp::Mul => {
+                    let r = a * b;
+                    Val::Num(if r == 0.0 { 0.0 } else { r })
+                }
                 BinaryOp::Div => {
                     if b == 0.0 {
                         Val::Error("#DIV/0!".to_string())
@@ -581,6 +598,10 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             Ok(nums) => Val::Num(nums.iter().sum()),
             Err(e) => Val::Error(e),
         },
+        "SUMSQ" => match collect_numbers(args, ctx, false) {
+            Ok(nums) => Val::Num(nums.iter().map(|x| x * x).sum()),
+            Err(e) => Val::Error(e),
+        },
         "SUBTOTAL" => eval_subtotal(args, ctx),
         "AVERAGE" => match collect_numbers(args, ctx, false) {
             Ok(nums) if nums.is_empty() => Val::Error("#DIV/0!".to_string()),
@@ -793,6 +814,8 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         "SEQUENCE" => eval_sequence(args, ctx),
         "INDEX" => eval_index(args, ctx),
         "MATCH" => eval_match(args, ctx),
+        "INDIRECT" => eval_indirect(args, ctx),
+        "OFFSET" => eval_offset(args, ctx),
         "ROW" => match args.first() {
             None => Val::Num((ctx.cur_row + 1) as f64),
             Some(Expr::Cell(c)) => Val::Num((c.row + 1) as f64),
@@ -958,8 +981,14 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             _ => Val::Bool(false),
         },
 
-        // =================== FİNANSAL (v4.0) ===================
+        // =================== FİNANSAL (v4.0 & v9.1) ===================
         "PMT" => eval_pmt(args, ctx),
+        "RATE" => eval_rate(args, ctx),
+        "IPMT" => eval_ipmt(args, ctx),
+        "PPMT" => eval_ppmt(args, ctx),
+        "SLN" => eval_sln(args, ctx),
+        "DB" => eval_db(args, ctx),
+        "DDB" => eval_ddb(args, ctx),
         "FV" => eval_fv(args, ctx),
         "PV" => eval_pv(args, ctx),
         "NPV" => eval_npv(args, ctx),
@@ -1213,32 +1242,13 @@ fn eval_round(args: &[Expr], ctx: &EvalCtx<'_>, dir: i8) -> Val {
     let (Ok(n), Ok(digits)) = (v0.as_num(), v1.as_num()) else {
         return Val::Error("#VALUE!".to_string());
     };
-    let d_i32 = digits.round() as i32;
-    if d_i32 < -308 {
-        return Val::Num(0.0);
+    if !n.is_finite() || !digits.is_finite() {
+        return Val::Error("#NUM!".to_string());
     }
-    let factor = 10.0_f64.powi(d_i32);
-    if !factor.is_finite() || factor == 0.0 {
-        return Val::Num(if d_i32 < 0 { 0.0 } else { n });
-    }
-    let scaled = n * factor;
-    if !scaled.is_finite() {
-        return Val::Num(n);
-    }
-    let rounded = match dir {
-        0 => scaled.round(),
-        1 => {
-            if scaled >= 0.0 {
-                scaled.ceil()
-            } else {
-                scaled.floor()
-            }
-        }
-        _ => scaled.trunc(),
-    };
-    let res = rounded / factor;
+    let d_i32 = digits.trunc().clamp(-320.0, 320.0) as i32;
+    let res = anvilgrid_core::round_decimal_f64(n, d_i32, dir);
     if res.is_finite() {
-        Val::Num(res)
+        Val::Num(if res == 0.0 { 0.0 } else { res })
     } else {
         Val::Num(0.0)
     }
@@ -1450,9 +1460,13 @@ fn eval_sum_or_avg_if(args: &[Expr], ctx: &EvalCtx<'_>, is_avg: bool) -> Val {
     let mut cnt = 0usize;
     for i in 0..n {
         if matches_criteria(&check_vals[i], &crit) {
-            if let Val::Num(v) = target_vals[i] {
-                sum += v;
-                cnt += 1;
+            match &target_vals[i] {
+                Val::Error(e) => return Val::Error(e.clone()),
+                Val::Num(v) => {
+                    sum += *v;
+                    cnt += 1;
+                }
+                _ => {}
             }
         }
     }
@@ -1489,8 +1503,10 @@ fn eval_sumifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let mut sum = 0.0;
     for i in 0..n {
         if pairs.iter().all(|(v, c)| matches_criteria(&v[i], c)) {
-            if let Val::Num(v) = sum_vals[i] {
-                sum += v;
+            match &sum_vals[i] {
+                Val::Error(e) => return Val::Error(e.clone()),
+                Val::Num(v) => sum += *v,
+                _ => {}
             }
         }
     }
@@ -1884,9 +1900,12 @@ fn eval_binary_vals(op: BinaryOp, lv: &Val, rv: &Val) -> Val {
                 return Val::Error("#VALUE!".to_string());
             };
             match op {
-                BinaryOp::Add => Val::Num(a + b),
-                BinaryOp::Sub => Val::Num(a - b),
-                BinaryOp::Mul => Val::Num(a * b),
+                BinaryOp::Add => Val::Num(snap_additive_cancellation(a, b, a + b)),
+                BinaryOp::Sub => Val::Num(snap_additive_cancellation(a, b, a - b)),
+                BinaryOp::Mul => {
+                    let r = a * b;
+                    Val::Num(if r == 0.0 { 0.0 } else { r })
+                }
                 BinaryOp::Div => {
                     if b == 0.0 {
                         Val::Error("#DIV/0!".to_string())
@@ -2558,6 +2577,457 @@ fn eval_date_part(args: &[Expr], ctx: &EvalCtx<'_>, part: u8) -> Val {
 
 // =================== v4.0 FİNANSAL, İSTATİSTİK & TARİH YARDIMCILARI ===================
 
+fn calc_pmt_raw(rate: f64, nper: f64, pv: f64, fv: f64, typ: f64) -> Result<f64, String> {
+    if nper == 0.0 || !nper.is_finite() {
+        return Err("#NUM!".to_string());
+    }
+    if rate.abs() < 1e-12 {
+        return Ok(-(pv + fv) / nper);
+    }
+    let pvif = (1.0 + rate).powf(nper);
+    if !pvif.is_finite() || (pvif - 1.0).abs() < 1e-15 {
+        return Err("#NUM!".to_string());
+    }
+    let mut pmt = rate / (pvif - 1.0) * -(pv * pvif + fv);
+    if typ != 0.0 {
+        pmt /= 1.0 + rate;
+    }
+    Ok(pmt)
+}
+
+fn calc_fv_raw(rate: f64, nper: f64, pmt: f64, pv: f64, typ: f64) -> f64 {
+    if rate.abs() < 1e-12 {
+        return -(pv + pmt * nper);
+    }
+    let factor = (1.0 + rate).powf(nper);
+    let mult = if typ != 0.0 { 1.0 + rate } else { 1.0 };
+    -(pv * factor + pmt * mult * (factor - 1.0) / rate)
+}
+
+fn eval_rate(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(nper), Ok(pmt), Ok(pv)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = if args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let guess = args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.1);
+    if nper <= 0.0 || !nper.is_finite() {
+        return Val::Error("#NUM!".to_string());
+    }
+    // Kapalı form hızlı yol: pmt == 0 ise pv*(1+r)^n + fv = 0
+    if pmt == 0.0 {
+        if pv == 0.0 || fv == 0.0 || (pv > 0.0 && fv > 0.0) || (pv < 0.0 && fv < 0.0) {
+            return Val::Error("#NUM!".to_string());
+        }
+        let ratio = -fv / pv;
+        if ratio <= 0.0 {
+            return Val::Error("#NUM!".to_string());
+        }
+        let r = ratio.powf(1.0 / nper) - 1.0;
+        return if r.is_finite() {
+            Val::Num(r)
+        } else {
+            Val::Error("#NUM!".to_string())
+        };
+    }
+
+    let eval_f = |r: f64| -> f64 {
+        if r.abs() < 1e-10 {
+            pv + pmt * nper + fv
+        } else {
+            let a = (1.0 + r).powf(nper);
+            pv * a + pmt * (1.0 + r * typ) * (a - 1.0) / r + fv
+        }
+    };
+    let eval_df = |r: f64| -> f64 {
+        if r.abs() < 1e-8 {
+            let h = 1e-6;
+            (eval_f(r + h) - eval_f(r - h)) / (2.0 * h)
+        } else {
+            let a = (1.0 + r).powf(nper);
+            let da = nper * (1.0 + r).powf(nper - 1.0);
+            let y = (a - 1.0) / r;
+            let dy = (r * da - (a - 1.0)) / (r * r);
+            pv * da + pmt * (typ * y + (1.0 + r * typ) * dy)
+        }
+    };
+
+    for start_r in [guess, 0.05, 0.01, -0.05, 0.25, 0.5] {
+        let mut r = start_r;
+        for _ in 0..100 {
+            if r <= -1.0 || !r.is_finite() {
+                break;
+            }
+            let f = eval_f(r);
+            if f.abs() < 1e-9 {
+                return Val::Num(if r == 0.0 { 0.0 } else { r });
+            }
+            let df = eval_df(r);
+            if !df.is_finite() || df.abs() < 1e-15 {
+                break;
+            }
+            let step = (f / df).clamp(-0.5, 0.5);
+            let next_r = r - step;
+            if (next_r - r).abs() < 1e-11 && eval_f(next_r).abs() < 1e-7 {
+                return Val::Num(if next_r == 0.0 { 0.0 } else { next_r });
+            }
+            r = next_r;
+        }
+    }
+    Val::Error("#NUM!".to_string())
+}
+
+fn eval_ipmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 4 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(per), Ok(nper), Ok(pv)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+        eval_expr(&args[3], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = if args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    if per < 1.0 || per > nper || nper <= 0.0 {
+        return Val::Error("#NUM!".to_string());
+    }
+    let pmt = match calc_pmt_raw(rate, nper, pv, fv, typ) {
+        Ok(p) => p,
+        Err(e) => return Val::Error(e),
+    };
+    if typ != 0.0 && (per - 1.0).abs() < 1e-9 {
+        return Val::Num(0.0);
+    }
+    let ipmt = if typ != 0.0 {
+        calc_fv_raw(rate, per - 1.0, pmt, pv, 1.0) * rate / (1.0 + rate)
+    } else {
+        calc_fv_raw(rate, per - 1.0, pmt, pv, 0.0) * rate
+    };
+    if ipmt.is_finite() {
+        Val::Num(if ipmt == 0.0 { 0.0 } else { ipmt })
+    } else {
+        Val::Error("#NUM!".to_string())
+    }
+}
+
+fn eval_ppmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 4 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(rate), Ok(per), Ok(nper), Ok(pv)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+        eval_expr(&args[3], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let fv = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let typ = if args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    if per < 1.0 || per > nper || nper <= 0.0 {
+        return Val::Error("#NUM!".to_string());
+    }
+    let pmt = match calc_pmt_raw(rate, nper, pv, fv, typ) {
+        Ok(p) => p,
+        Err(e) => return Val::Error(e),
+    };
+    let ipmt = if typ != 0.0 && (per - 1.0).abs() < 1e-9 {
+        0.0
+    } else if typ != 0.0 {
+        calc_fv_raw(rate, per - 1.0, pmt, pv, 1.0) * rate / (1.0 + rate)
+    } else {
+        calc_fv_raw(rate, per - 1.0, pmt, pv, 0.0) * rate
+    };
+    let ppmt = pmt - ipmt;
+    if ppmt.is_finite() {
+        Val::Num(if ppmt == 0.0 { 0.0 } else { ppmt })
+    } else {
+        Val::Error("#NUM!".to_string())
+    }
+}
+
+fn eval_sln(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 3 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(cost), Ok(salvage), Ok(life)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    if life == 0.0 {
+        return Val::Error("#DIV/0!".to_string());
+    }
+    Val::Num((cost - salvage) / life)
+}
+
+fn eval_db(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 4 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(cost), Ok(salvage), Ok(life), Ok(period)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+        eval_expr(&args[3], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let month = args
+        .get(4)
+        .and_then(|e| eval_expr(e, ctx).as_num().ok())
+        .unwrap_or(12.0);
+    if cost < 0.0
+        || salvage < 0.0
+        || life <= 0.0
+        || period < 1.0
+        || month < 1.0
+        || month > 12.0
+    {
+        return Val::Error("#NUM!".to_string());
+    }
+    let max_period = if month < 12.0 { life + 1.0 } else { life };
+    if period > max_period {
+        return Val::Error("#NUM!".to_string());
+    }
+    if cost == 0.0 {
+        return Val::Num(0.0);
+    }
+    let rate = ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
+    let p_target = period.floor() as usize;
+    let life_u = life.floor() as usize;
+    let mut total_dep = 0.0;
+    let mut dep = 0.0;
+    for p in 1..=p_target {
+        if p == 1 {
+            dep = cost * rate * month / 12.0;
+        } else if p <= life_u {
+            dep = (cost - total_dep) * rate;
+        } else {
+            dep = ((cost - total_dep) * rate * (12.0 - month)) / 12.0;
+        }
+        total_dep += dep;
+    }
+    Val::Num(if dep == 0.0 { 0.0 } else { dep })
+}
+
+fn eval_ddb(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 4 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let (Ok(cost), Ok(salvage), Ok(life), Ok(period)) = (
+        eval_expr(&args[0], ctx).as_num(),
+        eval_expr(&args[1], ctx).as_num(),
+        eval_expr(&args[2], ctx).as_num(),
+        eval_expr(&args[3], ctx).as_num(),
+    ) else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let factor = args
+        .get(4)
+        .and_then(|e| eval_expr(e, ctx).as_num().ok())
+        .unwrap_or(2.0);
+    if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period < 1.0 || period > life || factor <= 0.0 {
+        return Val::Error("#NUM!".to_string());
+    }
+    let p_target = period.floor() as usize;
+    let mut book = cost;
+    let mut dep = 0.0;
+    for _ in 1..=p_target {
+        dep = (book * (factor / life)).min((book - salvage).max(0.0));
+        book -= dep;
+    }
+    Val::Num(if dep == 0.0 { 0.0 } else { dep })
+}
+
+fn resolve_ref_box(
+    expr: &Expr,
+    ctx: &EvalCtx<'_>,
+    depth: usize,
+) -> Result<(usize, usize, usize, usize, usize), String> {
+    if depth > 8 {
+        return Err("#REF!".to_string());
+    }
+    match expr {
+        Expr::Cell(cr) => {
+            let s = resolve_sheet_idx(cr.sheet.as_deref(), ctx).ok_or_else(|| "#REF!".to_string())?;
+            Ok((s, cr.row, cr.col, 1, 1))
+        }
+        Expr::Range(rr) => {
+            let (s, r0, r1, c0, c1) = read_range_bounds(rr, ctx)?;
+            if r0 > r1 || c0 > c1 {
+                return Err("#REF!".to_string());
+            }
+            Ok((s, r0, c0, r1 - r0 + 1, c1 - c0 + 1))
+        }
+        Expr::Name(nm) => {
+            let resolved = resolve_defined_name_expr(nm, ctx).ok_or_else(|| "#NAME?".to_string())?;
+            resolve_ref_box(&resolved, ctx, depth + 1)
+        }
+        Expr::Call { name, args } if name == "INDIRECT" => {
+            let Some(a0) = args.first() else {
+                return Err("#VALUE!".to_string());
+            };
+            let v0 = eval_expr(a0, ctx);
+            if let Val::Error(e) = v0 {
+                return Err(e);
+            }
+            let ref_text = v0.as_text()?;
+            let trimmed = ref_text.trim();
+            if trimmed.is_empty() {
+                return Err("#REF!".to_string());
+            }
+            let parsed = crate::parser::parse_formula(&format!("={}", trimmed))
+                .map_err(|_| "#REF!".to_string())?;
+            resolve_ref_box(&parsed, ctx, depth + 1)
+        }
+        Expr::Call { name, args } if name == "OFFSET" => {
+            compute_offset_box(args, ctx, depth + 1)
+        }
+        _ => Err("#VALUE!".to_string()),
+    }
+}
+
+fn compute_offset_box(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    depth: usize,
+) -> Result<(usize, usize, usize, usize, usize), String> {
+    if args.len() < 3 {
+        return Err("#VALUE!".to_string());
+    }
+    let (s_idx, r0, c0, base_h, base_w) = resolve_ref_box(&args[0], ctx, depth)?;
+    let rows_off = eval_expr(&args[1], ctx).as_num()?.trunc() as isize;
+    let cols_off = eval_expr(&args[2], ctx).as_num()?.trunc() as isize;
+    let h = match args.get(3) {
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                base_h as isize
+            } else {
+                v.as_num()?.trunc() as isize
+            }
+        }
+        None => base_h as isize,
+    };
+    let w = match args.get(4) {
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                base_w as isize
+            } else {
+                v.as_num()?.trunc() as isize
+            }
+        }
+        None => base_w as isize,
+    };
+    let nr0 = r0 as isize + rows_off;
+    let nc0 = c0 as isize + cols_off;
+    if nr0 < 0 || nc0 < 0 || h <= 0 || w <= 0 {
+        return Err("#REF!".to_string());
+    }
+    Ok((s_idx, nr0 as usize, nc0 as usize, h as usize, w as usize))
+}
+
+fn eval_box_to_val(s_idx: usize, r0: usize, c0: usize, h: usize, w: usize, ctx: &EvalCtx<'_>) -> Val {
+    if s_idx >= ctx.wb.sheets.len() {
+        return Val::Error("#REF!".to_string());
+    }
+    let sheet = &ctx.wb.sheets[s_idx];
+    if h == 1 && w == 1 {
+        if r0 >= sheet.row_count || c0 >= sheet.col_count() {
+            return Val::Empty;
+        }
+        return Val::from_cell_value(sheet.get_cell(r0, c0, &ctx.wb.string_pool));
+    }
+    if h.saturating_mul(w) > 250_000 {
+        return Val::Error("#NUM!".to_string());
+    }
+    let mut mat = Vec::with_capacity(h);
+    for dr in 0..h {
+        let r = r0 + dr;
+        let mut row_v = Vec::with_capacity(w);
+        for dc in 0..w {
+            let c = c0 + dc;
+            let cv = if r < sheet.row_count && c < sheet.col_count() {
+                sheet.get_cell(r, c, &ctx.wb.string_pool)
+            } else {
+                CellValue::Empty
+            };
+            row_v.push(Val::from_cell_value(cv));
+        }
+        mat.push(row_v);
+    }
+    wrap_matrix_result(mat)
+}
+
+fn eval_indirect(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let v0 = eval_expr(&args[0], ctx);
+    if v0.is_error() {
+        return v0;
+    }
+    let Ok(ref_text) = v0.as_text() else {
+        return Val::Error("#REF!".to_string());
+    };
+    let trimmed = ref_text.trim();
+    if trimmed.is_empty() {
+        return Val::Error("#REF!".to_string());
+    }
+    let Ok(parsed) = crate::parser::parse_formula(&format!("={}", trimmed)) else {
+        return Val::Error("#REF!".to_string());
+    };
+    match parsed {
+        Expr::Cell(cr) => read_cell_ref(&cr, ctx),
+        Expr::Range(_) => match eval_matrix(&parsed, ctx) {
+            Ok(m) => wrap_matrix_result(m),
+            Err(e) => Val::Error(e),
+        },
+        Expr::Name(nm) => match resolve_defined_name_expr(&nm, ctx) {
+            Some(Expr::Range(rr)) => match eval_matrix(&Expr::Range(rr), ctx) {
+                Ok(m) => wrap_matrix_result(m),
+                Err(e) => Val::Error(e),
+            },
+            Some(_) => eval_defined_name_guarded(&nm, ctx),
+            None => Val::Error("#REF!".to_string()),
+        },
+        _ => Val::Error("#REF!".to_string()),
+    }
+}
+
+fn eval_offset(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    match compute_offset_box(args, ctx, 0) {
+        Ok((s_idx, r0, c0, h, w)) => eval_box_to_val(s_idx, r0, c0, h, w, ctx),
+        Err(e) => Val::Error(e),
+    }
+}
+
 fn eval_pmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
@@ -2783,8 +3253,10 @@ fn eval_multi_cond_agg(args: &[Expr], ctx: &EvalCtx<'_>, mode: u8) -> Val {
     for (i, tv) in target_vals.iter().enumerate() {
         let ok = (0..pair_count).all(|p| matches_criteria(&crit_ranges[p][i], &crits[p]));
         if ok {
-            if let Val::Num(n) = tv {
-                matched.push(*n);
+            match tv {
+                Val::Error(e) => return Val::Error(e.clone()),
+                Val::Num(n) => matched.push(*n),
+                _ => {}
             }
         }
     }

@@ -7,17 +7,50 @@ use crate::engine::FormulaEngine;
 use crate::eval::{eval_expr, EvalCtx, Val};
 use crate::locale::{display_func_name, format_formula_for_display, normalize_to_canonical_en};
 use crate::parser::{
-    collect_dependencies, parse_formula, BinaryOp, Expr, FormulaDeps, UnaryOp,
+    collect_dependencies_with_wb, parse_formula, BinaryOp, Expr, FormulaDeps, UnaryOp,
 };
 use crate::shift::shift_formula_references;
 
-/// Bir formül hücresinin etkileyenlerini (Precedents) döndürür: `(sheet_idx, row, col)`.
-pub fn trace_precedents(
+/// G13: Çapraz sayfa dahil ayrıntılı etkileyen başvuru bilgisi (tıklanabilir kaynak aralığıyla).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecedentDetail {
+    pub sheet_idx: usize,
+    pub sheet_name: String,
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+    pub is_cross_sheet: bool,
+}
+
+impl PrecedentDetail {
+    pub fn display_ref(&self) -> String {
+        let range = if self.r0 == self.r1 && self.c0 == self.c1 {
+            format!("{}{}", col_index_to_letters(self.c0), self.r0 + 1)
+        } else {
+            format!(
+                "{}{}:{}{}",
+                col_index_to_letters(self.c0),
+                self.r0 + 1,
+                col_index_to_letters(self.c1),
+                self.r1 + 1
+            )
+        };
+        if self.is_cross_sheet {
+            format!("{}!{}", self.sheet_name, range)
+        } else {
+            range
+        }
+    }
+}
+
+/// G13: Bir formül hücresinin aynı sayfa VE çapraz sayfa etkileyenlerini (tanımlı adlar dahil) döndürür.
+pub fn trace_precedents_detailed(
     wb: &Workbook,
     sheet_idx: usize,
     row: usize,
     col: usize,
-) -> Vec<(usize, usize, usize)> {
+) -> Vec<PrecedentDetail> {
     let Some(formula) = wb
         .sheets
         .get(sheet_idx)
@@ -29,24 +62,66 @@ pub fn trace_precedents(
         return Vec::new();
     };
     let mut deps = FormulaDeps::default();
-    collect_dependencies(&expr, &mut deps);
+    collect_dependencies_with_wb(&expr, wb, &mut deps);
 
     let mut out = Vec::new();
     for cr in deps.cells {
-        let s_idx = resolve_sheet(wb, cr.sheet.as_deref(), sheet_idx);
-        let item = (s_idx, cr.row, cr.col);
-        if !out.contains(&item) {
-            out.push(item);
+        let Some(s_idx) = resolve_sheet_opt(wb, cr.sheet.as_deref(), sheet_idx) else {
+            continue;
+        };
+        let detail = PrecedentDetail {
+            sheet_idx: s_idx,
+            sheet_name: wb.sheets[s_idx].name.clone(),
+            r0: cr.row,
+            c0: cr.col,
+            r1: cr.row,
+            c1: cr.col,
+            is_cross_sheet: s_idx != sheet_idx,
+        };
+        if !out.contains(&detail) {
+            out.push(detail);
         }
     }
     for rr in deps.ranges {
-        let (s0, s1) = resolve_sheet_span(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), sheet_idx);
+        let Some((s0, s1)) =
+            resolve_sheet_span_opt(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), sheet_idx)
+        else {
+            continue;
+        };
         for s_idx in s0..=s1 {
-            // Aralık için sol-üst köşeyi temsil noktası olarak göster (büyük aralıklarda ok karmaşasını önler)
-            let item = (s_idx, rr.r0, rr.c0);
-            if !out.contains(&item) {
-                out.push(item);
+            let max_r = wb.sheets[s_idx].row_count.saturating_sub(1);
+            let max_c = wb.sheets[s_idx].col_count().saturating_sub(1);
+            let r1 = if rr.r1 == usize::MAX { max_r } else { rr.r1 };
+            let c1 = if rr.c1 == usize::MAX { max_c } else { rr.c1 };
+            let detail = PrecedentDetail {
+                sheet_idx: s_idx,
+                sheet_name: wb.sheets[s_idx].name.clone(),
+                r0: rr.r0,
+                c0: rr.c0,
+                r1,
+                c1,
+                is_cross_sheet: s_idx != sheet_idx,
+            };
+            if !out.contains(&detail) {
+                out.push(detail);
             }
+        }
+    }
+    out
+}
+
+/// Bir formül hücresinin etkileyenlerini (Precedents) döndürür: `(sheet_idx, row, col)`.
+pub fn trace_precedents(
+    wb: &Workbook,
+    sheet_idx: usize,
+    row: usize,
+    col: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for d in trace_precedents_detailed(wb, sheet_idx, row, col) {
+        let item = (d.sheet_idx, d.r0, d.c0);
+        if !out.contains(&item) {
+            out.push(item);
         }
     }
     out
@@ -66,21 +141,29 @@ pub fn trace_dependents(
                 continue;
             };
             let mut deps = FormulaDeps::default();
-            collect_dependencies(&expr, &mut deps);
+            collect_dependencies_with_wb(&expr, wb, &mut deps);
 
             let hits_cell = deps.cells.iter().any(|cr| {
-                resolve_sheet(wb, cr.sheet.as_deref(), s_idx) == target_sheet
+                resolve_sheet_opt(wb, cr.sheet.as_deref(), s_idx) == Some(target_sheet)
                     && cr.row == target_row
                     && cr.col == target_col
             });
             let hits_range = deps.ranges.iter().any(|rr| {
-                let (s0, s1) = resolve_sheet_span(wb, rr.sheet.as_deref(), rr.sheet_end.as_deref(), s_idx);
-                target_sheet >= s0
-                    && target_sheet <= s1
-                    && target_row >= rr.r0
-                    && target_row <= rr.r1
-                    && target_col >= rr.c0
-                    && target_col <= rr.c1
+                if let Some((s0, s1)) = resolve_sheet_span_opt(
+                    wb,
+                    rr.sheet.as_deref(),
+                    rr.sheet_end.as_deref(),
+                    s_idx,
+                ) {
+                    target_sheet >= s0
+                        && target_sheet <= s1
+                        && target_row >= rr.r0
+                        && target_row <= rr.r1
+                        && target_col >= rr.c0
+                        && target_col <= rr.c1
+                } else {
+                    false
+                }
             });
             if hits_cell || hits_range {
                 out.push((s_idx, r as usize, c as usize));
@@ -237,29 +320,45 @@ pub fn goal_seek(
     Err("Hedef Ara yakınsamadı — başlangıç değerini veya formülü kontrol edin".to_string())
 }
 
-fn resolve_sheet(wb: &Workbook, name: Option<&str>, fallback: usize) -> usize {
+fn eq_sheet_name_tr_audit(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| match c {
+                'İ' => 'i'.to_lowercase(),
+                'I' => 'ı'.to_lowercase(),
+                _ => c.to_lowercase(),
+            })
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+fn resolve_sheet_opt(wb: &Workbook, name: Option<&str>, fallback: usize) -> Option<usize> {
     match name {
-        None => fallback,
-        Some(n) => wb
-            .sheets
-            .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(n))
-            .unwrap_or(fallback),
+        None => Some(fallback),
+        Some(n) => wb.sheets.iter().position(|s| eq_sheet_name_tr_audit(&s.name, n)),
     }
 }
 
-fn resolve_sheet_span(
+fn resolve_sheet(wb: &Workbook, name: Option<&str>, fallback: usize) -> usize {
+    resolve_sheet_opt(wb, name, fallback).unwrap_or(fallback)
+}
+
+fn resolve_sheet_span_opt(
     wb: &Workbook,
     start: Option<&str>,
     end: Option<&str>,
     fallback: usize,
-) -> (usize, usize) {
-    let s0 = resolve_sheet(wb, start, fallback);
+) -> Option<(usize, usize)> {
+    let s0 = resolve_sheet_opt(wb, start, fallback)?;
     if let Some(en) = end {
-        let s1 = resolve_sheet(wb, Some(en), s0);
-        (s0.min(s1), s0.max(s1))
+        let s1 = resolve_sheet_opt(wb, Some(en), s0)?;
+        Some((s0.min(s1), s0.max(s1)))
     } else {
-        (s0, s0)
+        Some((s0, s0))
     }
 }
 
@@ -327,7 +426,7 @@ pub fn build_formula_eval_trace(
     };
 
     let mut deps = FormulaDeps::default();
-    collect_dependencies(&expr, &mut deps);
+    collect_dependencies_with_wb(&expr, wb, &mut deps);
 
     let mut refs: Vec<FormulaRefItem> = Vec::new();
     let mut seen_labels: Vec<String> = Vec::new();

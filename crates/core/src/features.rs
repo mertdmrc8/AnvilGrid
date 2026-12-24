@@ -406,7 +406,7 @@ impl AggState {
     }
 
     fn finish(&self, agg: PivotAgg) -> f64 {
-        match agg {
+        let raw = match agg {
             PivotAgg::Sum => self.sum,
             PivotAgg::Count => self.count as f64,
             PivotAgg::Average => {
@@ -430,6 +430,18 @@ impl AggState {
                     0.0
                 }
             }
+        };
+        if raw == 0.0 || raw.abs() < 1e-12 {
+            0.0
+        } else {
+            raw
+        }
+    }
+
+    fn is_empty_for(&self, agg: PivotAgg) -> bool {
+        match agg {
+            PivotAgg::Average | PivotAgg::Min | PivotAgg::Max => self.num_count == 0,
+            PivotAgg::Sum | PivotAgg::Count => self.count == 0,
         }
     }
 }
@@ -632,22 +644,47 @@ pub fn rebuild_pivot_sheet(
     }
 
     // Veri satırları
+    let empty_dash_style = wb.style_table.intern(CellStyle {
+        h_align: HAlign::Center,
+        font_color: Some(ColorRgb::new(148, 163, 184)),
+        ..Default::default()
+    });
     for (ri, rk) in row_list.iter().enumerate() {
         let r = ri + 1;
         wb.sheets[target_sheet].set_cell_raw(r, 0, CellValue::Text(rk.clone()), &mut wb.string_pool);
         for (ci, ck) in col_list.iter().enumerate() {
-            let v = cells
-                .get(&(rk.clone(), ck.clone()))
-                .map(|a| a.finish(spec.agg))
-                .unwrap_or(0.0);
-            wb.sheets[target_sheet].set_cell_raw(r, ci + 1, CellValue::Float(v), &mut wb.string_pool);
-            wb.sheets[target_sheet].set_style_id(r, ci + 1, val_style);
+            let cell_agg = cells.get(&(rk.clone(), ck.clone()));
+            if spec.agg == PivotAgg::Average
+                && cell_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
+            {
+                wb.sheets[target_sheet].set_cell_raw(
+                    r,
+                    ci + 1,
+                    CellValue::Text("—".into()),
+                    &mut wb.string_pool,
+                );
+                wb.sheets[target_sheet].set_style_id(r, ci + 1, empty_dash_style);
+            } else {
+                let v = cell_agg.map(|a| a.finish(spec.agg)).unwrap_or(0.0);
+                let v = if v == 0.0 { 0.0 } else { v };
+                wb.sheets[target_sheet].set_cell_raw(r, ci + 1, CellValue::Float(v), &mut wb.string_pool);
+                wb.sheets[target_sheet].set_style_id(r, ci + 1, val_style);
+            }
         }
         if has_col_group {
             let tc = col_list.len() + 1;
-            let rt = row_totals.get(rk).map(|a| a.finish(spec.agg)).unwrap_or(0.0);
-            wb.sheets[target_sheet].set_cell_raw(r, tc, CellValue::Float(rt), &mut wb.string_pool);
-            wb.sheets[target_sheet].set_style_id(r, tc, total_style);
+            let row_agg = row_totals.get(rk);
+            if spec.agg == PivotAgg::Average
+                && row_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
+            {
+                wb.sheets[target_sheet].set_cell_raw(r, tc, CellValue::Text("—".into()), &mut wb.string_pool);
+                wb.sheets[target_sheet].set_style_id(r, tc, total_style);
+            } else {
+                let rt = row_agg.map(|a| a.finish(spec.agg)).unwrap_or(0.0);
+                let rt = if rt == 0.0 { 0.0 } else { rt };
+                wb.sheets[target_sheet].set_cell_raw(r, tc, CellValue::Float(rt), &mut wb.string_pool);
+                wb.sheets[target_sheet].set_style_id(r, tc, total_style);
+            }
         }
     }
 
@@ -656,18 +693,32 @@ pub fn rebuild_pivot_sheet(
     wb.sheets[target_sheet].set_cell_raw(gt_row, 0, CellValue::Text("Genel Toplam".into()), &mut wb.string_pool);
     wb.sheets[target_sheet].set_style_id(gt_row, 0, total_style);
     for (ci, ck) in col_list.iter().enumerate() {
-        let ct = col_totals.get(ck).map(|a| a.finish(spec.agg)).unwrap_or(0.0);
-        wb.sheets[target_sheet].set_cell_raw(gt_row, ci + 1, CellValue::Float(ct), &mut wb.string_pool);
-        wb.sheets[target_sheet].set_style_id(gt_row, ci + 1, total_style);
+        let col_agg = col_totals.get(ck);
+        if spec.agg == PivotAgg::Average
+            && col_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
+        {
+            wb.sheets[target_sheet].set_cell_raw(gt_row, ci + 1, CellValue::Text("—".into()), &mut wb.string_pool);
+            wb.sheets[target_sheet].set_style_id(gt_row, ci + 1, total_style);
+        } else {
+            let ct = col_agg.map(|a| a.finish(spec.agg)).unwrap_or(0.0);
+            let ct = if ct == 0.0 { 0.0 } else { ct };
+            wb.sheets[target_sheet].set_cell_raw(gt_row, ci + 1, CellValue::Float(ct), &mut wb.string_pool);
+            wb.sheets[target_sheet].set_style_id(gt_row, ci + 1, total_style);
+        }
     }
     if has_col_group {
         let tc = col_list.len() + 1;
-        wb.sheets[target_sheet].set_cell_raw(
-            gt_row,
-            tc,
-            CellValue::Float(grand_total.finish(spec.agg)),
-            &mut wb.string_pool,
-        );
+        if spec.agg == PivotAgg::Average && grand_total.is_empty_for(spec.agg) {
+            wb.sheets[target_sheet].set_cell_raw(gt_row, tc, CellValue::Text("—".into()), &mut wb.string_pool);
+        } else {
+            let gt_val = grand_total.finish(spec.agg);
+            wb.sheets[target_sheet].set_cell_raw(
+                gt_row,
+                tc,
+                CellValue::Float(if gt_val == 0.0 { 0.0 } else { gt_val }),
+                &mut wb.string_pool,
+            );
+        }
         wb.sheets[target_sheet].set_style_id(gt_row, tc, total_style);
     }
 
@@ -684,7 +735,9 @@ pub fn rebuild_pivot_sheet(
     for ch in &mut restored_charts {
         if ch.linked_pivot {
             ch.label_col = 0;
-            ch.value_col = default_val_col;
+            if ch.value_col == 0 || ch.value_col >= cc {
+                ch.value_col = default_val_col;
+            }
             ch.r0 = 1;
             ch.r1 = data_end_row;
         }
