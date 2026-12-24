@@ -210,6 +210,16 @@ pub struct Sheet {
     pub images: Vec<EmbeddedImage>,
     /// Hücre içi mini grafikler (Sparklines — Çizgi / Sütun / Kazanç-Kayıp).
     pub sparklines: Vec<crate::features::SparklineSpec>,
+    /// Dinamik dizi taşma bölgeleri: `anchor (r, c) -> (end_r, end_c)` (kapsayıcı, anchor dahil).
+    pub spill_ranges: AHashMap<(u32, u32), (u32, u32)>,
+    /// Taşan hücrelerin kaynak formül hücresi: `spilled_cell (r, c) -> anchor (r, c)`.
+    pub spill_sources: AHashMap<(u32, u32), (u32, u32)>,
+    /// Seçili yazdırma alanı `(r0, c0, r1, c1)` (0-tabanlı fiziksel koordinat).
+    pub print_area: Option<(u32, u32, u32, u32)>,
+    /// Kullanıcının eklediği manuel yatay sayfa sonu satır indeksleri.
+    pub manual_row_breaks: Vec<u32>,
+    /// Kullanıcının eklediği manuel dikey sayfa sonu sütun indeksleri.
+    pub manual_col_breaks: Vec<u32>,
 }
 
 impl Sheet {
@@ -242,6 +252,97 @@ impl Sheet {
             tables: Vec::new(),
             images: Vec::new(),
             sparklines: Vec::new(),
+            spill_ranges: AHashMap::new(),
+            spill_sources: AHashMap::new(),
+            print_area: None,
+            manual_row_breaks: Vec::new(),
+            manual_col_breaks: Vec::new(),
+        }
+    }
+
+    /// Etkin yazdırma alanını döndürür (`sheet.print_area` öncelikli, yoksa `page_setup.print_area`).
+    pub fn effective_print_area(&self) -> Option<(usize, usize, usize, usize)> {
+        self.print_area
+            .map(|(r0, c0, r1, c1)| (r0 as usize, c0 as usize, r1 as usize, c1 as usize))
+            .or(self.page_setup.print_area)
+    }
+
+    /// Yazdırma alanını hem `sheet.print_area` hem `page_setup.print_area` üzerinde senkronize ayarlar.
+    pub fn set_print_area(&mut self, area: Option<(u32, u32, u32, u32)>) {
+        self.print_area = area;
+        self.page_setup.print_area =
+            area.map(|(r0, c0, r1, c1)| (r0 as usize, c0 as usize, r1 as usize, c1 as usize));
+    }
+
+    /// Aktif hücrede manuel yatay/dikey sayfa sonu ekler veya kaldırır.
+    /// Dönen değer: `(row_break_added, col_break_added)` (true = eklendi, false = kaldırıldı veya 0'dı).
+    pub fn toggle_manual_page_break(&mut self, row: u32, col: u32) -> (Option<bool>, Option<bool>) {
+        let row_res = if row > 0 {
+            if let Some(pos) = self.manual_row_breaks.iter().position(|&r| r == row) {
+                self.manual_row_breaks.remove(pos);
+                Some(false)
+            } else {
+                self.manual_row_breaks.push(row);
+                self.manual_row_breaks.sort_unstable();
+                self.manual_row_breaks.dedup();
+                Some(true)
+            }
+        } else {
+            None
+        };
+        let col_res = if col > 0 {
+            if let Some(pos) = self.manual_col_breaks.iter().position(|&c| c == col) {
+                self.manual_col_breaks.remove(pos);
+                Some(false)
+            } else {
+                self.manual_col_breaks.push(col);
+                self.manual_col_breaks.sort_unstable();
+                self.manual_col_breaks.dedup();
+                Some(true)
+            }
+        } else {
+            None
+        };
+        (row_res, col_res)
+    }
+
+    /// Belirtilen hücre bir dinamik dizi taşma bölgesine aitse `(r0, c0, r1, c1)` döndürür.
+    pub fn spill_region_for(&self, row: usize, col: usize) -> Option<(usize, usize, usize, usize)> {
+        let key = (row as u32, col as u32);
+        if let Some(&(er, ec)) = self.spill_ranges.get(&key) {
+            return Some((row, col, er as usize, ec as usize));
+        }
+        if let Some(&anchor) = self.spill_sources.get(&key) {
+            if let Some(&(er, ec)) = self.spill_ranges.get(&anchor) {
+                return Some((anchor.0 as usize, anchor.1 as usize, er as usize, ec as usize));
+            }
+        }
+        None
+    }
+
+    /// Bir taşma formülü (anchor) için yalnızca bu anchor'a ait eski taşmış hücreleri temizler.
+    pub fn clear_spill_for_anchor(
+        &mut self,
+        anchor_r: usize,
+        anchor_c: usize,
+        pool: &mut StringPool,
+    ) {
+        let anchor = (anchor_r as u32, anchor_c as u32);
+        if let Some((er, ec)) = self.spill_ranges.remove(&anchor) {
+            for r in anchor_r..=(er as usize) {
+                for c in anchor_c..=(ec as usize) {
+                    if r == anchor_r && c == anchor_c {
+                        continue;
+                    }
+                    let k = (r as u32, c as u32);
+                    if self.spill_sources.get(&k) == Some(&anchor) {
+                        self.spill_sources.remove(&k);
+                        if c < self.columns.len() && r < self.row_count {
+                            self.columns[c].set_cell(r, CellValue::Empty, pool);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -278,6 +379,10 @@ impl Sheet {
             || self.freeze_cols > 0
             || self.filter.enabled
             || self.page_setup != PageSetup::default()
+            || self.print_area.is_some()
+            || !self.manual_row_breaks.is_empty()
+            || !self.manual_col_breaks.is_empty()
+            || !self.spill_ranges.is_empty()
         {
             return false;
         }
@@ -470,6 +575,7 @@ impl Sheet {
     }
 
     pub fn set_cell_raw(&mut self, row: usize, col: usize, val: CellValue, pool: &mut StringPool) {
+        self.spill_sources.remove(&(row as u32, col as u32));
         self.ensure_dimensions(row + 1, col + 1);
         self.columns[col].set_cell(row, val, pool);
     }

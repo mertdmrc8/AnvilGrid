@@ -61,7 +61,11 @@ pub const FUNCTION_CATALOG: &[FuncMeta] = &[
     // Arama & Başvuru
     FuncMeta { en: "VLOOKUP", tr: "DÜŞEYARA", category: "Arama", syntax_tr: "DÜŞEYARA(aranan; tablo; sütun_indis; [aralık_bak])", syntax_en: "VLOOKUP(lookup_value, table_array, col_index, [range_lookup])", description_tr: "Tablonun ilk sütununda değeri arar, aynı satırdaki hedef sütunu döndürür." },
     FuncMeta { en: "HLOOKUP", tr: "YATAYARA", category: "Arama", syntax_tr: "YATAYARA(aranan; tablo; satır_indis; [aralık_bak])", syntax_en: "HLOOKUP(lookup_value, table_array, row_index, [range_lookup])", description_tr: "Tablonun ilk satırında değeri arar, hedef satırdaki sonucu döndürür." },
-    FuncMeta { en: "XLOOKUP", tr: "ÇAPRAZARA", category: "Arama", syntax_tr: "ÇAPRAZARA(aranan; arama_dizisi; dönüş_dizisi; [bulunamazsa])", syntax_en: "XLOOKUP(lookup, lookup_array, return_array, [if_not_found])", description_tr: "Modern arama fonksiyonu: herhangi bir yönde arar ve eşleşeni döndürür." },
+    FuncMeta { en: "XLOOKUP", tr: "ÇAPRAZARA", category: "Arama", syntax_tr: "ÇAPRAZARA(aranan; arama_dizisi; dönüş_dizisi; [bulunamazsa]; [eşleştirme]; [arama])", syntax_en: "XLOOKUP(lookup, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])", description_tr: "Modern arama fonksiyonu: herhangi bir yönde arar ve tek veya çok sütunlu taşma (spill) sonucu döndürür." },
+    FuncMeta { en: "FILTER", tr: "FİLTRE", category: "Dinamik Dizi", syntax_tr: "FİLTRE(dizi; dahil_et; [boşsa])", syntax_en: "FILTER(array, include, [if_empty])", description_tr: "Koşulu sağlayan satır veya sütunları dinamik dizi (spill) olarak filtreler." },
+    FuncMeta { en: "UNIQUE", tr: "BENZERSİZ", category: "Dinamik Dizi", syntax_tr: "BENZERSİZ(dizi; [sütuna_göre]; [tam_bir_kez])", syntax_en: "UNIQUE(array, [by_col], [exactly_once])", description_tr: "Aralıktaki benzersiz satır veya değerleri dinamik dizi (spill) olarak döndürür." },
+    FuncMeta { en: "SORT", tr: "SIRALA", category: "Dinamik Dizi", syntax_tr: "SIRALA(dizi; [sıralama_dizini]; [sıralama_düzeni]; [sütuna_göre])", syntax_en: "SORT(array, [sort_index], [sort_order], [by_col])", description_tr: "Bir aralığı veya dinamik diziyi artan (1) ya da azalan (-1) sırayla sıralar." },
+    FuncMeta { en: "SEQUENCE", tr: "SIRALI", category: "Dinamik Dizi", syntax_tr: "SIRALI(satırlar; [sütunlar]; [başlangıç]; [adım])", syntax_en: "SEQUENCE(rows, [columns], [start], [step])", description_tr: "Ardışık sayılardan oluşan dinamik bir matris (spill) üretir." },
     FuncMeta { en: "INDEX", tr: "İNDİS", category: "Arama", syntax_tr: "İNDİS(dizi; satır_sayısı; [sütun_sayısı])", syntax_en: "INDEX(array, row_num, [col_num])", description_tr: "Aralıktaki belirli satır ve sütun kesişimindeki değeri döndürür." },
     FuncMeta { en: "MATCH", tr: "KAÇINCI", category: "Arama", syntax_tr: "KAÇINCI(aranan; aralık; [eşleştir_tür])", syntax_en: "MATCH(lookup_value, lookup_array, [match_type])", description_tr: "Değerin aralık içindeki 1-tabanlı konumunu döndürür." },
     FuncMeta { en: "ROW", tr: "SATIR", category: "Arama", syntax_tr: "SATIR([başvuru])", syntax_en: "ROW([reference])", description_tr: "Başvurunun satır numarasını döndürür." },
@@ -195,6 +199,10 @@ pub fn resolve_canonical_func_name(name: &str) -> String {
         "KAÇINCI" | "KACINCI" => return "MATCH".to_string(),
         "BİRLEŞTİR" | "BIRLESTIR" => return "CONCATENATE".to_string(),
         "MİN" | "MIN" => return "MIN".to_string(),
+        "FİLTRE" | "FILTRE" => return "FILTER".to_string(),
+        "BENZERSİZ" | "BENZERSIZ" => return "UNIQUE".to_string(),
+        "SIRALA" => return "SORT".to_string(),
+        "SIRALI" => return "SEQUENCE".to_string(),
         _ => {}
     }
 

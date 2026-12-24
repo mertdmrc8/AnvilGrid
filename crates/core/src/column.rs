@@ -920,15 +920,35 @@ fn format_grouped_number(
     }
 }
 
-/// MS Excel özel biçim kodlarını (`"$"#,##0.00`, `#,##0.00 "€"`, `0.0%`, `dd.mm.yyyy`, `yyyy-mm-dd`)
+/// Özel sayı biçim kodlarını (`"$"#,##0.00`, `#,##0.00 "₺"`, `0.0%`, `dd.mm.yyyy`, `yyyy-mm-dd`, `#,##0;(#,##0);"-"`)
 /// gerçekçi biçimde biçimlendirir; hem hücre çizimi hem `TEXT()`/`METNEÇEVİR()` formülü tarafından kullanılır.
 pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
-    let section = pattern.split(';').next().unwrap_or(pattern).trim();
-    if section.is_empty() || section.eq_ignore_ascii_case("General") {
-        if val.fract() == 0.0 && val.abs() < 1e15 {
-            return format!("{}", val as i64);
+    let sections: Vec<&str> = pattern.split(';').map(|s| s.trim()).collect();
+    let (section, eff_val, wrap_parens) = if val == 0.0 && sections.len() >= 3 {
+        let z = sections[2];
+        if !z.contains('#') && !z.contains('0') {
+            return z.replace('"', "").replace('\\', "");
         }
-        return format!("{}", val);
+        (z, 0.0, false)
+    } else if val < 0.0 && sections.len() >= 2 {
+        let neg_sec = sections[1];
+        let parens = neg_sec.starts_with('(') && neg_sec.ends_with(')');
+        let inner = if parens {
+            &neg_sec[1..neg_sec.len() - 1]
+        } else {
+            neg_sec
+        };
+        (inner, val.abs(), parens)
+    } else {
+        (sections.first().copied().unwrap_or(pattern), val, false)
+    };
+    if section.is_empty() || section.eq_ignore_ascii_case("General") {
+        let base = if eff_val.fract() == 0.0 && eff_val.abs() < 1e15 {
+            format!("{}", eff_val as i64)
+        } else {
+            format!("{}", eff_val)
+        };
+        return if wrap_parens { format!("({})", base) } else { base };
     }
 
     let lower = section.to_lowercase();
@@ -968,7 +988,8 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
             .nth(1)
             .map(|p| p.chars().take_while(|c| *c == '0' || *c == '#').count())
             .unwrap_or(0);
-        return format!("{:.*}%", dec, val * 100.0);
+        let pct = format!("{:.*}%", dec, eff_val * 100.0);
+        return if wrap_parens { format!("({})", pct) } else { pct };
     }
 
     // Para birimi ve sayısal desen
@@ -998,25 +1019,29 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
 
     let mut out = String::with_capacity(24);
     if !prefix_sym.is_empty() {
-        if val < 0.0 {
+        if eff_val < 0.0 {
             out.push('-');
         }
         out.push_str(prefix_sym);
         if use_thousands {
-            format_grouped_number(val.abs(), dec, ',', '.', &mut out);
+            format_grouped_number(eff_val.abs(), dec, ',', '.', &mut out);
         } else {
-            let _ = write!(out, "{:.*}", dec, val.abs());
+            let _ = write!(out, "{:.*}", dec, eff_val.abs());
         }
     } else {
         if use_thousands {
             let (tsep, dsep) = if suffix_sym.contains('₺') { ('.', ',') } else { (',', '.') };
-            format_grouped_number(val, dec, tsep, dsep, &mut out);
+            format_grouped_number(eff_val, dec, tsep, dsep, &mut out);
         } else {
-            let _ = write!(out, "{:.*}", dec, val);
+            let _ = write!(out, "{:.*}", dec, eff_val);
         }
         out.push_str(suffix_sym);
     }
-    out
+    if wrap_parens {
+        format!("({})", out)
+    } else {
+        out
+    }
 }
 
 /// Converts Excel 1900 serial date (including Excel's 1900-02-29 bug) to `dd.MM.yyyy` or `yyyy-MM-dd`.

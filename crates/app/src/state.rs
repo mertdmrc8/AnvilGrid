@@ -22,6 +22,38 @@ pub enum RibbonPopup {
     FillColor(egui::Pos2),
     FontColor(egui::Pos2),
     BorderMenu(egui::Pos2),
+    CellStyles(egui::Pos2),
+}
+
+/// Hazır adlandırılmış hücre stili tanımı (`Giriş → Hücre Stilleri` galerisi için).
+#[derive(Clone, Debug)]
+pub struct NamedCellStylePreset {
+    pub name: &'static str,
+    pub style: CellStyle,
+}
+
+/// Canlı Etkileşimli Özet Tablo (Pivot Alan Listesi) yapılandırması.
+#[derive(Clone, Debug)]
+pub struct ActivePivotConfig {
+    pub spec: anvilgrid_core::PivotSpec,
+    pub target_sheet: usize,
+    pub filter_col: Option<usize>,
+    pub filter_value: Option<String>,
+}
+
+/// Özel Sayı Biçimi Oluşturucu penceresi durumu.
+pub struct CustomNumFmtDialogState {
+    pub open: bool,
+    pub format_code: String,
+}
+
+impl Default for CustomNumFmtDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            format_code: "#,##0.00 \"₺\"".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -693,6 +725,9 @@ pub struct AppState {
     pub validation_dialog: ValidationDialogState,
     pub comment_dialog: CommentDialogState,
     pub pivot_dialog: PivotDialogState,
+    pub active_pivot: Option<ActivePivotConfig>,
+    pub pivot_panel_open: bool,
+    pub custom_numfmt_dialog: CustomNumFmtDialogState,
     pub chart_dialog: ChartDialogState,
     pub name_manager_dialog: NameManagerDialogState,
     pub row_height_dialog: RowHeightDialogState,
@@ -841,6 +876,9 @@ impl AppState {
             validation_dialog: ValidationDialogState::default(),
             comment_dialog: CommentDialogState::default(),
             pivot_dialog: PivotDialogState::default(),
+            active_pivot: None,
+            pivot_panel_open: false,
+            custom_numfmt_dialog: CustomNumFmtDialogState::default(),
             chart_dialog: ChartDialogState::default(),
             name_manager_dialog: NameManagerDialogState::default(),
             row_height_dialog: RowHeightDialogState::default(),
@@ -1680,6 +1718,7 @@ impl AppState {
             || self.delete_cells_dialog.open
             || self.insert_cells_dialog.open
             || self.format_cells_dialog.open
+            || self.custom_numfmt_dialog.open
             || self.protect_sheet_dialog.open
             || self.autorecover_prompt.is_some()
             || self.settings_open
@@ -1720,6 +1759,7 @@ impl AppState {
             || self.delete_cells_dialog.open
             || self.insert_cells_dialog.open
             || self.format_cells_dialog.open
+            || self.custom_numfmt_dialog.open
             || self.protect_sheet_dialog.open
             || self.autorecover_prompt.is_some()
             || self.settings_open
@@ -1828,6 +1868,8 @@ impl AppState {
         self.audit_arrows.clear();
         self.floating_chart_layouts.clear();
         self.image_tex_cache.clear();
+        self.active_pivot = None;
+        self.pivot_panel_open = false;
         self.reset_transient_interaction_state();
         self.sync_formula_bar_from_selection();
         self.status_message = "Yeni çalışma kitabı oluşturuldu".to_string();
@@ -2523,6 +2565,9 @@ impl AppState {
             std::mem::discriminant(&sh.page_setup.margin_preset).hash(&mut h);
             sh.page_setup.print_gridlines.hash(&mut h);
             sh.page_setup.print_area.hash(&mut h);
+            sh.print_area.hash(&mut h);
+            sh.manual_row_breaks.hash(&mut h);
+            sh.manual_col_breaks.hash(&mut h);
         }
         self.print_dialog.scope_idx.hash(&mut h);
         self.print_dialog.scaling_idx.hash(&mut h);
@@ -2856,6 +2901,311 @@ impl AppState {
         self.pivot_dialog.col_col = (first_text + 1).min(cc - 1);
         self.pivot_dialog.val_col = last_num;
         self.pivot_dialog.open = true;
+    }
+
+    /// Etkileşimli Pivot Alan Listesi yan panelini açar / kapatır (henüz pivot yoksa aktif sayfadan oluşturur).
+    pub fn open_or_toggle_pivot_panel(&mut self) {
+        if self.pivot_panel_open {
+            self.pivot_panel_open = false;
+            return;
+        }
+        let valid_existing = self
+            .active_pivot
+            .as_ref()
+            .map(|cfg| {
+                cfg.spec.source_sheet < self.wb.sheets.len()
+                    && cfg.target_sheet < self.wb.sheets.len()
+                    && cfg.spec.source_sheet != cfg.target_sheet
+            })
+            .unwrap_or(false);
+        if valid_existing {
+            self.pivot_panel_open = true;
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let cc = sheet.col_count().max(1);
+        let probe_r = 1.min(sheet.row_count.saturating_sub(1));
+        let first_text = (0..cc)
+            .find(|&c| sheet.row_count > 1 && sheet.columns[c].get_numeric(probe_r).is_none())
+            .unwrap_or(0);
+        let last_num = (0..cc)
+            .rev()
+            .find(|&c| sheet.row_count > 1 && sheet.columns[c].get_numeric(probe_r).is_some())
+            .unwrap_or((first_text + 1).min(cc - 1));
+        let spec = anvilgrid_core::PivotSpec {
+            source_sheet: s_idx,
+            row_col: first_text,
+            col_col: None,
+            val_col: last_num,
+            agg: PivotAgg::Sum,
+            has_header: true,
+        };
+        match anvilgrid_core::create_pivot_sheet(&mut self.wb, &spec) {
+            Ok(target_sheet) => {
+                self.active_pivot = Some(ActivePivotConfig {
+                    spec,
+                    target_sheet,
+                    filter_col: None,
+                    filter_value: None,
+                });
+                self.pivot_panel_open = true;
+                self.scroll_x = 0.0;
+                self.scroll_y = 0.0;
+                self.selection = Selection::default();
+                self.sync_formula_bar_from_selection();
+                self.status_message = format!(
+                    "Pivot Alan Listesi açıldı: '{}'",
+                    self.wb.sheets[target_sheet].name
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("Pivot oluşturulamadı: {}", e);
+            }
+        }
+    }
+
+    /// Aktif Pivot yapılandırmasına göre hedef özet sayfasını anında yeniden hesaplar.
+    pub fn recalculate_active_pivot(&mut self) -> Result<(), String> {
+        let Some(cfg) = self.active_pivot.clone() else {
+            return Err("Aktif özet tablo bulunamadı".to_string());
+        };
+        let filter = cfg
+            .filter_col
+            .zip(cfg.filter_value.as_deref())
+            .filter(|(_, v)| !v.is_empty() && *v != "(Tümü)");
+        anvilgrid_core::rebuild_pivot_sheet(&mut self.wb, cfg.target_sheet, &cfg.spec, filter)?;
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!(
+            "Özet Tablo güncellendi: '{}'",
+            self.wb.sheets[cfg.target_sheet].name
+        );
+        Ok(())
+    }
+
+    /// Özel Sayı Biçimi Oluşturucu modalını aktif hücrenin biçimiyle açar.
+    pub fn open_custom_numfmt_dialog(&mut self) {
+        let cur = self.active_cell_style();
+        self.custom_numfmt_dialog.format_code = match cur.num_fmt {
+            anvilgrid_core::NumberFormat::Custom(code) if !code.trim().is_empty() => code,
+            anvilgrid_core::NumberFormat::CurrencyUsd => "\"$\"#,##0.00".to_string(),
+            anvilgrid_core::NumberFormat::Percent => "0.0%".to_string(),
+            anvilgrid_core::NumberFormat::DateTr => "dd.mm.yyyy".to_string(),
+            anvilgrid_core::NumberFormat::DateIso => "yyyy-mm-dd".to_string(),
+            _ => "#,##0.00 \"₺\"".to_string(),
+        };
+        self.custom_numfmt_dialog.open = true;
+    }
+
+    /// Özel sayı biçim kodunu seçili hücrelere (Undo destekli) uygular.
+    pub fn apply_custom_numfmt(&mut self, code: String) {
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.apply_style_to_selection(|st| {
+            st.num_fmt = anvilgrid_core::NumberFormat::Custom(trimmed.clone());
+        });
+        self.status_message = format!("Özel sayı biçimi uygulandı: {}", trimmed);
+    }
+
+    /// 12 adet profesyonel adlandırılmış hücre stili galerisi (`Giriş → Hücre Stilleri`).
+    pub fn named_cell_styles() -> Vec<NamedCellStylePreset> {
+        use anvilgrid_core::CellBorders;
+        vec![
+            NamedCellStylePreset {
+                name: "Normal",
+                style: CellStyle::default(),
+            },
+            NamedCellStylePreset {
+                name: "Başlık 1",
+                style: CellStyle {
+                    bold: true,
+                    font_size: 15,
+                    font_color: Some(ColorRgb::new(31, 78, 121)),
+                    borders: CellBorders {
+                        bottom: BorderLine::Thick,
+                        color: Some(ColorRgb::new(68, 114, 196)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Başlık 2",
+                style: CellStyle {
+                    bold: true,
+                    font_size: 13,
+                    font_color: Some(ColorRgb::new(31, 78, 121)),
+                    borders: CellBorders {
+                        bottom: BorderLine::Medium,
+                        color: Some(ColorRgb::new(142, 169, 219)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Başlık 3",
+                style: CellStyle {
+                    bold: true,
+                    font_size: 11,
+                    font_color: Some(ColorRgb::new(31, 78, 121)),
+                    borders: CellBorders {
+                        bottom: BorderLine::Thin,
+                        color: Some(ColorRgb::new(180, 198, 231)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Toplam",
+                style: CellStyle {
+                    bold: true,
+                    font_size: 11,
+                    bg_color: Some(ColorRgb::new(241, 245, 249)),
+                    font_color: Some(ColorRgb::new(15, 23, 42)),
+                    borders: CellBorders {
+                        top: BorderLine::Thin,
+                        bottom: BorderLine::Double,
+                        color: Some(ColorRgb::new(68, 114, 196)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "İyi",
+                style: CellStyle {
+                    bg_color: Some(ColorRgb::new(198, 239, 206)),
+                    font_color: Some(ColorRgb::new(0, 97, 0)),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Kötü",
+                style: CellStyle {
+                    bg_color: Some(ColorRgb::new(255, 199, 206)),
+                    font_color: Some(ColorRgb::new(156, 0, 6)),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Nötr",
+                style: CellStyle {
+                    bg_color: Some(ColorRgb::new(255, 235, 156)),
+                    font_color: Some(ColorRgb::new(156, 101, 0)),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Vurgu 1",
+                style: CellStyle {
+                    bold: true,
+                    bg_color: Some(ColorRgb::new(33, 115, 70)),
+                    font_color: Some(ColorRgb::new(255, 255, 255)),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Vurgu 2",
+                style: CellStyle {
+                    bold: true,
+                    bg_color: Some(ColorRgb::new(37, 99, 235)),
+                    font_color: Some(ColorRgb::new(255, 255, 255)),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Not",
+                style: CellStyle {
+                    italic: true,
+                    bg_color: Some(ColorRgb::new(255, 255, 204)),
+                    font_color: Some(ColorRgb::new(51, 51, 51)),
+                    borders: CellBorders::all(BorderLine::Thin, Some(ColorRgb::new(178, 178, 178))),
+                    ..Default::default()
+                },
+            },
+            NamedCellStylePreset {
+                name: "Giriş",
+                style: CellStyle {
+                    bg_color: Some(ColorRgb::new(255, 204, 153)),
+                    font_color: Some(ColorRgb::new(63, 63, 118)),
+                    borders: CellBorders::all(BorderLine::Thin, Some(ColorRgb::new(127, 127, 127))),
+                    ..Default::default()
+                },
+            },
+        ]
+    }
+
+    /// Adlandırılmış hücre stilini seçili aralığa (Undo destekli) uygular.
+    pub fn apply_named_cell_style(&mut self, style_name: &str) -> bool {
+        let presets = Self::named_cell_styles();
+        if let Some(p) = presets.into_iter().find(|p| p.name == style_name) {
+            let st_clone = p.style;
+            self.apply_style_to_selection(|st| *st = st_clone.clone());
+            self.status_message = format!("Hücre stili uygulandı: {}", p.name);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Aktif seçimi sayfanın Yazdırma Alanı (`print_area`) olarak belirler.
+    pub fn set_print_area_from_selection(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+        let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+        let (ra, rb) = (pr0.min(pr1) as u32, pr0.max(pr1) as u32);
+        let (ca, cb) = (c0.min(c1) as u32, c0.max(c1) as u32);
+        self.wb.sheets[s_idx].set_print_area(Some((ra, ca, rb, cb)));
+        self.wb.dirty = true;
+        self.status_message = format!(
+            "Yazdırma alanı belirlendi: {}{}:{}{}",
+            col_index_to_letters(ca as usize),
+            ra + 1,
+            col_index_to_letters(cb as usize),
+            rb + 1
+        );
+    }
+
+    /// Sayfanın özel Yazdırma Alanını temizler.
+    pub fn clear_print_area(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        self.wb.sheets[s_idx].set_print_area(None);
+        self.wb.dirty = true;
+        self.status_message = "Yazdırma alanı temizlendi".to_string();
+    }
+
+    /// Aktif hücre konumunda manuel yatay/dikey sayfa sonunu açar veya kaldırır.
+    pub fn toggle_manual_page_break_at_active_cell(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        let (row_res, col_res) = self.wb.sheets[s_idx].toggle_manual_page_break(pr as u32, col as u32);
+        if row_res.is_none() && col_res.is_none() {
+            self.status_message = "A1 hücresine sayfa sonu eklenemez — başka bir hücre seçin".to_string();
+            return;
+        }
+        self.wb.dirty = true;
+        let added = row_res == Some(true) || col_res == Some(true);
+        self.status_message = if added {
+            format!(
+                "Manuel sayfa sonu eklendi ({}{})",
+                col_index_to_letters(col),
+                pr + 1
+            )
+        } else {
+            format!(
+                "Manuel sayfa sonu kaldırıldı ({}{})",
+                col_index_to_letters(col),
+                pr + 1
+            )
+        };
     }
 
     pub fn copy_selection_to_clipboard(&mut self) {
@@ -3884,6 +4234,9 @@ impl AppState {
                 }
                 let old = self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool);
                 let old_f = self.wb.sheets[s_idx].formulas.remove(&(pr as u32, c as u32));
+                if self.wb.sheets[s_idx].spill_ranges.contains_key(&(pr as u32, c as u32)) {
+                    self.wb.sheets[s_idx].clear_spill_for_anchor(pr, c, &mut self.wb.string_pool);
+                }
                 if !old.is_empty() || old_f.is_some() {
                     let sid = self.wb.sheets[s_idx].get_style_id(pr, c);
                     self.wb.sheets[s_idx].set_cell_raw(
@@ -3905,7 +4258,7 @@ impl AppState {
                 });
             self.wb.dirty = true;
             self.wb.bump_formula_version();
-            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty()) {
                 anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
             self.sync_formula_bar_from_selection();

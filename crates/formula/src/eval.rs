@@ -22,12 +22,47 @@ pub enum Val {
     Bool(bool),
     Text(String),
     Error(String),
+    /// Dinamik dizi (Spill) sonucu: `rows × cols` matris.
+    Array(Vec<Vec<Val>>),
 }
 
 impl Val {
+    pub fn scalar_top_left(&self) -> &Val {
+        match self {
+            Val::Array(rows) => rows
+                .first()
+                .and_then(|r| r.first())
+                .map(|v| v.scalar_top_left())
+                .unwrap_or(&Val::Empty),
+            other => other,
+        }
+    }
+
+    pub fn into_matrix(self) -> Vec<Vec<CellValue>> {
+        match self {
+            Val::Array(rows) => {
+                if rows.is_empty() || rows[0].is_empty() {
+                    vec![vec![CellValue::Error("#CALC!".to_string())]]
+                } else {
+                    rows.into_iter()
+                        .map(|row| {
+                            row.into_iter()
+                                .map(|v| match v {
+                                    Val::Empty => CellValue::Empty,
+                                    other => other.into_cell_value(),
+                                })
+                                .collect()
+                        })
+                        .collect()
+                }
+            }
+            scalar => vec![vec![scalar.into_cell_value()]],
+        }
+    }
+
     pub fn into_cell_value(self) -> CellValue {
         match self {
-            Val::Empty => CellValue::Int(0), // Excel'de boş hücreye başvuran `=A1` 0 gösterir
+            Val::Empty => CellValue::Int(0), // Boş hücreye başvuran `=A1` 0 gösterir
             Val::Num(n) => {
                 if !n.is_finite() {
                     CellValue::Error("#NUM!".to_string())
@@ -40,6 +75,12 @@ impl Val {
             Val::Bool(b) => CellValue::Bool(b),
             Val::Text(s) => CellValue::Text(s),
             Val::Error(e) => CellValue::Error(e),
+            Val::Array(rows) => rows
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next())
+                .map(|v| v.into_cell_value())
+                .unwrap_or(CellValue::Error("#CALC!".to_string())),
         }
     }
 
@@ -72,6 +113,7 @@ impl Val {
                 }
             }
             Val::Error(e) => Err(e.clone()),
+            Val::Array(_) => self.scalar_top_left().as_num(),
         }
     }
 
@@ -86,6 +128,7 @@ impl Val {
                 _ => Err("#VALUE!".to_string()),
             },
             Val::Error(e) => Err(e.clone()),
+            Val::Array(_) => self.scalar_top_left().as_bool(),
         }
     }
 
@@ -102,6 +145,7 @@ impl Val {
                 }
             }
             Val::Error(e) => Err(e.clone()),
+            Val::Array(_) => self.scalar_top_left().as_text(),
         }
     }
 
@@ -371,11 +415,24 @@ fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Re
             }
             other => {
                 let v = eval_expr(other, ctx);
-                out.push(v);
+                flatten_val_into(v, &mut out);
             }
         }
     }
     Ok(out)
+}
+
+fn flatten_val_into(v: Val, out: &mut Vec<Val>) {
+    match v {
+        Val::Array(rows) => {
+            for row in rows {
+                for cell in row {
+                    flatten_val_into(cell, out);
+                }
+            }
+        }
+        other => out.push(other),
+    }
 }
 
 fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Result<Vec<f64>, String> {
@@ -422,21 +479,38 @@ fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Resul
             }
             other => {
                 let v = eval_expr(other, ctx);
-                match v {
-                    Val::Num(n) => nums.push(n),
-                    Val::Bool(b) => nums.push(if b { 1.0 } else { 0.0 }),
-                    Val::Error(e) => return Err(e),
-                    Val::Text(s) => {
-                        if let Ok(n) = s.trim().replace(',', ".").parse::<f64>() {
-                            nums.push(n);
-                        }
-                    }
-                    Val::Empty => {}
-                }
+                push_val_numbers(v, &mut nums)?;
             }
         }
     }
     Ok(nums)
+}
+
+fn push_val_numbers(v: Val, nums: &mut Vec<f64>) -> Result<(), String> {
+    match v {
+        Val::Num(n) => nums.push(n),
+        Val::Bool(b) => nums.push(if b { 1.0 } else { 0.0 }),
+        Val::Error(e) => return Err(e),
+        Val::Text(s) => {
+            if let Ok(n) = s.trim().replace(',', ".").parse::<f64>() {
+                nums.push(n);
+            }
+        }
+        Val::Empty => {}
+        Val::Array(rows) => {
+            for row in rows {
+                for cell in row {
+                    match cell {
+                        Val::Num(n) => nums.push(n),
+                        Val::Error(e) => return Err(e),
+                        Val::Array(_) => push_val_numbers(cell, nums)?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
@@ -652,6 +726,10 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         "VLOOKUP" => eval_vlookup(args, ctx),
         "HLOOKUP" => eval_hlookup(args, ctx),
         "XLOOKUP" => eval_xlookup(args, ctx),
+        "FILTER" => eval_filter(args, ctx),
+        "UNIQUE" => eval_unique(args, ctx),
+        "SORT" => eval_sort(args, ctx),
+        "SEQUENCE" => eval_sequence(args, ctx),
         "INDEX" => eval_index(args, ctx),
         "MATCH" => eval_match(args, ctx),
         "ROW" => match args.first() {
@@ -1184,6 +1262,7 @@ fn matches_criteria(val: &Val, criteria: &Val) -> bool {
         Val::Bool(cb) => matches!(val, Val::Bool(vb) if vb == cb),
         Val::Empty => matches!(val, Val::Empty),
         Val::Error(ce) => matches!(val, Val::Error(ve) if ve == ce),
+        Val::Array(_) => matches_criteria(val, criteria.scalar_top_left()),
         Val::Text(s) => {
             let t = s.trim();
             if let Some(rest) = t.strip_prefix(">=") {
@@ -1472,21 +1551,654 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if needle.is_error() {
         return needle;
     }
-    let Ok(lookup_vals) = collect_arg_values(&args[1..2], ctx, false) else {
-        return Val::Error("#REF!".to_string());
+    let lookup_mat = match eval_matrix(&args[1], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(return_vals) = collect_arg_values(&args[2..3], ctx, false) else {
-        return Val::Error("#REF!".to_string());
+    let return_mat = match eval_matrix(&args[2], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
     };
-    for (i, cand) in lookup_vals.iter().enumerate() {
-        if compare_vals(cand, &needle) == std::cmp::Ordering::Equal {
-            return return_vals.get(i).cloned().unwrap_or(Val::Error("#REF!".to_string()));
+    if lookup_mat.is_empty() || lookup_mat[0].is_empty() || return_mat.is_empty() || return_mat[0].is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+
+    let match_mode = args
+        .get(4)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_num().ok()
+            }
+        })
+        .unwrap_or(0.0) as i32;
+    let search_mode = args
+        .get(5)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_num().ok()
+            }
+        })
+        .unwrap_or(1.0) as i32;
+
+    let is_vertical = lookup_mat.len() >= lookup_mat[0].len();
+    let lookup_vec: Vec<Val> = if is_vertical {
+        lookup_mat.iter().map(|r| r[0].clone()).collect()
+    } else {
+        lookup_mat[0].clone()
+    };
+
+    let indices: Vec<usize> = if search_mode < 0 {
+        (0..lookup_vec.len()).rev().collect()
+    } else {
+        (0..lookup_vec.len()).collect()
+    };
+
+    let mut found_idx: Option<usize> = None;
+    let mut best_approx: Option<(usize, &Val)> = None;
+
+    for i in indices {
+        let cand = &lookup_vec[i];
+        if match_mode == 2 {
+            let pat = lower_tr_str(&needle.as_text().unwrap_or_default());
+            let txt = lower_tr_str(&cand.as_text().unwrap_or_default());
+            if wildcard_match(&pat, &txt) {
+                found_idx = Some(i);
+                break;
+            }
+        } else {
+            let ord = compare_vals(cand, &needle);
+            if ord == std::cmp::Ordering::Equal {
+                found_idx = Some(i);
+                break;
+            }
+            if match_mode == -1 && !matches!(cand, Val::Empty) && ord == std::cmp::Ordering::Less {
+                let better = match best_approx {
+                    None => true,
+                    Some((_, prev)) => compare_vals(cand, prev) == std::cmp::Ordering::Greater,
+                };
+                if better {
+                    best_approx = Some((i, cand));
+                }
+            } else if match_mode == 1 && !matches!(cand, Val::Empty) && ord == std::cmp::Ordering::Greater {
+                let better = match best_approx {
+                    None => true,
+                    Some((_, prev)) => compare_vals(cand, prev) == std::cmp::Ordering::Less,
+                };
+                if better {
+                    best_approx = Some((i, cand));
+                }
+            }
         }
     }
+
+    let matched = found_idx.or_else(|| best_approx.map(|(i, _)| i));
+    if let Some(idx) = matched {
+        if is_vertical {
+            if idx < return_mat.len() {
+                let row = &return_mat[idx];
+                if row.len() == 1 {
+                    return row[0].clone();
+                }
+                return Val::Array(vec![row.clone()]);
+            }
+            return Val::Error("#REF!".to_string());
+        } else {
+            if idx < return_mat[0].len() {
+                if return_mat.len() == 1 {
+                    return return_mat[0][idx].clone();
+                }
+                let col_out: Vec<Vec<Val>> = return_mat.iter().map(|r| vec![r[idx].clone()]).collect();
+                return Val::Array(col_out);
+            }
+            return Val::Error("#REF!".to_string());
+        }
+    }
+
     if let Some(not_found) = args.get(3) {
-        eval_expr(not_found, ctx)
+        let nf = eval_expr(not_found, ctx);
+        if matches!(&nf, Val::Text(s) if s.is_empty()) && args.len() > 4 {
+            Val::Error("#N/A".to_string())
+        } else {
+            nf
+        }
     } else {
         Val::Error("#N/A".to_string())
+    }
+}
+
+// =================== DİNAMİK DİZİ (SPILL) FONKSİYONLARI (v8.8.0) ===================
+
+/// Bir ifadeyi dinamik dizi (matris) bağlamında değerlendirir.
+/// Aralıkları tam `R×C` matris olarak okur ve `B2:B10>100`, `(A2:A10="x")*(C2:C10>5)` gibi
+/// eleman bazlı (broadcast destekli) dizi işlemlerini hesaplar.
+fn eval_matrix(expr: &Expr, ctx: &EvalCtx<'_>) -> Result<Vec<Vec<Val>>, String> {
+    match expr {
+        Expr::Range(rr) => {
+            let Some(s_idx) = resolve_sheet_idx(rr.sheet.as_deref(), ctx) else {
+                return Err("#REF!".to_string());
+            };
+            let sheet = &ctx.wb.sheets[s_idx];
+            let r1 = if rr.r1 == usize::MAX {
+                sheet.row_count.saturating_sub(1)
+            } else {
+                rr.r1
+            };
+            let c1 = if rr.c1 == usize::MAX {
+                sheet.col_count().saturating_sub(1)
+            } else {
+                rr.c1
+            };
+            if rr.r0 > r1 || rr.c0 > c1 {
+                return Ok(vec![vec![Val::Empty]]);
+            }
+            let rows_n = r1 - rr.r0 + 1;
+            let cols_n = c1 - rr.c0 + 1;
+            if rows_n.saturating_mul(cols_n) > 250_000 {
+                return Err("#NUM!".to_string());
+            }
+            let mut mat = Vec::with_capacity(rows_n);
+            for r in rr.r0..=r1 {
+                let mut row_v = Vec::with_capacity(cols_n);
+                for c in rr.c0..=c1 {
+                    let cv = if r < sheet.row_count && c < sheet.col_count() {
+                        sheet.get_cell(r, c, &ctx.wb.string_pool)
+                    } else {
+                        CellValue::Empty
+                    };
+                    row_v.push(Val::from_cell_value(cv));
+                }
+                mat.push(row_v);
+            }
+            Ok(mat)
+        }
+        Expr::Name(nm) => {
+            let key = nm.trim().to_uppercase();
+            let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                let b = stk.borrow();
+                b.len() >= 16 || b.iter().any(|x| x == &key)
+            });
+            if is_cycle {
+                return Err("#REF!".to_string());
+            }
+            let Some(resolved) = resolve_defined_name_expr(&key, ctx) else {
+                return Err("#NAME?".to_string());
+            };
+            ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+            let res = eval_matrix(&resolved, ctx);
+            ACTIVE_DEFINED_NAMES.with(|stk| {
+                stk.borrow_mut().pop();
+            });
+            res
+        }
+        Expr::Unary(op, inner) => {
+            let mat = eval_matrix(inner, ctx)?;
+            let mut out = Vec::with_capacity(mat.len());
+            for row in mat {
+                let mut r_out = Vec::with_capacity(row.len());
+                for v in row {
+                    if v.is_error() {
+                        r_out.push(v);
+                    } else {
+                        match v.as_num() {
+                            Ok(n) => r_out.push(Val::Num(match op {
+                                UnaryOp::Neg => -n,
+                                UnaryOp::Pos => n,
+                                UnaryOp::Percent => n / 100.0,
+                            })),
+                            Err(e) => r_out.push(Val::Error(e)),
+                        }
+                    }
+                }
+                out.push(r_out);
+            }
+            Ok(out)
+        }
+        Expr::Binary(op, lhs, rhs) => {
+            let lm = eval_matrix(lhs, ctx)?;
+            let rm = eval_matrix(rhs, ctx)?;
+            let lr = lm.len();
+            let lc = lm.first().map(|r| r.len()).unwrap_or(0);
+            let rr = rm.len();
+            let rc = rm.first().map(|r| r.len()).unwrap_or(0);
+            if lr == 0 || lc == 0 || rr == 0 || rc == 0 {
+                return Err("#VALUE!".to_string());
+            }
+            let out_r = if lr == rr {
+                lr
+            } else if lr == 1 {
+                rr
+            } else if rr == 1 {
+                lr
+            } else {
+                return Err("#VALUE!".to_string());
+            };
+            let out_c = if lc == rc {
+                lc
+            } else if lc == 1 {
+                rc
+            } else if rc == 1 {
+                lc
+            } else {
+                return Err("#VALUE!".to_string());
+            };
+            let mut out = Vec::with_capacity(out_r);
+            for r in 0..out_r {
+                let mut row_v = Vec::with_capacity(out_c);
+                for c in 0..out_c {
+                    let lv = &lm[if lr == 1 { 0 } else { r }][if lc == 1 { 0 } else { c }];
+                    let rv = &rm[if rr == 1 { 0 } else { r }][if rc == 1 { 0 } else { c }];
+                    row_v.push(eval_binary_vals(*op, lv, rv));
+                }
+                out.push(row_v);
+            }
+            Ok(out)
+        }
+        other => match eval_expr(other, ctx) {
+            Val::Array(m) => Ok(m),
+            v => Ok(vec![vec![v]]),
+        },
+    }
+}
+
+fn eval_binary_vals(op: BinaryOp, lv: &Val, rv: &Val) -> Val {
+    if lv.is_error() {
+        return lv.clone();
+    }
+    if rv.is_error() {
+        return rv.clone();
+    }
+    match op {
+        BinaryOp::Concat => match (lv.as_text(), rv.as_text()) {
+            (Ok(a), Ok(b)) => Val::Text(format!("{a}{b}")),
+            (Err(e), _) | (_, Err(e)) => Val::Error(e),
+        },
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+            let (Ok(a), Ok(b)) = (lv.as_num(), rv.as_num()) else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            match op {
+                BinaryOp::Add => Val::Num(a + b),
+                BinaryOp::Sub => Val::Num(a - b),
+                BinaryOp::Mul => Val::Num(a * b),
+                BinaryOp::Div => {
+                    if b == 0.0 {
+                        Val::Error("#DIV/0!".to_string())
+                    } else {
+                        Val::Num(a / b)
+                    }
+                }
+                BinaryOp::Pow => {
+                    let res = a.powf(b);
+                    if res.is_finite() {
+                        Val::Num(res)
+                    } else {
+                        Val::Error("#NUM!".to_string())
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let ord = compare_vals(lv, rv);
+            let res = match op {
+                BinaryOp::Eq => ord == std::cmp::Ordering::Equal,
+                BinaryOp::Neq => ord != std::cmp::Ordering::Equal,
+                BinaryOp::Lt => ord == std::cmp::Ordering::Less,
+                BinaryOp::Le => ord != std::cmp::Ordering::Greater,
+                BinaryOp::Gt => ord == std::cmp::Ordering::Greater,
+                BinaryOp::Ge => ord != std::cmp::Ordering::Less,
+                _ => unreachable!(),
+            };
+            Val::Bool(res)
+        }
+    }
+}
+
+fn wrap_matrix_result(mat: Vec<Vec<Val>>) -> Val {
+    if mat.is_empty() || mat[0].is_empty() {
+        Val::Error("#CALC!".to_string())
+    } else if mat.len() == 1 && mat[0].len() == 1 {
+        mat.into_iter().next().unwrap().into_iter().next().unwrap()
+    } else {
+        Val::Array(mat)
+    }
+}
+
+fn eval_sequence(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let rows_f = match eval_expr(&args[0], ctx).as_num() {
+        Ok(n) => n,
+        Err(e) => return Val::Error(e),
+    };
+    let cols_f = match args.get(1) {
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                1.0
+            } else {
+                match v.as_num() {
+                    Ok(n) => n,
+                    Err(err) => return Val::Error(err),
+                }
+            }
+        }
+        None => 1.0,
+    };
+    let start = match args.get(2) {
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                1.0
+            } else {
+                match v.as_num() {
+                    Ok(n) => n,
+                    Err(err) => return Val::Error(err),
+                }
+            }
+        }
+        None => 1.0,
+    };
+    let step = match args.get(3) {
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                1.0
+            } else {
+                match v.as_num() {
+                    Ok(n) => n,
+                    Err(err) => return Val::Error(err),
+                }
+            }
+        }
+        None => 1.0,
+    };
+
+    let rows = rows_f.trunc() as isize;
+    let cols = cols_f.trunc() as isize;
+    if rows <= 0 || cols <= 0 {
+        return Val::Error("#CALC!".to_string());
+    }
+    let (r_u, c_u) = (rows as usize, cols as usize);
+    if r_u.saturating_mul(c_u) > 100_000 {
+        return Val::Error("#NUM!".to_string());
+    }
+
+    let mut mat = Vec::with_capacity(r_u);
+    let mut idx = 0usize;
+    for _ in 0..r_u {
+        let mut row_v = Vec::with_capacity(c_u);
+        for _ in 0..c_u {
+            row_v.push(Val::Num(start + (idx as f64) * step));
+            idx += 1;
+        }
+        mat.push(row_v);
+    }
+    wrap_matrix_result(mat)
+}
+
+fn eval_filter(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.len() < 2 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let arr = match eval_matrix(&args[0], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
+    };
+    let inc = match eval_matrix(&args[1], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
+    };
+    let r_len = arr.len();
+    let c_len = arr.first().map(|r| r.len()).unwrap_or(0);
+    let ir = inc.len();
+    let ic = inc.first().map(|r| r.len()).unwrap_or(0);
+    if r_len == 0 || c_len == 0 || ir == 0 || ic == 0 {
+        return Val::Error("#VALUE!".to_string());
+    }
+
+    let mut out: Vec<Vec<Val>> = Vec::new();
+    if ir == r_len && (ic == 1 || ic == c_len) {
+        // Satır bazlı filtreleme
+        for r in 0..r_len {
+            let cond = &inc[r][0];
+            if cond.is_error() {
+                return cond.clone();
+            }
+            if cond.as_bool().unwrap_or(false) {
+                out.push(arr[r].clone());
+            }
+        }
+    } else if ic == c_len && ir == 1 {
+        // Sütun bazlı filtreleme
+        let mut keep_cols = Vec::new();
+        for c in 0..c_len {
+            let cond = &inc[0][c];
+            if cond.is_error() {
+                return cond.clone();
+            }
+            if cond.as_bool().unwrap_or(false) {
+                keep_cols.push(c);
+            }
+        }
+        if !keep_cols.is_empty() {
+            for row in &arr {
+                out.push(keep_cols.iter().map(|&c| row[c].clone()).collect());
+            }
+        }
+    } else {
+        return Val::Error("#VALUE!".to_string());
+    }
+
+    if out.is_empty() {
+        if let Some(if_empty) = args.get(2) {
+            eval_expr(if_empty, ctx)
+        } else {
+            Val::Error("#CALC!".to_string())
+        }
+    } else {
+        wrap_matrix_result(out)
+    }
+}
+
+fn val_dedup_key(v: &Val) -> String {
+    match v {
+        Val::Empty => "E:".to_string(),
+        Val::Num(n) => {
+            if *n == 0.0 {
+                "N:0".to_string()
+            } else {
+                format!("N:{:.12}", n)
+            }
+        }
+        Val::Bool(b) => if *b { "B:1" } else { "B:0" }.to_string(),
+        Val::Text(s) => format!("T:{}", lower_tr_str(s)),
+        Val::Error(e) => format!("X:{}", e),
+        Val::Array(_) => val_dedup_key(v.scalar_top_left()),
+    }
+}
+
+fn eval_unique(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let arr = match eval_matrix(&args[0], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
+    };
+    let by_col = args
+        .get(1)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_bool().ok()
+            }
+        })
+        .unwrap_or(false);
+    let exactly_once = args
+        .get(2)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_bool().ok()
+            }
+        })
+        .unwrap_or(false);
+
+    if arr.is_empty() || arr[0].is_empty() {
+        return Val::Error("#CALC!".to_string());
+    }
+
+    if !by_col {
+        let mut counts: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
+        let keys: Vec<Vec<String>> = arr
+            .iter()
+            .map(|row| row.iter().map(val_dedup_key).collect())
+            .collect();
+        for k in &keys {
+            *counts.entry(k.clone()).or_insert(0) += 1;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (row, k) in arr.into_iter().zip(keys.into_iter()) {
+            let c = counts.get(&k).copied().unwrap_or(0);
+            if exactly_once && c != 1 {
+                continue;
+            }
+            if seen.insert(k) {
+                out.push(row);
+            }
+        }
+        wrap_matrix_result(out)
+    } else {
+        let r_len = arr.len();
+        let c_len = arr[0].len();
+        let mut counts: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
+        let mut col_keys: Vec<Vec<String>> = Vec::with_capacity(c_len);
+        for c in 0..c_len {
+            let k: Vec<String> = (0..r_len).map(|r| val_dedup_key(&arr[r][c])).collect();
+            *counts.entry(k.clone()).or_insert(0) += 1;
+            col_keys.push(k);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut keep_cols = Vec::new();
+        for (c, k) in col_keys.into_iter().enumerate() {
+            let cnt = counts.get(&k).copied().unwrap_or(0);
+            if exactly_once && cnt != 1 {
+                continue;
+            }
+            if seen.insert(k) {
+                keep_cols.push(c);
+            }
+        }
+        if keep_cols.is_empty() {
+            return Val::Error("#CALC!".to_string());
+        }
+        let out: Vec<Vec<Val>> = (0..r_len)
+            .map(|r| keep_cols.iter().map(|&c| arr[r][c].clone()).collect())
+            .collect();
+        wrap_matrix_result(out)
+    }
+}
+
+fn eval_sort(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
+    if args.is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let mut arr = match eval_matrix(&args[0], ctx) {
+        Ok(m) => m,
+        Err(e) => return Val::Error(e),
+    };
+    if arr.is_empty() || arr[0].is_empty() {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let sort_index = args
+        .get(1)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_num().ok()
+            }
+        })
+        .unwrap_or(1.0)
+        .trunc() as isize;
+    let sort_order = args
+        .get(2)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_num().ok()
+            }
+        })
+        .unwrap_or(1.0)
+        .trunc() as i32;
+    let by_col = args
+        .get(3)
+        .and_then(|e| {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                None
+            } else {
+                v.as_bool().ok()
+            }
+        })
+        .unwrap_or(false);
+
+    if sort_order != 1 && sort_order != -1 {
+        return Val::Error("#VALUE!".to_string());
+    }
+    let asc = sort_order == 1;
+
+    let cmp_sort_cell = |a: &Val, b: &Val| -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (a, b) {
+            (Val::Empty, Val::Empty) => Ordering::Equal,
+            (Val::Empty, _) => Ordering::Greater,
+            (_, Val::Empty) => Ordering::Less,
+            _ => {
+                let ord = compare_vals(a, b);
+                if asc { ord } else { ord.reverse() }
+            }
+        }
+    };
+
+    if !by_col {
+        let cols = arr[0].len();
+        if sort_index < 1 || (sort_index as usize) > cols {
+            return Val::Error("#VALUE!".to_string());
+        }
+        let col_idx = (sort_index - 1) as usize;
+        arr.sort_by(|ra, rb| cmp_sort_cell(&ra[col_idx], &rb[col_idx]));
+        wrap_matrix_result(arr)
+    } else {
+        let rows = arr.len();
+        let cols = arr[0].len();
+        if sort_index < 1 || (sort_index as usize) > rows {
+            return Val::Error("#VALUE!".to_string());
+        }
+        let row_idx = (sort_index - 1) as usize;
+        let mut perm: Vec<usize> = (0..cols).collect();
+        perm.sort_by(|&ca, &cb| cmp_sort_cell(&arr[row_idx][ca], &arr[row_idx][cb]));
+        let out: Vec<Vec<Val>> = arr
+            .into_iter()
+            .map(|r| perm.iter().map(|&c| r[c].clone()).collect())
+            .collect();
+        wrap_matrix_result(out)
     }
 }
 
@@ -2141,5 +2853,16 @@ fn eval_text_format(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         Val::Empty => Val::Text(anvilgrid_core::format_with_excel_pattern(0.0, &pat)),
         Val::Error(e) => Val::Error(e),
         Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
+        Val::Array(_) => {
+            let s = v.scalar_top_left().clone();
+            match s {
+                Val::Num(n) => Val::Text(anvilgrid_core::format_with_excel_pattern(n, &pat)),
+                Val::Text(t) => Val::Text(t),
+                Val::Empty => Val::Text(anvilgrid_core::format_with_excel_pattern(0.0, &pat)),
+                Val::Error(e) => Val::Error(e),
+                Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
+                Val::Array(_) => Val::Error("#VALUE!".to_string()),
+            }
+        }
     }
 }

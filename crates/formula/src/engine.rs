@@ -306,6 +306,18 @@ impl FormulaEngine {
 
     /// Çalışma kitabındaki TÜM formülleri bağımlılık sırasına (topolojik sıralama) göre hesaplar.
     pub fn recalculate_all(wb: &mut Workbook) -> RecalcReport {
+        // Artık formül olmayan yetim taşma (spill) bölgelerini temizle
+        for s_idx in 0..wb.sheets.len() {
+            let orphaned: Vec<(u32, u32)> = wb.sheets[s_idx]
+                .spill_ranges
+                .keys()
+                .copied()
+                .filter(|k| !wb.sheets[s_idx].formulas.contains_key(k))
+                .collect();
+            for (r, c) in orphaned {
+                wb.sheets[s_idx].clear_spill_for_anchor(r as usize, c as usize, &mut wb.string_pool);
+            }
+        }
         let key = compute_cache_key(wb);
         if key.total_formulas == 0 {
             return RecalcReport::default();
@@ -316,7 +328,7 @@ impl FormulaEngine {
             build_eval_plan(g, &targets)
         });
         match plan {
-            Some((order, cycle_nodes)) => execute_eval_plan(wb, &order, &cycle_nodes),
+            Some((order, cycle_nodes)) => execute_eval_plan_with_spill_followups(wb, &order, &cycle_nodes),
             None => RecalcReport::default(),
         }
     }
@@ -330,10 +342,43 @@ impl FormulaEngine {
         col: usize,
     ) -> RecalcReport {
         let changed = (sheet_idx, row as u32, col as u32);
+        // Eğer değişen hücre eski bir spill anchor idi ama artık formül değilse, eski taşan hücrelerini temizle
+        if sheet_idx < wb.sheets.len()
+            && wb.sheets[sheet_idx].spill_ranges.contains_key(&(row as u32, col as u32))
+            && !wb.sheets[sheet_idx].formulas.contains_key(&(row as u32, col as u32))
+        {
+            wb.sheets[sheet_idx].clear_spill_for_anchor(row, col, &mut wb.string_pool);
+        }
+
+        // Değişen hücre mevcut bir spill bölgesinin içine düştüyse veya sayfada #SPILL! bekleyen formüller varsa
+        // bu anchor formülleri de yeniden değerlendirme kümesine ekle!
+        let mut extra_spill_anchors: Vec<CellAddr> = Vec::new();
+        if let Some(sh) = wb.sheets.get(sheet_idx) {
+            let cr = row as u32;
+            let cc = col as u32;
+            for (&(ar, ac), &(er, ec)) in &sh.spill_ranges {
+                if cr >= ar && cr <= er && cc >= ac && cc <= ec {
+                    extra_spill_anchors.push((sheet_idx, ar, ac));
+                }
+            }
+            for &(fr, fc) in sh.formulas.keys() {
+                if let CellValue::Error(ref e) = sh.get_cell(fr as usize, fc as usize, &wb.string_pool) {
+                    if e == "#SPILL!" {
+                        extra_spill_anchors.push((sheet_idx, fr, fc));
+                    }
+                }
+            }
+        }
+
         let planned = with_cached_graph(wb, |g| {
             let mut affected: AHashSet<CellAddr> = AHashSet::new();
             let mut queue: VecDeque<CellAddr> = VecDeque::new();
             g.collect_direct_dependents(changed, &mut affected, &mut queue);
+            for &sa in &extra_spill_anchors {
+                if g.parsed.contains_key(&sa) && affected.insert(sa) {
+                    queue.push_back(sa);
+                }
+            }
             g.expand_transitive_dependents(&mut affected, &mut queue);
             if !g.verify_affected_fresh(wb, &affected) {
                 return None;
@@ -343,18 +388,27 @@ impl FormulaEngine {
 
         match planned {
             None => RecalcReport::default(),
-            Some(Some((order, cycle_nodes))) => execute_eval_plan(wb, &order, &cycle_nodes),
+            Some(Some((order, cycle_nodes))) => {
+                execute_eval_plan_with_spill_followups(wb, &order, &cycle_nodes)
+            }
             Some(None) => {
                 // Ham formül metni önbellek dışı değişmiş: taze grafikle yeniden dene
                 let fresh = rebuild_and_with_graph(wb, |g| {
                     let mut affected: AHashSet<CellAddr> = AHashSet::new();
                     let mut queue: VecDeque<CellAddr> = VecDeque::new();
                     g.collect_direct_dependents(changed, &mut affected, &mut queue);
+                    for &sa in &extra_spill_anchors {
+                        if g.parsed.contains_key(&sa) && affected.insert(sa) {
+                            queue.push_back(sa);
+                        }
+                    }
                     g.expand_transitive_dependents(&mut affected, &mut queue);
                     build_eval_plan(g, &affected)
                 });
                 match fresh {
-                    Some((order, cycle_nodes)) => execute_eval_plan(wb, &order, &cycle_nodes),
+                    Some((order, cycle_nodes)) => {
+                        execute_eval_plan_with_spill_followups(wb, &order, &cycle_nodes)
+                    }
                     None => RecalcReport::default(),
                 }
             }
@@ -380,7 +434,7 @@ impl FormulaEngine {
             build_eval_plan(g, &affected)
         });
         match planned {
-            Some((order, cycle_nodes)) => execute_eval_plan(wb, &order, &cycle_nodes),
+            Some((order, cycle_nodes)) => execute_eval_plan_with_spill_followups(wb, &order, &cycle_nodes),
             None => RecalcReport::default(),
         }
     }
@@ -502,27 +556,126 @@ fn execute_eval_plan(
     wb: &mut Workbook,
     order: &[(CellAddr, Result<Expr, String>)],
     cycle_nodes: &[CellAddr],
-) -> RecalcReport {
+) -> (RecalcReport, Vec<CellAddr>) {
     let mut report = RecalcReport::default();
+    let mut spilled_touched: Vec<CellAddr> = Vec::new();
 
     for (addr, expr_res) in order {
-        let val = match expr_res {
+        let (s_idx, ar_u32, ac_u32) = *addr;
+        let ar = ar_u32 as usize;
+        let ac = ac_u32 as usize;
+        let matrix: Vec<Vec<CellValue>> = match expr_res {
             Ok(expr) => {
                 let ctx = EvalCtx {
                     wb,
-                    sheet_idx: addr.0,
-                    cur_row: addr.1 as usize,
-                    cur_col: addr.2 as usize,
+                    sheet_idx: s_idx,
+                    cur_row: ar,
+                    cur_col: ac,
                 };
-                eval_expr(expr, &ctx).into_cell_value()
+                eval_expr(expr, &ctx).into_matrix()
             }
-            Err(_) => CellValue::Error("#ERROR!".to_string()),
+            Err(_) => vec![vec![CellValue::Error("#ERROR!".to_string())]],
         };
-        wb.sheets[addr.0].set_cell_raw(addr.1 as usize, addr.2 as usize, val, &mut wb.string_pool);
+
+        let rows = matrix.len();
+        let cols = matrix.first().map(|r| r.len()).unwrap_or(0);
+        if rows <= 1 && cols <= 1 {
+            // Skaler sonuç: varsa eski taşma hücrelerini temizle
+            if let Some(&(old_er, old_ec)) = wb.sheets[s_idx].spill_ranges.get(&(ar_u32, ac_u32)) {
+                for r in ar..=(old_er as usize) {
+                    for c in ac..=(old_ec as usize) {
+                        if r != ar || c != ac {
+                            spilled_touched.push((s_idx, r as u32, c as u32));
+                        }
+                    }
+                }
+            }
+            wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
+            let scalar = matrix
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next())
+                .unwrap_or(CellValue::Empty);
+            wb.sheets[s_idx].set_cell_raw(ar, ac, scalar, &mut wb.string_pool);
+        } else {
+            // Dinamik dizi (Spill) sonucu: hedef hücrelerde kullanıcı verisi/formülü çakışması var mı?
+            let anchor = (ar_u32, ac_u32);
+            let mut blocked = false;
+            'check: for dr in 0..rows {
+                for dc in 0..cols {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    let tr = ar + dr;
+                    let tc = ac + dc;
+                    let tk = (tr as u32, tc as u32);
+                    if wb.sheets[s_idx].formulas.contains_key(&tk) {
+                        blocked = true;
+                        break 'check;
+                    }
+                    let owned_by_self = wb.sheets[s_idx].spill_sources.get(&tk) == Some(&anchor);
+                    if !owned_by_self {
+                        let existing = wb.sheets[s_idx].get_cell(tr, tc, &wb.string_pool);
+                        if !existing.is_empty() {
+                            blocked = true;
+                            break 'check;
+                        }
+                    }
+                }
+            }
+
+            if blocked {
+                if let Some(&(old_er, old_ec)) = wb.sheets[s_idx].spill_ranges.get(&anchor) {
+                    for r in ar..=(old_er as usize) {
+                        for c in ac..=(old_ec as usize) {
+                            if r != ar || c != ac {
+                                spilled_touched.push((s_idx, r as u32, c as u32));
+                            }
+                        }
+                    }
+                }
+                wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
+                wb.sheets[s_idx].set_cell_raw(
+                    ar,
+                    ac,
+                    CellValue::Error("#SPILL!".to_string()),
+                    &mut wb.string_pool,
+                );
+            } else {
+                // Eski taşan hücreleri temizle (küçülme durumunda artık hücre kalmasın)
+                if let Some(&(old_er, old_ec)) = wb.sheets[s_idx].spill_ranges.get(&anchor) {
+                    for r in ar..=(old_er as usize) {
+                        for c in ac..=(old_ec as usize) {
+                            if r != ar || c != ac {
+                                spilled_touched.push((s_idx, r as u32, c as u32));
+                            }
+                        }
+                    }
+                }
+                wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
+                for (dr, row_vals) in matrix.into_iter().enumerate() {
+                    for (dc, cell_val) in row_vals.into_iter().enumerate() {
+                        let tr = ar + dr;
+                        let tc = ac + dc;
+                        wb.sheets[s_idx].set_cell_raw(tr, tc, cell_val, &mut wb.string_pool);
+                        if dr != 0 || dc != 0 {
+                            wb.sheets[s_idx]
+                                .spill_sources
+                                .insert((tr as u32, tc as u32), anchor);
+                            spilled_touched.push((s_idx, tr as u32, tc as u32));
+                        }
+                    }
+                }
+                wb.sheets[s_idx]
+                    .spill_ranges
+                    .insert(anchor, ((ar + rows - 1) as u32, (ac + cols - 1) as u32));
+            }
+        }
         report.evaluated_cells += 1;
     }
 
     for &addr in cycle_nodes {
+        wb.sheets[addr.0].clear_spill_for_anchor(addr.1 as usize, addr.2 as usize, &mut wb.string_pool);
         wb.sheets[addr.0].set_cell_raw(
             addr.1 as usize,
             addr.2 as usize,
@@ -532,5 +685,50 @@ fn execute_eval_plan(
         report.cycles_detected += 1;
     }
 
-    report
+    (report, spilled_touched)
+}
+
+fn execute_eval_plan_with_spill_followups(
+    wb: &mut Workbook,
+    order: &[(CellAddr, Result<Expr, String>)],
+    cycle_nodes: &[CellAddr],
+) -> RecalcReport {
+    let (mut total, mut touched) = execute_eval_plan(wb, order, cycle_nodes);
+    let mut evaluated_set: AHashSet<CellAddr> = order.iter().map(|(a, _)| *a).collect();
+    // Taşan hücrelere bağımlı downstream formülleri (ör. =SUM(E1:E5)) en fazla 2 geçişte güncelle
+    for _ in 0..2 {
+        if touched.is_empty() {
+            break;
+        }
+        let follow = with_cached_graph(wb, |g| {
+            let mut affected: AHashSet<CellAddr> = AHashSet::new();
+            let mut queue: VecDeque<CellAddr> = VecDeque::new();
+            for &t in &touched {
+                g.collect_direct_dependents(t, &mut affected, &mut queue);
+            }
+            // Zaten değerlendirilmiş anchor'ları tekrar döngüye sokma
+            affected.retain(|a| !evaluated_set.contains(a));
+            queue.retain(|a| affected.contains(a));
+            g.expand_transitive_dependents(&mut affected, &mut queue);
+            affected.retain(|a| !evaluated_set.contains(a));
+            if affected.is_empty() {
+                None
+            } else {
+                Some(build_eval_plan(g, &affected))
+            }
+        });
+        match follow {
+            Some(Some((f_order, f_cycles))) if !f_order.is_empty() || !f_cycles.is_empty() => {
+                for (a, _) in &f_order {
+                    evaluated_set.insert(*a);
+                }
+                let (rep2, next_touched) = execute_eval_plan(wb, &f_order, &f_cycles);
+                total.evaluated_cells += rep2.evaluated_cells;
+                total.cycles_detected += rep2.cycles_detected;
+                touched = next_touched;
+            }
+            _ => break,
+        }
+    }
+    total
 }

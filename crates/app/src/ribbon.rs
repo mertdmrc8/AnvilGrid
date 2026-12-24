@@ -690,7 +690,8 @@ fn toggle_ribbon_popup(state: &mut AppState, popup: RibbonPopup, trigger_rect: R
         (Some(RibbonPopup::FontPicker(_)), RibbonPopup::FontPicker(_))
         | (Some(RibbonPopup::FillColor(_)), RibbonPopup::FillColor(_))
         | (Some(RibbonPopup::FontColor(_)), RibbonPopup::FontColor(_))
-        | (Some(RibbonPopup::BorderMenu(_)), RibbonPopup::BorderMenu(_)) => true,
+        | (Some(RibbonPopup::BorderMenu(_)), RibbonPopup::BorderMenu(_))
+        | (Some(RibbonPopup::CellStyles(_)), RibbonPopup::CellStyles(_)) => true,
         _ => false,
     };
     if same_kind {
@@ -727,6 +728,7 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
             Pos2::new(p.x.min(screen.max.x - 230.0).max(8.0), p.y)
         }
         RibbonPopup::BorderMenu(p) => Pos2::new(p.x.min(screen.max.x - 235.0).max(8.0), p.y),
+        RibbonPopup::CellStyles(p) => Pos2::new(p.x.min(screen.max.x - 360.0).max(8.0), p.y),
     };
 
     let area_resp = egui::Area::new(Id::new("ribbon_floating_popup"))
@@ -757,6 +759,9 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
                     }
                     RibbonPopup::BorderMenu(_) => {
                         close_now = draw_border_menu_body(ui, &pal, state);
+                    }
+                    RibbonPopup::CellStyles(_) => {
+                        close_now = draw_cell_styles_body(ui, &pal, state);
                     }
                 });
         });
@@ -1200,6 +1205,127 @@ fn draw_border_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
         }
     });
 
+    picked
+}
+
+fn draw_cell_styles_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut picked = false;
+    let presets = AppState::named_cell_styles();
+    ui.set_width(336.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Hücre Stilleri Galerisi")
+                .font(bold_font(12.0))
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new("12 hazır stil")
+                    .font(regular_font(10.5))
+                    .color(pal.text_muted),
+            );
+        });
+    });
+    ui.add_space(6.0);
+
+    let card_sz = Vec2::new(106.0, 34.0);
+    for row_chunk in presets.chunks(3) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for preset in row_chunk {
+                let (rect, resp) = ui.allocate_exact_size(card_sz, Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let p = ui.painter();
+                let bg = preset
+                    .style
+                    .bg_color
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                    .unwrap_or(pal.input_bg);
+                let fg = preset
+                    .style
+                    .font_color
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                    .unwrap_or(pal.text_primary);
+                p.rect_filled(rect, CornerRadius::same(5), bg);
+
+                // Önizleme kenarlıkları (Başlık 1-3 alt çizgi, Toplam üst+çift alt, Not/Giriş çerçeve)
+                let bcol = preset
+                    .style
+                    .borders
+                    .color
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                    .unwrap_or(pal.ribbon_border);
+                if preset.style.borders.top.is_visible() {
+                    p.line_segment(
+                        [Pos2::new(rect.min.x + 4.0, rect.min.y + 3.0), Pos2::new(rect.max.x - 4.0, rect.min.y + 3.0)],
+                        Stroke::new(1.0_f32, bcol),
+                    );
+                }
+                match preset.style.borders.bottom {
+                    BorderLine::None => {}
+                    BorderLine::Thin => {
+                        p.line_segment(
+                            [Pos2::new(rect.min.x + 4.0, rect.max.y - 3.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 3.0)],
+                            Stroke::new(1.2_f32, bcol),
+                        );
+                    }
+                    BorderLine::Medium => {
+                        p.line_segment(
+                            [Pos2::new(rect.min.x + 4.0, rect.max.y - 3.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 3.0)],
+                            Stroke::new(2.0_f32, bcol),
+                        );
+                    }
+                    BorderLine::Thick => {
+                        p.line_segment(
+                            [Pos2::new(rect.min.x + 4.0, rect.max.y - 3.5), Pos2::new(rect.max.x - 4.0, rect.max.y - 3.5)],
+                            Stroke::new(2.6_f32, bcol),
+                        );
+                    }
+                    BorderLine::Double => {
+                        p.line_segment(
+                            [Pos2::new(rect.min.x + 4.0, rect.max.y - 5.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 5.0)],
+                            Stroke::new(1.0_f32, bcol),
+                        );
+                        p.line_segment(
+                            [Pos2::new(rect.min.x + 4.0, rect.max.y - 2.5), Pos2::new(rect.max.x - 4.0, rect.max.y - 2.5)],
+                            Stroke::new(1.0_f32, bcol),
+                        );
+                    }
+                }
+
+                let frame_stroke = if resp.hovered() {
+                    Stroke::new(1.8_f32, pal.excel_green_bright)
+                } else if preset.style.borders.left.is_visible() {
+                    Stroke::new(1.0_f32, bcol)
+                } else {
+                    Stroke::new(1.0_f32, pal.ribbon_border)
+                };
+                p.rect_stroke(rect, CornerRadius::same(5), frame_stroke, egui::StrokeKind::Inside);
+
+                let fsize = (preset.style.font_size as f32).clamp(11.0, 13.5);
+                let fid = if preset.style.bold {
+                    bold_font(fsize)
+                } else {
+                    regular_font(fsize)
+                };
+                p.text(
+                    Pos2::new(rect.center().x.round(), rect.center().y.round()),
+                    Align2::CENTER_CENTER,
+                    preset.name,
+                    fid,
+                    fg,
+                );
+
+                if resp.clicked() {
+                    state.apply_named_cell_style(preset.name);
+                    picked = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
     picked
 }
 
@@ -2441,6 +2567,10 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                             state.apply_style_to_selection(|st| st.num_fmt = chosen.clone());
                         }
                     }
+                    ui.separator();
+                    if ui.selectable_label(false, "Özel Sayı Biçimi...").clicked() {
+                        state.open_custom_numfmt_dialog();
+                    }
                 });
 
             ui.horizontal(|ui| {
@@ -2489,6 +2619,30 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 {
                     state.apply_style_to_selection(|st| st.num_fmt = NumberFormat::DateTr);
                 }
+                let custom_active = matches!(active_st.num_fmt, NumberFormat::Custom(_))
+                    || state.custom_numfmt_dialog.open;
+                let (cr, cresp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                if cresp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if custom_active {
+                    paint_active_plate(ui.painter(), cr, pal, 4);
+                } else if cresp.hovered() {
+                    paint_hover_plate(ui.painter(), cr, pal, 4);
+                }
+                ui.painter().text(
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    "#",
+                    bold_font(12.0),
+                    pal.text_primary,
+                );
+                if cresp
+                    .on_hover_text("Özel Sayı Biçimi Oluşturucu... (canlı önizleme ve hazır şablonlar)")
+                    .clicked()
+                {
+                    state.open_custom_numfmt_dialog();
+                }
             });
         });
     });
@@ -2524,6 +2678,25 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.table_format_dialog.open = true;
+        }
+        let styles_open = matches!(state.active_ribbon_popup, Some(RibbonPopup::CellStyles(_)));
+        let cs_resp = big_btn(
+            ui,
+            pal,
+            Icon::FormatPainter,
+            "Hücre",
+            "Stilleri",
+            styles_open,
+            false,
+            true,
+            "12 adlandırılmış Hücre Stili galerisini aç (Normal, Başlık 1-3, Toplam, İyi, Kötü, Nötr, Vurgu 1-2, Not, Giriş)",
+        );
+        if cs_resp.clicked() {
+            toggle_ribbon_popup(
+                state,
+                RibbonPopup::CellStyles(Pos2::new(cs_resp.rect.min.x, cs_resp.rect.max.y + 4.0)),
+                cs_resp.rect,
+            );
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 5.0);
@@ -2811,6 +2984,21 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.open_pivot_dialog();
         }
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Pivot Alan",
+            "Listesi",
+            state.pivot_panel_open,
+            false,
+            true,
+            "Canlı etkileşimli Pivot Alan Listesi yan panelini aç / kapat",
+        )
+        .clicked()
+        {
+            state.open_or_toggle_pivot_panel();
+        }
     });
 
     ribbon_group(ui, pal, "Mini Grafik", |ui| {
@@ -3082,44 +3270,36 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
             });
         });
 
-        let has_pa = state.wb.sheets[s_idx].page_setup.print_area.is_some();
+        let has_pa = state.wb.sheets[s_idx].effective_print_area().is_some();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
             if small_row_btn(
                 ui,
                 pal,
                 Icon::BorderGrid,
-                "Yazdırma Alanı",
+                "Yazdırma Alanı Belirle",
                 has_pa,
                 true,
-                114.0,
+                148.0,
                 "Seçili hücre aralığını yazdırma / PDF alanı olarak belirle",
             )
             .clicked()
             {
-                let (r0, r1, c0, c1) = state.selection.normalized();
-                let pr0 = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
-                let pr1 = state.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
-                state.wb.sheets[s_idx].page_setup.print_area =
-                    Some((pr0.min(pr1), c0.min(c1), pr0.max(pr1), c0.max(c1)));
-                state.wb.dirty = true;
-                state.status_message = "Yazdırma alanı seçili aralığa ayarlandı".to_string();
+                state.set_print_area_from_selection();
             }
             if small_row_btn(
                 ui,
                 pal,
                 Icon::ClearEraser,
-                "Alanı Temizle",
+                "Yazdırma Alanını Temizle",
                 false,
                 has_pa,
-                114.0,
+                148.0,
                 "Özel yazdırma alanını kaldır (tüm sayfayı yazdır)",
             )
             .clicked()
             {
-                state.wb.sheets[s_idx].page_setup.print_area = None;
-                state.wb.dirty = true;
-                state.status_message = "Yazdırma alanı temizlendi".to_string();
+                state.clear_print_area();
             }
             if small_row_btn(
                 ui,
@@ -3128,7 +3308,7 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
                 "Baskı Önizle",
                 false,
                 true,
-                114.0,
+                148.0,
                 "Sayfa düzeni ayarlarıyla canlı baskı önizlemesini aç (Ctrl+P)",
             )
             .clicked()
@@ -3136,6 +3316,49 @@ fn draw_page_layout_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState
                 state.open_print_dialog();
             }
         });
+
+        let active_pr = state.wb.sheets[s_idx]
+            .filter
+            .physical_row(state.selection.anchor.row)
+            .unwrap_or(state.selection.anchor.row) as u32;
+        let active_col_u32 = state.selection.anchor.col as u32;
+        let has_break_here = state.wb.sheets[s_idx].manual_row_breaks.contains(&active_pr)
+            || state.wb.sheets[s_idx].manual_col_breaks.contains(&active_col_u32);
+        if big_btn(
+            ui,
+            pal,
+            Icon::InsertRow,
+            "Sayfa Sonu",
+            "Ekle / Kaldır",
+            has_break_here,
+            false,
+            true,
+            "Aktif hücrede manuel yatay/dikey sayfa sonu ekle veya kaldır",
+        )
+        .clicked()
+        {
+            state.toggle_manual_page_break_at_active_cell();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::PrintHtml,
+            "Sayfa Sonu",
+            "Önizleme",
+            state.page_break_preview,
+            false,
+            true,
+            "Yazdırma alanı ve manuel sayfa sonlarını ızgara üzerinde canlı görüntüle",
+        )
+        .clicked()
+        {
+            state.page_break_preview = !state.page_break_preview;
+            state.status_message = if state.page_break_preview {
+                "Sayfa Sonu Önizleme açıldı".to_string()
+            } else {
+                "Normal görünüm".to_string()
+            };
+        }
     });
 
     ribbon_group(ui, pal, "Sayfa Seçenekleri", |ui| {
@@ -3795,6 +4018,21 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
 
     // 4. Analiz & Tahmin
     ribbon_group(ui, pal, "Analiz & Tahmin", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::PivotTable,
+            "Pivot Alan",
+            "Listesi",
+            state.pivot_panel_open,
+            false,
+            true,
+            "Canlı etkileşimli Pivot Alan Listesi yan panelini aç / kapat",
+        )
+        .clicked()
+        {
+            state.open_or_toggle_pivot_panel();
+        }
         if big_btn(
             ui,
             pal,

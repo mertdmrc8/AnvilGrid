@@ -433,6 +433,47 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
     if spec.source_sheet >= wb.sheets.len() {
         return Err("Kaynak sayfa bulunamadı".to_string());
     }
+    let src_name = wb.sheets[spec.source_sheet].name.clone();
+    let src_cols = wb.sheets[spec.source_sheet].col_count();
+    if spec.row_col >= src_cols || spec.val_col >= src_cols {
+        return Err("Seçilen sütun sayfa sınırları dışında".to_string());
+    }
+
+    let mut base_name = format!("Özet_{}", src_name);
+    if base_name.chars().count() > 28 {
+        base_name = base_name.chars().take(28).collect();
+    }
+    let mut final_name = base_name.clone();
+    let mut suffix = 2usize;
+    while wb.sheets.iter().any(|s| s.name == final_name) {
+        final_name = format!("{}_{}", base_name, suffix);
+        suffix += 1;
+    }
+
+    let new_idx = wb.sheets.len();
+    wb.sheets.push(Sheet::new(final_name));
+    rebuild_pivot_sheet(wb, new_idx, spec, None)?;
+    wb.active_sheet = new_idx;
+    wb.dirty = true;
+    Ok(new_idx)
+}
+
+/// Mevcut bir Özet Tablo (Pivot Table) sayfasını canlı olarak yeniden hesaplar (isteğe bağlı değer filtresiyle).
+pub fn rebuild_pivot_sheet(
+    wb: &mut Workbook,
+    target_sheet: usize,
+    spec: &PivotSpec,
+    filter: Option<(usize, &str)>,
+) -> Result<(), String> {
+    if spec.source_sheet >= wb.sheets.len() {
+        return Err("Kaynak sayfa bulunamadı".to_string());
+    }
+    if target_sheet >= wb.sheets.len() {
+        return Err("Hedef özet sayfası bulunamadı".to_string());
+    }
+    if spec.source_sheet == target_sheet {
+        return Err("Kaynak ve hedef sayfa aynı olamaz".to_string());
+    }
     let src = &wb.sheets[spec.source_sheet];
     if spec.row_col >= src.col_count() || spec.val_col >= src.col_count() {
         return Err("Seçilen sütun sayfa sınırları dışında".to_string());
@@ -465,8 +506,18 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
 
     let mut rk_buf = String::with_capacity(48);
     let mut ck_buf = String::with_capacity(48);
+    let mut fk_buf = String::with_capacity(48);
 
-    // Filtre aktifse yalnızca görünür veri satırlarını özetle (MS Excel uyumlu!)
+    let active_filter = filter.and_then(|(fc, fv)| {
+        let trimmed = fv.trim();
+        if fc < src.col_count() && !trimmed.is_empty() && trimmed != "(Tümü)" {
+            Some((fc, trimmed))
+        } else {
+            None
+        }
+    });
+
+    // Filtre aktifse yalnızca görünür veri satırlarını özetle
     let vis_count = src.filter.visible_row_count(src.row_count);
     for vr in 0..vis_count {
         let Some(pr) = src.filter.physical_row(vr) else {
@@ -474,6 +525,17 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
         };
         if pr < start_row {
             continue;
+        }
+        if let Some((fc, expected)) = active_filter {
+            src.format_cell_into(pr, fc, &wb.string_pool, &wb.style_table, &mut fk_buf);
+            let fval = if fk_buf.trim().is_empty() {
+                "(Boş)"
+            } else {
+                fk_buf.trim()
+            };
+            if !fval.eq_ignore_ascii_case(expected) && fval != expected {
+                continue;
+            }
         }
         src.format_cell_into(pr, spec.row_col, &wb.string_pool, &wb.style_table, &mut rk_buf);
         let rk = if rk_buf.trim().is_empty() {
@@ -504,17 +566,6 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
         row_totals.entry(rk).or_default().push(num);
         col_totals.entry(ck).or_default().push(num);
         grand_total.push(num);
-    }
-
-    let mut base_name = format!("Özet_{}", src.name);
-    if base_name.chars().count() > 28 {
-        base_name = base_name.chars().take(28).collect();
-    }
-    let mut final_name = base_name.clone();
-    let mut suffix = 2usize;
-    while wb.sheets.iter().any(|s| s.name == final_name) {
-        final_name = format!("{}_{}", base_name, suffix);
-        suffix += 1;
     }
 
     let hdr_style = wb.style_table.intern(CellStyle {
@@ -553,74 +604,73 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
         ..Default::default()
     });
 
-    let new_idx = wb.sheets.len();
-    wb.sheets.push(Sheet::new(final_name));
+    let target_name = wb.sheets[target_sheet].name.clone();
+    wb.sheets[target_sheet] = Sheet::new(target_name);
     let has_col_group = spec.col_col.is_some();
     let col_list: Vec<String> = col_keys.into_iter().collect();
     let row_list: Vec<String> = row_keys.into_iter().collect();
 
     // Başlık satırı
-    wb.sheets[new_idx].set_cell_raw(0, 0, CellValue::Text(row_hdr), &mut wb.string_pool);
-    wb.sheets[new_idx].set_style_id(0, 0, hdr_style);
+    wb.sheets[target_sheet].set_cell_raw(0, 0, CellValue::Text(row_hdr), &mut wb.string_pool);
+    wb.sheets[target_sheet].set_style_id(0, 0, hdr_style);
     for (ci, ck) in col_list.iter().enumerate() {
-        wb.sheets[new_idx].set_cell_raw(0, ci + 1, CellValue::Text(ck.clone()), &mut wb.string_pool);
-        wb.sheets[new_idx].set_style_id(0, ci + 1, hdr_style);
+        wb.sheets[target_sheet].set_cell_raw(0, ci + 1, CellValue::Text(ck.clone()), &mut wb.string_pool);
+        wb.sheets[target_sheet].set_style_id(0, ci + 1, hdr_style);
     }
     if has_col_group {
         let tc = col_list.len() + 1;
-        wb.sheets[new_idx].set_cell_raw(0, tc, CellValue::Text("Genel Toplam".into()), &mut wb.string_pool);
-        wb.sheets[new_idx].set_style_id(0, tc, hdr_style);
+        wb.sheets[target_sheet].set_cell_raw(0, tc, CellValue::Text("Genel Toplam".into()), &mut wb.string_pool);
+        wb.sheets[target_sheet].set_style_id(0, tc, hdr_style);
     }
 
     // Veri satırları
     for (ri, rk) in row_list.iter().enumerate() {
         let r = ri + 1;
-        wb.sheets[new_idx].set_cell_raw(r, 0, CellValue::Text(rk.clone()), &mut wb.string_pool);
+        wb.sheets[target_sheet].set_cell_raw(r, 0, CellValue::Text(rk.clone()), &mut wb.string_pool);
         for (ci, ck) in col_list.iter().enumerate() {
             let v = cells
                 .get(&(rk.clone(), ck.clone()))
                 .map(|a| a.finish(spec.agg))
                 .unwrap_or(0.0);
-            wb.sheets[new_idx].set_cell_raw(r, ci + 1, CellValue::Float(v), &mut wb.string_pool);
-            wb.sheets[new_idx].set_style_id(r, ci + 1, val_style);
+            wb.sheets[target_sheet].set_cell_raw(r, ci + 1, CellValue::Float(v), &mut wb.string_pool);
+            wb.sheets[target_sheet].set_style_id(r, ci + 1, val_style);
         }
         if has_col_group {
             let tc = col_list.len() + 1;
             let rt = row_totals.get(rk).map(|a| a.finish(spec.agg)).unwrap_or(0.0);
-            wb.sheets[new_idx].set_cell_raw(r, tc, CellValue::Float(rt), &mut wb.string_pool);
-            wb.sheets[new_idx].set_style_id(r, tc, total_style);
+            wb.sheets[target_sheet].set_cell_raw(r, tc, CellValue::Float(rt), &mut wb.string_pool);
+            wb.sheets[target_sheet].set_style_id(r, tc, total_style);
         }
     }
 
     // Genel Toplam satırı
     let gt_row = row_list.len() + 1;
-    wb.sheets[new_idx].set_cell_raw(gt_row, 0, CellValue::Text("Genel Toplam".into()), &mut wb.string_pool);
-    wb.sheets[new_idx].set_style_id(gt_row, 0, total_style);
+    wb.sheets[target_sheet].set_cell_raw(gt_row, 0, CellValue::Text("Genel Toplam".into()), &mut wb.string_pool);
+    wb.sheets[target_sheet].set_style_id(gt_row, 0, total_style);
     for (ci, ck) in col_list.iter().enumerate() {
         let ct = col_totals.get(ck).map(|a| a.finish(spec.agg)).unwrap_or(0.0);
-        wb.sheets[new_idx].set_cell_raw(gt_row, ci + 1, CellValue::Float(ct), &mut wb.string_pool);
-        wb.sheets[new_idx].set_style_id(gt_row, ci + 1, total_style);
+        wb.sheets[target_sheet].set_cell_raw(gt_row, ci + 1, CellValue::Float(ct), &mut wb.string_pool);
+        wb.sheets[target_sheet].set_style_id(gt_row, ci + 1, total_style);
     }
     if has_col_group {
         let tc = col_list.len() + 1;
-        wb.sheets[new_idx].set_cell_raw(
+        wb.sheets[target_sheet].set_cell_raw(
             gt_row,
             tc,
             CellValue::Float(grand_total.finish(spec.agg)),
             &mut wb.string_pool,
         );
-        wb.sheets[new_idx].set_style_id(gt_row, tc, total_style);
+        wb.sheets[target_sheet].set_style_id(gt_row, tc, total_style);
     }
 
-    wb.sheets[new_idx].freeze_rows = 1;
-    wb.sheets[new_idx].finalize_dimensions();
-    let cc = wb.sheets[new_idx].col_count();
+    wb.sheets[target_sheet].freeze_rows = 1;
+    wb.sheets[target_sheet].finalize_dimensions();
+    let cc = wb.sheets[target_sheet].col_count();
     for c in 0..cc {
-        wb.sheets[new_idx].auto_fit_col(c, &wb.string_pool, &wb.style_table);
+        wb.sheets[target_sheet].auto_fit_col(c, &wb.string_pool, &wb.style_table);
     }
-    wb.active_sheet = new_idx;
     wb.dirty = true;
-    Ok(new_idx)
+    Ok(())
 }
 
 // ======================= GRAFİK TANIMLARI =======================

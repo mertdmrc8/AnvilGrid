@@ -346,3 +346,109 @@ fn test_v6_structural_formula_ref_shifting_and_highlights() {
     let hl = extract_formula_ref_highlights("=TOPLA(A1:B3; $D$5) + Sayfa2!Z9");
     assert_eq!(hl, vec![(0, 0, 2, 1), (4, 3, 4, 3)]);
 }
+
+#[test]
+fn test_v880_dynamic_array_spill_formulas_and_collision() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Satislar");
+
+    // A1:C6 kaynak verisi
+    let data = [
+        ("Sehir", "Urun", 0i64),
+        ("İstanbul", "Eşarp", 300),
+        ("Ankara", "Şal", 150),
+        ("İstanbul", "Şal", 450),
+        ("İzmir", "Eşarp", 200),
+        ("Ankara", "Eşarp", 500),
+    ];
+    for (r, (city, prod, amt)) in data.iter().enumerate() {
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*city).into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Text((*prod).into()), &mut wb.string_pool);
+        if r == 0 {
+            wb.sheets[0].set_cell_raw(r, 2, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+        } else {
+            wb.sheets[0].set_cell_raw(r, 2, CellValue::Int(*amt), &mut wb.string_pool);
+        }
+    }
+    wb.sheets[0].finalize_dimensions();
+
+    // 1. SEQUENCE / SIRALI (2×3 matris: 10'dan başlayıp 5 artarak) -> E1:G2
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 4, "=SIRALI(2; 3; 10; 5)");
+    assert_eq!(num_val(&wb, 0, 0, 4), 10.0);
+    assert_eq!(num_val(&wb, 0, 0, 5), 15.0);
+    assert_eq!(num_val(&wb, 0, 0, 6), 20.0);
+    assert_eq!(num_val(&wb, 0, 1, 4), 25.0);
+    assert_eq!(num_val(&wb, 0, 1, 5), 30.0);
+    assert_eq!(num_val(&wb, 0, 1, 6), 35.0);
+    assert_eq!(wb.sheets[0].spill_region_for(0, 4), Some((0, 4, 1, 6)));
+    assert_eq!(wb.sheets[0].spill_region_for(1, 6), Some((0, 4, 1, 6)));
+
+    // 2. Küçülme temizliği: E1'i =SEQUENCE(1, 2, 1, 1) yapınca E2:G2 ve G1 temizlenmeli!
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 4, "=SEQUENCE(1, 2, 1, 1)");
+    assert_eq!(num_val(&wb, 0, 0, 4), 1.0);
+    assert_eq!(num_val(&wb, 0, 0, 5), 2.0);
+    assert_eq!(wb.sheets[0].get_cell(0, 6, &wb.string_pool), CellValue::Empty);
+    assert_eq!(wb.sheets[0].get_cell(1, 4, &wb.string_pool), CellValue::Empty);
+    assert_eq!(wb.sheets[0].spill_region_for(0, 4), Some((0, 4, 0, 5)));
+
+    // 3. UNIQUE / BENZERSİZ -> E4:E6 ("İstanbul", "Ankara", "İzmir")
+    FormulaEngine::set_formula_cell(&mut wb, 0, 3, 4, "=BENZERSİZ(A2:A6)");
+    assert_eq!(wb.sheets[0].get_cell(3, 4, &wb.string_pool), CellValue::Text("İstanbul".into()));
+    assert_eq!(wb.sheets[0].get_cell(4, 4, &wb.string_pool), CellValue::Text("Ankara".into()));
+    assert_eq!(wb.sheets[0].get_cell(5, 4, &wb.string_pool), CellValue::Text("İzmir".into()));
+    assert_eq!(wb.sheets[0].spill_region_for(4, 4), Some((3, 4, 5, 4)));
+
+    // 4. FILTER / FİLTRE (A2:C6 tablosunu C2:C6>=300 ile filtrele) -> H1:J3 (3 satır × 3 sütun)
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 7, "=FİLTRE(A2:C6; C2:C6>=300; \"Yok\")");
+    assert_eq!(wb.sheets[0].get_cell(0, 7, &wb.string_pool), CellValue::Text("İstanbul".into()));
+    assert_eq!(num_val(&wb, 0, 0, 9), 300.0);
+    assert_eq!(wb.sheets[0].get_cell(1, 7, &wb.string_pool), CellValue::Text("İstanbul".into()));
+    assert_eq!(num_val(&wb, 0, 1, 9), 450.0);
+    assert_eq!(wb.sheets[0].get_cell(2, 7, &wb.string_pool), CellValue::Text("Ankara".into()));
+    assert_eq!(num_val(&wb, 0, 2, 9), 500.0);
+    assert_eq!(wb.sheets[0].spill_region_for(0, 7), Some((0, 7, 2, 9)));
+
+    // 5. SORT / SIRALA (iç içe SORT(FILTER(...), 3, -1) -> tutara göre azalan!) -> H5:J7
+    FormulaEngine::set_formula_cell(&mut wb, 0, 4, 7, "=SIRALA(FİLTRE(A2:C6; C2:C6>=300); 3; -1)");
+    assert_eq!(num_val(&wb, 0, 4, 9), 500.0);
+    assert_eq!(num_val(&wb, 0, 5, 9), 450.0);
+    assert_eq!(num_val(&wb, 0, 6, 9), 300.0);
+
+    // 6. Çok sütunlu spill XLOOKUP / ÇAPRAZARA -> K1:L1 ("Şal", 150)
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 10, "=ÇAPRAZARA(\"Ankara\"; A2:A6; B2:C6; \"Yok\")");
+    assert_eq!(wb.sheets[0].get_cell(0, 10, &wb.string_pool), CellValue::Text("Şal".into()));
+    assert_eq!(num_val(&wb, 0, 0, 11), 150.0);
+    assert_eq!(wb.sheets[0].spill_region_for(0, 11), Some((0, 10, 0, 11)));
+
+    // 7. #SPILL! çakışma koruması: M2 hücresine kullanıcı verisi koy, M1'e =SEQUENCE(3, 1) yaz!
+    wb.sheets[0].set_cell_raw(1, 12, CellValue::Text("Engel".into()), &mut wb.string_pool);
+    let res = FormulaEngine::set_formula_cell(&mut wb, 0, 0, 12, "=SEQUENCE(3, 1)");
+    assert_eq!(res, CellValue::Error("#SPILL!".to_string()));
+    // Kullanıcı verisi kesinlikle ezilmemeli!
+    assert_eq!(wb.sheets[0].get_cell(1, 12, &wb.string_pool), CellValue::Text("Engel".into()));
+    assert_eq!(wb.sheets[0].get_cell(2, 12, &wb.string_pool), CellValue::Empty);
+
+    // 8. Engeli temizleyince M1 otomatik olarak #SPILL!'den kurtulup 1, 2, 3 taşmalı!
+    wb.sheets[0].set_cell_raw(1, 12, CellValue::Empty, &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 0, 1, 12);
+    assert_eq!(num_val(&wb, 0, 0, 12), 1.0);
+    assert_eq!(num_val(&wb, 0, 1, 12), 2.0);
+    assert_eq!(num_val(&wb, 0, 2, 12), 3.0);
+
+    // 9. Aktif taşma bölgesinin ortasına kullanıcı verisi yazılırsa #SPILL! vermeli ve diğer taşan hücreleri temizlemeli!
+    wb.sheets[0].set_cell_raw(1, 12, CellValue::Text("YeniEngel".into()), &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 0, 1, 12);
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 12, &wb.string_pool),
+        CellValue::Error("#SPILL!".to_string())
+    );
+    assert_eq!(wb.sheets[0].get_cell(1, 12, &wb.string_pool), CellValue::Text("YeniEngel".into()));
+    assert_eq!(wb.sheets[0].get_cell(2, 12, &wb.string_pool), CellValue::Empty);
+
+    // 10. Taşan aralıktan beslenen downstream formül (=SUM(E1:F1) -> 1 + 2 = 3)
+    FormulaEngine::set_formula_cell(&mut wb, 0, 2, 4, "=SUM(E1:F1)");
+    assert_eq!(num_val(&wb, 0, 2, 4), 3.0);
+    // E1'i =SEQUENCE(1, 2, 10, 5) yapınca E1:F1 = [10, 15] ve E3 = 25 olmalı!
+    FormulaEngine::set_formula_cell(&mut wb, 0, 0, 4, "=SEQUENCE(1, 2, 10, 5)");
+    assert_eq!(num_val(&wb, 0, 2, 4), 25.0);
+}

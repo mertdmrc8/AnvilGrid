@@ -367,7 +367,7 @@ pub fn build_excel_print_pages(
                 false,
                 Some(phys_rows.clone()),
             ),
-            _ => match ps.print_area {
+            _ => match sheet.effective_print_area() {
                 Some((r0, c0, r1, c1)) => (
                     r0,
                     c0.min(col_count - 1),
@@ -460,35 +460,80 @@ pub fn build_excel_print_pages(
             dyn_rpp
         };
 
+        let row_breaks: BTreeSet<usize> = if opts.scaling == ExcelPrintScaling::FitSheetOnePage {
+            BTreeSet::new()
+        } else {
+            sheet.manual_row_breaks.iter().map(|&r| r as usize).collect()
+        };
+
         let mut chunks: Vec<(Vec<usize>, bool)> = Vec::new();
-        if sheet_phys_rows.len() <= rpp {
+        if row_breaks.is_empty() && sheet_phys_rows.len() <= rpp {
             chunks.push((sheet_phys_rows, false));
         } else if opts.repeat_header_row && rpp >= 2 {
             let header_r = sheet_phys_rows[0];
-            chunks.push((sheet_phys_rows[..rpp].to_vec(), false));
-            let body_per_page = (rpp - 1).max(1);
-            let mut offset = rpp;
-            while offset < sheet_phys_rows.len() {
-                let end = (offset + body_per_page).min(sheet_phys_rows.len());
-                let mut page_rows = Vec::with_capacity(1 + (end - offset));
-                page_rows.push(header_r);
-                page_rows.extend_from_slice(&sheet_phys_rows[offset..end]);
-                chunks.push((page_rows, true));
-                offset = end;
+            let mut cur: Vec<usize> = Vec::new();
+            let mut is_first_page = true;
+            for (idx, &pr) in sheet_phys_rows.iter().enumerate() {
+                let manual_break = idx > 0 && row_breaks.contains(&pr) && !cur.is_empty();
+                let limit_hit = cur.len() >= rpp;
+                if (manual_break || limit_hit) && !cur.is_empty() {
+                    chunks.push((std::mem::take(&mut cur), !is_first_page));
+                    is_first_page = false;
+                    if pr != header_r {
+                        cur.push(header_r);
+                    }
+                }
+                cur.push(pr);
+            }
+            if !cur.is_empty() {
+                chunks.push((cur, !is_first_page));
             }
         } else {
-            for chunk in sheet_phys_rows.chunks(rpp) {
-                chunks.push((chunk.to_vec(), false));
+            let mut cur: Vec<usize> = Vec::new();
+            for (idx, &pr) in sheet_phys_rows.iter().enumerate() {
+                let manual_break = idx > 0 && row_breaks.contains(&pr) && !cur.is_empty();
+                if (manual_break || cur.len() >= rpp) && !cur.is_empty() {
+                    chunks.push((std::mem::take(&mut cur), false));
+                }
+                cur.push(pr);
+            }
+            if !cur.is_empty() {
+                chunks.push((cur, false));
             }
         }
+
+        let col_breaks: BTreeSet<usize> = match opts.scaling {
+            ExcelPrintScaling::NoScaling => {
+                sheet.manual_col_breaks.iter().map(|&c| c as usize).collect()
+            }
+            ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => {
+                BTreeSet::new()
+            }
+        };
 
         let col_chunks: Vec<Vec<usize>> = match opts.scaling {
             ExcelPrintScaling::NoScaling => {
                 let cols_per_page = dyn_cpp;
-                if vis_cols.len() > cols_per_page {
-                    vis_cols.chunks(cols_per_page).map(|c| c.to_vec()).collect()
+                if col_breaks.is_empty() {
+                    if vis_cols.len() > cols_per_page {
+                        vis_cols.chunks(cols_per_page).map(|c| c.to_vec()).collect()
+                    } else {
+                        vec![vis_cols.clone()]
+                    }
                 } else {
-                    vec![vis_cols.clone()]
+                    let mut out_cols: Vec<Vec<usize>> = Vec::new();
+                    let mut cur: Vec<usize> = Vec::new();
+                    for (idx, &c) in vis_cols.iter().enumerate() {
+                        let manual_break = idx > 0 && col_breaks.contains(&c) && !cur.is_empty();
+                        if (manual_break || cur.len() >= cols_per_page) && !cur.is_empty() {
+                            out_cols.push(std::mem::take(&mut cur));
+                        }
+                        cur.push(c);
+                    }
+                    if !cur.is_empty() {
+                        out_cols.push(cur);
+                    }
+                    out_cols
                 }
             }
             ExcelPrintScaling::FitAllColumnsOnePage | ExcelPrintScaling::FitSheetOnePage => {

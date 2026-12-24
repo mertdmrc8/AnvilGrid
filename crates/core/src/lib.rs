@@ -23,9 +23,9 @@ pub use column::{
     parse_a1_ref, CellValue, ColumnData,
 };
 pub use features::{
-    create_pivot_sheet, flash_fill_column, format_as_table, infer_fill_value, ChartKind, ChartSpec,
-    CondFormatCache, CondFormatKind, CondFormatRule, CondFormatVisual, DataValidation, PivotAgg,
-    PivotSpec, SparklineKind, SparklineSpec, TablePreset, ValidationKind,
+    create_pivot_sheet, flash_fill_column, format_as_table, infer_fill_value, rebuild_pivot_sheet,
+    ChartKind, ChartSpec, CondFormatCache, CondFormatKind, CondFormatRule, CondFormatVisual,
+    DataValidation, PivotAgg, PivotSpec, SparklineKind, SparklineSpec, TablePreset, ValidationKind,
 };
 pub use filter::{
     extract_unique_values_cascading, ColumnFilterRule, FilterCondition, SheetFilter,

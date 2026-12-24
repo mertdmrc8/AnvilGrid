@@ -1089,14 +1089,79 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         }
     }
 
-    // 1.86. Sayfa Sonu Önizleme (Page Break Preview — mavi kesikli sınırlar + Sayfa 1 / Sayfa 2 filigranları)
+    // 1.86. Sayfa Sonu Önizleme (Yazdırma Alanı + Manuel Sayfa Sonları + Otomatik Kesikli Sınırlar)
     if state.page_break_preview {
+        let sheet_ref = state.wb.active_sheet();
         let pb_col = Color32::from_rgb(37, 99, 235);
+        let manual_pb_col = Color32::from_rgb(29, 78, 216);
         let wm_col = Color32::from_rgba_unmultiplied(37, 99, 235, 38);
         let page_cols = 8usize;
         let page_rows = 40usize;
+
+        // 1.86a. Özel Yazdırma Alanı (print_area) vurgusu + dış alan karartma
+        if let Some((pa_r0, pa_c0, pa_r1, pa_c1)) = sheet_ref.effective_print_area() {
+            let mut ax0: Option<f32> = None;
+            let mut ax1: Option<f32> = None;
+            for &(c, sx, cw) in &visible_cols {
+                if c >= pa_c0 && c <= pa_c1 {
+                    ax0 = Some(ax0.map_or(sx, |m| m.min(sx)));
+                    ax1 = Some(ax1.map_or(sx + cw, |m| m.max(sx + cw)));
+                }
+            }
+            let mut ay0: Option<f32> = None;
+            let mut ay1: Option<f32> = None;
+            for &(vr, sy, rh) in &visible_rows_layout {
+                if let Some(pr) = sheet_ref.filter.physical_row(vr) {
+                    if pr >= pa_r0 && pr <= pa_r1 {
+                        ay0 = Some(ay0.map_or(sy, |m| m.min(sy)));
+                        ay1 = Some(ay1.map_or(sy + rh, |m| m.max(sy + rh)));
+                    }
+                }
+            }
+            let dim = Color32::from_rgba_unmultiplied(15, 23, 42, if pal.dark { 96 } else { 42 });
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (ax0, ax1, ay0, ay1) {
+                let pa_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                if y0 > cells_rect.min.y {
+                    cell_painter.rect_filled(
+                        Rect::from_min_max(cells_rect.min, Pos2::new(cells_rect.max.x, y0)),
+                        0.0,
+                        dim,
+                    );
+                }
+                if y1 < cells_rect.max.y {
+                    cell_painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(cells_rect.min.x, y1), cells_rect.max),
+                        0.0,
+                        dim,
+                    );
+                }
+                if x0 > cells_rect.min.x {
+                    cell_painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(cells_rect.min.x, y0), Pos2::new(x0, y1)),
+                        0.0,
+                        dim,
+                    );
+                }
+                if x1 < cells_rect.max.x {
+                    cell_painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(x1, y0), Pos2::new(cells_rect.max.x, y1)),
+                        0.0,
+                        dim,
+                    );
+                }
+                cell_painter.rect_stroke(
+                    pa_rect,
+                    0.0,
+                    Stroke::new(2.2_f32, Color32::from_rgb(79, 70, 229)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
+        // 1.86b. Otomatik kesikli sayfa sonları + filigranlar
         for &(c, sx, cw) in &visible_cols {
-            if c > 0 && c % page_cols == 0 {
+            let is_manual_col = sheet_ref.manual_col_breaks.contains(&(c as u32));
+            if c > 0 && c % page_cols == 0 && !is_manual_col {
                 let mut y = cells_rect.min.y;
                 while y < cells_rect.max.y {
                     cell_painter.line_segment(
@@ -1105,6 +1170,12 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     );
                     y += 12.0;
                 }
+            }
+            if is_manual_col {
+                cell_painter.line_segment(
+                    [Pos2::new(sx, cells_rect.min.y), Pos2::new(sx, cells_rect.max.y)],
+                    Stroke::new(2.6_f32, manual_pb_col),
+                );
             }
             if c % page_cols == 0 {
                 let px_mid = sx + (cw * 3.0).min(cells_rect.width() * 0.4);
@@ -1123,7 +1194,14 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             }
         }
         for &(vr, sy, _rh) in &visible_rows_layout {
-            if vr > 0 && vr % page_rows == 0 {
+            let pr = sheet_ref.filter.physical_row(vr).unwrap_or(vr);
+            let is_manual_row = sheet_ref.manual_row_breaks.contains(&(pr as u32));
+            if is_manual_row {
+                cell_painter.line_segment(
+                    [Pos2::new(cells_rect.min.x, sy), Pos2::new(cells_rect.max.x, sy)],
+                    Stroke::new(2.6_f32, manual_pb_col),
+                );
+            } else if vr > 0 && vr % page_rows == 0 {
                 let mut x = cells_rect.min.x;
                 while x < cells_rect.max.x {
                     cell_painter.line_segment(
@@ -1132,6 +1210,52 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     );
                     x += 12.0;
                 }
+            }
+        }
+    }
+
+    // 1.87. Dinamik Dizi Taşma (Spill) Bölgesi İnce Açık Mavi Çerçevesi
+    {
+        let sheet_ref = state.wb.active_sheet();
+        let anchor_pr = sheet_ref
+            .filter
+            .physical_row(state.selection.anchor.row)
+            .unwrap_or(state.selection.anchor.row);
+        if let Some((sr0, sc0, sr1, sc1)) =
+            sheet_ref.spill_region_for(anchor_pr, state.selection.anchor.col)
+        {
+            let mut sx0: Option<f32> = None;
+            let mut sx1: Option<f32> = None;
+            for &(c, sx, cw) in &visible_cols {
+                if c >= sc0 && c <= sc1 {
+                    sx0 = Some(sx0.map_or(sx, |m| m.min(sx)));
+                    sx1 = Some(sx1.map_or(sx + cw, |m| m.max(sx + cw)));
+                }
+            }
+            let mut sy0: Option<f32> = None;
+            let mut sy1: Option<f32> = None;
+            for &(vr, sy, rh) in &visible_rows_layout {
+                if let Some(pr) = sheet_ref.filter.physical_row(vr) {
+                    if pr >= sr0 && pr <= sr1 {
+                        sy0 = Some(sy0.map_or(sy, |m| m.min(sy)));
+                        sy1 = Some(sy1.map_or(sy + rh, |m| m.max(sy + rh)));
+                    }
+                }
+            }
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (sx0, sx1, sy0, sy1) {
+                let spill_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                let spill_blue = Color32::from_rgb(56, 152, 236);
+                cell_painter.rect_filled(
+                    spill_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(56, 152, 236, 14),
+                );
+                cell_painter.rect_stroke(
+                    spill_rect,
+                    0.0,
+                    Stroke::new(1.8_f32, spill_blue),
+                    egui::StrokeKind::Inside,
+                );
             }
         }
     }

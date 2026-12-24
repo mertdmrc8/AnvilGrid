@@ -228,6 +228,9 @@ impl eframe::App for AnvilGridApp {
         // Alt Sayfa Sekmeleri + Durum Çubuğu
         status_bar::draw_bottom_bars(ctx, &mut self.state);
 
+        // Etkileşimli Pivot Alan Listesi Yan Paneli (CentralPanel'den önce!)
+        dialogs::draw_pivot_fields_panel(ctx, &mut self.state);
+
         // 64-bit Sanal Elektronik Tablo Izgarası (+ Bölünmüş Görünüm / Split View desteği!)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -393,6 +396,7 @@ mod ui_smoke_tests {
             }
             ribbon::draw_top_chrome(ctx, state);
             status_bar::draw_bottom_bars(ctx, state);
+            dialogs::draw_pivot_fields_panel(ctx, state);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
@@ -1259,7 +1263,8 @@ mod ui_smoke_tests {
                     RibbonPopup::BorderMenu(pos)
                     | RibbonPopup::FillColor(pos)
                     | RibbonPopup::FontColor(pos)
-                    | RibbonPopup::FontPicker(pos) => pos,
+                    | RibbonPopup::FontPicker(pos)
+                    | RibbonPopup::CellStyles(pos) => pos,
                 };
                 // Başlığın hemen altındaki ilk seçenek/renk kutusuna tıkla
                 click_at(&ctx, &mut state, Pos2::new(anchor.x + 22.0, anchor.y + 42.0));
@@ -3626,5 +3631,177 @@ mod ui_smoke_tests {
         });
         state.selected_floating_obj = Some(state::FloatingObjId::Chart(0));
         run_frame(&ctx, &mut state, vec![]);
+    }
+
+    #[test]
+    fn test_v880_spill_pivot_panel_cell_styles_custom_numfmt_and_print_area() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Kaynak veri tablosu (A1:C5)
+        let rows = [
+            ("Sehir", "Kategori", 0i64),
+            ("İstanbul", "Eşarp", 400),
+            ("Ankara", "Şal", 250),
+            ("İstanbul", "Şal", 350),
+            ("İzmir", "Eşarp", 150),
+        ];
+        for (r, (city, cat, val)) in rows.iter().enumerate() {
+            state.wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*city).into()), &mut state.wb.string_pool);
+            state.wb.sheets[0].set_cell_raw(r, 1, CellValue::Text((*cat).into()), &mut state.wb.string_pool);
+            if r == 0 {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+            } else {
+                state.wb.sheets[0].set_cell_raw(r, 2, CellValue::Int(*val), &mut state.wb.string_pool);
+            }
+        }
+        state.wb.sheets[0].finalize_dimensions();
+
+        // 2. Dinamik Dizi Spill Formülleri: FILTER, UNIQUE, SORT, SEQUENCE, XLOOKUP + #SPILL!
+        state.selection.set_single(0, 4); // E1
+        state.editing = true;
+        state.edit_buffer = "=SIRALA(FİLTRE(A2:C5; C2:C5>=250); 3; -1)".to_string();
+        state.commit_edit();
+        assert_eq!(state.wb.sheets[0].get_cell(0, 6, &state.wb.string_pool), CellValue::Int(400));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 6, &state.wb.string_pool), CellValue::Int(350));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 6, &state.wb.string_pool), CellValue::Int(250));
+        assert_eq!(state.wb.sheets[0].spill_region_for(1, 5), Some((0, 4, 2, 6)));
+
+        // Spill bölgesi seçiliyken mavi çerçeve çizimi çökmeden çalışmalı
+        state.selection.set_single(1, 5);
+        run_frame(&ctx, &mut state, vec![]);
+
+        // #SPILL! çakışma testi: I2 dolu -> I1'e =SEQUENCE(3, 1) yazınca #SPILL! ve I2 korunmalı
+        state.wb.sheets[0].set_cell_raw(1, 8, CellValue::Text("Sabit".into()), &mut state.wb.string_pool);
+        state.selection.set_single(0, 8);
+        state.editing = true;
+        state.edit_buffer = "=SEQUENCE(3, 1)".to_string();
+        state.commit_edit();
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 8, &state.wb.string_pool),
+            CellValue::Error("#SPILL!".to_string())
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(1, 8, &state.wb.string_pool),
+            CellValue::Text("Sabit".into())
+        );
+        // Engeli temizleyince I1..I3 otomatik 1, 2, 3 dolmalı
+        state.selection.set_single(1, 8);
+        state.clear_selected_cells();
+        assert_eq!(state.wb.sheets[0].get_cell(0, 8, &state.wb.string_pool), CellValue::Int(1));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 8, &state.wb.string_pool), CellValue::Int(2));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 8, &state.wb.string_pool), CellValue::Int(3));
+
+        // 3. Adlandırılmış Hücre Stilleri Galerisi (12 stil + Undo + RibbonPopup::CellStyles)
+        state.selection.set_single(0, 0);
+        state.active_ribbon_popup = Some(RibbonPopup::CellStyles(Pos2::new(620.0, 110.0)));
+        run_frame(&ctx, &mut state, vec![]);
+        state.active_ribbon_popup = None;
+        assert_eq!(AppState::named_cell_styles().len(), 12);
+        assert!(state.apply_named_cell_style("Toplam"));
+        let st_total = state.active_cell_style();
+        assert!(st_total.bold);
+        assert_eq!(st_total.borders.bottom, BorderLine::Double);
+        assert!(state.apply_named_cell_style("İyi"));
+        assert_eq!(state.active_cell_style().bg_color, Some(ColorRgb::new(198, 239, 206)));
+        state.perform_undo();
+        assert_eq!(state.active_cell_style().borders.bottom, BorderLine::Double);
+
+        // 4. Özel Sayı Biçimi Oluşturucu (canlı önizleme + 3-bölümlü muhasebe biçimi + uygula)
+        state.selection.set_single(1, 2); // C2 = 400
+        state.open_custom_numfmt_dialog();
+        assert!(state.custom_numfmt_dialog.open);
+        state.custom_numfmt_dialog.format_code = "#,##0;(#,##0);\"-\"".to_string();
+        run_frame(&ctx, &mut state, vec![]);
+        assert_eq!(anvilgrid_core::format_with_excel_pattern(-1234.0, "#,##0;(#,##0);\"-\""), "(1,234)");
+        assert_eq!(anvilgrid_core::format_with_excel_pattern(0.0, "#,##0;(#,##0);\"-\""), "-");
+        state.apply_custom_numfmt("#,##0.00 \"₺\"".to_string());
+        state.custom_numfmt_dialog.open = false;
+        assert_eq!(
+            state.active_cell_style().num_fmt,
+            anvilgrid_core::NumberFormat::Custom("#,##0.00 \"₺\"".to_string())
+        );
+        let mut fmt_buf = String::new();
+        state.wb.sheets[0].format_cell_into(1, 2, &state.wb.string_pool, &state.wb.style_table, &mut fmt_buf);
+        assert_eq!(fmt_buf, "400,00 ₺");
+
+        // 5. Etkileşimli Pivot Alan Listesi Yan Paneli + Canlı Yeniden Hesaplama + Filtre
+        state.wb.active_sheet = 0;
+        state.open_or_toggle_pivot_panel();
+        assert!(state.pivot_panel_open);
+        assert!(state.active_pivot.is_some());
+        run_frame(&ctx, &mut state, vec![]);
+        let p_tgt = state.active_pivot.as_ref().unwrap().target_sheet;
+        // Panelden Satır=A (Sehir), Değer=C (Tutar), Hesaplama=Toplam seç ve canlı hesapla!
+        if let Some(ref mut cfg) = state.active_pivot {
+            cfg.spec.row_col = 0;
+            cfg.spec.col_col = None;
+            cfg.spec.val_col = 2;
+            cfg.spec.agg = anvilgrid_core::PivotAgg::Sum;
+        }
+        assert!(state.recalculate_active_pivot().is_ok());
+        // İstanbul=750, Ankara=250, İzmir=150 -> Genel Toplam = 1150
+        let gt_row = state.wb.sheets[p_tgt].row_count - 1;
+        assert_eq!(
+            state.wb.sheets[p_tgt].get_cell(gt_row, 1, &state.wb.string_pool),
+            CellValue::Float(1150.0)
+        );
+        // Ortalama + Sütunlar=B (Kategori) + Filtre Kategori="Şal" uygula ve canlı yeniden hesapla!
+        if let Some(ref mut cfg) = state.active_pivot {
+            cfg.spec.agg = anvilgrid_core::PivotAgg::Average;
+            cfg.filter_col = Some(1);
+            cfg.filter_value = Some("Şal".to_string());
+        }
+        assert!(state.recalculate_active_pivot().is_ok());
+        run_frame(&ctx, &mut state, vec![]);
+        // Şal: Ankara=250, İstanbul=350 -> Ortalama Genel Toplam = 300.0
+        let gt_row2 = state.wb.sheets[p_tgt].row_count - 1;
+        assert_eq!(
+            state.wb.sheets[p_tgt].get_cell(gt_row2, 1, &state.wb.string_pool),
+            CellValue::Float(300.0)
+        );
+        state.open_or_toggle_pivot_panel();
+        assert!(!state.pivot_panel_open);
+
+        // 6. Yazdırma Alanı (print_area) & Manuel Sayfa Sonları + Ctrl+P Önizleme/PDF uyumu
+        state.wb.active_sheet = 0;
+        state.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        state.selection.focus = state::CellCoord { row: 3, col: 2 };
+        state.set_print_area_from_selection();
+        assert_eq!(state.wb.sheets[0].print_area, Some((0, 0, 3, 2)));
+        assert_eq!(state.wb.sheets[0].page_setup.print_area, Some((0, 0, 3, 2)));
+
+        // Manuel sayfa sonu ekle (C3 -> row=2, col=2)
+        state.selection.set_single(2, 2);
+        state.toggle_manual_page_break_at_active_cell();
+        assert_eq!(state.wb.sheets[0].manual_row_breaks, vec![2]);
+        assert_eq!(state.wb.sheets[0].manual_col_breaks, vec![2]);
+
+        // Sayfa Sonu Önizleme çizimi + Sayfa Düzeni şeridi
+        state.active_tab = RibbonTab::PageLayout;
+        state.page_break_preview = true;
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Ctrl+P Baskı Planı print_area (A1:C4 -> 4 satır) ve manuel sayfa sonuna (row=2) saygılı olmalı!
+        state.open_print_dialog();
+        state.print_dialog.scaling_idx = 0; // Ölçeklendirme Yok
+        state.print_dialog.repeat_header_row = false;
+        let pages = state.cached_print_pages();
+        // print_area 4 satır (0,1,2,3), manual_row_break=2 -> 2 satır grubu; 3 sütun (0,1,2), manual_col_break=2 -> 2 sütun grubu => 4 sayfa!
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[0].phys_rows, vec![0, 1]);
+        assert_eq!(pages[1].phys_rows, vec![2, 3]);
+        assert_eq!(pages[0].vis_cols, vec![0, 1]);
+        assert_eq!(pages[2].vis_cols, vec![2]);
+        run_frame(&ctx, &mut state, vec![]);
+        state.print_dialog.open = false;
+
+        // Manuel sayfa sonunu tekrar tıklayarak kaldır ve yazdırma alanını temizle
+        state.toggle_manual_page_break_at_active_cell();
+        assert!(state.wb.sheets[0].manual_row_breaks.is_empty());
+        assert!(state.wb.sheets[0].manual_col_breaks.is_empty());
+        state.clear_print_area();
+        assert_eq!(state.wb.sheets[0].print_area, None);
     }
 }
