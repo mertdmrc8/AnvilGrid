@@ -168,7 +168,7 @@ fn apply_cli_template(state: &mut AppState, slug: &str) {
 /// kapatmayı iptal edip "Kaydedilsin mi?" diyaloğunu açar.
 fn handle_close_request(ctx: &egui::Context, state: &mut AppState) {
     if ctx.input(|i| i.viewport().close_requested()) && !state.allow_close_confirmed {
-        if state.editing {
+        if state.editing || (state.formula_bar_focused && state.formula_bar_has_unsaved_text()) {
             state.commit_edit();
         }
         if state.settings.prompt_save_on_close && state.wb.has_unsaved_changes() {
@@ -191,10 +191,13 @@ impl eframe::App for AnvilGridApp {
         win_icon::sync_window_titlebar_theme(tb_bg, tb_txt, tb_brd, tb_dark);
         handle_close_request(ctx, &mut self.state);
 
-        // Global Ctrl+P: odak nerede olursa olsun Excel Yazdır (Print Preview) penceresini aç!
+        // Global Ctrl+P: odak nerede olursa olsun Yazdır (Print Preview) penceresini aç!
         if !self.state.print_dialog.open
             && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P))
         {
+            self.state.active_ribbon_popup = None;
+            self.state.filter_popup = None;
+            self.state.context_menu = None;
             self.state.open_print_dialog();
         }
         if self.state.print_dialog.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -232,10 +235,12 @@ impl eframe::App for AnvilGridApp {
                 draw_central_grid_or_split(ui, &mut self.state);
             });
 
-        // AutoFilter Açılır Penceresi, Şerit Seçicileri, Sağ Tık Menüleri, Canlı Grafikler ve Diyaloglar
-        ribbon::draw_ribbon_popups(ctx, &mut self.state);
-        filter_popup::draw_filter_popup(ctx, &mut self.state);
-        context_menu::draw_context_menu(ctx, &mut self.state);
+        // Modal pencere açıkken yüzen menülerin (Order::Foreground) modalın üstüne binmesini önle!
+        if !self.state.any_dialog_window_open() {
+            ribbon::draw_ribbon_popups(ctx, &mut self.state);
+            filter_popup::draw_filter_popup(ctx, &mut self.state);
+            context_menu::draw_context_menu(ctx, &mut self.state);
+        }
         charts::draw_charts_panel(ctx, &mut self.state);
         dialogs::draw_dialogs(ctx, &mut self.state);
 

@@ -1955,17 +1955,30 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
                     });
                     ui.add_space(4.0);
                     let fq = state.format_cells_dialog.font_search.trim().to_lowercase();
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                        for fname in &available_fonts {
-                            if !fq.is_empty() && !fname.to_lowercase().contains(&fq) {
-                                continue;
+                    let filtered_fonts: Vec<&String> = available_fonts
+                        .iter()
+                        .filter(|fname| fq.is_empty() || fname.to_lowercase().contains(&fq))
+                        .collect();
+                    let mut load_budget: usize = 4;
+                    egui::ScrollArea::vertical()
+                        .id_salt("fc_font_list_scroll")
+                        .max_height(124.0)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 24.0, filtered_fonts.len(), |ui, range| {
+                            for i in range {
+                                let fname = filtered_fonts[i];
+                                let sel = state.format_cells_dialog.draft.font_name == *fname;
+                                let is_sym = crate::fonts::SystemFontManager::is_symbol_font(fname);
+                                let fid = state.fonts.resolve_preview_font(fname, 13.0, &mut load_budget);
+                                let lbl_fid = if is_sym { crate::theme::regular_font(12.0) } else { fid };
+                                if ui
+                                    .selectable_label(sel, RichText::new(fname.as_str()).font(lbl_fid))
+                                    .clicked()
+                                {
+                                    state.format_cells_dialog.draft.font_name = fname.clone();
+                                }
                             }
-                            let sel = state.format_cells_dialog.draft.font_name == *fname;
-                            if ui.selectable_label(sel, fname).clicked() {
-                                state.format_cells_dialog.draft.font_name = fname.clone();
-                            }
-                        }
-                    });
+                        });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Yazı Rengi:");
@@ -2043,16 +2056,23 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
                 }
             }
 
-            // Canlı Önizleme Kutusu
+            // Canlı Önizleme Kutusu (gerçek seçili yazı tipi + kalın/italik/boyut ile)
             ui.add_space(8.0);
-            let draft = &state.format_cells_dialog.draft;
-            let preview_bg = draft
+            let draft_font_name = state.format_cells_dialog.draft.font_name.clone();
+            let draft_font_size = state.format_cells_dialog.draft.font_size;
+            let draft_bold = state.format_cells_dialog.draft.bold;
+            let draft_italic = state.format_cells_dialog.draft.italic;
+            let draft_underline = state.format_cells_dialog.draft.underline;
+            let draft_num_lbl = state.format_cells_dialog.draft.num_fmt.display_label();
+            let preview_bg = state
+                .format_cells_dialog
+                .draft
                 .bg_color
                 .map(|c| Color32::from_rgb(c.r, c.g, c.b))
                 .unwrap_or(pal.grid_bg);
-            let preview_fg = if let Some(fc) = draft.font_color {
+            let preview_fg = if let Some(fc) = state.format_cells_dialog.draft.font_color {
                 Color32::from_rgb(fc.r, fc.g, fc.b)
-            } else if let Some(bc) = draft.bg_color {
+            } else if let Some(bc) = state.format_cells_dialog.draft.bg_color {
                 let lum = 0.299 * bc.r as f32 + 0.587 * bc.g as f32 + 0.114 * bc.b as f32;
                 if lum > 140.0 {
                     Color32::from_rgb(24, 24, 24)
@@ -2062,6 +2082,12 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
             } else {
                 pal.text_primary
             };
+            let preview_fid = state.fonts.resolve_cell_font(
+                &draft_font_name,
+                draft_bold,
+                draft_italic,
+                (draft_font_size as f32 * 1.15).clamp(11.0, 22.0),
+            );
             egui::Frame::new()
                 .fill(preview_bg)
                 .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
@@ -2070,19 +2096,15 @@ fn draw_format_cells_dialog(ctx: &egui::Context, state: &mut AppState) {
                 .show(ui, |ui| {
                     ui.set_width(440.0);
                     let mut txt = RichText::new(format!(
-                        "Önizleme — {} {} pt | {}",
-                        draft.font_name,
-                        draft.font_size,
-                        draft.num_fmt.display_label()
+                        "AaBbÇçĞğİıÖöŞşÜü 1.250,00 — {} {} pt | {}",
+                        draft_font_name, draft_font_size, draft_num_lbl
                     ))
+                    .font(preview_fid)
                     .color(preview_fg);
-                    if draft.bold {
-                        txt = txt.font(bold_font(12.5));
-                    }
-                    if draft.italic {
+                    if draft_italic {
                         txt = txt.italics();
                     }
-                    if draft.underline {
+                    if draft_underline {
                         txt = txt.underline();
                     }
                     ui.label(txt);

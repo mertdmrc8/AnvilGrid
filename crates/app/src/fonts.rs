@@ -7,19 +7,22 @@
 //! - Yalnızca ekranda gerçekten kullanılan veya kullanıcının seçtiği fontlar anlık olarak
 //!   `egui::FontDefinitions` içine yüklenir.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use egui::{FontData, FontDefinitions, FontFamily, FontId};
+use egui::{FontData, FontDefinitions, FontFamily, FontId, Id};
 
-static FLUENT_ICONS_LOADED: AtomicBool = AtomicBool::new(false);
+const MAX_PREVIEW_FONTS: usize = 48;
 
-pub fn has_fluent_icons() -> bool {
-    FLUENT_ICONS_LOADED.load(Ordering::Relaxed)
+fn fluent_flag_id() -> Id {
+    Id::new("anvilgrid_fluent_icons_loaded")
+}
+
+pub fn has_fluent_icons(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(fluent_flag_id()).unwrap_or(false))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,13 +42,24 @@ impl FontVariantPaths {
                 .or(self.bold.as_ref())
                 .or(self.italic.as_ref())
                 .or(self.regular.as_ref()),
-            (true, false) => self.bold.as_ref().or(self.regular.as_ref()),
-            (false, true) => self.italic.as_ref().or(self.regular.as_ref()),
+            (true, false) => self
+                .bold
+                .as_ref()
+                .or(self.regular.as_ref())
+                .or(self.bold_italic.as_ref())
+                .or(self.italic.as_ref()),
+            (false, true) => self
+                .italic
+                .as_ref()
+                .or(self.regular.as_ref())
+                .or(self.bold_italic.as_ref())
+                .or(self.bold.as_ref()),
             (false, false) => self
                 .regular
                 .as_ref()
                 .or(self.bold.as_ref())
-                .or(self.italic.as_ref()),
+                .or(self.italic.as_ref())
+                .or(self.bold_italic.as_ref()),
         }
     }
 }
@@ -61,8 +75,16 @@ pub struct SystemFontManager {
     staged_keys: HashSet<String>,
     /// `ctx.set_fonts(...)` ile GPU atlasına gerçekten aktarılmış, güvenle çizilebilir anahtarlar.
     uploaded_keys: HashSet<String>,
+    /// `ab_glyph`/`epaint` ile uyumsuz (CFF2/bozuk) veya okunamayan font anahtarları.
+    failed_keys: HashSet<String>,
+    /// Önizleme için yüklenen fontların RAM-sınırlı LRU sırası.
+    preview_lru: VecDeque<String>,
+    /// Hücrelerde aktif kullanılan font anahtarları (LRU tahliyesinden muaf).
+    cell_used_keys: HashSet<String>,
     /// Yeni font yüklendiğinde bir sonraki karede `ctx.set_fonts` çağrılması gerekir.
     needs_upload: bool,
+    /// Bütçe sınırı nedeniyle bir sonraki karede yüklenecek görünür önizleme satırı var.
+    pending_preview: bool,
 }
 
 impl SystemFontManager {
@@ -85,8 +107,9 @@ impl SystemFontManager {
         }
 
         let family_names: Vec<String> = families.keys().cloned().collect();
-        let font_defs = build_base_ui_fonts();
+        let (font_defs, loaded_icons) = build_base_ui_fonts();
 
+        ctx.data_mut(|d| d.insert_temp(fluent_flag_id(), loaded_icons));
         ctx.set_fonts(font_defs.clone());
         ctx.tessellation_options_mut(|opts| {
             opts.round_text_to_pixels = true;
@@ -102,7 +125,11 @@ impl SystemFontManager {
             font_defs,
             staged_keys: HashSet::new(),
             uploaded_keys: HashSet::new(),
+            failed_keys: HashSet::new(),
+            preview_lru: VecDeque::new(),
+            cell_used_keys: HashSet::new(),
             needs_upload: false,
+            pending_preview: false,
         }
     }
 
@@ -150,36 +177,8 @@ impl SystemFontManager {
             (false, false) => "r",
         };
         let key = format!("{}::{}", real_name, suffix);
-
-        if !self.staged_keys.contains(&key) {
-            if let Some(path) = self
-                .families
-                .get(&real_name)
-                .and_then(|v| v.pick(bold, italic))
-                .cloned()
-            {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    self.font_defs
-                        .font_data
-                        .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
-                    let fam = self
-                        .font_defs
-                        .families
-                        .entry(FontFamily::Name(key.clone().into()))
-                        .or_default();
-                    fam.clear();
-                    fam.push(key.clone());
-                    if self.font_defs.font_data.contains_key("ui_regular") {
-                        fam.push("ui_regular".to_owned());
-                    }
-                    if self.font_defs.font_data.contains_key("ui_symbol") {
-                        fam.push("ui_symbol".to_owned());
-                    }
-                    self.staged_keys.insert(key.clone());
-                    self.needs_upload = true;
-                }
-            }
-        }
+        self.cell_used_keys.insert(key.clone());
+        self.stage_font_key(&real_name, bold, italic, &key);
 
         // `ctx.set_fonts` henüz bu fontu GPU atlasına aktarmadıysa aynı karede panic olmaması için
         // güvenli yerleşik fontla çiz; `flush_if_dirty` hemen bir sonraki karede gerçek fontu boyar!
@@ -192,18 +191,192 @@ impl SystemFontManager {
         }
     }
 
+    /// Diskten okunan font baytlarını `ab_glyph`/`epaint` güvenliği için doğrulayarak `font_defs`'e ekler.
+    fn stage_font_key(&mut self, real_name: &str, bold: bool, italic: bool, key: &str) -> bool {
+        if self.staged_keys.contains(key) || self.failed_keys.contains(key) {
+            return false;
+        }
+        let Some(path) = self
+            .families
+            .get(real_name)
+            .and_then(|v| v.pick(bold, italic))
+            .cloned()
+        else {
+            self.failed_keys.insert(key.to_string());
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.failed_keys.insert(key.to_string());
+            return false;
+        };
+        if !validate_sfnt_for_ab_glyph(&bytes) {
+            self.failed_keys.insert(key.to_string());
+            return false;
+        }
+        self.font_defs
+            .font_data
+            .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
+        let fam = self
+            .font_defs
+            .families
+            .entry(FontFamily::Name(key.to_string().into()))
+            .or_default();
+        fam.clear();
+        fam.push(key.to_string());
+        if self.font_defs.font_data.contains_key("ui_regular") {
+            fam.push("ui_regular".to_owned());
+        }
+        if self.font_defs.font_data.contains_key("ui_symbol") {
+            fam.push("ui_symbol".to_owned());
+        }
+        self.staged_keys.insert(key.to_string());
+        self.needs_upload = true;
+        true
+    }
+
+    /// Font seçici önizlemeleri için kare başına en fazla `budget` yeni font yükler
+    /// (sıfır donma, CFF2/bozuk font panik korumalı, sınırlı RAM LRU önbellekli).
+    pub fn resolve_preview_font(
+        &mut self,
+        family_name: &str,
+        size: f32,
+        budget: &mut usize,
+    ) -> FontId {
+        let sz = size.round().clamp(8.0, 72.0);
+        if family_name.is_empty() || family_name.eq_ignore_ascii_case("Segoe UI") {
+            return FontId::new(sz, FontFamily::Proportional);
+        }
+        let matched = if self.families.contains_key(family_name) {
+            Some(family_name.to_string())
+        } else {
+            let low = family_name.to_lowercase();
+            self.families
+                .keys()
+                .find(|k| k.to_lowercase() == low)
+                .cloned()
+        };
+        let Some(real_name) = matched else {
+            return FontId::new(sz, FontFamily::Proportional);
+        };
+        let key = format!("{}::r", real_name);
+        if self.uploaded_keys.contains(&key) {
+            if let Some(pos) = self.preview_lru.iter().position(|k| k == &key) {
+                self.preview_lru.remove(pos);
+            }
+            self.preview_lru.push_back(key.clone());
+            return FontId::new(sz, FontFamily::Name(key.into()));
+        }
+        if self.failed_keys.contains(&key) {
+            return FontId::new(sz, FontFamily::Proportional);
+        }
+        if !self.staged_keys.contains(&key) {
+            if *budget > 0 {
+                if self.stage_font_key(&real_name, false, false, &key) {
+                    *budget -= 1;
+                    self.preview_lru.push_back(key);
+                    self.evict_excess_preview_fonts();
+                }
+            } else {
+                self.pending_preview = true;
+            }
+        }
+        FontId::new(sz, FontFamily::Proportional)
+    }
+
+    fn evict_excess_preview_fonts(&mut self) {
+        while self.preview_lru.len() > MAX_PREVIEW_FONTS {
+            let Some(old) = self.preview_lru.pop_front() else {
+                break;
+            };
+            if self.cell_used_keys.contains(&old) {
+                continue;
+            }
+            self.font_defs.font_data.remove(&old);
+            self.font_defs.families.remove(&FontFamily::Name(old.clone().into()));
+            self.staged_keys.remove(&old);
+            self.uploaded_keys.remove(&old);
+            self.needs_upload = true;
+        }
+    }
+
+    /// Sembol/dingbat fontlarının adının okunaksız simgelere dönüşmemesi için tespit.
+    pub fn is_symbol_font(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        low.contains("wingding")
+            || low.contains("webding")
+            || low.contains("marlett")
+            || low.contains("mdl2")
+            || low.contains("fluent icons")
+            || low.contains("emoji")
+            || low == "symbol"
+            || low.contains("bookshelf symbol")
+            || low.contains("mt extra")
+    }
+
     /// Yeni lazy-load font yüklendiyse kare sonunda `egui::Context`'e tek seferde aktarır.
     pub fn flush_if_dirty(&mut self, ctx: &egui::Context) {
         if self.needs_upload {
             ctx.set_fonts(self.font_defs.clone());
-            self.uploaded_keys.extend(self.staged_keys.iter().cloned());
+            self.uploaded_keys = self.staged_keys.clone();
             self.needs_upload = false;
+            self.pending_preview = false;
+            ctx.request_repaint();
+        } else if self.pending_preview {
+            self.pending_preview = false;
             ctx.request_repaint();
         }
     }
 }
 
-fn build_base_ui_fonts() -> FontDefinitions {
+fn validate_sfnt_for_ab_glyph(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let sfnt = &bytes[0..4];
+    if sfnt != b"\x00\x01\x00\x00" && sfnt != b"OTTO" && sfnt != b"true" {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if num_tables == 0 || num_tables > 256 || 12 + num_tables * 16 > bytes.len() {
+        return false;
+    }
+    let (mut has_head, mut has_maxp, mut has_hhea, mut has_hmtx, mut has_cmap) =
+        (false, false, false, false, false);
+    let (mut has_glyf, mut has_loca, mut has_cff, mut has_cff2) = (false, false, false, false);
+    for i in 0..num_tables {
+        let base = 12 + i * 16;
+        let tag = &bytes[base..base + 4];
+        let off = u32::from_be_bytes([bytes[base + 8], bytes[base + 9], bytes[base + 10], bytes[base + 11]]) as usize;
+        let len = u32::from_be_bytes([bytes[base + 12], bytes[base + 13], bytes[base + 14], bytes[base + 15]]) as usize;
+        if off.checked_add(len).map(|e| e > bytes.len()).unwrap_or(true) {
+            return false;
+        }
+        match tag {
+            b"head" => {
+                if len < 54 {
+                    return false;
+                }
+                let upem = u16::from_be_bytes([bytes[off + 18], bytes[off + 19]]);
+                if !(16..=16384).contains(&upem) {
+                    return false;
+                }
+                has_head = true;
+            }
+            b"maxp" => has_maxp = true,
+            b"hhea" => has_hhea = true,
+            b"hmtx" => has_hmtx = true,
+            b"cmap" => has_cmap = true,
+            b"glyf" => has_glyf = true,
+            b"loca" => has_loca = true,
+            b"CFF " => has_cff = true,
+            b"CFF2" => has_cff2 = true,
+            _ => {}
+        }
+    }
+    !has_cff2 && has_head && has_maxp && has_hhea && has_hmtx && has_cmap && ((has_glyf && has_loca) || has_cff)
+}
+
+fn build_base_ui_fonts() -> (FontDefinitions, bool) {
     let mut fonts = FontDefinitions::empty();
 
     for path in [
@@ -284,6 +457,17 @@ fn build_base_ui_fonts() -> FontDefinitions {
         }
     }
 
+    if !fonts.families.contains_key(&FontFamily::Name("semibold".into())) {
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("semibold".into()), fallback);
+    }
+
     // Windows 11 Segoe Fluent Icons (yedek: Windows 10 Segoe MDL2 Assets)
     let mut loaded_icons = false;
     for path in [
@@ -304,9 +488,8 @@ fn build_base_ui_fonts() -> FontDefinitions {
             }
         }
     }
-    FLUENT_ICONS_LOADED.store(loaded_icons, Ordering::Relaxed);
 
-    fonts
+    (fonts, loaded_icons)
 }
 
 fn scan_dir_fonts(

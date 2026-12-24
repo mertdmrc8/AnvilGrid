@@ -17,6 +17,9 @@ impl ColorRgb {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let clean = hex.trim().trim_start_matches('#');
+        if !clean.is_ascii() {
+            return None;
+        }
         let slice = if clean.len() == 8 {
             &clean[2..8] // ARGB -> RGB
         } else if clean.len() == 6 {

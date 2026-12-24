@@ -234,10 +234,27 @@ impl UndoAction {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UndoStack {
     undo: Vec<UndoAction>,
     redo: Vec<UndoAction>,
+    undo_revs: Vec<u64>,
+    redo_revs: Vec<u64>,
+    cur_rev: u64,
+    next_rev: u64,
+}
+
+impl Default for UndoStack {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_revs: Vec::new(),
+            redo_revs: Vec::new(),
+            cur_rev: 0,
+            next_rev: 1,
+        }
+    }
 }
 
 impl UndoStack {
@@ -297,10 +314,17 @@ impl UndoStack {
 
     pub fn push(&mut self, action: UndoAction) {
         self.redo.clear();
+        self.redo_revs.clear();
         if self.undo.len() >= MAX_UNDO_HISTORY {
             self.undo.remove(0);
+            if !self.undo_revs.is_empty() {
+                self.undo_revs.remove(0);
+            }
         }
         self.undo.push(action);
+        self.undo_revs.push(self.cur_rev);
+        self.cur_rev = self.next_rev;
+        self.next_rev = self.next_rev.wrapping_add(1).max(1);
     }
 
     /// En son `DeleteRows` veya `InsertRow` kaydının formül kaydırma sonrası durumunu günceller (Redo tutarlılığı).
@@ -328,8 +352,15 @@ impl UndoStack {
         !self.redo.is_empty()
     }
 
+    pub fn current_rev(&self) -> u64 {
+        self.cur_rev
+    }
+
     pub fn pop_undo(&mut self) -> Option<UndoAction> {
-        self.undo.pop()
+        let act = self.undo.pop()?;
+        self.redo_revs.push(self.cur_rev);
+        self.cur_rev = self.undo_revs.pop().unwrap_or(0);
+        Some(act)
     }
 
     pub fn push_redo(&mut self, action: UndoAction) {
@@ -337,7 +368,10 @@ impl UndoStack {
     }
 
     pub fn pop_redo(&mut self) -> Option<UndoAction> {
-        self.redo.pop()
+        let act = self.redo.pop()?;
+        self.undo_revs.push(self.cur_rev);
+        self.cur_rev = self.redo_revs.pop().unwrap_or(self.cur_rev);
+        Some(act)
     }
 
     pub fn push_undo_direct(&mut self, action: UndoAction) {
@@ -347,6 +381,10 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.undo_revs.clear();
+        self.redo_revs.clear();
+        self.cur_rev = 0;
+        self.next_rev = 1;
     }
 
     pub fn heap_bytes(&self) -> usize {

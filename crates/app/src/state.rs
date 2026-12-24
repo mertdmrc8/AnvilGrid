@@ -1317,6 +1317,56 @@ impl AppState {
         }
     }
 
+    /// Formül çubuğundaki metin aktif hücrenin mevcut değerinden gerçekten farklı mı?
+    pub fn formula_bar_has_unsaved_text(&self) -> bool {
+        let c = self.selection.anchor;
+        let sheet = self.wb.active_sheet();
+        let phys_row = sheet.filter.physical_row(c.row).unwrap_or(c.row);
+        let current = if let Some(formula) = sheet.formulas.get(&(phys_row as u32, c.col as u32)) {
+            anvilgrid_formula::format_formula_for_display(formula, self.turkish_formulas)
+        } else {
+            let mut buf = String::new();
+            sheet.format_cell_into(phys_row, c.col, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+            buf
+        };
+        self.edit_buffer != current
+    }
+
+    /// Yalnızca diyalog/modal pencereler (yüzen açılır menüler hariç) açıksa `true`.
+    pub fn any_dialog_window_open(&self) -> bool {
+        self.confirm_close_open
+            || self.confirm_delete_filtered_open
+            || self.print_dialog.open
+            || self.rename_sheet_modal.is_some()
+            || self.stats_modal_open
+            || self.update_modal_open
+            || self.fx_dialog_open
+            || self.find_dialog.open
+            || self.cond_fmt_dialog.open
+            || self.validation_dialog.open
+            || self.comment_dialog.open
+            || self.sort_dialog.open
+            || self.pivot_dialog.open
+            || self.chart_dialog.open
+            || self.command_palette_open
+            || self.name_manager_dialog.open
+            || self.row_height_dialog.open
+            || self.paste_special_open
+            || self.table_format_dialog.open
+            || self.hyperlink_dialog.open
+            || self.goal_seek_dialog.open
+            || self.error_audit_dialog.open
+            || self.delete_cells_dialog.open
+            || self.insert_cells_dialog.open
+            || self.format_cells_dialog.open
+            || self.protect_sheet_dialog.open
+            || self.autorecover_prompt.is_some()
+            || self.settings_open
+            || self.text_to_cols_dialog.open
+            || self.remove_dups_dialog.open
+            || self.col_summary_dialog.open
+    }
+
     /// Herhangi bir modal veya açılır pencere açıksa `true` döndürür (klavye/fare sızıntısını önler).
     pub fn any_modal_open(&self) -> bool {
         self.active_ribbon_popup.is_some()
@@ -3652,6 +3702,7 @@ impl AppState {
                         self.wb = wb;
                         self.wb.undo_stack.clear();
                         self.wb.mark_clean();
+                        self.image_tex_cache.clear();
                         self.scroll_x = 0.0;
                         self.scroll_y = 0.0;
                         self.selection = Selection::default();

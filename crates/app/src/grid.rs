@@ -2859,32 +2859,40 @@ fn handle_grid_keyboard(
         state.insert_quick_aggregate("SUM");
         return;
     }
+    // Türkçe-Q AltGr (Ctrl+Alt) metin girişlerinin Ctrl kısayollarını tetiklemesini önle!
+    let ctrl_only = ctrl && !alt;
     // Ctrl+B / Ctrl+I / Ctrl+U : Kalın / İtalik / Altı Çizili
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::B)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::B)) {
         let target = !state.active_cell_style().bold;
         state.apply_style_to_selection(|st| st.bold = target);
         return;
     }
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::I)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::I)) {
         let target = !state.active_cell_style().italic;
         state.apply_style_to_selection(|st| st.italic = target);
         return;
     }
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
         let target = !state.active_cell_style().underline;
         state.apply_style_to_selection(|st| st.underline = target);
         return;
     }
 
     // Ctrl+K : Hızlı Komut Paleti
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
         state.command_palette_open = true;
         state.command_palette_query.clear();
         return;
     }
 
     // Ctrl+, : AnvilGrid Seçenekleri (Ayarlar)
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::Comma)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::Comma)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
         state.settings_open = !state.settings_open;
         return;
     }
@@ -2898,39 +2906,42 @@ fn handle_grid_keyboard(
     }
 
     // Ctrl+E : Hızlı Doldurma (Flash Fill)
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::E)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::E)) {
         state.run_flash_fill();
         return;
     }
 
     // Ctrl+D (Aşağı Doldur) ve Ctrl+R (Sağa Doldur)
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::D)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::D)) {
         state.fill_down();
         return;
     }
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::R)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::R)) {
         state.fill_right();
         return;
     }
 
-    if ctrl && shift && ui.input(|i| i.key_pressed(egui::Key::L)) {
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::L)) {
         let s = state.wb.active_sheet;
         state.wb.toggle_autofilter(s);
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::O)) {
         state.request_open_file_dialog();
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::S)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::S)) {
         state.save_current_or_prompt(false);
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::P)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::P)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
         state.open_print_dialog();
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Z)) {
         if state.wb.undo() {
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
                 anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
@@ -2941,7 +2952,7 @@ fn handle_grid_keyboard(
         }
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::Y)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Y)) {
         if state.wb.redo() {
             if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
                 anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
@@ -2952,11 +2963,11 @@ fn handle_grid_keyboard(
         }
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::C)) {
         state.copy_selection_to_clipboard();
         return;
     }
-    if ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::X)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::X)) {
         state.cut_selection_to_clipboard();
         return;
     }
@@ -2971,21 +2982,27 @@ fn handle_grid_keyboard(
         state.paste_special_open = true;
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::V)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::V)) {
         state.paste_from_clipboard();
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::F)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::F)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
         state.find_dialog.open = true;
         state.find_dialog.replace_mode = false;
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::H)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::H)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
         state.find_dialog.open = true;
         state.find_dialog.replace_mode = true;
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::Minus)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Minus)) {
         if state.is_full_row_selection {
             state.delete_selected_rows();
         } else {
@@ -2993,7 +3010,7 @@ fn handle_grid_keyboard(
         }
         return;
     }
-    if ctrl && ui.input(|i| i.key_pressed(egui::Key::A)) {
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::A)) {
         state.is_full_row_selection = false;
         state.is_full_col_selection = false;
         state.selected_extra_rows.clear();

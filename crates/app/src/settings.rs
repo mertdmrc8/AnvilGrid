@@ -321,26 +321,39 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
     ui.add_space(10.0);
     section_heading(ui, pal, "Yeni Çalışma Kitabı Oluşturulurken");
 
-    // Varsayılan yazı tipi
+    // Varsayılan yazı tipi (her seçenek kendi gerçek yazı tipiyle önizlemeli!)
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Varsayılan yazı tipi:").font(regular_font(12.0)));
         let common_fonts = [
             "Segoe UI",
             "Calibri",
             "Aptos Narrow",
+            "Aptos",
             "Arial",
             "Consolas",
             "Times New Roman",
+            "Georgia",
             "Verdana",
             "Tahoma",
         ];
+        let mut budget = 10usize;
+        let sel_fid = state
+            .fonts
+            .resolve_preview_font(&state.settings.default_font_name, 13.0, &mut budget);
         egui::ComboBox::from_id_salt("settings_default_font")
-            .selected_text(&state.settings.default_font_name)
-            .width(170.0)
+            .selected_text(
+                egui::RichText::new(&state.settings.default_font_name).font(sel_fid),
+            )
+            .width(195.0)
             .show_ui(ui, |ui| {
                 for f in common_fonts {
+                    let fid = state.fonts.resolve_preview_font(f, 13.5, &mut budget);
                     if ui
-                        .selectable_value(&mut state.settings.default_font_name, f.to_string(), f)
+                        .selectable_value(
+                            &mut state.settings.default_font_name,
+                            f.to_string(),
+                            egui::RichText::new(format!("{}  (AaBb)", f)).font(fid),
+                        )
                         .changed()
                     {
                         changed = true;
@@ -366,6 +379,39 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
                 }
             });
     });
+
+    // Canlı varsayılan yazı tipi önizleme kartı
+    ui.add_space(6.0);
+    let mut prev_budget = 2usize;
+    let prev_px = (state.settings.default_font_size as f32 * 1.2).clamp(11.0, 22.0);
+    let prev_fid = state.fonts.resolve_preview_font(
+        &state.settings.default_font_name,
+        prev_px,
+        &mut prev_budget,
+    );
+    egui::Frame::new()
+        .fill(pal.grid_bg)
+        .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Canlı Önizleme — {} ({} pt)",
+                    state.settings.default_font_name, state.settings.default_font_size
+                ))
+                .font(regular_font(10.0))
+                .color(pal.text_muted),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "AaBbCcÇçĞğİıÖöŞşÜü — Bütçe Toplamı: 125.450,00 ₺",
+                )
+                .font(prev_fid)
+                .color(pal.text_primary),
+            );
+        });
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -613,8 +659,8 @@ fn draw_about_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool
     );
     ui.label(
         egui::RichText::new(
-            "Anvil Launcher ekosisteminin saf Rust (egui / glow) tabanlı, ultra düşük RAM tüketimli, \
-             MS Excel 365 uyumlu elektronik tablo uygulaması.",
+            "Anvil Forge ekosisteminin saf Rust (egui / glow) tabanlı, ultra düşük RAM tüketimli, \
+             modern OOXML (.xlsx) uyumlu elektronik tablo uygulaması.",
         )
         .font(regular_font(11.5))
         .color(pal.text_muted),

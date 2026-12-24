@@ -1725,7 +1725,7 @@ fn eval_find_search(args: &[Expr], ctx: &EvalCtx<'_>, case_sensitive: bool) -> V
         .get(2)
         .and_then(|e| eval_expr(e, ctx).as_num().ok())
         .unwrap_or(1.0);
-    if start_1 < 1.0 {
+    if !start_1.is_finite() || start_1 < 1.0 {
         return Val::Error("#VALUE!".to_string());
     }
     let skip = (start_1.floor() as usize) - 1;
@@ -1734,11 +1734,20 @@ fn eval_find_search(args: &[Expr], ctx: &EvalCtx<'_>, case_sensitive: bool) -> V
         return Val::Error("#VALUE!".to_string());
     }
     let tail: String = hay_chars[skip..].iter().collect();
+    let fold_tr = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                'İ' => 'i',
+                'I' => 'ı',
+                _ => c.to_lowercase().next().unwrap_or(c),
+            })
+            .collect()
+    };
     let found = if case_sensitive {
         tail.find(&needle).map(|b| tail[..b].chars().count())
     } else {
-        let low_t = tail.to_lowercase();
-        let low_n = needle.to_lowercase();
+        let low_t = fold_tr(&tail);
+        let low_n = fold_tr(&needle);
         low_t.find(&low_n).map(|b| low_t[..b].chars().count())
     };
     match found {

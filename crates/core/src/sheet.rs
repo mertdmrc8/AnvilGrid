@@ -1010,7 +1010,7 @@ impl Workbook {
     /// Çalışma kitabını kaydedilmiş/temiz olarak işaretler.
     pub fn mark_clean(&mut self) {
         self.dirty = false;
-        self.clean_undo_len = Some(self.undo_stack.undo_len());
+        self.clean_undo_len = Some(self.undo_stack.current_rev() as usize);
     }
 
     /// Gerçekten kaydedilmemiş anlamlı bir değişiklik olup olmadığını döndürür.
@@ -1919,7 +1919,7 @@ impl Workbook {
         }
         self.undo_stack.push_redo(action);
         self.bump_formula_version();
-        self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
+        self.dirty = self.clean_undo_len != Some(self.undo_stack.current_rev() as usize);
         true
     }
 
@@ -2023,7 +2023,7 @@ impl Workbook {
         }
         self.undo_stack.push_undo_direct(action);
         self.bump_formula_version();
-        self.dirty = self.clean_undo_len != Some(self.undo_stack.undo_len());
+        self.dirty = self.clean_undo_len != Some(self.undo_stack.current_rev() as usize);
         true
     }
 
