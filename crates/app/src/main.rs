@@ -3216,15 +3216,43 @@ mod ui_smoke_tests {
             "ROUND(123,-400) 0 dönmeli!"
         );
 
-        // 7. [Round-3 H5] AutoSum `Ctrl+Z` formülü tamamen temizlemeli!
+        // 7. [Round-3 H5 + v8.5.8] AutoSum görsel aralık önizleme, elle değiştirme, çoklu seçimde alttaki boş hücreye toplama ve Ctrl+Z!
         state.selection.set_single(3, 9);
         state.wb.set_cell_with_undo(0, 0, 10, CellValue::Int(15));
         state.wb.set_cell_with_undo(0, 1, 10, CellValue::Int(25));
         state.selection.set_single(2, 10);
         state.insert_quick_aggregate("SUM");
+        // Tek boş hücrede canlı önizleme + aralık vurgusu açılmalı (`=TOPLA(K1:K2)`)
+        assert!(state.editing);
+        assert!(state.formula_pick_range.is_some());
+        assert_eq!(state.edit_buffer, "=TOPLA(K1:K2)");
+        // İkinci kez basınca (veya Enter ile) onaylanıp hesaplanmalı
+        state.insert_quick_aggregate("SUM");
+        assert!(!state.editing);
         assert!(state.wb.sheets[0].formulas.contains_key(&(2, 10)));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 10, &state.wb.string_pool), CellValue::Int(40));
         assert!(state.perform_undo());
         assert!(!state.wb.sheets[0].formulas.contains_key(&(2, 10)), "AutoSum Ctrl+Z formülü kaldırmalı!");
+
+        // Çoklu hücre seçiliyken (K1:K2) Otomatik Toplam: K1 ve K2'yi ASLA değiştirmeden alttaki boş K3'e (40) toplamalı!
+        state.selection.anchor = state::CellCoord { row: 0, col: 10 };
+        state.selection.focus = state::CellCoord { row: 1, col: 10 };
+        state.insert_quick_aggregate("SUM");
+        assert_eq!(state.wb.sheets[0].get_cell(0, 10, &state.wb.string_pool), CellValue::Int(15));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 10, &state.wb.string_pool), CellValue::Int(25));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 10, &state.wb.string_pool), CellValue::Int(40));
+        assert_eq!(state.selection.anchor, state::CellCoord { row: 2, col: 10 });
+
+        // Manuel aralık değiştirme: K4 boş hücrede AutoSum → K1:K3 seçilir, kullanıcı fareyle K1:K1 seçerse `=TOPLA(K1)` olur!
+        state.selection.set_single(3, 10);
+        state.insert_quick_aggregate("SUM");
+        assert!(state.editing);
+        assert!(crate::formula_ui::formula_can_pick_cell(&state, false));
+        crate::formula_ui::begin_formula_cell_pick(&mut state, 0, 10, false);
+        crate::formula_ui::extend_formula_cell_pick(&mut state, 1, 10);
+        assert_eq!(state.edit_buffer, "=TOPLA(K1:K2)");
+        state.commit_edit();
+        assert_eq!(state.wb.sheets[0].get_cell(3, 10, &state.wb.string_pool), CellValue::Int(40));
 
         // 8. [Round-3 C5] open_hyperlink zararlı şemaları reddetmeli!
         state.wb.sheets[0].hyperlinks.insert((0, 0), "calc.exe".into());

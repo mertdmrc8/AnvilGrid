@@ -1019,17 +1019,228 @@ impl AppState {
         }
     }
 
-    /// Otomatik Özet (Toplam / Ortalama / Say / Min / Mak): üstteki ardışık sayısal aralık için
-    /// canlı Excel formülü (`=TOPLA(B2:B10)` veya filtre aktifse `=ALTTOPLAM(109; B2:B10)`) yazar!
-    pub fn insert_quick_aggregate(&mut self, mode: &str) {
-        let s_idx = self.wb.active_sheet;
-        let vr = self.selection.anchor.row;
-        let col = self.selection.anchor.col;
-        let target_pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+    fn is_cell_completely_empty(&self, s_idx: usize, pr: usize, col: usize) -> bool {
+        let val = self.wb.sheets[s_idx].get_cell(pr, col, &self.wb.string_pool);
+        matches!(val, CellValue::Empty)
+            && !self.wb.sheets[s_idx]
+                .formulas
+                .contains_key(&(pr as u32, col as u32))
+    }
 
-        let mut first_pr: Option<usize> = None;
-        let mut last_pr: Option<usize> = None;
-        for r in (0..vr).rev() {
+    fn find_first_empty_vis_row_below(&mut self, s_idx: usize, start_vr: usize, col: usize) -> usize {
+        let mut vr = start_vr;
+        loop {
+            let total_rows = self.wb.sheets[s_idx].row_count;
+            let vis_total = self.wb.sheets[s_idx].filter.visible_row_count(total_rows);
+            if vr >= vis_total {
+                let needed = vr + 16;
+                let cur_cols = self.wb.sheets[s_idx].col_count().max(col + 1);
+                self.wb.sheets[s_idx].ensure_dimensions(needed, cur_cols);
+                if self.wb.sheets[s_idx].filter.has_active_rules() {
+                    return start_vr;
+                }
+            }
+            let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+            if self.is_cell_completely_empty(s_idx, pr, col) {
+                return vr;
+            }
+            vr += 1;
+            if vr > start_vr + 10_000 {
+                return start_vr;
+            }
+        }
+    }
+
+    fn find_first_empty_col_right(&mut self, s_idx: usize, vr: usize, start_col: usize) -> usize {
+        let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+        let mut c = start_col;
+        loop {
+            let cur_rows = self.wb.sheets[s_idx].row_count.max(pr + 1);
+            if c >= self.wb.sheets[s_idx].col_count() {
+                self.wb.sheets[s_idx].ensure_dimensions(cur_rows, c + 4);
+            }
+            if self.is_cell_completely_empty(s_idx, pr, c) {
+                return c;
+            }
+            c += 1;
+            if c > start_col + 256 {
+                return start_col;
+            }
+        }
+    }
+
+    fn build_aggregate_formula_parts(&self, mode: &str, filter_active: bool) -> (String, String) {
+        if filter_active {
+            let code = match mode {
+                "AVG" => 101,
+                "COUNT" => 102,
+                "MAX" => 104,
+                "MIN" => 105,
+                _ => 109,
+            };
+            let canonical_prefix = format!("=SUBTOTAL({code}, ");
+            let disp_prefix = if self.turkish_formulas {
+                format!("=ALTTOPLAM({code}; ")
+            } else {
+                canonical_prefix.clone()
+            };
+            (canonical_prefix, disp_prefix)
+        } else {
+            let (en, tr) = match mode {
+                "AVG" => ("AVERAGE", "ORTALAMA"),
+                "COUNT" => ("COUNT", "BAĞ_DEĞ_SAY"),
+                "MAX" => ("MAX", "MAK"),
+                "MIN" => ("MIN", "MİN"),
+                _ => ("SUM", "TOPLA"),
+            };
+            let canonical_prefix = format!("={en}(");
+            let disp_prefix = format!("={}(", if self.turkish_formulas { tr } else { en });
+            (canonical_prefix, disp_prefix)
+        }
+    }
+
+    /// Otomatik Özet (Toplam / Ortalama / Say / Min / Mak):
+    /// - Çoklu hücre seçiliyse mevcut sayıları ASLA bozmadan alttaki (veya tek satırda sağdaki) ilk boş hücreye yazar.
+    /// - Tek hücre seçiliyse canlı önizleme + renkli/kesikli aralık vurgusu ile düzenleme moduna girer;
+    ///   kullanıcı fareyle aralığı manuel seçebilir ve Enter (veya tekrar Otomatik Toplam) ile onaylar!
+    pub fn insert_quick_aggregate(&mut self, mode: &str) {
+        // Zaten aktif formül düzenleme modundayken tekrar Otomatik Toplam'a basılırsa onayla!
+        if (self.editing || self.formula_bar_focused)
+            && self.edit_buffer.trim_start().starts_with('=')
+        {
+            self.commit_edit();
+            return;
+        }
+
+        let s_idx = self.wb.active_sheet;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let filter_active = self.wb.sheets[s_idx].filter.has_active_rules();
+        let (canonical_prefix, disp_prefix) = self.build_aggregate_formula_parts(mode, filter_active);
+
+        // 1. ÇOKLU HÜCRE SEÇİMİ: Mevcut sayıları koru ve boş olan alttaki (veya tek satırda sağdaki) hücreye topla!
+        if r1 > r0 || c1 > c0 {
+            let mut batch_changes = Vec::new();
+            let mut last_target: Option<(usize, usize, String)> = None;
+
+            if r1 > r0 {
+                // Dikey veya 2B seçim: her sütun için altındaki ilk boş hücreye topla
+                for col in c0..=c1 {
+                    let bottom_pr = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+                    let bottom_empty = self.is_cell_completely_empty(s_idx, bottom_pr, col);
+                    let (src_end_vr, target_vr) = if bottom_empty && r1 > r0 {
+                        (r1 - 1, r1)
+                    } else {
+                        (r1, self.find_first_empty_vis_row_below(s_idx, r1 + 1, col))
+                    };
+                    let pr_start = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                    let pr_end = self.wb.sheets[s_idx]
+                        .filter
+                        .physical_row(src_end_vr)
+                        .unwrap_or(src_end_vr);
+                    let (lo, hi) = (pr_start.min(pr_end), pr_start.max(pr_end));
+                    let col_l = col_index_to_letters(col);
+                    let range = format!("{col_l}{}:{col_l}{}", lo + 1, hi + 1);
+                    let canonical = format!("{canonical_prefix}{range})");
+                    let target_pr = self.wb.sheets[s_idx]
+                        .filter
+                        .physical_row(target_vr)
+                        .unwrap_or(target_vr);
+
+                    let old = self.wb.sheets[s_idx].get_cell(target_pr, col, &self.wb.string_pool);
+                    let old_formula = self.wb.sheets[s_idx]
+                        .formulas
+                        .get(&(target_pr as u32, col as u32))
+                        .cloned();
+                    let sid = self.wb.sheets[s_idx].get_style_id(target_pr, col);
+                    let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
+                        &mut self.wb,
+                        s_idx,
+                        target_pr,
+                        col,
+                        &canonical,
+                    );
+                    batch_changes.push((
+                        target_pr,
+                        col,
+                        old,
+                        val,
+                        sid,
+                        sid,
+                        old_formula,
+                        Some(canonical.clone()),
+                    ));
+                    last_target = Some((target_vr, col, canonical));
+                }
+            } else {
+                // Tek satır çoklu sütun (r0 == r1, c1 > c0): sağdaki ilk boş hücreye topla
+                let pr = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+                let right_empty = self.is_cell_completely_empty(s_idx, pr, c1);
+                let (src_end_c, target_col) = if right_empty && c1 > c0 {
+                    (c1 - 1, c1)
+                } else {
+                    (c1, self.find_first_empty_col_right(s_idx, r0, c1 + 1))
+                };
+                let c_lo = col_index_to_letters(c0);
+                let c_hi = col_index_to_letters(src_end_c);
+                let range = format!("{c_lo}{}:{c_hi}{}", pr + 1, pr + 1);
+                let canonical = format!("{canonical_prefix}{range})");
+
+                let old = self.wb.sheets[s_idx].get_cell(pr, target_col, &self.wb.string_pool);
+                let old_formula = self.wb.sheets[s_idx]
+                    .formulas
+                    .get(&(pr as u32, target_col as u32))
+                    .cloned();
+                let sid = self.wb.sheets[s_idx].get_style_id(pr, target_col);
+                let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
+                    &mut self.wb,
+                    s_idx,
+                    pr,
+                    target_col,
+                    &canonical,
+                );
+                batch_changes.push((
+                    pr,
+                    target_col,
+                    old,
+                    val,
+                    sid,
+                    sid,
+                    old_formula,
+                    Some(canonical.clone()),
+                ));
+                last_target = Some((r0, target_col, canonical));
+            }
+
+            if !batch_changes.is_empty() {
+                self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes: batch_changes,
+                });
+                if let Some((tvr, tcol, canonical)) = last_target {
+                    self.selection.set_single(tvr, tcol);
+                    self.sync_formula_bar_from_selection();
+                    let disp =
+                        anvilgrid_formula::format_formula_for_display(&canonical, self.turkish_formulas);
+                    self.status_message = format!("Canlı formül eklendi: {}", disp);
+                }
+            }
+            return;
+        }
+
+        // 2. TEK HÜCRE SEÇİMİ: Mevcut dolu sayı hücresinin üzerine ASLA yazma; boşsa burada, doluysa altındaki boş hücrede
+        // canlı görsel aralık seçimi (mavi kesikli çerçeve + elle sürükleyip değiştirme) başlat!
+        let col = c0;
+        let cur_pr = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+        let target_vr = if self.is_cell_completely_empty(s_idx, cur_pr, col) {
+            r0
+        } else {
+            self.find_first_empty_vis_row_below(s_idx, r0 + 1, col)
+        };
+
+        // Üstteki ardışık sayısal aralığı tara
+        let mut first_v: Option<(usize, usize)> = None; // (vr, pr)
+        let mut last_v: Option<(usize, usize)> = None;
+        for r in (0..target_vr).rev() {
             let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(r) else {
                 continue;
             };
@@ -1039,67 +1250,85 @@ impl AppState {
                 .and_then(|c| c.get_numeric(pr))
                 .is_some()
             {
-                if last_pr.is_none() {
-                    last_pr = Some(pr);
+                if last_v.is_none() {
+                    last_v = Some((r, pr));
                 }
-                first_pr = Some(pr);
-            } else if last_pr.is_some() {
+                first_v = Some((r, pr));
+            } else if last_v.is_some() {
                 break;
             }
         }
-        let (Some(r0), Some(r1)) = (first_pr, last_pr) else {
-            self.status_message = "Üst hücrelerde toplanacak sayısal veri bulunamadı".to_string();
-            return;
-        };
-        let col_l = col_index_to_letters(col);
-        let range = format!("{col_l}{}:{col_l}{}", r0 + 1, r1 + 1);
-        let filter_active = self.wb.sheets[s_idx].filter.has_active_rules();
-        let canonical = if filter_active {
-            let code = match mode {
-                "AVG" => 101,
-                "COUNT" => 102,
-                "MAX" => 104,
-                "MIN" => 105,
-                _ => 109,
-            };
-            format!("=SUBTOTAL({code}, {range})")
-        } else {
-            let fname = match mode {
-                "AVG" => "AVERAGE",
-                "COUNT" => "COUNT",
-                "MAX" => "MAX",
-                "MIN" => "MIN",
-                _ => "SUM",
-            };
-            format!("={fname}({range})")
-        };
 
-        let old = self.wb.sheets[s_idx].get_cell(target_pr, col, &self.wb.string_pool);
-        let old_formula = self.wb.sheets[s_idx].formulas.get(&(target_pr as u32, col as u32)).cloned();
-        let sid = self.wb.sheets[s_idx].get_style_id(target_pr, col);
-        let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
-            &mut self.wb,
-            s_idx,
-            target_pr,
-            col,
-            &canonical,
-        );
-        self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
-            sheet_idx: s_idx,
-            changes: vec![(
-                target_pr,
-                col,
-                old,
-                val,
-                sid,
-                sid,
-                old_formula,
-                Some(canonical.clone()),
-            )],
-        });
-        self.sync_formula_bar_from_selection();
-        let disp = anvilgrid_formula::format_formula_for_display(&canonical, self.turkish_formulas);
-        self.status_message = format!("Canlı formül eklendi: {}", disp);
+        // Üstte sayı yoksa soldaki ardışık sayısal aralığı tara
+        let mut horiz_range: Option<(usize, usize, usize)> = None; // (c_start, c_end, pr)
+        if first_v.is_none() && col > 0 {
+            let target_pr = self.wb.sheets[s_idx]
+                .filter
+                .physical_row(target_vr)
+                .unwrap_or(target_vr);
+            let mut lc: Option<usize> = None;
+            let mut fc: Option<usize> = None;
+            for c in (0..col).rev() {
+                if self.wb.sheets[s_idx]
+                    .columns
+                    .get(c)
+                    .and_then(|cc| cc.get_numeric(target_pr))
+                    .is_some()
+                {
+                    if lc.is_none() {
+                        lc = Some(c);
+                    }
+                    fc = Some(c);
+                } else if lc.is_some() {
+                    break;
+                }
+            }
+            if let (Some(c_start), Some(c_end)) = (fc, lc) {
+                horiz_range = Some((c_start, c_end, target_pr));
+            }
+        }
+
+        self.selection.set_single(target_vr, col);
+        self.editing = true;
+        self.formula_bar_focused = false;
+        self.formula_picking_drag = false;
+        self.formula_ac_index = 0;
+
+        if let (Some((vr0, pr0)), Some((vr1, pr1))) = (first_v, last_v) {
+            let col_l = col_index_to_letters(col);
+            let range = format!("{col_l}{}:{col_l}{}", pr0 + 1, pr1 + 1);
+            let b0 = disp_prefix.len();
+            let b1 = b0 + range.len();
+            self.edit_buffer = format!("{disp_prefix}{range})");
+            self.formula_pick_range = Some((b0, b1, vr0, col, vr1, col));
+            self.formula_cursor_to_end = true;
+            self.status_message = format!(
+                "Seçili aralık ({range}) — Enter ile onayla veya fareyle farklı hücreleri sürükleyip seç"
+            );
+        } else if let Some((cs, ce, pr)) = horiz_range {
+            let range = format!(
+                "{}{}:{}{}",
+                col_index_to_letters(cs),
+                pr + 1,
+                col_index_to_letters(ce),
+                pr + 1
+            );
+            let b0 = disp_prefix.len();
+            let b1 = b0 + range.len();
+            self.edit_buffer = format!("{disp_prefix}{range})");
+            self.formula_pick_range = Some((b0, b1, target_vr, cs, target_vr, ce));
+            self.formula_cursor_to_end = true;
+            self.status_message = format!(
+                "Seçili aralık ({range}) — Enter ile onayla veya fareyle farklı hücreleri sürükleyip seç"
+            );
+        } else {
+            let b0 = disp_prefix.len();
+            self.edit_buffer = format!("{disp_prefix})");
+            self.formula_pick_range = Some((b0, b0, target_vr, col, target_vr, col));
+            self.formula_cursor_to_end = true;
+            self.status_message =
+                "Toplanacak hücreleri fareyle seçip Enter'a basın".to_string();
+        }
     }
 
     pub fn palette(&self) -> ExcelPalette {

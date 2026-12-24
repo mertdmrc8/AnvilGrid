@@ -28,21 +28,29 @@ pub fn is_formula_editing(state: &AppState) -> bool {
 
 /// Formül düzenlerken tabloya tıklayıp/sürükleyerek hücre başvurusu eklenebilecek konumda mı?
 /// `ctrl_multi == true` iken (`Ctrl+Tık` / `Ctrl+Sürükle`) mevcut bir başvurunun hemen ardından da
-/// otomatik `;` / `,` ekleyerek çoklu başvuru seçimine izin verir (MS Excel davranışı!).
+/// otomatik `;` / `,` ekleyerek çoklu başvuru seçimine izin verir.
 pub fn formula_can_pick_cell(state: &AppState, ctrl_multi: bool) -> bool {
     if !is_formula_editing(state) {
         return false;
+    }
+    let has_active_pick_span = state
+        .formula_pick_range
+        .map(|(b0, b1, _, _, _, _)| {
+            b0 <= b1
+                && b1 <= state.edit_buffer.len()
+                && state.edit_buffer.is_char_boundary(b0)
+                && state.edit_buffer.is_char_boundary(b1)
+                && (b1 == state.edit_buffer.len()
+                    || state.edit_buffer[b1..].trim() == ")")
+        })
+        .unwrap_or(false);
+    if has_active_pick_span {
+        return true;
     }
     let trimmed = state.edit_buffer.trim_end();
     if ctrl_multi {
         // Kapanmış parantez veya boş `=` hariç her aktif referans/argüman konumunda Ctrl ile çoklu seçim yapılabilir
         return !trimmed.ends_with(')');
-    }
-    // Az önce fareyle eklenmiş bir başvuru tamponun sonundaysa, yeni tık onun yerine geçer (MS Excel davranışı)
-    if let Some((b0, b1, _, _, _, _)) = state.formula_pick_range {
-        if b0 <= b1 && b1 == state.edit_buffer.len() && state.edit_buffer.is_char_boundary(b0) {
-            return true;
-        }
     }
     matches!(
         trimmed.chars().last(),
@@ -85,25 +93,41 @@ pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize, ctrl
     let ref_str = format!("{}{}", col_index_to_letters(col), pr + 1);
 
     if ctrl_multi {
-        let trimmed_last = state.edit_buffer.trim_end().chars().last();
+        let insert_at = state
+            .formula_pick_range
+            .and_then(|(b0, b1, _, _, _, _)| {
+                if b0 <= b1
+                    && b1 <= state.edit_buffer.len()
+                    && state.edit_buffer.is_char_boundary(b1)
+                    && (b1 == state.edit_buffer.len() || state.edit_buffer[b1..].trim() == ")")
+                {
+                    Some(b1)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(state.edit_buffer.len());
+        let before_last = state.edit_buffer[..insert_at].trim_end().chars().last();
         let needs_sep = !matches!(
-            trimmed_last,
+            before_last,
             None | Some('=' | '(' | ';' | ',' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>' | ':' | '%')
         );
+        let mut insertion = String::new();
         if needs_sep {
-            state
-                .edit_buffer
-                .push(if state.turkish_formulas { ';' } else { ',' });
+            insertion.push(if state.turkish_formulas { ';' } else { ',' });
         }
-        let b0 = state.edit_buffer.len();
-        state.edit_buffer.push_str(&ref_str);
+        let ref_offset = insertion.len();
+        insertion.push_str(&ref_str);
+        state.edit_buffer.insert_str(insert_at, &insertion);
+        let b0 = insert_at + ref_offset;
         state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
     } else {
         let replace_span = state.formula_pick_range.and_then(|(b0, b1, _, _, _, _)| {
             if b0 <= b1
-                && b1 == state.edit_buffer.len()
+                && b1 <= state.edit_buffer.len()
                 && state.edit_buffer.is_char_boundary(b0)
                 && state.edit_buffer.is_char_boundary(b1)
+                && (b1 == state.edit_buffer.len() || state.edit_buffer[b1..].trim() == ")")
             {
                 Some((b0, b1))
             } else {
@@ -335,16 +359,26 @@ pub fn handle_formula_keys_before_textedit(
     false
 }
 
-/// Gerekirse `TextEdit` imlecini metnin en sonuna taşır ve odağı korur.
+/// Gerekirse `TextEdit` imlecini aktif başvuru sonuna (parantez içi veya metin sonu) taşır ve odağı korur.
 pub fn apply_cursor_to_end_if_needed(ctx: &egui::Context, state: &mut AppState, editor_id: Id) {
     if !state.formula_cursor_to_end {
         return;
     }
     state.formula_cursor_to_end = false;
-    let char_len = state.edit_buffer.chars().count();
+    let target_byte = state
+        .formula_pick_range
+        .and_then(|(_, b1, _, _, _, _)| {
+            if b1 <= state.edit_buffer.len() && state.edit_buffer.is_char_boundary(b1) {
+                Some(b1)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(state.edit_buffer.len());
+    let char_idx = state.edit_buffer[..target_byte].chars().count();
     if let Some(mut ts) = egui::TextEdit::load_state(ctx, editor_id) {
         ts.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(char_len))));
+            .set_char_range(Some(CCursorRange::one(CCursor::new(char_idx))));
         ts.store(ctx, editor_id);
     }
     ctx.memory_mut(|m| m.request_focus(editor_id));

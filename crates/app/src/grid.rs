@@ -1696,7 +1696,13 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     crate::formula_ui::apply_cursor_to_end_if_needed(ui.ctx(), state, inline_id);
                     if resp.changed() {
                         if let Some((_, b1, _, _, _, _)) = state.formula_pick_range {
-                            if b1 != state.edit_buffer.len() {
+                            let still_tail = b1 == state.edit_buffer.len()
+                                || state
+                                    .edit_buffer
+                                    .get(b1..)
+                                    .map(|tail| tail.trim() == ")")
+                                    .unwrap_or(false);
+                            if !still_tail {
                                 state.formula_pick_range = None;
                             }
                         }
