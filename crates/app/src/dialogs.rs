@@ -22,11 +22,12 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     // Tek merkezli Escape kapatma: açık tüm modal/diyalog pencerelerini tutarlı biçimde kapatır
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         let mut closed_any = false;
-        let flags: [&mut bool; 28] = [
+        let flags: [&mut bool; 29] = [
             &mut state.confirm_close_open,
             &mut state.confirm_delete_filtered_open,
             &mut state.print_dialog.open,
             &mut state.stats_modal_open,
+            &mut state.shortcuts_modal_open,
             &mut state.update_modal_open,
             &mut state.fx_dialog_open,
             &mut state.find_dialog.open,
@@ -73,6 +74,11 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
             closed_any = true;
         }
         if closed_any {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
             return;
         }
     }
@@ -105,6 +111,7 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_col_summary_dialog(ctx, state);
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
+    draw_shortcuts_dialog(ctx, state);
     draw_print_dialog(ctx, state);
     draw_update_dialog(ctx, state);
     crate::settings::draw_settings_dialog(ctx, state);
@@ -4217,4 +4224,83 @@ fn draw_excel_live_print_preview(
             }
         });
     });
+}
+
+/// F1 — Standart Ofis Klavye Kısayolları Rehberi modalı.
+fn draw_shortcuts_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.shortcuts_modal_open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new(format!(
+        "AnvilGrid v{} — Klavye Kısayolları Rehberi (F1)",
+        crate::updater::CURRENT_VERSION
+    ))
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(false)
+    .fixed_size(egui::vec2(540.0, 440.0))
+    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+    .show(ctx, |ui| {
+        ui.label(
+            RichText::new("Standart elektronik tablo klavye kısayolları ve Alt şerit ipuçları (KeyTips)")
+                .font(crate::theme::regular_font(11.5))
+                .color(pal.text_muted),
+        );
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height(355.0).show(ui, |ui| {
+            egui::Grid::new("anvilgrid_shortcuts_grid")
+                .num_columns(2)
+                .spacing([18.0, 5.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for (k, d) in [
+                        ("Alt (bas-bırak)", "Şerit klavye ipuçlarını (KeyTips) aç/kapat (D, G, E, S, F, V, Z, R)"),
+                        ("Alt+Q / Ctrl+Shift+P", "Komut Ara / Akıllı Komut Paleti"),
+                        ("Ctrl+N / Ctrl+O", "Yeni Çalışma Kitabı / Dosya Aç"),
+                        ("Ctrl+S / F12", "Kaydet / Farklı Kaydet (Ctrl+Shift+S)"),
+                        ("Ctrl+P", "Yazdır ve PDF Dışa Aktar"),
+                        ("Ctrl+Z / Ctrl+Y", "Geri Al / Yinele (Ctrl+Shift+Z)"),
+                        ("Ctrl+X / C / V", "Kes / Kopyala / Yapıştır (Ctrl+Alt+V Özel Yapıştır)"),
+                        ("Ctrl+B / I / U (2/3/4)", "Kalın / İtalik / Altı Çizili"),
+                        ("Ctrl+1", "Hücreleri Biçimlendir penceresi"),
+                        ("Ctrl+Shift+1 / 3 / 4 / 5", "Sayı / Tarih / Para Birimi (₺) / Yüzde (%) biçimi"),
+                        ("Alt+= / Ctrl+Shift+T", "Otomatik Toplam (canlı görsel aralık seçimi)"),
+                        ("Ctrl+`", "Formülleri Göster / Gizle"),
+                        ("F2 / F4 / F9", "Hücreyi Düzenle / $A$1 Sabitle / Tümünü Hesapla"),
+                        ("Ctrl+F / H / G (F5)", "Bul / Bul ve Değiştir / Hücreye Git"),
+                        ("Ctrl+K / Ctrl+T", "Köprü Ekle / Tablo Olarak Biçimlendir"),
+                        ("Ctrl+D / R / E", "Aşağı Doldur / Sağa Doldur / Hızlı Doldurma"),
+                        ("Ctrl+Shift+L", "Otomatik Filtre Aç / Kapat"),
+                        ("Ctrl+; / Ctrl+Shift+;", "Bugünün Tarihini / Şu Anki Saati Ekle"),
+                        ("Ctrl+9 / Ctrl+Shift+9", "Seçili Satırları Gizle / Göster"),
+                        ("Ctrl+0 / Ctrl+Shift+0", "Seçili Sütunları Gizle / Göster"),
+                        ("Ctrl++ / Ctrl+-", "Hücre-Satır Ekle / Sil"),
+                        ("Shift+Space / Ctrl+Space", "Tüm Satırı Seç / Tüm Sütunu Seç"),
+                        ("Home / Ctrl+Home / End", "Satır Başı / A1 / Son Kullanılan Hücre"),
+                        ("Ctrl+PgUp / PgDn", "Önceki / Sonraki Çalışma Sayfası"),
+                        ("Ctrl+Tekerlek", "Yakınlaştır / Uzaklaştır"),
+                        ("Ctrl+,", "Ayarlar / Seçenekler"),
+                    ] {
+                        ui.label(
+                            RichText::new(k)
+                                .font(bold_font(11.0))
+                                .color(pal.excel_green_bright),
+                        );
+                        ui.label(RichText::new(d).font(crate::theme::regular_font(11.0)));
+                        ui.end_row();
+                    }
+                });
+        });
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Kapat (Esc)").clicked() {
+                state.shortcuts_modal_open = false;
+            }
+        });
+    });
+    if !open {
+        state.shortcuts_modal_open = false;
+    }
 }

@@ -777,6 +777,9 @@ pub struct AppState {
     pub fx_search: String,
     pub fx_category: String,
     pub stats_modal_open: bool,
+    pub shortcuts_modal_open: bool,
+    pub keytips_active: bool,
+    pub alt_held_alone: bool,
     pub last_fill_color: ColorRgb,
     pub last_font_color: ColorRgb,
     pub last_border_color: Option<ColorRgb>,
@@ -902,6 +905,9 @@ impl AppState {
             fx_search: String::new(),
             fx_category: "Tümü".to_string(),
             stats_modal_open: false,
+            shortcuts_modal_open: false,
+            keytips_active: false,
+            alt_held_alone: false,
             last_fill_color: ColorRgb::new(255, 242, 204),
             last_font_color: ColorRgb::new(255, 80, 80),
             last_border_color: None,
@@ -1568,6 +1574,7 @@ impl AppState {
             || self.print_dialog.open
             || self.rename_sheet_modal.is_some()
             || self.stats_modal_open
+            || self.shortcuts_modal_open
             || self.update_modal_open
             || self.fx_dialog_open
             || self.find_dialog.open
@@ -1606,6 +1613,7 @@ impl AppState {
             || self.print_dialog.open
             || self.rename_sheet_modal.is_some()
             || self.stats_modal_open
+            || self.shortcuts_modal_open
             || self.update_modal_open
             || self.fx_dialog_open
             || self.find_dialog.open

@@ -304,10 +304,8 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         } else if let Some(pf) = pinch_factor {
             state.zoom = (state.zoom * pf).clamp(0.5, 2.5);
         } else if ctrl_down && !ui.ctx().wants_keyboard_input() {
-            // Ctrl+- satır/hücre silme kısayoludur; çakışmayı önlemek için yalnızca Ctrl+Plus / Ctrl+0 / Ctrl+Wheel kullan!
-            if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
-                state.zoom = (((state.zoom + 0.1) * 10.0).round() / 10.0).clamp(0.5, 2.5);
-            } else if ui.input(|i| i.key_pressed(egui::Key::Num0)) {
+            // Ctrl+Wheel ile yakınlaştırma yapılır; Ctrl+0 standart Sütun Gizle, Ctrl+- Sil kısayoludur.
+            if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num0)) {
                 state.zoom = 1.0;
             }
         }
@@ -2854,43 +2852,292 @@ fn handle_grid_keyboard(
         )
     });
 
-    // Ctrl+1 : MS Excel Hücreleri Biçimlendir...
+    // Alt bas-bırak → Şerit KeyTips (GridCraft / Ofis klavye şerit gezinmesi)
+    let any_key_pressed = ui.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+    });
+    if alt && !ctrl && !shift && !any_key_pressed {
+        state.alt_held_alone = true;
+    } else if any_key_pressed && alt {
+        state.alt_held_alone = false;
+    } else if !alt && state.alt_held_alone {
+        state.alt_held_alone = false;
+        state.keytips_active = !state.keytips_active;
+    }
+    if state.keytips_active {
+        if ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) {
+            state.keytips_active = false;
+            return;
+        }
+        let tab_pick = ui.input(|i| {
+            if i.key_pressed(egui::Key::D) {
+                Some(crate::state::RibbonTab::File)
+            } else if i.key_pressed(egui::Key::G) {
+                Some(crate::state::RibbonTab::Home)
+            } else if i.key_pressed(egui::Key::E) {
+                Some(crate::state::RibbonTab::Insert)
+            } else if i.key_pressed(egui::Key::S) {
+                Some(crate::state::RibbonTab::PageLayout)
+            } else if i.key_pressed(egui::Key::F) {
+                Some(crate::state::RibbonTab::Formulas)
+            } else if i.key_pressed(egui::Key::V) {
+                Some(crate::state::RibbonTab::Data)
+            } else if i.key_pressed(egui::Key::Z) {
+                Some(crate::state::RibbonTab::Review)
+            } else if i.key_pressed(egui::Key::R) {
+                Some(crate::state::RibbonTab::View)
+            } else {
+                None
+            }
+        });
+        if let Some(tab) = tab_pick {
+            state.active_tab = tab;
+            state.active_ribbon_popup = None;
+            state.keytips_active = false;
+            return;
+        }
+    }
+
+    // F1 : Klavye Kısayolları Rehberi
+    if !ctrl && !alt && !shift && ui.input(|i| i.key_pressed(egui::Key::F1)) {
+        state.shortcuts_modal_open = !state.shortcuts_modal_open;
+        return;
+    }
+    // F12 : Farklı Kaydet
+    if !ctrl && !alt && !shift && ui.input(|i| i.key_pressed(egui::Key::F12)) {
+        state.save_current_or_prompt(true);
+        return;
+    }
+    // F5 : Hücreye Git (Ad Kutusuna odaklan)
+    if !ctrl && !alt && !shift && ui.input(|i| i.key_pressed(egui::Key::F5)) {
+        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("excel_name_box_input")));
+        state.status_message = "Git (F5 / Ctrl+G): Ad Kutusuna hücre adresi yazıp Enter'a basın".to_string();
+        return;
+    }
+    // Alt+Q : Akıllı Komut Arama (Tell Me)
+    if alt && !ctrl && ui.input(|i| i.key_pressed(egui::Key::Q)) {
+        state.keytips_active = false;
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
+        state.command_palette_open = !state.command_palette_open;
+        state.command_palette_query.clear();
+        return;
+    }
+
+    // Ctrl+1 : Hücreleri Biçimlendir...
     if ctrl && !shift && !alt && ui.input(|i| i.key_pressed(egui::Key::Num1)) {
         state.open_format_cells_dialog();
         return;
     }
 
-    // Alt+= : MS Excel Otomatik Toplam kısayolu!
-    if alt && ui.input(|i| i.key_pressed(egui::Key::Equals)) {
+    // Alt+= veya Ctrl+Shift+T : Otomatik Toplam kısayolu!
+    if (alt && !ctrl && ui.input(|i| i.key_pressed(egui::Key::Equals)))
+        || (ctrl && shift && !alt && ui.input(|i| i.key_pressed(egui::Key::T)))
+    {
+        state.keytips_active = false;
         state.insert_quick_aggregate("SUM");
         return;
     }
     // Türkçe-Q AltGr (Ctrl+Alt) metin girişlerinin Ctrl kısayollarını tetiklemesini önle!
     let ctrl_only = ctrl && !alt;
-    // Ctrl+B / Ctrl+I / Ctrl+U : Kalın / İtalik / Altı Çizili
-    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::B)) {
+    // Ctrl+B / Ctrl+I / Ctrl+U (ve klasik Ctrl+2/3/4) : Kalın / İtalik / Altı Çizili
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::B) || i.key_pressed(egui::Key::Num2)) {
         let target = !state.active_cell_style().bold;
         state.apply_style_to_selection(|st| st.bold = target);
         return;
     }
-    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::I)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::I) || i.key_pressed(egui::Key::Num3)) {
         let target = !state.active_cell_style().italic;
         state.apply_style_to_selection(|st| st.italic = target);
         return;
     }
-    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::U)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::U) || i.key_pressed(egui::Key::Num4)) {
         let target = !state.active_cell_style().underline;
         state.apply_style_to_selection(|st| st.underline = target);
         return;
     }
 
-    // Ctrl+K : Hızlı Komut Paleti
+    // Ctrl+Shift+1/3/4/5/` : Hızlı Sayı / Tarih / Para Birimi / Yüzde / Genel biçimi
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Num1)) {
+        state.apply_style_to_selection(|st| st.num_fmt = anvilgrid_core::NumberFormat::Decimal2);
+        state.status_message = "Sayı biçimi uygulandı (Ctrl+Shift+1)".to_string();
+        return;
+    }
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Num3)) {
+        state.apply_style_to_selection(|st| st.num_fmt = anvilgrid_core::NumberFormat::DateTr);
+        state.status_message = "Tarih biçimi uygulandı (Ctrl+Shift+3)".to_string();
+        return;
+    }
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Num4)) {
+        state.apply_style_to_selection(|st| st.num_fmt = anvilgrid_core::NumberFormat::CurrencyTry);
+        state.status_message = "Para birimi biçimi uygulandı (Ctrl+Shift+4)".to_string();
+        return;
+    }
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Num5)) {
+        state.apply_style_to_selection(|st| st.num_fmt = anvilgrid_core::NumberFormat::Percent);
+        state.status_message = "Yüzde biçimi uygulandı (Ctrl+Shift+5)".to_string();
+        return;
+    }
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Backtick)) {
+        state.apply_style_to_selection(|st| st.num_fmt = anvilgrid_core::NumberFormat::General);
+        state.status_message = "Genel sayı biçimi uygulandı".to_string();
+        return;
+    }
+    // Ctrl+` : Formülleri Göster / Gizle
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::Backtick)) {
+        state.show_formulas = !state.show_formulas;
+        state.status_message = if state.show_formulas {
+            "Formülleri Göster açıldı (Ctrl+`)".to_string()
+        } else {
+            "Formülleri Göster kapatıldı (Ctrl+`)".to_string()
+        };
+        return;
+    }
+
+    // Ctrl+K : Köprü Ekle (Standart Ofis kısayolu)
     if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::K)) {
+        state.active_ribbon_popup = None;
+        state.filter_popup = None;
+        state.context_menu = None;
+        state.open_hyperlink_dialog();
+        return;
+    }
+    // Ctrl+Shift+P : Hızlı Komut Paleti (Alt+Q ile birlikte)
+    if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::P)) {
         state.active_ribbon_popup = None;
         state.filter_popup = None;
         state.context_menu = None;
         state.command_palette_open = true;
         state.command_palette_query.clear();
+        return;
+    }
+    // Ctrl+T : Tablo Olarak Biçimlendir
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::T)) {
+        state.active_ribbon_popup = None;
+        state.table_format_dialog.open = true;
+        return;
+    }
+    // Ctrl+N : Yeni Çalışma Kitabı
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::N)) {
+        state.request_new_workbook();
+        return;
+    }
+    // Ctrl+G : Hücreye Git (Ad Kutusuna odaklan)
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::G)) {
+        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("excel_name_box_input")));
+        state.status_message = "Git (Ctrl+G): Ad Kutusuna hücre adresi yazıp Enter'a basın".to_string();
+        return;
+    }
+    // Ctrl+9 / Ctrl+Shift+9 : Satırları Gizle / Göster
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Num9)) {
+        if shift {
+            state.unhide_all_rows();
+        } else {
+            state.hide_selected_rows();
+        }
+        return;
+    }
+    // Ctrl+0 / Ctrl+Shift+0 : Sütunları Gizle / Göster
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Num0)) {
+        if shift {
+            state.unhide_all_cols();
+        } else {
+            state.hide_selected_cols();
+        }
+        return;
+    }
+    // Ctrl+; (Bugünün Tarihi) ve Ctrl+Shift+; (Şu Anki Saat)
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Semicolon) || i.key_pressed(egui::Key::Colon)) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            + 3 * 3600;
+        let text = if shift || ui.input(|i| i.key_pressed(egui::Key::Colon)) {
+            let day_secs = now_secs.rem_euclid(86_400);
+            format!("{:02}:{:02}", day_secs / 3600, (day_secs % 3600) / 60)
+        } else {
+            let z = now_secs.div_euclid(86_400) + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = y + if m <= 2 { 1 } else { 0 };
+            format!("{:02}.{:02}.{:04}", d, m, y)
+        };
+        let s_idx = state.wb.active_sheet;
+        let anchor = state.selection.anchor;
+        let pr = state.wb.sheets[s_idx].filter.physical_row(anchor.row).unwrap_or(anchor.row);
+        state.wb.set_cell_with_undo(s_idx, pr, anchor.col, CellValue::Text(text.clone()));
+        state.sync_formula_bar_from_selection();
+        state.status_message = format!("Eklendi: {}", text);
+        return;
+    }
+    // Ctrl++ / Ctrl+Shift+= : Hücre veya Satır Ekle
+    if ctrl_only
+        && ui.input(|i| i.key_pressed(egui::Key::Plus) || (shift && i.key_pressed(egui::Key::Equals)))
+    {
+        if state.is_full_row_selection {
+            let (r0, r1, _, _) = state.selection.normalized();
+            let s_idx = state.wb.active_sheet;
+            let pr = state.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+            state.insert_rows_at(pr, r1 - r0 + 1);
+        } else if state.is_full_col_selection {
+            let (_, _, c0, c1) = state.selection.normalized();
+            state.insert_cols_at(c0, c1 - c0 + 1);
+        } else {
+            state.insert_cells_dialog.open = true;
+        }
+        return;
+    }
+    // Shift+Space : Tüm Satırı Seç | Ctrl+Space : Tüm Sütunu Seç
+    if shift && !ctrl && !alt && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+        let r = state.selection.anchor.row;
+        state.is_full_row_selection = true;
+        state.is_full_col_selection = false;
+        state.selection.anchor = CellCoord { row: r, col: 0 };
+        state.selection.focus = CellCoord {
+            row: r,
+            col: col_count.saturating_sub(1),
+        };
+        state.stats_dirty = true;
+        return;
+    }
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+        let c = state.selection.anchor.col;
+        state.is_full_col_selection = true;
+        state.is_full_row_selection = false;
+        state.selection.anchor = CellCoord { row: 0, col: c };
+        state.selection.focus = CellCoord {
+            row: vis_rows_total.saturating_sub(1),
+            col: c,
+        };
+        state.stats_dirty = true;
+        return;
+    }
+    // Ctrl+PageDown / Ctrl+PageUp : Çalışma Sayfaları Arasında Gezinme
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::PageDown)) {
+        let total = state.wb.sheets.len();
+        if total > 1 && state.wb.active_sheet + 1 < total {
+            state.wb.active_sheet += 1;
+            state.sync_formula_bar_from_selection();
+            state.stats_dirty = true;
+        }
+        return;
+    }
+    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::PageUp)) {
+        if state.wb.active_sheet > 0 {
+            state.wb.active_sheet -= 1;
+            state.sync_formula_bar_from_selection();
+            state.stats_dirty = true;
+        }
         return;
     }
 
@@ -2937,10 +3184,10 @@ fn handle_grid_keyboard(
         return;
     }
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::S)) {
-        state.save_current_or_prompt(false);
+        state.save_current_or_prompt(shift);
         return;
     }
-    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::P)) {
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::P)) {
         state.active_ribbon_popup = None;
         state.filter_popup = None;
         state.context_menu = None;
@@ -2948,25 +3195,15 @@ fn handle_grid_keyboard(
         return;
     }
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Z)) {
-        if state.wb.undo() {
-            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
-            }
-            state.sync_formula_bar_from_selection();
-            state.refresh_ram_usage();
-            state.status_message = "Geri alındı".to_string();
+        if shift {
+            state.perform_redo();
+        } else {
+            state.perform_undo();
         }
         return;
     }
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Y)) {
-        if state.wb.redo() {
-            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
-            }
-            state.sync_formula_bar_from_selection();
-            state.refresh_ram_usage();
-            state.status_message = "Yinelendi".to_string();
-        }
+        state.perform_redo();
         return;
     }
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::C)) {
@@ -3088,7 +3325,7 @@ fn handle_grid_keyboard(
             cur.row.saturating_sub(1)
         };
         moved = true;
-    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Tab)) {
+    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
         next.col = if ctrl {
             jump_col_edge(state, cur.row, cur.col, 1, col_count)
         } else {
@@ -3102,6 +3339,19 @@ fn handle_grid_keyboard(
             cur.col.saturating_sub(1)
         };
         moved = true;
+    } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+        next.col = 0;
+        if ctrl {
+            next.row = 0;
+        }
+        moved = true;
+    } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::End)) {
+        let s = state.wb.active_sheet();
+        let last_r = s.row_count.saturating_sub(1).min(vis_rows_total.saturating_sub(1));
+        let last_c = s.col_count().saturating_sub(1).min(col_count.saturating_sub(1));
+        next.row = last_r;
+        next.col = last_c;
+        moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::PageDown)) {
         next.row = (cur.row + page_rows).min(vis_rows_total.saturating_sub(1));
         moved = true;
@@ -3109,7 +3359,14 @@ fn handle_grid_keyboard(
         next.row = cur.row.saturating_sub(page_rows);
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        state.advance_selection_after_enter(vis_rows_total, col_count);
+        if shift {
+            let up = state.selection.anchor.row.saturating_sub(1);
+            let c = state.selection.anchor.col;
+            state.selection.set_single(up, c);
+            state.sync_formula_bar_from_selection();
+        } else {
+            state.advance_selection_after_enter(vis_rows_total, col_count);
+        }
         return;
     }
 

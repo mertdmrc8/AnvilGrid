@@ -3512,4 +3512,90 @@ mod ui_smoke_tests {
             assert!(!low.contains("excel") && !low.contains("microsoft"), "İşlev açıklamasında yasaklı ibare: {}", f.description_tr);
         }
     }
+
+    #[test]
+    fn test_v860_office_shortcuts_keytips_and_f1_modal() {
+        use anvilgrid_core::{NumberFormat, Workbook};
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+        state.wb = Workbook::new_empty();
+        state.wb.sheets[0].ensure_dimensions(30, 12);
+        state.wb.set_cell_with_undo(0, 0, 0, CellValue::Int(100));
+        state.selection.set_single(2, 3);
+        run_frame(&ctx, &mut state, vec![]);
+
+        let send = |state: &mut AppState, key: egui::Key, modifiers: egui::Modifiers| {
+            let input = RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = run_frame_with_input(&ctx, state, input);
+        };
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+
+        // 1. F1 -> Klavye Kısayolları Rehberi modalı açılmalı ve sıfır panikle çizilmeli
+        send(&mut state, egui::Key::F1, egui::Modifiers::NONE);
+        assert!(state.shortcuts_modal_open);
+        send(&mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!state.shortcuts_modal_open);
+
+        // 2. Alt+Q -> Akıllı Komut Paleti
+        send(&mut state, egui::Key::Q, alt);
+        assert!(state.command_palette_open);
+        send(&mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!state.command_palette_open);
+
+        // 3. Ctrl+2 (Kalın), Ctrl+Shift+4 (Para Birimi ₺), Ctrl+` (Formülleri Göster)
+        send(&mut state, egui::Key::Num2, ctrl);
+        assert!(state.active_cell_style().bold);
+        send(&mut state, egui::Key::Num4, ctrl_shift);
+        assert_eq!(state.active_cell_style().num_fmt, NumberFormat::CurrencyTry);
+        send(&mut state, egui::Key::Backtick, ctrl);
+        assert!(state.show_formulas);
+        send(&mut state, egui::Key::Backtick, ctrl);
+        assert!(!state.show_formulas);
+
+        // 4. Ctrl+K (Köprü Ekle) & Ctrl+T (Tablo)
+        send(&mut state, egui::Key::K, ctrl);
+        assert!(state.hyperlink_dialog.open);
+        send(&mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        send(&mut state, egui::Key::T, ctrl);
+        assert!(state.table_format_dialog.open);
+        send(&mut state, egui::Key::Escape, egui::Modifiers::NONE);
+
+        // 5. Home / Ctrl+Home / Shift+Tab / Shift+Enter
+        state.selection.set_single(5, 4);
+        send(&mut state, egui::Key::Tab, shift);
+        assert_eq!(state.selection.anchor, state::CellCoord { row: 5, col: 3 });
+        send(&mut state, egui::Key::Enter, shift);
+        assert_eq!(state.selection.anchor, state::CellCoord { row: 4, col: 3 });
+        send(&mut state, egui::Key::Home, egui::Modifiers::NONE);
+        assert_eq!(state.selection.anchor, state::CellCoord { row: 4, col: 0 });
+        send(&mut state, egui::Key::Home, ctrl);
+        assert_eq!(state.selection.anchor, state::CellCoord { row: 0, col: 0 });
+
+        // 6. Shift+Space (Satır seç) & Ctrl+Space (Sütun seç)
+        state.selection.set_single(3, 2);
+        send(&mut state, egui::Key::Space, shift);
+        assert!(state.is_full_row_selection);
+        send(&mut state, egui::Key::Space, ctrl);
+        assert!(state.is_full_col_selection);
+
+        // 7. KeyTips aktifken 'E' basınca Ekle sekmesine geçmeli
+        state.keytips_active = true;
+        send(&mut state, egui::Key::E, egui::Modifiers::NONE);
+        assert_eq!(state.active_tab, state::RibbonTab::Insert);
+        assert!(!state.keytips_active);
+    }
 }

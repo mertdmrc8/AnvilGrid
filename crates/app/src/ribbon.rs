@@ -27,6 +27,71 @@ const FONT_SIZES: &[u8] = &[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48];
 pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
     let pal = state.palette();
 
+    // Önceki karede grid Tab/Shift+Tab işlendiyse egui end_pass odak kaymasını temizle
+    let drop_tab_id = Id::new("anvilgrid_drop_tab_focus");
+    if ctx.data(|d| d.get_temp::<bool>(drop_tab_id).unwrap_or(false)) {
+        ctx.data_mut(|d| d.insert_temp(drop_tab_id, false));
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+
+    // Hücre/formül düzenleme dışındayken Tab / Shift+Tab'ın egui odak yöneticisi tarafından
+    // Ad Kutusu veya Formül Çubuğu TextEdit'ine kaçırılmasını önle ve doğrudan hücrede ilerlet!
+    if !state.editing && !state.formula_bar_focused && !state.any_modal_open() {
+        let tab_info = ctx.input(|i| {
+            let has_tab = i.raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            if has_tab && !i.modifiers.ctrl && !i.modifiers.alt {
+                Some(i.modifiers.shift)
+            } else {
+                None
+            }
+        });
+        if let Some(shift) = tab_info {
+            ctx.data_mut(|d| d.insert_temp(drop_tab_id, true));
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Tab,
+                            ..
+                        }
+                    )
+                });
+            });
+            let col_count = state.wb.active_sheet().col_count().max(1);
+            let cur = state.selection.anchor;
+            let next_col = if shift {
+                cur.col.saturating_sub(1)
+            } else {
+                (cur.col + 1).min(col_count.saturating_sub(1))
+            };
+            state.is_full_row_selection = false;
+            state.is_full_col_selection = false;
+            state.selected_extra_rows.clear();
+            state.selected_extra_cols.clear();
+            state.selection.set_single(cur.row, next_col);
+            state.sync_formula_bar_from_selection();
+        }
+    }
+
     // 1. Birleşik Çerçevesiz Fluent Başlık, Hızlı Erişim, Sekme ve Pencere Kontrol Çubuğu (36px)
     egui::TopBottomPanel::top("excel_title_and_tabs")
         .exact_height(36.0)
@@ -90,23 +155,28 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
 
                 ui.add_space(6.0);
 
-                // Excel 365 Sekmeleri
+                // Şerit Sekmeleri + Alt KeyTips klavye rozetleri
                 let tabs = [
-                    (RibbonTab::File, "Dosya"),
-                    (RibbonTab::Home, "Giriş"),
-                    (RibbonTab::Insert, "Ekle"),
-                    (RibbonTab::PageLayout, "Sayfa Düzeni"),
-                    (RibbonTab::Formulas, "Formüller"),
-                    (RibbonTab::Data, "Veri"),
-                    (RibbonTab::Review, "Gözden Geçir"),
-                    (RibbonTab::View, "Görünüm"),
+                    (RibbonTab::File, "Dosya", "D"),
+                    (RibbonTab::Home, "Giriş", "G"),
+                    (RibbonTab::Insert, "Ekle", "E"),
+                    (RibbonTab::PageLayout, "Sayfa Düzeni", "S"),
+                    (RibbonTab::Formulas, "Formüller", "F"),
+                    (RibbonTab::Data, "Veri", "V"),
+                    (RibbonTab::Review, "Gözden Geçir", "Z"),
+                    (RibbonTab::View, "Görünüm", "R"),
                 ];
 
-                for (tab, label) in tabs {
+                for (tab, label, keytip) in tabs {
                     let selected = state.active_tab == tab;
-                    if draw_tab_button(ui, &pal, tab == RibbonTab::File, selected, label).clicked() {
+                    let r = draw_tab_button(ui, &pal, tab == RibbonTab::File, selected, label);
+                    if state.keytips_active {
+                        paint_keytip_badge(ui.ctx(), r.rect.center_bottom(), keytip, &pal);
+                    }
+                    if r.clicked() {
                         state.active_tab = tab;
                         state.active_ribbon_popup = None;
+                        state.keytips_active = false;
                     }
                 }
 
@@ -171,11 +241,33 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             Icon::CommandPalette,
                             top_icon_col,
                             top_acc,
-                            "Hızlı Komut Paleti (Ctrl+K)",
+                            "Komut Ara / Akıllı Palet (Alt+Q veya Ctrl+Shift+P)",
                         );
                         right_min_x = right_min_x.min(r_cmd.rect.min.x);
                         if r_cmd.clicked() {
                             state.command_palette_open = !state.command_palette_open;
+                            state.command_palette_query.clear();
+                        }
+                    }
+                    if right_min_x - left_end_x >= 40.0 {
+                        let r_help = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("?")
+                                        .font(bold_font(12.0))
+                                        .color(top_icon_col),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::splat(26.0)),
+                            )
+                            .on_hover_text("Klavye Kısayolları Rehberi (F1)");
+                        right_min_x = right_min_x.min(r_help.rect.min.x);
+                        if r_help.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r_help.clicked() {
+                            state.shortcuts_modal_open = !state.shortcuts_modal_open;
                         }
                     }
 
@@ -4129,6 +4221,25 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{}…", cut)
     }
+}
+
+/// Alt tuşuyla açılan Şerit KeyTips klavye rozetlerini çizer (GridCraft / Office standardı).
+fn paint_keytip_badge(ctx: &egui::Context, anchor: Pos2, letters: &str, pal: &ExcelPalette) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        Order::Tooltip,
+        Id::new("anvilgrid_ribbon_keytips"),
+    ));
+    let galley = painter.layout_no_wrap(letters.to_string(), bold_font(10.0), Color32::WHITE);
+    let sz = galley.size() + Vec2::new(8.0, 3.0);
+    let rect = Rect::from_center_size(Pos2::new(anchor.x, anchor.y + 4.0), sz);
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(24, 28, 36));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, pal.excel_green_bright),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + Vec2::new(4.0, 1.5), galley, Color32::WHITE);
 }
 
 /// Sağ üst Fluent pencere kontrol düğmeleri (`−` Simge Durumu, `□`/`❐` Ekranı Kapla/Geri Yükle, `×` Kapat).
