@@ -7,7 +7,7 @@
 //! - Türkçe karakterler (`Ğ ğ Ş ş İ ı Ç ç Ö ö Ü ü`) için WinAnsiEncoding + PostScript AGL
 //!   `Differences` tablosu kullanır; `AnvilPress`, Chrome, Edge ve Adobe Reader'da kusursuz açılır.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -41,7 +41,6 @@ pub fn export_excel_print_pdf(
         )));
     }
 
-    let total_pages = pages_plan.len();
     let multi_sheet = pages_plan
         .iter()
         .map(|p| p.sheet_idx)
@@ -49,11 +48,31 @@ pub fn export_excel_print_pdf(
         .len()
         > 1;
 
-    let mut page_entries: Vec<(f32, f32, String)> = Vec::with_capacity(total_pages);
-    let mut total_rows_written = 0usize;
-    let mut cell_buf = String::with_capacity(128);
+    // Gerçek satır yüksekliklerine göre sayfaları ön-böl (özel yüksek satırlarda asla `break;` ile satır düşürme!)
+    struct ExpandedPdfPage {
+        sheet_idx: usize,
+        sheet_name: String,
+        vis_cols: Vec<usize>,
+        phys_rows: Vec<usize>,
+        has_repeated_header: bool,
+        page_w: f32,
+        page_h: f32,
+        margin_top: f32,
+        margin_bottom: f32,
+        margin_left: f32,
+        margin_right: f32,
+        usable_w: f32,
+        table_avail_h: f32,
+        page_in_sheet: usize,
+        total_in_sheet: usize,
+    }
 
-    for (page_i, plan) in pages_plan.iter().enumerate() {
+    let mut expanded_pages: Vec<ExpandedPdfPage> = Vec::with_capacity(pages_plan.len());
+    let header_line = opts.header_text.trim();
+    let footer_reserve = 22.0_f32;
+    let col_hdr_h = if opts.print_headers { 16.0_f32 } else { 0.0 };
+
+    for plan in &pages_plan {
         let sheet = &wb.sheets[plan.sheet_idx];
         let ps = &sheet.page_setup;
         let (raw_w_mm, raw_h_mm) = match ps.paper_size {
@@ -75,6 +94,133 @@ pub fn export_excel_print_pdf(
         let margin_right = (mr_mm * PT_PER_MM).clamp(0.0, page_w * 0.35);
         let usable_w = (page_w - margin_left - margin_right).max(160.0);
 
+        let mut top_used = 0.0_f32;
+        if !header_line.is_empty() {
+            top_used += 18.0;
+        }
+        if multi_sheet || !plan.sheet_name.is_empty() {
+            top_used += 17.0;
+        }
+        let table_avail_h = (page_h - margin_top - top_used - (margin_bottom + footer_reserve)).max(80.0);
+
+        if opts.scaling == ExcelPrintScaling::FitSheetOnePage || plan.phys_rows.is_empty() {
+            expanded_pages.push(ExpandedPdfPage {
+                sheet_idx: plan.sheet_idx,
+                sheet_name: plan.sheet_name.clone(),
+                vis_cols: plan.vis_cols.clone(),
+                phys_rows: plan.phys_rows.clone(),
+                has_repeated_header: plan.has_repeated_header,
+                page_w,
+                page_h,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
+                usable_w,
+                table_avail_h,
+                page_in_sheet: plan.page_in_sheet,
+                total_in_sheet: plan.total_in_sheet,
+            });
+            continue;
+        }
+
+        // Çok sayfalı modda gerçek satır yükseklik toplamı `table_avail_h`'yi aşıyorsa alt sayfalara böl!
+        let body_avail_h = (table_avail_h - col_hdr_h).max(24.0);
+        let repeat_hdr = opts.repeat_header_row && !plan.phys_rows.is_empty();
+        let hdr_row = plan.phys_rows[0];
+        let hdr_h = (sheet.row_height(hdr_row) * 0.78).clamp(15.0, 56.0);
+
+        let mut cur_rows: Vec<usize> = Vec::new();
+        let mut cur_h = 0.0_f32;
+        let mut is_first_chunk = true;
+
+        for &pr in &plan.phys_rows {
+            let rh = (sheet.row_height(pr) * 0.78).clamp(15.0, 56.0);
+            if !cur_rows.is_empty() && cur_h + rh > body_avail_h {
+                expanded_pages.push(ExpandedPdfPage {
+                    sheet_idx: plan.sheet_idx,
+                    sheet_name: plan.sheet_name.clone(),
+                    vis_cols: plan.vis_cols.clone(),
+                    phys_rows: std::mem::take(&mut cur_rows),
+                    has_repeated_header: if is_first_chunk {
+                        plan.has_repeated_header
+                    } else {
+                        repeat_hdr
+                    },
+                    page_w,
+                    page_h,
+                    margin_top,
+                    margin_bottom,
+                    margin_left,
+                    margin_right,
+                    usable_w,
+                    table_avail_h,
+                    page_in_sheet: 0,
+                    total_in_sheet: 0,
+                });
+                is_first_chunk = false;
+                cur_h = 0.0;
+                if repeat_hdr && pr != hdr_row && hdr_h + rh <= body_avail_h {
+                    cur_rows.push(hdr_row);
+                    cur_h += hdr_h;
+                }
+            }
+            cur_rows.push(pr);
+            cur_h += rh;
+        }
+        if !cur_rows.is_empty() {
+            expanded_pages.push(ExpandedPdfPage {
+                sheet_idx: plan.sheet_idx,
+                sheet_name: plan.sheet_name.clone(),
+                vis_cols: plan.vis_cols.clone(),
+                phys_rows: cur_rows,
+                has_repeated_header: if is_first_chunk {
+                    plan.has_repeated_header
+                } else {
+                    repeat_hdr
+                },
+                page_w,
+                page_h,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
+                usable_w,
+                table_avail_h,
+                page_in_sheet: 0,
+                total_in_sheet: 0,
+            });
+        }
+    }
+
+    // Sayfa içi numaraları tutarlı hale getir
+    let mut sheet_totals: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for ep in &expanded_pages {
+        *sheet_totals.entry(ep.sheet_idx).or_insert(0) += 1;
+    }
+    let mut sheet_counters: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for ep in &mut expanded_pages {
+        let cnt = sheet_counters.entry(ep.sheet_idx).or_insert(0);
+        *cnt += 1;
+        ep.page_in_sheet = *cnt;
+        ep.total_in_sheet = sheet_totals[&ep.sheet_idx];
+    }
+
+    let total_pages = expanded_pages.len();
+    let mut page_entries: Vec<(f32, f32, String)> = Vec::with_capacity(total_pages);
+    let mut total_rows_written = 0usize;
+    let mut cell_buf = String::with_capacity(128);
+
+    for (page_i, plan) in expanded_pages.iter().enumerate() {
+        let sheet = &wb.sheets[plan.sheet_idx];
+        let page_w = plan.page_w;
+        let page_h = plan.page_h;
+        let margin_top = plan.margin_top;
+        let margin_bottom = plan.margin_bottom;
+        let margin_left = plan.margin_left;
+        let margin_right = plan.margin_right;
+        let usable_w = plan.usable_w;
+
         let mut s = String::with_capacity(16384);
         // Temiz beyaz sayfa zemini
         s.push_str(&format!(
@@ -85,10 +231,9 @@ pub fn export_excel_print_pdf(
         let mut cur_y = page_h - margin_top;
 
         // Üstbilgi
-        let header_line = opts.header_text.trim();
         if !header_line.is_empty() {
             let enc = encode_pdf_tr_bytes(header_line);
-            let est_w = header_line.chars().count() as f32 * 4.6;
+            let est_w = pdf_display_char_len(header_line) as f32 * 4.6;
             let hx = (margin_left + (usable_w - est_w) * 0.5).max(margin_left);
             s.push_str(&format!(
                 "BT /F2 8.5 Tf 0.30 0.34 0.40 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
@@ -118,8 +263,7 @@ pub fn export_excel_print_pdf(
             cur_y -= 17.0;
         }
 
-        let footer_reserve = 22.0_f32;
-        let table_avail_h = (cur_y - (margin_bottom + footer_reserve)).max(80.0);
+        let table_avail_h = plan.table_avail_h;
 
         // Sütun genişliklerini hesapla (mevcut sayfa genişliğine temiz sığdır)
         let row_hdr_w = if opts.print_headers { 26.0_f32 } else { 0.0 };
@@ -148,25 +292,24 @@ pub fn export_excel_print_pdf(
             .collect();
         let table_w: f32 = row_hdr_w + col_ws.iter().sum::<f32>();
 
-        // Satır yüksekliklerini hesapla
-        let col_hdr_h = if opts.print_headers { 16.0_f32 } else { 0.0 };
+        // Satır yüksekliklerini hesapla (FitSheetOnePage dahil TÜM satırlar eksiksiz sığar, asla satır düşmez!)
         let base_row_hs: Vec<f32> = plan
             .phys_rows
             .iter()
             .map(|&r| (sheet.row_height(r) * 0.78).clamp(15.0, 56.0))
             .collect();
         let total_raw_h: f32 = col_hdr_h + base_row_hs.iter().sum::<f32>();
-        let row_scale = if total_raw_h > table_avail_h {
-            (table_avail_h / total_raw_h).clamp(0.45, 1.0)
+        let row_scale = if total_raw_h > table_avail_h && total_raw_h > 0.0 {
+            (table_avail_h / total_raw_h).min(1.0)
         } else {
             1.0
         };
         let row_hs: Vec<f32> = base_row_hs
             .iter()
-            .map(|&h| (h * row_scale).max(11.0))
+            .map(|&h| (h * row_scale).max(4.0))
             .collect();
         let eff_col_hdr_h = col_hdr_h * row_scale;
-        let base_font_pt = (8.5 * col_scale.min(row_scale).clamp(0.68, 1.05)).clamp(6.0, 10.5);
+        let base_font_pt = (8.5 * col_scale.min(row_scale).clamp(0.50, 1.05)).clamp(4.5, 10.5);
 
         // Sütun başlıkları (A, B, C...)
         if opts.print_headers {
@@ -202,18 +345,37 @@ pub fn export_excel_print_pdf(
             cur_y = y_bot;
         }
 
-        // Veri satırları
+        // Satır üst koordinatlarını ve sütun sol koordinatlarını önceden hesapla (birleştirilmiş hücre çizimi için)
+        let row_len = plan.phys_rows.len();
+        let col_len = plan.vis_cols.len();
+        let mut row_y_tops: Vec<f32> = Vec::with_capacity(row_len);
+        {
+            let mut y_acc = cur_y;
+            for &rh in &row_hs {
+                row_y_tops.push(y_acc);
+                y_acc -= rh;
+            }
+        }
+        let mut col_x_lefts: Vec<f32> = Vec::with_capacity(col_len);
+        {
+            let mut x_acc = margin_left + row_hdr_w;
+            for &cw in &col_ws {
+                col_x_lefts.push(x_acc);
+                x_acc += cw;
+            }
+        }
+        let mut rendered_skip: HashSet<(usize, usize)> = HashSet::new();
+
+        // Veri satırları (birleştirilmiş hücreler tek blok olarak çizilir, hiçbir satır atlanmaz!)
         for (ri, &phys_r) in plan.phys_rows.iter().enumerate() {
             let rh = row_hs[ri];
-            let y_bot = cur_y - rh;
-            if y_bot < margin_bottom + footer_reserve - 2.0 {
-                break;
-            }
+            let y_top = row_y_tops[ri];
+            let y_bot = y_top - rh;
             total_rows_written += 1;
-            let mut x = margin_left;
 
             // Satır numarası başlığı (1, 2, 3...)
             if opts.print_headers {
+                let x = margin_left;
                 s.push_str(&format!(
                     "q 0.93 0.95 0.97 rg {:.2} {:.2} {:.2} {:.2} re f 0.5 w 0.76 0.80 0.85 RG {:.2} {:.2} {:.2} {:.2} re S Q\n",
                     x, y_bot, row_hdr_w, rh, x, y_bot, row_hdr_w, rh
@@ -224,17 +386,63 @@ pub fn export_excel_print_pdf(
                 let ty = y_bot + (rh - base_font_pt) * 0.5 + 1.5;
                 s.push_str(&format!(
                     "BT /F2 {:.2} Tf 0.28 0.32 0.40 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
-                    (base_font_pt * 0.92).max(5.8),
+                    (base_font_pt * 0.92).max(4.5),
                     tx,
                     ty,
                     r_lbl
                 ));
-                x += row_hdr_w;
             }
 
             for (ci, &c) in plan.vis_cols.iter().enumerate() {
-                let cw = col_ws[ci];
-                let sid = sheet.get_style_id(phys_r, c);
+                if rendered_skip.contains(&(ri, ci)) {
+                    continue;
+                }
+                let x = col_x_lefts[ci];
+                let mut cell_w = col_ws[ci];
+                let mut cell_h = rh;
+                let mut src_r = phys_r;
+                let mut src_c = c;
+
+                if let Some((mr0, mc0, mr1, mc1)) = sheet.find_merge(phys_r, c) {
+                    let mr0 = mr0 as usize;
+                    let mc0 = mc0 as usize;
+                    let mr1 = mr1 as usize;
+                    let mc1 = mc1 as usize;
+                    let mut cs = 1usize;
+                    while ci + cs < col_len {
+                        let nc = plan.vis_cols[ci + cs];
+                        if nc >= mc0 && nc <= mc1 {
+                            cs += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut rs = 1usize;
+                    if !(ri == 0 && plan.has_repeated_header) {
+                        while ri + rs < row_len {
+                            let nr = plan.phys_rows[ri + rs];
+                            if nr >= mr0 && nr <= mr1 {
+                                rs += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    for dr in 0..rs {
+                        for dc in 0..cs {
+                            if dr != 0 || dc != 0 {
+                                rendered_skip.insert((ri + dr, ci + dc));
+                            }
+                        }
+                    }
+                    cell_w = col_ws[ci..ci + cs].iter().sum::<f32>();
+                    cell_h = row_hs[ri..ri + rs].iter().sum::<f32>();
+                    src_r = mr0;
+                    src_c = mc0;
+                }
+
+                let cell_y_bot = y_top - cell_h;
+                let sid = sheet.get_style_id(src_r, src_c);
                 let st = wb.style_table.get(sid);
 
                 // Hücre dolgu rengi
@@ -246,30 +454,30 @@ pub fn export_excel_print_pdf(
                             bg.g as f32 / 255.0,
                             bg.b as f32 / 255.0,
                             x,
-                            y_bot,
-                            cw,
-                            rh
+                            cell_y_bot,
+                            cell_w,
+                            cell_h
                         ));
                     }
                 }
 
-                // Kılavuz çizgisi / kenarlık
+                // Kılavuz çizgisi / kenarlık (birleştirilmiş hücrede tüm birleşik alanı sarar)
                 if opts.print_gridlines {
                     s.push_str(&format!(
                         "q 0.40 w 0.82 0.85 0.89 RG {:.2} {:.2} {:.2} {:.2} re S Q\n",
-                        x, y_bot, cw, rh
+                        x, cell_y_bot, cell_w, cell_h
                     ));
                 }
 
                 // Hücre metni
                 cell_buf.clear();
-                sheet.format_cell_into(phys_r, c, &wb.string_pool, &wb.style_table, &mut cell_buf);
+                sheet.format_cell_into(src_r, src_c, &wb.string_pool, &wb.style_table, &mut cell_buf);
                 let text = cell_buf.trim();
                 if !text.is_empty() {
                     let is_num = sheet
                         .columns
-                        .get(c)
-                        .and_then(|col| col.get_numeric(phys_r))
+                        .get(src_c)
+                        .and_then(|col| col.get_numeric(src_r))
                         .is_some();
                     let font_key = match (st.bold, st.italic) {
                         (true, true) => "/F4",
@@ -278,8 +486,8 @@ pub fn export_excel_print_pdf(
                         (false, false) => "/F1",
                     };
                     let fpt = ((st.font_size as f32 * 0.78).clamp(6.5, 13.0)
-                        * col_scale.min(row_scale).clamp(0.72, 1.05))
-                    .clamp(5.8, (rh - 3.0).max(5.8));
+                        * col_scale.min(row_scale).clamp(0.55, 1.05))
+                    .clamp(4.5, (cell_h - 2.0).max(4.5));
                     let (fr, fg, fb) = if opts.black_and_white {
                         (0.08_f32, 0.08, 0.08)
                     } else if let Some(fc) = st.font_color {
@@ -288,42 +496,42 @@ pub fn export_excel_print_pdf(
                         (0.08, 0.11, 0.16)
                     };
 
-                    // Hücre genişliğine göre metni taşmadan kırp (G02: sayısal hücrelerde eksi/basamak asla sessizce kırpılmaz!)
+                    // Hücre genişliğine göre metni taşmadan kırp (dönüşüm sonrası genişlik: `₺`->"TL"=2, `…`->"..."=3!)
                     let pad_x = 3.0_f32;
-                    let inner_w = (cw - pad_x * 2.0).max(6.0);
+                    let inner_w = (cell_w - pad_x * 2.0).max(6.0);
                     let max_chars = ((inner_w / (fpt * 0.52)).floor() as usize).max(1);
                     let display = if is_num {
                         let raw_num = sheet
                             .columns
-                            .get(c)
-                            .and_then(|col| col.get_numeric(phys_r));
+                            .get(src_c)
+                            .and_then(|col| col.get_numeric(src_r));
                         fit_pdf_numeric_cell(text, raw_num, &st.num_fmt, max_chars)
                     } else {
                         truncate_pdf_cell(text, max_chars)
                     };
-                    let est_w = display.chars().count() as f32 * fpt * 0.50;
+                    let est_w = pdf_display_char_len(&display) as f32 * fpt * 0.50;
 
                     let tx = match st.h_align {
-                        HAlign::Right => (x + cw - pad_x - est_w).max(x + pad_x),
-                        HAlign::Center => x + ((cw - est_w) * 0.5).max(pad_x),
+                        HAlign::Right => (x + cell_w - pad_x - est_w).max(x + pad_x),
+                        HAlign::Center => x + ((cell_w - est_w) * 0.5).max(pad_x),
                         HAlign::Left => x + pad_x,
                         HAlign::General => {
                             if is_num {
-                                (x + cw - pad_x - est_w).max(x + pad_x)
+                                (x + cell_w - pad_x - est_w).max(x + pad_x)
                             } else {
                                 x + pad_x
                             }
                         }
                     };
-                    let ty = y_bot + (rh - fpt) * 0.5 + 1.5;
+                    let ty = cell_y_bot + (cell_h - fpt) * 0.5 + 1.5;
 
                     // Hücre içi güvenli kırpma (clip rect) ile komşu sütunlara asla taşmaz!
                     s.push_str(&format!(
                         "q {:.2} {:.2} {:.2} {:.2} re W n BT {} {:.2} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET Q\n",
                         x + 1.0,
-                        y_bot + 0.5,
-                        (cw - 2.0).max(2.0),
-                        (rh - 1.0).max(2.0),
+                        cell_y_bot + 0.5,
+                        (cell_w - 2.0).max(2.0),
+                        (cell_h - 1.0).max(2.0),
                         font_key,
                         fpt,
                         fr,
@@ -334,10 +542,7 @@ pub fn export_excel_print_pdf(
                         encode_pdf_tr_bytes(&display)
                     ));
                 }
-
-                x += cw;
             }
-            cur_y = y_bot;
         }
 
         // Altbilgi + Sayfa numarası
@@ -352,7 +557,7 @@ pub fn export_excel_print_pdf(
             ));
         }
         let pg_lbl = format!("Sayfa {} / {}", page_i + 1, total_pages);
-        let pg_w = pg_lbl.chars().count() as f32 * 4.3;
+        let pg_w = pdf_display_char_len(&pg_lbl) as f32 * 4.3;
         s.push_str(&format!(
             "BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
             (page_w - margin_right - pg_w).max(margin_left),
@@ -368,6 +573,10 @@ pub fn export_excel_print_pdf(
 }
 
 fn write_pdf_document(path: &Path, pages: &[(f32, f32, String)]) -> Result<(), IoError> {
+    crate::atomic_write_file(path, |tmp_path| write_pdf_document_to_file(tmp_path, pages))
+}
+
+fn write_pdf_document_to_file(path: &Path, pages: &[(f32, f32, String)]) -> Result<(), IoError> {
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
     let mut offsets: Vec<usize> = vec![0];
@@ -488,7 +697,20 @@ fn write_pdf_document(path: &Path, pages: &[(f32, f32, String)]) -> Result<(), I
         .as_bytes(),
     )?;
     w.flush()?;
+    let file = w.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+    file.sync_all()?;
     Ok(())
+}
+
+/// PDF karakter ikamesi sonrası görünen karakter genişliğini ölçer (`₺` -> `"TL"` = 2, `…` -> `"..."` = 3).
+fn pdf_display_char_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '₺' => 2,
+            '…' => 3,
+            _ => 1,
+        })
+        .sum()
 }
 
 fn fit_pdf_numeric_cell(
@@ -498,16 +720,17 @@ fn fit_pdf_numeric_cell(
     max_chars: usize,
 ) -> String {
     let single = text.replace(['\r', '\n'], " ");
-    if single.chars().count() <= max_chars {
+    if pdf_display_char_len(&single) <= max_chars {
         return single;
     }
     if matches!(fmt, NumberFormat::General) {
         if let Some(val) = raw_num {
             if val.is_finite() {
                 if let Some((int_part, frac_part)) = single.split_once('.') {
-                    if int_part.chars().count() <= max_chars {
+                    let int_w = pdf_display_char_len(int_part);
+                    if int_w <= max_chars {
                         let avail_dec = max_chars
-                            .saturating_sub(int_part.chars().count())
+                            .saturating_sub(int_w)
                             .saturating_sub(1);
                         let max_dec = frac_part.chars().count().min(avail_dec);
                         for d in (0..=max_dec).rev() {
@@ -517,17 +740,15 @@ fn fit_pdf_numeric_cell(
                             } else {
                                 format!("{:.*}", d, if r == 0.0 { 0.0 } else { r })
                             };
-                            if cand.chars().count() <= max_chars {
+                            if pdf_display_char_len(&cand) <= max_chars {
                                 return cand;
                             }
                         }
                     }
                 }
                 for prec in [2usize, 1, 0] {
-                    let cand = format!("{:.*}E", prec, val);
-                    let _ = cand;
                     let sci = format!("{:.*e}", prec, val).to_uppercase();
-                    if sci.chars().count() <= max_chars {
+                    if pdf_display_char_len(&sci) <= max_chars {
                         return sci;
                     }
                 }
@@ -539,14 +760,41 @@ fn fit_pdf_numeric_cell(
 
 fn truncate_pdf_cell(s: &str, max_chars: usize) -> String {
     let single = s.replace(['\r', '\n'], " ");
-    let count = single.chars().count();
-    if count <= max_chars {
+    if pdf_display_char_len(&single) <= max_chars {
         return single;
     }
-    if max_chars <= 2 {
-        return single.chars().take(max_chars).collect();
+    if max_chars <= 3 {
+        let mut out = String::new();
+        let mut acc = 0usize;
+        for ch in single.chars() {
+            let cw = match ch {
+                '₺' => 2,
+                '…' => 3,
+                _ => 1,
+            };
+            if acc + cw > max_chars {
+                break;
+            }
+            out.push(ch);
+            acc += cw;
+        }
+        return out;
     }
-    let mut out: String = single.chars().take(max_chars - 1).collect();
+    let budget = max_chars - 3; // `…` PDF'te `"..."` olarak 3 karakter kaplar
+    let mut out = String::new();
+    let mut acc = 0usize;
+    for ch in single.chars() {
+        let cw = match ch {
+            '₺' => 2,
+            '…' => 3,
+            _ => 1,
+        };
+        if acc + cw > budget {
+            break;
+        }
+        out.push(ch);
+        acc += cw;
+    }
     out.push('…');
     out
 }

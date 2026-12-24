@@ -858,10 +858,7 @@ pub fn register_as_default_app() -> Result<String, String> {
                 return Err(format!("Kayıt anahtarı yazılamadı: {}", key));
             }
         }
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", "ms-settings:defaultapps"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let _ = crate::win_icon::open_shell_target("ms-settings:defaultapps");
         Ok("AnvilGrid kaydedildi — Windows Varsayılan Uygulamalar açıldı".to_string())
     }
     #[cfg(not(target_os = "windows"))]

@@ -5,24 +5,106 @@
 //! tespit eder — ortak ofis/şirket IP'lerinde asla `403 Rate Limit` hatasına takılmaz!
 
 use semver::Version;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::time::Duration;
 
 pub const GITHUB_OWNER: &str = "mertdmrc8";
 pub const GITHUB_REPO: &str = "AnvilGrid";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Windows Schannel (`native-tls`) destekli HTTPS istemcisi oluşturur.
+const MIN_VALID_PE_BYTES: u64 = 100 * 1024; // > 100 KB
+
+/// Windows Schannel (`native-tls`) destekli, zaman aşımlı HTTPS istemcisi oluşturur.
 fn build_https_agent() -> Result<ureq::Agent, String> {
     let tls = native_tls::TlsConnector::new()
         .map_err(|e| format!("TLS bağlantısı başlatılamadı: {}", e))?;
     Ok(ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
         .build())
+}
+
+/// İndirme adresinin yalnızca güvenilir HTTPS GitHub Releases kaynaklarına işaret ettiğini doğrular (HTTP düşüşü yasak!).
+pub fn is_trusted_download_url(url: &str) -> bool {
+    let u = url.trim();
+    if !u.starts_with("https://") || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let expected_prefix = format!(
+        "https://github.com/{}/{}/releases/download/",
+        GITHUB_OWNER, GITHUB_REPO
+    );
+    u.starts_with(&expected_prefix)
+        || u.starts_with("https://objects.githubusercontent.com/")
+        || u.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+/// İndirilen akışı 64 KB tamponla benzersiz geçici dosyaya yazar; PE `MZ` sihirli başlığını ve `> 100 KB` boyutunu doğrular.
+/// Herhangi bir doğrulama veya G/Ç hatasında geçici dosyayı mutlaka siler!
+fn stream_and_verify_pe(mut reader: impl Read, dst_path: &Path) -> Result<u64, String> {
+    let mut out_file = std::fs::File::create(dst_path)
+        .map_err(|e| format!("Geçici güncelleme dosyası oluşturulamadı: {}", e))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if magic_len < 2 {
+                    let take = (2 - magic_len).min(n);
+                    magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                    magic_len += take;
+                }
+                if let Err(e) = out_file.write_all(&buf[..n]) {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(dst_path);
+                    return Err(format!("İndirme yazma hatası: {}", e));
+                }
+                total_written += n as u64;
+            }
+            Err(e) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(dst_path);
+                return Err(format!("İndirme kesildi: {}", e));
+            }
+        }
+    }
+
+    if let Err(e) = out_file.flush().and_then(|_| out_file.sync_all()) {
+        drop(out_file);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(format!("Disk eşitleme hatası: {}", e));
+    }
+    drop(out_file);
+
+    if magic_len < 2 || &magic[..2] != b"MZ" {
+        let _ = std::fs::remove_file(dst_path);
+        return Err("İndirilen dosya geçerli bir Windows PE (MZ) çalıştırılabilir dosyası değil.".to_string());
+    }
+    if total_written <= MIN_VALID_PE_BYTES {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(format!(
+            "İndirilen dosya beklenenden küçük ({} bayt); bozuk veya eksik indirme reddedildi.",
+            total_written
+        ));
+    }
+    Ok(total_written)
+}
+
+fn unique_update_tag() -> String {
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{pid}-{ts}")
 }
 
 #[derive(Clone, Debug)]
@@ -162,7 +244,7 @@ pub fn check_for_updates_async(tx: Sender<UpdateEvent>, ctx: egui::Context) {
     });
 }
 
-/// Yeni sürümü indirir ve kurulum tipine göre Setup'ı UAC ile başlatır veya `.exe` dosyasını günceller.
+/// Yeni sürümü indirir ve kurulum tipine göre Setup'ı UAC (`ShellExecuteExW`) ile başlatır veya `.exe` dosyasını günceller.
 pub fn download_and_install_async(
     download_url: String,
     is_setup_installer: bool,
@@ -170,6 +252,14 @@ pub fn download_and_install_async(
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
+        if !is_trusted_download_url(&download_url) {
+            let _ = tx.send(UpdateEvent::DownloadError(
+                "Güvenlik reddi: İndirme adresi güvenilir HTTPS GitHub Releases kaynağı değil."
+                    .to_string(),
+            ));
+            ctx.request_repaint();
+            return;
+        }
         let agent = match build_https_agent() {
             Ok(a) => a,
             Err(e) => {
@@ -192,33 +282,33 @@ pub fn download_and_install_async(
             }
         };
 
+        // Yönlendirme sonrası son URL de HTTPS ve güvenilir GitHub/release-assets olmalı (HTTP düşüşü engeli)
+        let final_url = resp.get_url().to_string();
+        if !is_trusted_download_url(&final_url) {
+            let _ = tx.send(UpdateEvent::DownloadError(
+                "Güvenlik reddi: Güncelleme yönlendirmesi güvenilir olmayan bir adrese gitti."
+                    .to_string(),
+            ));
+            ctx.request_repaint();
+            return;
+        }
+
+        let tag = unique_update_tag();
         if is_setup_installer {
-            let setup_path = std::env::temp_dir().join("AnvilGrid-Setup-Update.exe");
-            let mut reader = resp.into_reader();
-            let mut out_file = match std::fs::File::create(&setup_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tx.send(UpdateEvent::DownloadError(format!(
-                        "Kurulum dosyası yazılamadı: {}",
-                        e
-                    )));
-                    ctx.request_repaint();
-                    return;
-                }
-            };
-            if let Err(e) = std::io::copy(&mut reader, &mut out_file) {
-                let _ = std::fs::remove_file(&setup_path);
-                let _ = tx.send(UpdateEvent::DownloadError(format!("İndirme kesildi: {}", e)));
+            let setup_path =
+                std::env::temp_dir().join(format!("AnvilGrid-Setup-Update-{tag}.exe"));
+            if let Err(e) = stream_and_verify_pe(resp.into_reader(), &setup_path) {
+                let _ = tx.send(UpdateEvent::DownloadError(e));
                 ctx.request_repaint();
                 return;
             }
-            drop(out_file);
 
             match launch_elevated_setup(&setup_path) {
                 Ok(()) => {
                     let _ = tx.send(UpdateEvent::InstallerLaunched);
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_file(&setup_path);
                     let _ = tx.send(UpdateEvent::DownloadError(format!(
                         "Kurulum başlatılamadı: {}",
                         e
@@ -238,27 +328,17 @@ pub fn download_and_install_async(
                 return;
             }
         };
-        let new_path = exe_path.with_extension("new.exe");
-        let mut reader = resp.into_reader();
-        let mut out_file = match std::fs::File::create(&new_path) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadError(format!("Dosya yazılamadı: {}", e)));
-                ctx.request_repaint();
-                return;
-            }
-        };
-        if let Err(e) = std::io::copy(&mut reader, &mut out_file) {
-            let _ = std::fs::remove_file(&new_path);
-            let _ = tx.send(UpdateEvent::DownloadError(format!("İndirme kesildi: {}", e)));
+        let new_path = exe_path.with_extension(format!("new.{tag}.exe"));
+        if let Err(e) = stream_and_verify_pe(resp.into_reader(), &new_path) {
+            let _ = tx.send(UpdateEvent::DownloadError(e));
             ctx.request_repaint();
             return;
         }
-        drop(out_file);
 
         let old_path = exe_path.with_extension("old.exe");
         let _ = std::fs::remove_file(&old_path);
         if let Err(e) = std::fs::rename(&exe_path, &old_path) {
+            let _ = std::fs::remove_file(&new_path);
             let _ = tx.send(UpdateEvent::DownloadError(format!(
                 "Mevcut uygulama yeniden adlandırılamadı: {}",
                 e
@@ -268,6 +348,7 @@ pub fn download_and_install_async(
         }
         if let Err(e) = std::fs::rename(&new_path, &exe_path) {
             let _ = std::fs::rename(&old_path, &exe_path);
+            let _ = std::fs::remove_file(&new_path);
             let _ = tx.send(UpdateEvent::DownloadError(format!(
                 "Yeni sürüm yerleştirilemedi: {}",
                 e
@@ -282,29 +363,7 @@ pub fn download_and_install_async(
 }
 
 fn launch_elevated_setup(setup_path: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = setup_path.display().to_string().replace('\'', "''");
-        let ps_cmd = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS' -Verb RunAs",
-            escaped
-        );
-        std::process::Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new(setup_path)
-            .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
+    crate::win_icon::launch_elevated_process(setup_path, "/SILENT /CLOSEAPPLICATIONS")
 }
 
 #[cfg(test)]

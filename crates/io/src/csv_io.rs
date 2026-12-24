@@ -117,23 +117,44 @@ fn parse_csv_field(field: &str) -> CellValue {
             return CellValue::Float(fv);
         }
     }
-    // Türkçe ondalık virgül (`12,50` veya `1.234,56`) desteği!
+    // Türkçe ondalık virgül (`12,50` veya `1.234,56`) desteği — katı 3 basamak binlik kuralı!
     if t.contains(',') && t.matches(',').count() == 1 {
-        let normalized = if t.contains('.') {
-            // `1.234,56` biçimi: binlik noktaları kaldırıp virgülü noktaya çevir
-            let parts: Vec<&str> = t.split(',').collect();
-            if parts.len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit()) {
-                format!("{}.{}", parts[0].replace('.', ""), parts[1])
-            } else {
-                String::new()
-            }
+        let (sign, unsigned) = if let Some(rest) = t.strip_prefix('-') {
+            ("-", rest)
+        } else if let Some(rest) = t.strip_prefix('+') {
+            ("+", rest)
         } else {
-            t.replace(',', ".")
+            ("", t)
         };
-        if !normalized.is_empty() {
-            if let Ok(fv) = normalized.parse::<f64>() {
-                if fv.is_finite() {
-                    return CellValue::Float(fv);
+        if let Some((int_part, frac_part)) = unsigned.split_once(',') {
+            let frac_ok = !frac_part.is_empty() && frac_part.bytes().all(|b| b.is_ascii_digit());
+            let int_ok = if !frac_ok || int_part.is_empty() {
+                false
+            } else if int_part.contains('.') {
+                let groups: Vec<&str> = int_part.split('.').collect();
+                groups.len() >= 2
+                    && !groups[0].is_empty()
+                    && groups[0].len() <= 3
+                    && groups[0].bytes().all(|b| b.is_ascii_digit())
+                    && !(groups[0].len() > 1 && groups[0].starts_with('0'))
+                    && groups[1..]
+                        .iter()
+                        .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            } else {
+                int_part.bytes().all(|b| b.is_ascii_digit())
+                    && !(int_part.len() > 1 && int_part.starts_with('0'))
+            };
+            if int_ok {
+                let clean_int = if int_part.contains('.') {
+                    int_part.replace('.', "")
+                } else {
+                    int_part.to_string()
+                };
+                let normalized = format!("{sign}{clean_int}.{frac_part}");
+                if let Ok(fv) = normalized.parse::<f64>() {
+                    if fv.is_finite() {
+                        return CellValue::Float(fv);
+                    }
                 }
             }
         }
@@ -177,7 +198,7 @@ fn detect_delimiter(bytes: &[u8], path: &Path) -> u8 {
     best
 }
 
-/// Streams a sheet (or only its visible filtered rows) to CSV with UTF-8 BOM for MS Excel Turkish compatibility.
+/// Streams a sheet (or only its visible filtered/unhidden rows & cols) to CSV with UTF-8 BOM atomically.
 pub fn write_csv(
     wb: &Workbook,
     sheet_idx: usize,
@@ -185,43 +206,84 @@ pub fn write_csv(
     delimiter: u8,
     visible_only: bool,
 ) -> Result<(), IoError> {
-    let sheet = &wb.sheets[sheet_idx];
-    let file = File::create(path)?;
-    let mut bw = BufWriter::with_capacity(512 * 1024, file);
-    // Write UTF-8 BOM so MS Excel opens Turkish chars properly
-    bw.write_all(&[0xEF, 0xBB, 0xBF])?;
+    crate::atomic_write_file(path, |tmp_path| {
+        let sheet = &wb.sheets[sheet_idx];
+        let file = File::create(tmp_path)?;
+        let mut bw = BufWriter::with_capacity(512 * 1024, file);
+        // Write UTF-8 BOM so Turkish chars open properly across spreadsheet tools
+        bw.write_all(&[0xEF, 0xBB, 0xBF])?;
 
-    let mut wtr = csv::WriterBuilder::new()
-        .delimiter(delimiter)
-        .from_writer(bw);
+        let mut wtr = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .from_writer(bw);
 
-    let col_count = sheet.col_count();
-    let total = if visible_only && sheet.filter.has_active_rules() {
-        sheet.filter.visible_rows.len()
-    } else {
-        sheet.row_count
-    };
-
-    let mut row_fields: Vec<String> = (0..col_count).map(|_| String::with_capacity(32)).collect();
-
-    for idx in 0..total {
-        let phys = if visible_only && sheet.filter.has_active_rules() {
-            sheet.filter.visible_rows[idx] as usize
+        let col_count = sheet.col_count();
+        let vis_cols: Vec<usize> = if visible_only {
+            (0..col_count)
+                .filter(|c| !sheet.hidden_cols.contains(c))
+                .collect()
         } else {
-            idx
+            (0..col_count).collect()
         };
-        for c in 0..col_count {
-            sheet.format_cell_into(
-                phys,
-                c,
-                &wb.string_pool,
-                &wb.style_table,
-                &mut row_fields[c],
-            );
-        }
-        wtr.write_record(&row_fields)?;
-    }
 
-    wtr.flush()?;
-    Ok(())
+        let mut row_fields: Vec<String> = (0..vis_cols.len())
+            .map(|_| String::with_capacity(32))
+            .collect();
+
+        if visible_only {
+            if sheet.filter.has_active_rules() {
+                for &phys_u32 in &sheet.filter.visible_rows {
+                    if sheet.hidden_rows.contains(&phys_u32) {
+                        continue;
+                    }
+                    let phys = phys_u32 as usize;
+                    for (out_c, &c) in vis_cols.iter().enumerate() {
+                        sheet.format_cell_into(
+                            phys,
+                            c,
+                            &wb.string_pool,
+                            &wb.style_table,
+                            &mut row_fields[out_c],
+                        );
+                    }
+                    wtr.write_record(&row_fields)?;
+                }
+            } else {
+                for phys in 0..sheet.row_count {
+                    if sheet.hidden_rows.contains(&(phys as u32)) {
+                        continue;
+                    }
+                    for (out_c, &c) in vis_cols.iter().enumerate() {
+                        sheet.format_cell_into(
+                            phys,
+                            c,
+                            &wb.string_pool,
+                            &wb.style_table,
+                            &mut row_fields[out_c],
+                        );
+                    }
+                    wtr.write_record(&row_fields)?;
+                }
+            }
+        } else {
+            for phys in 0..sheet.row_count {
+                for (out_c, &c) in vis_cols.iter().enumerate() {
+                    sheet.format_cell_into(
+                        phys,
+                        c,
+                        &wb.string_pool,
+                        &wb.style_table,
+                        &mut row_fields[out_c],
+                    );
+                }
+                wtr.write_record(&row_fields)?;
+            }
+        }
+
+        wtr.flush()?;
+        let bw = wtr.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+        let file = bw.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+        file.sync_all()?;
+        Ok(())
+    })
 }

@@ -157,6 +157,82 @@ fn collect_deps_recursive(
             if name == "SUBTOTAL" {
                 out.uses_subtotal = true;
             }
+            // Statik literal INDIRECT("A1") / INDIRECT("Sayfa2!A1:B5") hedeflerini DAG kenarlarına ekle
+            if name == "INDIRECT" {
+                let a1_ok = match args.get(1) {
+                    None => true,
+                    Some(Expr::Bool(b)) => *b,
+                    Some(Expr::Number(n)) => *n != 0.0,
+                    _ => false,
+                };
+                if a1_ok {
+                    if let Some(Expr::String(ref_txt)) = args.first() {
+                        let trimmed = ref_txt.trim();
+                        if !trimmed.is_empty() {
+                            let canon = crate::locale::normalize_to_canonical_en(&format!("={}", trimmed));
+                            if let Ok(target_expr) = parse_formula(&canon) {
+                                if matches!(target_expr, Expr::Cell(_) | Expr::Range(_) | Expr::Name(_)) {
+                                    collect_deps_recursive(&target_expr, wb, out, visited_names);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Statik sabit ofsetli OFFSET(ref, dr, dc[, h, w]) hedefini DAG kenarlarına ekle
+            if name == "OFFSET" && args.len() >= 3 {
+                let lit_isize = |e: &Expr| -> Option<isize> {
+                    match e {
+                        Expr::Number(n) if n.is_finite() => Some(n.trunc() as isize),
+                        Expr::Unary(UnaryOp::Neg, inner) => match inner.as_ref() {
+                            Expr::Number(n) if n.is_finite() => Some(-(n.trunc() as isize)),
+                            _ => None,
+                        },
+                        Expr::Unary(UnaryOp::Pos, inner) => match inner.as_ref() {
+                            Expr::Number(n) if n.is_finite() => Some(n.trunc() as isize),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                if let (Some(dr), Some(dc)) = (lit_isize(&args[1]), lit_isize(&args[2])) {
+                    let base = match &args[0] {
+                        Expr::Cell(c) => Some((c.sheet.clone(), c.row, c.col, 1usize, 1usize)),
+                        Expr::Range(r) if r.sheet_end.is_none() => Some((
+                            r.sheet.clone(),
+                            r.r0,
+                            r.c0,
+                            r.r1.saturating_sub(r.r0) + 1,
+                            r.c1.saturating_sub(r.c0) + 1,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((sh, r0, c0, bh, bw)) = base {
+                        let h = args.get(3).and_then(lit_isize).unwrap_or(bh as isize);
+                        let w = args.get(4).and_then(lit_isize).unwrap_or(bw as isize);
+                        let nr0 = r0 as isize + dr;
+                        let nc0 = c0 as isize + dc;
+                        if nr0 >= 0 && nc0 >= 0 && h > 0 && w > 0 {
+                            if h == 1 && w == 1 {
+                                out.cells.push(CellRef {
+                                    sheet: sh,
+                                    row: nr0 as usize,
+                                    col: nc0 as usize,
+                                });
+                            } else {
+                                out.ranges.push(RangeRef {
+                                    sheet: sh,
+                                    sheet_end: None,
+                                    r0: nr0 as usize,
+                                    c0: nc0 as usize,
+                                    r1: nr0 as usize + h as usize - 1,
+                                    c1: nc0 as usize + w as usize - 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             for a in args {
                 collect_deps_recursive(a, wb, out, visited_names);
             }

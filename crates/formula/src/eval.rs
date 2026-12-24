@@ -257,21 +257,27 @@ fn read_range_bounds(rr: &RangeRef, ctx: &EvalCtx<'_>) -> Result<(usize, usize, 
     Ok((s_idx, r0, r1, c0, c1))
 }
 
-fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize) -> bool {
+fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize, skip_manual_hidden: bool) -> bool {
     let sheet = &wb.sheets[s_idx];
-    if sheet.hidden_rows.contains(&(phys_row as u32)) {
+    if skip_manual_hidden && sheet.hidden_rows.contains(&(phys_row as u32)) {
         return false;
     }
     let f = &sheet.filter;
     if !f.has_active_rules() {
         return true;
     }
-    f.visible_rows.binary_search(&(phys_row as u32)).is_ok()
-        || f.visible_rows.contains(&(phys_row as u32))
+    if phys_row < f.visible_mask.len() {
+        f.visible_mask.get(phys_row)
+    } else if f.visible_mask.len() == 0 && !f.visible_rows.is_empty() {
+        f.visible_rows.binary_search(&(phys_row as u32)).is_ok()
+    } else {
+        true
+    }
 }
 
 std::thread_local! {
     static ACTIVE_DEFINED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_REF_EVAL_CELLS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn lower_tr_str(s: &str) -> String {
@@ -423,13 +429,14 @@ fn compare_vals(a: &Val, b: &Val) -> std::cmp::Ordering {
 
 /// Argüman listesini (aralıklar ve 3B sayfa aralıkları dahil) tüm değerler olarak gezer.
 fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Result<Vec<Val>, String> {
-    collect_arg_values_ex(args, ctx, skip_hidden, false)
+    collect_arg_values_ex(args, ctx, skip_hidden, skip_hidden, false)
 }
 
 fn collect_arg_values_ex(
     args: &[Expr],
     ctx: &EvalCtx<'_>,
-    skip_hidden: bool,
+    skip_filtered: bool,
+    skip_manual_hidden: bool,
     skip_subtotals: bool,
 ) -> Result<Vec<Val>, String> {
     let mut out = Vec::new();
@@ -444,7 +451,9 @@ fn collect_arg_values_ex(
                         continue;
                     }
                     for r in r0..=r1 {
-                        if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                        if (skip_filtered || skip_manual_hidden)
+                            && !is_row_visible(ctx.wb, s_idx, r, skip_manual_hidden)
+                        {
                             continue;
                         }
                         for c in c0..=c1 {
@@ -467,7 +476,13 @@ fn collect_arg_values_ex(
                     out.push(Val::Error("#REF!".to_string()));
                 } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
                     ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
-                    let sub = collect_arg_values_ex(&[resolved], ctx, skip_hidden, skip_subtotals);
+                    let sub = collect_arg_values_ex(
+                        &[resolved],
+                        ctx,
+                        skip_filtered,
+                        skip_manual_hidden,
+                        skip_subtotals,
+                    );
                     ACTIVE_DEFINED_NAMES.with(|stk| {
                         stk.borrow_mut().pop();
                     });
@@ -499,13 +514,14 @@ fn flatten_val_into(v: Val, out: &mut Vec<Val>) {
 }
 
 fn collect_numbers(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Result<Vec<f64>, String> {
-    collect_numbers_ex(args, ctx, skip_hidden, false)
+    collect_numbers_ex(args, ctx, skip_hidden, skip_hidden, false)
 }
 
 fn collect_numbers_ex(
     args: &[Expr],
     ctx: &EvalCtx<'_>,
-    skip_hidden: bool,
+    skip_filtered: bool,
+    skip_manual_hidden: bool,
     skip_subtotals: bool,
 ) -> Result<Vec<f64>, String> {
     let mut nums = Vec::new();
@@ -520,7 +536,9 @@ fn collect_numbers_ex(
                         continue;
                     }
                     for r in r0..=r1 {
-                        if skip_hidden && !is_row_visible(ctx.wb, s_idx, r) {
+                        if (skip_filtered || skip_manual_hidden)
+                            && !is_row_visible(ctx.wb, s_idx, r, skip_manual_hidden)
+                        {
                             continue;
                         }
                         for c in c0..=c1 {
@@ -546,7 +564,13 @@ fn collect_numbers_ex(
                     return Err("#REF!".to_string());
                 } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
                     ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
-                    let sub = collect_numbers_ex(&[resolved], ctx, skip_hidden, skip_subtotals);
+                    let sub = collect_numbers_ex(
+                        &[resolved],
+                        ctx,
+                        skip_filtered,
+                        skip_manual_hidden,
+                        skip_subtotals,
+                    );
                     ACTIVE_DEFINED_NAMES.with(|stk| {
                         stk.borrow_mut().pop();
                     });
@@ -1145,45 +1169,96 @@ fn eval_subtotal(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(code_f) = eval_expr(&args[0], ctx).as_num() else {
+    let v_code = eval_expr(&args[0], ctx);
+    if v_code.is_error() {
+        return v_code;
+    }
+    let Ok(code_f) = v_code.as_num() else {
         return Val::Error("#VALUE!".to_string());
     };
-    let code = code_f.round() as i32;
-    // Excel SUBTOTAL: 1-11 ve 101-111'in ikisi de aktif AutoFilter ile gizlenen satırları atlar!
-    let skip_hidden = (1..=11).contains(&code) || (101..=111).contains(&code);
-    let base = if code >= 100 { code - 100 } else { code };
+    let code = code_f.trunc() as i32;
+    // Standart SUBTOTAL:
+    // - 1..=11: yalnızca AutoFilter ile gizlenen satırları atlar (manuel gizli satırları DAHİL eder!)
+    // - 101..=111: hem AutoFilter hem manuel gizlenen satırları atlar!
+    let (base, skip_manual_hidden) = if (1..=11).contains(&code) {
+        (code, false)
+    } else if (101..=111).contains(&code) {
+        (code - 100, true)
+    } else {
+        return Val::Error("#VALUE!".to_string());
+    };
+    let skip_filtered = true;
     let rest = &args[1..];
     match base {
-        1 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
+        1 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(n) if n.is_empty() => Val::Error("#DIV/0!".to_string()),
             Ok(n) => Val::Num(n.iter().sum::<f64>() / n.len() as f64),
             Err(e) => Val::Error(e),
         },
-        2 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
-            Ok(n) => Val::Num(n.len() as f64),
-            Err(_) => Val::Num(0.0),
+        2 => match collect_arg_values_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
+            Ok(vals) => {
+                let cnt = vals.iter().filter(|v| matches!(v, Val::Num(_))).count();
+                Val::Num(cnt as f64)
+            }
+            Err(e) => Val::Error(e),
         },
-        3 => match collect_arg_values_ex(rest, ctx, skip_hidden, true) {
+        3 => match collect_arg_values_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(v) => Val::Num(v.iter().filter(|x| !matches!(x, Val::Empty)).count() as f64),
             Err(e) => Val::Error(e),
         },
-        4 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
+        4 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().fold(f64::NEG_INFINITY, f64::max)),
             Err(e) => Val::Error(e),
         },
-        5 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
+        5 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().fold(f64::INFINITY, f64::min)),
             Err(e) => Val::Error(e),
         },
-        6 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
+        6 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(n) if n.is_empty() => Val::Num(0.0),
             Ok(n) => Val::Num(n.into_iter().product()),
             Err(e) => Val::Error(e),
         },
-        9 => match collect_numbers_ex(rest, ctx, skip_hidden, true) {
+        7 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
+            Ok(n) if n.len() < 2 => Val::Error("#DIV/0!".to_string()),
+            Ok(n) => {
+                let mean = n.iter().sum::<f64>() / n.len() as f64;
+                let var = n.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n.len() - 1) as f64;
+                Val::Num(var.sqrt())
+            }
+            Err(e) => Val::Error(e),
+        },
+        8 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
+            Ok(n) if n.is_empty() => Val::Error("#DIV/0!".to_string()),
+            Ok(n) => {
+                let mean = n.iter().sum::<f64>() / n.len() as f64;
+                let var = n.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n.len() as f64;
+                Val::Num(var.sqrt())
+            }
+            Err(e) => Val::Error(e),
+        },
+        9 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
             Ok(n) => Val::Num(n.iter().sum()),
+            Err(e) => Val::Error(e),
+        },
+        10 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
+            Ok(n) if n.len() < 2 => Val::Error("#DIV/0!".to_string()),
+            Ok(n) => {
+                let mean = n.iter().sum::<f64>() / n.len() as f64;
+                let var = n.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n.len() - 1) as f64;
+                Val::Num(var)
+            }
+            Err(e) => Val::Error(e),
+        },
+        11 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
+            Ok(n) if n.is_empty() => Val::Error("#DIV/0!".to_string()),
+            Ok(n) => {
+                let mean = n.iter().sum::<f64>() / n.len() as f64;
+                let var = n.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n.len() as f64;
+                Val::Num(var)
+            }
             Err(e) => Val::Error(e),
         },
         _ => Val::Error("#VALUE!".to_string()),
@@ -1555,6 +1630,16 @@ fn eval_sumifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     Val::Num(sum)
 }
 
+#[inline]
+fn same_lookup_type(a: &Val, b: &Val) -> bool {
+    matches!(
+        (a, b),
+        (Val::Num(_), Val::Num(_))
+            | (Val::Text(_), Val::Text(_))
+            | (Val::Bool(_), Val::Bool(_))
+    )
+}
+
 fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
@@ -1612,12 +1697,21 @@ fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         if matches!(cand, Val::Empty) {
             continue;
         }
-        let ord = compare_vals(&cand, &needle);
-        if ord == std::cmp::Ordering::Equal {
+        if approx {
+            if !same_lookup_type(&cand, &needle) {
+                continue;
+            }
+            let ord = compare_vals(&cand, &needle);
+            if ord == std::cmp::Ordering::Equal {
+                return Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool));
+            }
+            if ord == std::cmp::Ordering::Less {
+                best_approx = Some(r);
+            }
+        } else if same_lookup_type(&cand, &needle)
+            && compare_vals(&cand, &needle) == std::cmp::Ordering::Equal
+        {
             return Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool));
-        }
-        if approx && ord == std::cmp::Ordering::Less {
-            best_approx = Some(r);
         }
     }
     if let Some(r) = best_approx {
@@ -1635,16 +1729,38 @@ fn eval_hlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if needle.is_error() {
         return needle;
     }
-    let Expr::Range(rr) = &args[1] else {
-        return Val::Error("#VALUE!".to_string());
+    let resolved_range = match &args[1] {
+        Expr::Range(rr) => rr.clone(),
+        Expr::Name(nm) => match resolve_defined_name_expr(nm, ctx) {
+            Some(Expr::Range(rr)) => rr,
+            _ => return Val::Error("#VALUE!".to_string()),
+        },
+        _ => return Val::Error("#VALUE!".to_string()),
     };
-    let Ok(row_idx_f) = eval_expr(&args[2], ctx).as_num() else {
+    let rr = &resolved_range;
+    let v_row = eval_expr(&args[2], ctx);
+    if v_row.is_error() {
+        return v_row;
+    }
+    let Ok(row_idx_f) = v_row.as_num() else {
         return Val::Error("#VALUE!".to_string());
     };
     let row_idx = row_idx_f.floor() as isize;
     if row_idx < 1 {
         return Val::Error("#VALUE!".to_string());
     }
+    let approx = if let Some(e) = args.get(3) {
+        let va = eval_expr(e, ctx);
+        if va.is_error() {
+            return va;
+        }
+        match va.as_bool() {
+            Ok(b) => b,
+            Err(err) => return Val::Error(err),
+        }
+    } else {
+        true
+    };
     let Ok((s_idx, r0, r1, c0, c1)) = read_range_bounds(rr, ctx) else {
         return Val::Error("#REF!".to_string());
     };
@@ -1653,13 +1769,34 @@ fn eval_hlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         return Val::Error("#REF!".to_string());
     }
     let sheet = &ctx.wb.sheets[s_idx];
+    let mut best_approx: Option<usize> = None;
     for c in c0..=c1 {
         let cand = Val::from_cell_value(sheet.get_cell(r0, c, &ctx.wb.string_pool));
-        if compare_vals(&cand, &needle) == std::cmp::Ordering::Equal {
+        if matches!(cand, Val::Empty) {
+            continue;
+        }
+        if approx {
+            if !same_lookup_type(&cand, &needle) {
+                continue;
+            }
+            let ord = compare_vals(&cand, &needle);
+            if ord == std::cmp::Ordering::Equal {
+                return Val::from_cell_value(sheet.get_cell(target_row, c, &ctx.wb.string_pool));
+            }
+            if ord == std::cmp::Ordering::Less {
+                best_approx = Some(c);
+            }
+        } else if same_lookup_type(&cand, &needle)
+            && compare_vals(&cand, &needle) == std::cmp::Ordering::Equal
+        {
             return Val::from_cell_value(sheet.get_cell(target_row, c, &ctx.wb.string_pool));
         }
     }
-    Val::Error("#N/A".to_string())
+    if let Some(c) = best_approx {
+        Val::from_cell_value(sheet.get_cell(target_row, c, &ctx.wb.string_pool))
+    } else {
+        Val::Error("#N/A".to_string())
+    }
 }
 
 fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
@@ -1723,6 +1860,9 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
 
     for i in indices {
         let cand = &lookup_vec[i];
+        if matches!(cand, Val::Empty) {
+            continue;
+        }
         if match_mode == 2 {
             let pat = lower_tr_str(&needle.as_text().unwrap_or_default());
             let txt = lower_tr_str(&cand.as_text().unwrap_or_default());
@@ -1731,12 +1871,15 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
                 break;
             }
         } else {
+            if !same_lookup_type(cand, &needle) {
+                continue;
+            }
             let ord = compare_vals(cand, &needle);
             if ord == std::cmp::Ordering::Equal {
                 found_idx = Some(i);
                 break;
             }
-            if match_mode == -1 && !matches!(cand, Val::Empty) && ord == std::cmp::Ordering::Less {
+            if match_mode == -1 && ord == std::cmp::Ordering::Less {
                 let better = match best_approx {
                     None => true,
                     Some((_, prev)) => compare_vals(cand, prev) == std::cmp::Ordering::Greater,
@@ -1744,7 +1887,7 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
                 if better {
                     best_approx = Some((i, cand));
                 }
-            } else if match_mode == 1 && !matches!(cand, Val::Empty) && ord == std::cmp::Ordering::Greater {
+            } else if match_mode == 1 && ord == std::cmp::Ordering::Greater {
                 let better = match best_approx {
                     None => true,
                     Some((_, prev)) => compare_vals(cand, prev) == std::cmp::Ordering::Less,
@@ -2372,7 +2515,12 @@ fn eval_match(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
 
     if match_type == 0 {
         for (i, v) in vals.iter().enumerate() {
-            if compare_vals(v, &needle) == std::cmp::Ordering::Equal {
+            if matches!(v, Val::Empty) {
+                continue;
+            }
+            if same_lookup_type(v, &needle)
+                && compare_vals(v, &needle) == std::cmp::Ordering::Equal
+            {
                 return Val::Num((i + 1) as f64);
             }
         }
@@ -2380,7 +2528,7 @@ fn eval_match(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
     let mut best: Option<usize> = None;
     for (i, v) in vals.iter().enumerate() {
-        if matches!(v, Val::Empty) {
+        if matches!(v, Val::Empty) || !same_lookup_type(v, &needle) {
             continue;
         }
         let ord = compare_vals(v, &needle);
@@ -3132,6 +3280,191 @@ fn eval_box_to_val(s_idx: usize, r0: usize, c0: usize, h: usize, w: usize, ctx: 
     wrap_matrix_result(mat)
 }
 
+/// `INDIRECT` / `OFFSET` hedeflerinde dinamik döngüsel başvuru (`#CYCLE!`) denetimi.
+fn box_creates_cycle(
+    s_idx: usize,
+    r0: usize,
+    c0: usize,
+    h: usize,
+    w: usize,
+    ctx: &EvalCtx<'_>,
+) -> bool {
+    let origin = (ctx.sheet_idx, ctx.cur_row, ctx.cur_col);
+    let r1 = r0.saturating_add(h.saturating_sub(1));
+    let c1 = c0.saturating_add(w.saturating_sub(1));
+    if s_idx == origin.0 && origin.1 >= r0 && origin.1 <= r1 && origin.2 >= c0 && origin.2 <= c1 {
+        return true;
+    }
+    if s_idx >= ctx.wb.sheets.len() {
+        return false;
+    }
+    // Hedef kutu içinde formül yoksa döngü oluşamaz (O(1) hızlı çıkış)
+    let sheet = &ctx.wb.sheets[s_idx];
+    if sheet.formulas.is_empty() {
+        return false;
+    }
+    let mut starts: Vec<(usize, usize, usize)> = Vec::new();
+    if h == 1 && w == 1 {
+        if sheet.formulas.contains_key(&(r0 as u32, c0 as u32)) {
+            starts.push((s_idx, r0, c0));
+        }
+    } else {
+        for &(fr, fc) in sheet.formulas.keys() {
+            let fru = fr as usize;
+            let fcu = fc as usize;
+            if fru >= r0 && fru <= r1 && fcu >= c0 && fcu <= c1 {
+                starts.push((s_idx, fru, fcu));
+                if starts.len() >= 256 {
+                    break;
+                }
+            }
+        }
+    }
+    if starts.is_empty() {
+        return false;
+    }
+    let already_active = ACTIVE_REF_EVAL_CELLS.with(|stk| {
+        let b = stk.borrow();
+        b.len() >= 32 || b.iter().any(|&x| x == origin)
+    });
+    if already_active {
+        return true;
+    }
+    ACTIVE_REF_EVAL_CELLS.with(|stk| stk.borrow_mut().push(origin));
+    let mut visited: ahash::AHashSet<(usize, usize, usize)> = ahash::AHashSet::new();
+    let mut stack = starts;
+    let mut found = false;
+    while let Some(cur) = stack.pop() {
+        if cur == origin {
+            found = true;
+            break;
+        }
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        let Some(raw) = ctx.wb.sheets.get(cur.0).and_then(|sh| sh.formulas.get(&(cur.1 as u32, cur.2 as u32))) else {
+            continue;
+        };
+        let canon = crate::locale::normalize_to_canonical_en(raw);
+        let Ok(expr) = crate::parser::parse_formula(&canon) else {
+            continue;
+        };
+        let mut deps = crate::parser::FormulaDeps::default();
+        crate::parser::collect_dependencies_with_wb(&expr, ctx.wb, &mut deps);
+        let sub_ctx = EvalCtx {
+            wb: ctx.wb,
+            sheet_idx: cur.0,
+            cur_row: cur.1,
+            cur_col: cur.2,
+        };
+        for cr in &deps.cells {
+            if let Some(ts) = resolve_sheet_idx(cr.sheet.as_deref(), &sub_ctx) {
+                let nxt = (ts, cr.row, cr.col);
+                if nxt == origin {
+                    found = true;
+                    break;
+                }
+                if ctx.wb.sheets[ts].formulas.contains_key(&(cr.row as u32, cr.col as u32)) {
+                    stack.push(nxt);
+                }
+            }
+        }
+        if found {
+            break;
+        }
+        for rr in &deps.ranges {
+            if let Ok(sheets) = resolve_sheet_indices(rr, &sub_ctx) {
+                for ts in sheets {
+                    let (tr0, tr1, tc0, tc1) = read_range_bounds_for_sheet(rr, ts, &sub_ctx);
+                    if ts == origin.0 && origin.1 >= tr0 && origin.1 <= tr1 && origin.2 >= tc0 && origin.2 <= tc1 {
+                        found = true;
+                        break;
+                    }
+                    for &(fr, fc) in ctx.wb.sheets[ts].formulas.keys() {
+                        let fru = fr as usize;
+                        let fcu = fc as usize;
+                        if fru >= tr0 && fru <= tr1 && fcu >= tc0 && fcu <= tc1 {
+                            stack.push((ts, fru, fcu));
+                        }
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+        // Dinamik INDIRECT / OFFSET hedeflerini de izle
+        collect_dynamic_ref_targets(&expr, &sub_ctx, origin, &mut stack, &mut found);
+        if found {
+            break;
+        }
+    }
+    ACTIVE_REF_EVAL_CELLS.with(|stk| {
+        stk.borrow_mut().pop();
+    });
+    found
+}
+
+fn collect_dynamic_ref_targets(
+    expr: &Expr,
+    ctx: &EvalCtx<'_>,
+    origin: (usize, usize, usize),
+    stack: &mut Vec<(usize, usize, usize)>,
+    found: &mut bool,
+) {
+    if *found {
+        return;
+    }
+    match expr {
+        Expr::Unary(_, e) => collect_dynamic_ref_targets(e, ctx, origin, stack, found),
+        Expr::Binary(_, l, r) => {
+            collect_dynamic_ref_targets(l, ctx, origin, stack, found);
+            collect_dynamic_ref_targets(r, ctx, origin, stack, found);
+        }
+        Expr::Call { name, args } => {
+            if name == "INDIRECT" || name == "OFFSET" {
+                let res = if name == "INDIRECT" {
+                    resolve_ref_box(expr, ctx, 0)
+                } else {
+                    compute_offset_box(args, ctx, 0)
+                };
+                if let Ok((ts, tr0, tc0, th, tw)) = res {
+                    let tr1 = tr0.saturating_add(th.saturating_sub(1));
+                    let tc1 = tc0.saturating_add(tw.saturating_sub(1));
+                    if ts == origin.0
+                        && origin.1 >= tr0
+                        && origin.1 <= tr1
+                        && origin.2 >= tc0
+                        && origin.2 <= tc1
+                    {
+                        *found = true;
+                        return;
+                    }
+                    if let Some(sh) = ctx.wb.sheets.get(ts) {
+                        for &(fr, fc) in sh.formulas.keys() {
+                            let fru = fr as usize;
+                            let fcu = fc as usize;
+                            if fru >= tr0 && fru <= tr1 && fcu >= tc0 && fcu <= tc1 {
+                                stack.push((ts, fru, fcu));
+                            }
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_dynamic_ref_targets(a, ctx, origin, stack, found);
+                if *found {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn eval_indirect(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.is_empty() {
         return Val::Error("#VALUE!".to_string());
@@ -3164,16 +3497,57 @@ fn eval_indirect(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         return Val::Error("#REF!".to_string());
     };
     match parsed {
-        Expr::Cell(cr) => read_cell_ref(&cr, ctx),
-        Expr::Range(_) => match eval_matrix(&parsed, ctx) {
-            Ok(m) => wrap_matrix_result(m),
-            Err(e) => Val::Error(e),
-        },
-        Expr::Name(nm) => match resolve_defined_name_expr(&nm, ctx) {
-            Some(Expr::Range(rr)) => match eval_matrix(&Expr::Range(rr), ctx) {
+        Expr::Cell(cr) => {
+            if let Some(ts) = resolve_sheet_idx(cr.sheet.as_deref(), ctx) {
+                if box_creates_cycle(ts, cr.row, cr.col, 1, 1, ctx) {
+                    return Val::Error("#CYCLE!".to_string());
+                }
+            }
+            read_cell_ref(&cr, ctx)
+        }
+        Expr::Range(ref rr) => {
+            if let Ok(sheets) = resolve_sheet_indices(rr, ctx) {
+                for ts in sheets {
+                    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, ts, ctx);
+                    if r0 <= r1
+                        && c0 <= c1
+                        && box_creates_cycle(ts, r0, c0, r1 - r0 + 1, c1 - c0 + 1, ctx)
+                    {
+                        return Val::Error("#CYCLE!".to_string());
+                    }
+                }
+            }
+            match eval_matrix(&parsed, ctx) {
                 Ok(m) => wrap_matrix_result(m),
                 Err(e) => Val::Error(e),
-            },
+            }
+        }
+        Expr::Name(nm) => match resolve_defined_name_expr(&nm, ctx) {
+            Some(Expr::Range(rr)) => {
+                if let Ok(sheets) = resolve_sheet_indices(&rr, ctx) {
+                    for ts in sheets {
+                        let (r0, r1, c0, c1) = read_range_bounds_for_sheet(&rr, ts, ctx);
+                        if r0 <= r1
+                            && c0 <= c1
+                            && box_creates_cycle(ts, r0, c0, r1 - r0 + 1, c1 - c0 + 1, ctx)
+                        {
+                            return Val::Error("#CYCLE!".to_string());
+                        }
+                    }
+                }
+                match eval_matrix(&Expr::Range(rr), ctx) {
+                    Ok(m) => wrap_matrix_result(m),
+                    Err(e) => Val::Error(e),
+                }
+            }
+            Some(Expr::Cell(cr)) => {
+                if let Some(ts) = resolve_sheet_idx(cr.sheet.as_deref(), ctx) {
+                    if box_creates_cycle(ts, cr.row, cr.col, 1, 1, ctx) {
+                        return Val::Error("#CYCLE!".to_string());
+                    }
+                }
+                read_cell_ref(&cr, ctx)
+            }
             Some(_) => eval_defined_name_guarded(&nm, ctx),
             None => Val::Error("#REF!".to_string()),
         },
@@ -3183,7 +3557,12 @@ fn eval_indirect(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
 
 fn eval_offset(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     match compute_offset_box(args, ctx, 0) {
-        Ok((s_idx, r0, c0, h, w)) => eval_box_to_val(s_idx, r0, c0, h, w, ctx),
+        Ok((s_idx, r0, c0, h, w)) => {
+            if box_creates_cycle(s_idx, r0, c0, h, w, ctx) {
+                return Val::Error("#CYCLE!".to_string());
+            }
+            eval_box_to_val(s_idx, r0, c0, h, w, ctx)
+        }
         Err(e) => Val::Error(e),
     }
 }
@@ -3451,17 +3830,38 @@ fn eval_edate_or_eomonth(args: &[Expr], ctx: &EvalCtx<'_>, end_of_month: bool) -
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(serial), Ok(months_f)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-    ) else {
+    let v0 = eval_expr(&args[0], ctx);
+    if v0.is_error() {
+        return v0;
+    }
+    let v1 = eval_expr(&args[1], ctx);
+    if v1.is_error() {
+        return v1;
+    }
+    let (Ok(serial), Ok(months_f)) = (v0.as_num(), v1.as_num()) else {
         return Val::Error("#VALUE!".to_string());
     };
+    if !serial.is_finite() || !months_f.is_finite() || months_f.abs() > 1e12 {
+        return Val::Error("#NUM!".to_string());
+    }
     let Some(dt) = excel_to_naive_date(serial) else {
         return Val::Error("#NUM!".to_string());
     };
-    let total_m = dt.year() * 12 + (dt.month() as i32 - 1) + months_f.trunc() as i32;
-    let ny = total_m.div_euclid(12);
+    let months_i64 = months_f.trunc() as i64;
+    let Some(total_m) = (dt.year() as i64)
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(dt.month() as i64 - 1))
+        .and_then(|v| v.checked_add(months_i64))
+    else {
+        return Val::Error("#NUM!".to_string());
+    };
+    let ny_i64 = total_m.div_euclid(12);
+    let Ok(ny) = i32::try_from(ny_i64) else {
+        return Val::Error("#NUM!".to_string());
+    };
+    if !(1900..=9999).contains(&ny) {
+        return Val::Error("#NUM!".to_string());
+    }
     let nm = (total_m.rem_euclid(12) + 1) as u32;
     let last_day = days_in_month(ny, nm);
     let nd = if end_of_month { last_day } else { dt.day().min(last_day) };
@@ -3473,7 +3873,7 @@ fn eval_edate_or_eomonth(args: &[Expr], ctx: &EvalCtx<'_>, end_of_month: bool) -
 
 fn days_in_month(y: i32, m: u32) -> u32 {
     let next_m = if m == 12 {
-        NaiveDate::from_ymd_opt(y + 1, 1, 1)
+        y.checked_add(1).and_then(|ny| NaiveDate::from_ymd_opt(ny, 1, 1))
     } else {
         NaiveDate::from_ymd_opt(y, m + 1, 1)
     };
@@ -3509,27 +3909,61 @@ fn eval_networkdays(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(s1), Ok(s2)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-    ) else {
+    let v0 = eval_expr(&args[0], ctx);
+    if v0.is_error() {
+        return v0;
+    }
+    let v1 = eval_expr(&args[1], ctx);
+    if v1.is_error() {
+        return v1;
+    }
+    let (Ok(s1), Ok(s2)) = (v0.as_num(), v1.as_num()) else {
         return Val::Error("#VALUE!".to_string());
     };
     let (Some(d1), Some(d2)) = (excel_to_naive_date(s1), excel_to_naive_date(s2)) else {
         return Val::Error("#NUM!".to_string());
     };
+
+    let mut holidays: std::collections::HashSet<NaiveDate> = std::collections::HashSet::new();
+    if let Some(hol_arg) = args.get(2) {
+        match collect_arg_values(std::slice::from_ref(hol_arg), ctx, false) {
+            Ok(vals) => {
+                for v in vals {
+                    match v {
+                        Val::Empty => {}
+                        Val::Error(e) => return Val::Error(e),
+                        other => {
+                            let Ok(hn) = other.as_num() else {
+                                return Val::Error("#VALUE!".to_string());
+                            };
+                            let Some(hd) = excel_to_naive_date(hn) else {
+                                return Val::Error("#NUM!".to_string());
+                            };
+                            holidays.insert(hd);
+                        }
+                    }
+                }
+            }
+            Err(e) => return Val::Error(e),
+        }
+    }
+
     let sign = if d2 >= d1 { 1.0 } else { -1.0 };
-    let (mut cur, end) = if d2 >= d1 { (d1, d2) } else { (d2, d1) };
-    let mut workdays = 0i64;
-    let mut guard = 0usize;
-    while cur <= end && guard < 100_000 {
-        let wd = cur.weekday().number_from_monday();
-        if wd <= 5 {
+    let (lo, hi) = if d2 >= d1 { (d1, d2) } else { (d2, d1) };
+    let total_days = (hi - lo).num_days() + 1;
+    let full_weeks = total_days / 7;
+    let rem_days = (total_days % 7) as u32;
+    let mut workdays = full_weeks * 5;
+    let start_wd = lo.weekday().num_days_from_monday();
+    for off in 0..rem_days {
+        if (start_wd + off) % 7 < 5 {
             workdays += 1;
         }
-        let Some(next) = cur.succ_opt() else { break };
-        cur = next;
-        guard += 1;
+    }
+    for hd in &holidays {
+        if *hd >= lo && *hd <= hi && hd.weekday().num_days_from_monday() < 5 {
+            workdays -= 1;
+        }
     }
     Val::Num(workdays as f64 * sign)
 }

@@ -7,9 +7,10 @@ use quick_xml::Reader;
 use zip::ZipArchive;
 
 use anvilgrid_core::{
-    parse_a1_ref, AHashSet, BorderLine, CellBorders, CellStyle, CellValue, ColorRgb,
-    ColumnFilterRule, CondFormatKind, CondFormatRule, DataValidation, FilterCondition, HAlign,
-    NumberFormat, ScenarioSpec, Sheet, StyleId, ValidationKind, Workbook,
+    parse_a1_ref, AHashSet, BorderLine, CellBorders, CellStyle, CellValue, ChartKind, ChartSpec,
+    ColorRgb, ColumnFilterRule, CondFormatKind, CondFormatRule, DataValidation, FilterCondition,
+    HAlign, MarginPreset, NumberFormat, PaperSize, ScenarioSpec, Sheet, StyleId, ValidationKind,
+    Workbook,
 };
 
 use crate::IoError;
@@ -61,15 +62,19 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         Vec::new()
     };
 
-    let sheet_entries = if archive.by_name("xl/workbook.xml").is_ok() {
+    let wb_meta = if archive.by_name("xl/workbook.xml").is_ok() {
         let entry = archive.by_name("xl/workbook.xml")?;
         parse_workbook_sheets(BufReader::new(entry), &rels, &mut wb)?
     } else {
-        vec![("Sayfa1".to_string(), "xl/worksheets/sheet1.xml".to_string(), false)]
+        WorkbookMeta {
+            sheets: vec![("Sayfa1".to_string(), "xl/worksheets/sheet1.xml".to_string(), false)],
+            date1904: false,
+            print_areas: Vec::new(),
+        }
     };
 
     // 4. Stream each worksheet directly into columnar storage
-    for (name, xml_path, is_hidden) in sheet_entries {
+    for (name, xml_path, is_hidden) in wb_meta.sheets {
         let lower = xml_path.to_lowercase();
         let resolved = (0..archive.len()).find_map(|i| {
             let n = archive.name_for_index(i)?;
@@ -82,7 +87,7 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         let Some(actual_path) = resolved else {
             continue;
         };
-        // Varsa sayfa bazlı _rels dosyasını oku (harici köprüler için)
+        // Varsa sayfa bazlı _rels dosyasını oku (harici köprüler, yorumlar, tablolar, çizimler için)
         let rels_path = if let Some((dir_part, fname)) = actual_path.rsplit_once('/') {
             format!("{}/_rels/{}.rels", dir_part, fname)
         } else {
@@ -101,10 +106,11 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
             &sst_map,
             &parsed_styles,
             &sheet_rels,
+            wb_meta.date1904,
             &mut wb,
         )?;
         sheet.hidden = is_hidden;
-        // Varsa sayfanın gerçek Excel Tablolarını (`xl/tables/table*.xml`) ve gömülü görsellerini (`xl/media/*`) yükle!
+        // Varsa sayfanın gerçek Tablolarını, yorumlarını, grafiklerini ve gömülü görsellerini yükle!
         load_sheet_tables_and_images(&mut archive, &sheet_rels, &mut sheet);
         // G03: Sayfa veya Tablo <autoFilter> kriterlerini uygula; filtre nedeniyle `hidden="1"` olan
         // satırları manuel `hidden_rows` kümesinden çıkar ki "Filtreyi Temizle" tüm satırları geri göstersin!
@@ -123,6 +129,25 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
                 .retain(|&r| (r as usize) <= hdr || vis_mask.get(r as usize));
         }
         wb.sheets.push(sheet);
+    }
+
+    // `_xlnm.Print_Area` tanımlarını ilgili sayfalara uygula
+    for (local_sheet_id, raw_val) in wb_meta.print_areas {
+        if let Some((target_sheet_name, (r0, c0, r1, c1))) = parse_print_area_formula(&raw_val) {
+            let target_idx = local_sheet_id
+                .filter(|&idx| idx < wb.sheets.len())
+                .or_else(|| {
+                    target_sheet_name.as_deref().and_then(|sn| {
+                        wb.sheets
+                            .iter()
+                            .position(|s| s.name.eq_ignore_ascii_case(sn))
+                    })
+                });
+            if let Some(si) = target_idx {
+                wb.sheets[si].print_area = Some((r0 as u32, c0 as u32, r1 as u32, c1 as u32));
+                wb.sheets[si].page_setup.print_area = Some((r0, c0, r1, c1));
+            }
+        }
     }
 
     if wb.sheets.is_empty() {
@@ -638,18 +663,37 @@ fn parse_workbook_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<(String, Str
     Ok(rels)
 }
 
+struct WorkbookMeta {
+    sheets: Vec<(String, String, bool)>,
+    date1904: bool,
+    print_areas: Vec<(Option<usize>, String)>,
+}
+
 fn parse_workbook_sheets<R: Read>(
     reader: BufReader<R>,
     rels: &[(String, String)],
     wb: &mut Workbook,
-) -> Result<Vec<(String, String, bool)>, IoError> {
+) -> Result<WorkbookMeta, IoError> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::with_capacity(2048);
     let mut sheets = Vec::new();
+    let mut date1904 = false;
+    let mut print_areas = Vec::new();
     let mut cur_def_name: Option<String> = None;
+    let mut cur_def_local_sheet: Option<usize> = None;
     let mut cur_def_val = String::new();
     loop {
         match xml.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.local_name().as_ref() == b"workbookPr" =>
+            {
+                if matches!(
+                    attr_str(e, b"date1904").as_deref(),
+                    Some("1" | "true" | "TRUE")
+                ) {
+                    date1904 = true;
+                }
+            }
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
                 if e.local_name().as_ref() == b"sheet" =>
             {
@@ -666,6 +710,7 @@ fn parse_workbook_sheets<R: Read>(
             }
             Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"definedName" => {
                 cur_def_name = attr_str(e, b"name");
+                cur_def_local_sheet = attr_usize(e, b"localSheetId");
                 cur_def_val.clear();
             }
             Ok(Event::Text(ref e)) if cur_def_name.is_some() => {
@@ -675,10 +720,13 @@ fn parse_workbook_sheets<R: Read>(
             }
             Ok(Event::End(ref e)) if e.local_name().as_ref() == b"definedName" => {
                 if let Some(dn) = cur_def_name.take() {
-                    // Dahili Excel adlarını (_xlnm.Print_Area vb.) atla, kullanıcı adlarını yükle
-                    if !dn.starts_with("_xlnm.") && !cur_def_val.trim().is_empty() {
+                    let local_sid = cur_def_local_sheet.take();
+                    let val_trim = cur_def_val.trim();
+                    if dn.eq_ignore_ascii_case("_xlnm.Print_Area") && !val_trim.is_empty() {
+                        print_areas.push((local_sid, val_trim.to_string()));
+                    } else if !dn.starts_with("_xlnm.") && !val_trim.is_empty() {
                         wb.defined_names
-                            .insert(dn.trim().to_uppercase(), cur_def_val.trim().to_string());
+                            .insert(dn.trim().to_uppercase(), val_trim.to_string());
                     }
                 }
             }
@@ -688,7 +736,41 @@ fn parse_workbook_sheets<R: Read>(
         }
         buf.clear();
     }
-    Ok(sheets)
+    Ok(WorkbookMeta {
+        sheets,
+        date1904,
+        print_areas,
+    })
+}
+
+fn parse_print_area_formula(raw: &str) -> Option<(Option<String>, (usize, usize, usize, usize))> {
+    // İlk baskı alanı parçasını al (virgülle ayrılmış çoklu alan destekli)
+    let first = raw.trim().trim_start_matches('=');
+    let mut split_idx = first.len();
+    let mut in_sq = false;
+    for (idx, ch) in first.char_indices() {
+        if ch == '\'' {
+            in_sq = !in_sq;
+        } else if ch == ',' && !in_sq {
+            split_idx = idx;
+            break;
+        }
+    }
+    let part = first[..split_idx].trim();
+    let (sheet_name, coord_part) = if let Some(bang) = part.rfind('!') {
+        let sn_raw = part[..bang].trim();
+        let sn = if sn_raw.starts_with('\'') && sn_raw.ends_with('\'') && sn_raw.len() >= 2 {
+            sn_raw[1..sn_raw.len() - 1].replace("''", "'")
+        } else {
+            sn_raw.to_string()
+        };
+        (Some(sn), part[bang + 1..].trim())
+    } else {
+        (None, part)
+    };
+    let clean = coord_part.replace('$', "");
+    let bounds = parse_sqref_first(&clean)?;
+    Some((sheet_name, bounds))
 }
 
 fn parse_sheet_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<(String, String)>, IoError> {
@@ -719,6 +801,7 @@ fn parse_worksheet<R: Read>(
     sst_map: &[u32],
     styles: &ParsedStyles,
     sheet_rels: &[(String, String)],
+    date1904: bool,
     wb: &mut Workbook,
 ) -> Result<Sheet, IoError> {
     let mut sheet = Sheet::new(name);
@@ -779,6 +862,8 @@ fn parse_worksheet<R: Read>(
     let mut in_scenarios = false;
     let mut cur_scenario_name: Option<String> = None;
     let mut cur_scenario_changes: Vec<(u32, u32, String)> = Vec::new();
+    let mut in_row_breaks = false;
+    let mut in_col_breaks = false;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -860,6 +945,31 @@ fn parse_worksheet<R: Read>(
                 b"sheetProtection" => {
                     if attr_str(e, b"sheet").as_deref() == Some("1") {
                         sheet.protected = true;
+                    }
+                }
+                b"printOptions" => {
+                    if let Some(gl) = attr_str(e, b"gridLines") {
+                        sheet.page_setup.print_gridlines = matches!(gl.as_str(), "1" | "true" | "TRUE");
+                    }
+                }
+                b"pageMargins" => {
+                    apply_ooxml_page_margins(e, &mut sheet.page_setup);
+                }
+                b"pageSetup" => {
+                    apply_ooxml_page_setup(e, &mut sheet.page_setup);
+                }
+                b"brk" if in_row_breaks => {
+                    if let Some(id) = attr_usize(e, b"id") {
+                        if id > 0 {
+                            sheet.manual_row_breaks.push(id as u32);
+                        }
+                    }
+                }
+                b"brk" if in_col_breaks => {
+                    if let Some(id) = attr_usize(e, b"id") {
+                        if id > 0 {
+                            sheet.manual_col_breaks.push(id as u32);
+                        }
                     }
                 }
                 b"pane" => {
@@ -1057,6 +1167,37 @@ fn parse_worksheet<R: Read>(
                     }
                     next_col = 0;
                 }
+                b"rowBreaks" => {
+                    in_row_breaks = true;
+                }
+                b"colBreaks" => {
+                    in_col_breaks = true;
+                }
+                b"brk" if in_row_breaks => {
+                    if let Some(id) = attr_usize(e, b"id") {
+                        if id > 0 {
+                            sheet.manual_row_breaks.push(id as u32);
+                        }
+                    }
+                }
+                b"brk" if in_col_breaks => {
+                    if let Some(id) = attr_usize(e, b"id") {
+                        if id > 0 {
+                            sheet.manual_col_breaks.push(id as u32);
+                        }
+                    }
+                }
+                b"printOptions" => {
+                    if let Some(gl) = attr_str(e, b"gridLines") {
+                        sheet.page_setup.print_gridlines = matches!(gl.as_str(), "1" | "true" | "TRUE");
+                    }
+                }
+                b"pageMargins" => {
+                    apply_ooxml_page_margins(e, &mut sheet.page_setup);
+                }
+                b"pageSetup" => {
+                    apply_ooxml_page_setup(e, &mut sheet.page_setup);
+                }
                 b"conditionalFormatting" => {
                     cf_sqref = attr_str(e, b"sqref").and_then(|s| parse_sqref_first(&s));
                 }
@@ -1214,6 +1355,8 @@ fn parse_worksheet<R: Read>(
                 b"scenarios" if in_scenarios => {
                     in_scenarios = false;
                 }
+                b"rowBreaks" => in_row_breaks = false,
+                b"colBreaks" => in_col_breaks = false,
                 b"conditionalFormatting" => cf_sqref = None,
                 b"formula" if in_cf_formula => in_cf_formula = false,
                 b"cfRule" if in_cf_rule => {
@@ -1241,7 +1384,7 @@ fn parse_worksheet<R: Read>(
                                 },
                                 "equal" => cur_cf_formulas
                                     .first()
-                                    .map(|s| CondFormatKind::EqualsText(s.trim().trim_matches('"').to_string())),
+                                    .map(|s| CondFormatKind::EqualsText(unescape_excel_quoted_str(s))),
                                 _ => None,
                             },
                             "containsText" => Some(CondFormatKind::ContainsText(cur_cf_text.clone())),
@@ -1287,7 +1430,7 @@ fn parse_worksheet<R: Read>(
                     in_dv = false;
                     if let Some((r0, c0, r1, c1)) = cur_dv_sqref {
                         if cur_dv_type == "list" {
-                            let clean = cur_dv_f1.trim().trim_matches('"');
+                            let clean = unescape_excel_quoted_str(&cur_dv_f1);
                             let items: Vec<String> = clean
                                 .split(',')
                                 .map(|s| s.trim().to_string())
@@ -1391,10 +1534,11 @@ fn parse_worksheet<R: Read>(
                                 let trimmed = text_buf.trim();
                                 if is_date {
                                     if let Ok(v) = trimmed.parse::<f64>() {
+                                        let adj = if date1904 { v + 1462.0 } else { v };
                                         sheet.set_cell_raw(
                                             cur_row,
                                             cur_col,
-                                            CellValue::Date(v),
+                                            CellValue::Date(adj),
                                             &mut wb.string_pool,
                                         );
                                     }
@@ -1443,12 +1587,82 @@ fn parse_worksheet<R: Read>(
         buf.clear();
     }
 
+    if !sheet.manual_row_breaks.is_empty() {
+        sheet.manual_row_breaks.sort_unstable();
+        sheet.manual_row_breaks.dedup();
+    }
+    if !sheet.manual_col_breaks.is_empty() {
+        sheet.manual_col_breaks.sort_unstable();
+        sheet.manual_col_breaks.dedup();
+    }
     if sheet.row_count == 0 {
         sheet.ensure_dimensions(100, 26);
     } else {
         sheet.finalize_dimensions();
     }
     Ok(sheet)
+}
+
+fn unescape_excel_quoted_str(raw: &str) -> String {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(t);
+    inner.replace("\"\"", "\"")
+}
+
+fn apply_ooxml_page_margins(
+    e: &quick_xml::events::BytesStart<'_>,
+    ps: &mut anvilgrid_core::PageSetup,
+) {
+    let to_mm = |key: &[u8]| -> Option<u16> {
+        let inches = attr_str(e, key)?.parse::<f64>().ok()?;
+        if inches.is_finite() && inches >= 0.0 {
+            Some((inches * 25.4).round().clamp(0.0, 80.0) as u16)
+        } else {
+            None
+        }
+    };
+    let l = to_mm(b"left");
+    let r = to_mm(b"right");
+    let t = to_mm(b"top");
+    let b = to_mm(b"bottom");
+    if let (Some(tm), Some(bm), Some(lm), Some(rm)) = (t, b, l, r) {
+        let near = |a: u16, b: u16| a.abs_diff(b) <= 1;
+        let matches_preset = |p: MarginPreset| -> bool {
+            let (pt, pb, pl, pr) = p.margins_mm();
+            near(tm, pt) && near(bm, pb) && near(lm, pl) && near(rm, pr)
+        };
+        if matches_preset(MarginPreset::Normal) {
+            ps.apply_margin_preset(MarginPreset::Normal);
+        } else if matches_preset(MarginPreset::Narrow) {
+            ps.apply_margin_preset(MarginPreset::Narrow);
+        } else if matches_preset(MarginPreset::Wide) {
+            ps.apply_margin_preset(MarginPreset::Wide);
+        } else {
+            ps.set_custom_margins_mm(tm, bm, lm, rm);
+        }
+    }
+}
+
+fn apply_ooxml_page_setup(
+    e: &quick_xml::events::BytesStart<'_>,
+    ps: &mut anvilgrid_core::PageSetup,
+) {
+    if let Some(orient) = attr_str(e, b"orientation") {
+        ps.landscape = orient.eq_ignore_ascii_case("landscape");
+    }
+    if let Some(code) = attr_usize(e, b"paperSize") {
+        ps.paper_size = match code {
+            8 => PaperSize::A3,
+            1 => PaperSize::Letter,
+            _ => PaperSize::A4,
+        };
+    }
+    if let Some(ftw) = attr_str(e, b"fitToWidth") {
+        ps.fit_to_width = ftw != "0";
+    }
 }
 
 fn parse_ooxml_custom_filters(conds: &[(String, String)], is_and: bool) -> Option<FilterCondition> {
@@ -1540,8 +1754,9 @@ fn parse_sqref_first(sqref: &str) -> Option<(usize, usize, usize, usize)> {
     }
 }
 
-/// Sayfa ilişkilerinden (`sheet*.xml.rels`) gerçek Excel Tablolarını (`xl/tables/*.xml`)
-/// ve DrawingML gömülü görsellerini (`xl/media/*`) okur.
+/// Sayfa ilişkilerinden (`sheet*.xml.rels`) gerçek Tabloları (`xl/tables/*.xml`),
+/// hücre yorumlarını (`xl/comments*.xml`), DrawingML görsellerini (`xl/media/*` + `<xdr:twoCellAnchor>`)
+/// ve ChartML grafiklerini (`xl/charts/*.xml`) okur.
 fn load_sheet_tables_and_images(
     archive: &mut ZipArchive<BufReader<File>>,
     sheet_rels: &[(String, String)],
@@ -1572,7 +1787,16 @@ fn load_sheet_tables_and_images(
                     sheet.tables.push(tbl);
                 }
             }
+        } else if resolved_xl.to_lowercase().contains("comments") && resolved_xl.ends_with(".xml") {
+            if let Ok(entry) = archive.by_name(&resolved_xl) {
+                parse_comments_xml(BufReader::new(entry), sheet);
+            }
         } else if resolved_xl.contains("/drawings/") && resolved_xl.ends_with(".xml") {
+            let img_anchors = if let Ok(de) = archive.by_name(&resolved_xl) {
+                parse_drawing_anchors(BufReader::new(de))
+            } else {
+                std::collections::HashMap::new()
+            };
             let draw_rels_path = if let Some((dir, fname)) = resolved_xl.rsplit_once('/') {
                 format!("{dir}/_rels/{fname}.rels")
             } else {
@@ -1583,7 +1807,7 @@ fn load_sheet_tables_and_images(
             } else {
                 Vec::new()
             };
-            for (_drid, dtarget) in draw_rels {
+            for (drid, dtarget) in draw_rels {
                 let low = dtarget.to_lowercase();
                 if low.contains("media/") && (low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")) {
                     let media_path = if let Some(rest) = dtarget.strip_prefix("../") {
@@ -1606,21 +1830,292 @@ fn load_sheet_tables_and_images(
                                 .next()
                                 .unwrap_or("image.png")
                                 .to_string();
+                            let (anchor_row, anchor_col, width_px, height_px) =
+                                if let Some(&(fr, fc, tr, tc)) = img_anchors.get(&drid) {
+                                    let w = ((tc.saturating_sub(fc).max(1)) as u32 * 96).clamp(96, 1200);
+                                    let h = ((tr.saturating_sub(fr).max(1)) as u32 * 22).clamp(66, 800);
+                                    (fr, fc, w, h)
+                                } else {
+                                    (1, 1, 240, 160)
+                                };
                             sheet.images.push(anvilgrid_core::EmbeddedImage {
                                 name,
                                 ext,
-                                anchor_row: 1,
-                                anchor_col: 1,
-                                width_px: 240,
-                                height_px: 160,
+                                anchor_row,
+                                anchor_col,
+                                width_px,
+                                height_px,
                                 bytes,
                             });
+                        }
+                    }
+                } else if low.contains("charts/") && low.ends_with(".xml") {
+                    let chart_path = if let Some(rest) = dtarget.strip_prefix("../") {
+                        format!("xl/{rest}")
+                    } else if dtarget.starts_with("xl/") {
+                        dtarget.clone()
+                    } else {
+                        format!("xl/drawings/{dtarget}")
+                    };
+                    if let Ok(ce) = archive.by_name(&chart_path) {
+                        if let Some(spec) = parse_chart_xml(BufReader::new(ce)) {
+                            sheet.charts.push(spec);
                         }
                     }
                 }
             }
         }
     }
+}
+
+fn parse_comments_xml<R: Read>(reader: BufReader<R>, sheet: &mut Sheet) {
+    let mut xml = Reader::from_reader(reader);
+    xml.config_mut().trim_text(false);
+    let mut buf = Vec::with_capacity(2048);
+    let mut cur_coord: Option<(usize, usize)> = None;
+    let mut in_t = false;
+    let mut cur_text = String::new();
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"comment" => {
+                    cur_coord = attr_str(e, b"ref").and_then(|r| parse_a1_ref(&r));
+                    cur_text.clear();
+                }
+                b"t" if cur_coord.is_some() => {
+                    in_t = true;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_t => {
+                if let Ok(t) = e.unescape() {
+                    cur_text.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"t" => in_t = false,
+                b"comment" => {
+                    if let Some((r, c)) = cur_coord.take() {
+                        if !cur_text.is_empty() {
+                            sheet
+                                .comments
+                                .insert((r as u32, c as u32), std::mem::take(&mut cur_text));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// `<xdr:twoCellAnchor>` ve `<xdr:oneCellAnchor>` içinden `r:embed` -> `(from_row, from_col, to_row, to_col)` eşlemesini okur.
+fn parse_drawing_anchors<R: Read>(
+    reader: BufReader<R>,
+) -> std::collections::HashMap<String, (usize, usize, usize, usize)> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(2048);
+    let mut out = std::collections::HashMap::new();
+    let mut in_anchor = false;
+    let mut in_from = false;
+    let mut in_to = false;
+    let mut in_col = false;
+    let mut in_row = false;
+    let mut from_row = 1usize;
+    let mut from_col = 1usize;
+    let mut to_row = 5usize;
+    let mut to_col = 3usize;
+    let mut has_to = false;
+    let mut embed_rid: Option<String> = None;
+    let mut num_buf = String::new();
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"twoCellAnchor" | b"oneCellAnchor" => {
+                    in_anchor = true;
+                    in_from = false;
+                    in_to = false;
+                    from_row = 1;
+                    from_col = 1;
+                    to_row = 5;
+                    to_col = 3;
+                    has_to = false;
+                    embed_rid = None;
+                }
+                b"from" if in_anchor => in_from = true,
+                b"to" if in_anchor => {
+                    in_to = true;
+                    has_to = true;
+                }
+                b"col" if in_from || in_to => {
+                    in_col = true;
+                    num_buf.clear();
+                }
+                b"row" if in_from || in_to => {
+                    in_row = true;
+                    num_buf.clear();
+                }
+                b"blip" if in_anchor => {
+                    if let Some(r) = attr_str_local(e, b"embed") {
+                        embed_rid = Some(r);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if in_anchor && e.local_name().as_ref() == b"blip" {
+                    if let Some(r) = attr_str_local(e, b"embed") {
+                        embed_rid = Some(r);
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) if in_col || in_row => {
+                if let Ok(t) = e.unescape() {
+                    num_buf.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"col" if in_col => {
+                    in_col = false;
+                    if let Ok(v) = num_buf.trim().parse::<usize>() {
+                        if in_from {
+                            from_col = v;
+                        } else if in_to {
+                            to_col = v;
+                        }
+                    }
+                }
+                b"row" if in_row => {
+                    in_row = false;
+                    if let Ok(v) = num_buf.trim().parse::<usize>() {
+                        if in_from {
+                            from_row = v;
+                        } else if in_to {
+                            to_row = v;
+                        }
+                    }
+                }
+                b"from" => in_from = false,
+                b"to" => in_to = false,
+                b"twoCellAnchor" | b"oneCellAnchor" => {
+                    in_anchor = false;
+                    if let Some(rid) = embed_rid.take() {
+                        let tr = if has_to { to_row } else { from_row + 7 };
+                        let tc = if has_to { to_col } else { from_col + 3 };
+                        out.insert(rid, (from_row, from_col, tr, tc));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// `xl/charts/chart*.xml` dosyasından temel `ChartSpec` (tür, başlık, kategori ve değer aralığı) okur.
+fn parse_chart_xml<R: Read>(reader: BufReader<R>) -> Option<ChartSpec> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(2048);
+    let mut kind: Option<ChartKind> = None;
+    let mut title = String::new();
+    let mut cat_f = String::new();
+    let mut val_f = String::new();
+
+    let mut in_title = false;
+    let mut in_title_t = false;
+    let mut in_cat = false;
+    let mut in_val = false;
+    let mut in_f = false;
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"barChart" | b"bar3DChart" => {
+                    if kind.is_none() {
+                        kind = Some(ChartKind::Bar);
+                    }
+                }
+                b"lineChart" | b"line3DChart" | b"areaChart" => {
+                    if kind.is_none() {
+                        kind = Some(ChartKind::Line);
+                    }
+                }
+                b"pieChart" | b"pie3DChart" | b"doughnutChart" => {
+                    if kind.is_none() {
+                        kind = Some(ChartKind::Pie);
+                    }
+                }
+                b"title" => in_title = true,
+                b"t" | b"v" if in_title => in_title_t = true,
+                b"cat" => in_cat = true,
+                b"val" => in_val = true,
+                b"f" if in_cat || in_val => in_f = true,
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) => {
+                if in_title_t {
+                    if let Ok(t) = e.unescape() {
+                        title.push_str(&t);
+                    }
+                } else if in_f {
+                    if let Ok(t) = e.unescape() {
+                        if in_cat && cat_f.is_empty() {
+                            cat_f.push_str(&t);
+                        } else if in_val && val_f.is_empty() {
+                            val_f.push_str(&t);
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"title" => {
+                    in_title = false;
+                    in_title_t = false;
+                }
+                b"t" | b"v" if in_title_t => in_title_t = false,
+                b"cat" => in_cat = false,
+                b"val" => in_val = false,
+                b"f" => in_f = false,
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let parsed_cat = parse_print_area_formula(&cat_f).map(|(_, b)| b);
+    let parsed_val = parse_print_area_formula(&val_f).map(|(_, b)| b);
+    let kind = kind?;
+    let (r0, label_col, r1, value_col) = match (parsed_cat, parsed_val) {
+        (Some((cr0, cc0, cr1, _)), Some((vr0, vc0, vr1, _))) => {
+            (cr0.min(vr0), cc0, cr1.max(vr1), vc0)
+        }
+        (None, Some((vr0, vc0, vr1, _))) => (vr0, vc0.saturating_sub(1), vr1, vc0),
+        (Some((cr0, cc0, cr1, _)), None) => (cr0, cc0, cr1, cc0 + 1),
+        (None, None) => return None,
+    };
+    let clean_title = title.trim();
+    Some(ChartSpec {
+        title: if clean_title.is_empty() {
+            "Grafik".to_string()
+        } else {
+            clean_title.to_string()
+        },
+        kind,
+        label_col,
+        value_col,
+        r0,
+        r1,
+        linked_pivot: false,
+    })
 }
 
 fn parse_table_xml<R: Read>(
@@ -1873,6 +2368,64 @@ fn shift_a1_refs_for_shared(formula: &str, dr: isize, dc: isize) -> String {
         }
         let prev_ident = i > 0
             && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '.');
+        // 1. Tam satır aralığı (`$?2:$?5`) kaydırma
+        if !prev_ident && (ch == '$' || ch.is_ascii_digit()) {
+            let mut j = i;
+            let abs_r1 = if chars[j] == '$' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            let r1_start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > r1_start && j < chars.len() && chars[j] == ':' {
+                let r1_str: String = chars[r1_start..j].iter().collect();
+                j += 1; // ':'
+                if j < chars.len() && (chars[j] == '$' || chars[j].is_ascii_digit()) {
+                    let abs_r2 = if chars[j] == '$' {
+                        j += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let r2_start = j;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let bad_after = j < chars.len()
+                        && (chars[j] == '('
+                            || chars[j] == '!'
+                            || chars[j] == '.'
+                            || chars[j] == '$'
+                            || chars[j].is_alphanumeric()
+                            || chars[j] == '_');
+                    if j > r2_start && !bad_after {
+                        let r2_str: String = chars[r2_start..j].iter().collect();
+                        if let (Ok(r1), Ok(r2)) = (r1_str.parse::<usize>(), r2_str.parse::<usize>()) {
+                            if r1 >= 1 && r2 >= 1 {
+                                let nr1 = if abs_r1 { (r1 - 1) as isize } else { (r1 - 1) as isize + dr };
+                                let nr2 = if abs_r2 { (r2 - 1) as isize } else { (r2 - 1) as isize + dr };
+                                if nr1 >= 0 && nr2 >= 0 {
+                                    if abs_r1 { out.push('$'); }
+                                    out.push_str(&(nr1 as usize + 1).to_string());
+                                    out.push(':');
+                                    if abs_r2 { out.push('$'); }
+                                    out.push_str(&(nr2 as usize + 1).to_string());
+                                } else {
+                                    out.push_str("#REF!");
+                                }
+                                i = j;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Hücre başvurusu (`$?A$?1`) ve tam sütun aralığı (`$?A:$?B`) kaydırma
         if !prev_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
             let mut j = i;
             let abs_c = if chars[j] == '$' {
@@ -1884,6 +2437,50 @@ fn shift_a1_refs_for_shared(formula: &str, dr: isize, dc: isize) -> String {
             let c_start = j;
             while j < chars.len() && chars[j].is_ascii_alphabetic() && (j - c_start) < 3 {
                 j += 1;
+            }
+            // Tam sütun aralığı: `$?A:$?B`
+            if j > c_start && j < chars.len() && chars[j] == ':' {
+                let col1_str: String = chars[c_start..j].iter().collect();
+                let mut k = j + 1;
+                if k < chars.len() && (chars[k] == '$' || chars[k].is_ascii_alphabetic()) {
+                    let abs_c2 = if chars[k] == '$' {
+                        k += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let c2_start = k;
+                    while k < chars.len() && chars[k].is_ascii_alphabetic() && (k - c2_start) < 3 {
+                        k += 1;
+                    }
+                    let bad_after = k < chars.len()
+                        && (chars[k] == '('
+                            || chars[k] == '!'
+                            || chars[k] == '$'
+                            || chars[k].is_alphanumeric()
+                            || chars[k] == '_');
+                    if k > c2_start && !bad_after {
+                        let col2_str: String = chars[c2_start..k].iter().collect();
+                        if let (Some(c1), Some(c2)) = (
+                            anvilgrid_core::letters_to_col_index(&col1_str),
+                            anvilgrid_core::letters_to_col_index(&col2_str),
+                        ) {
+                            let nc1 = if abs_c { c1 as isize } else { c1 as isize + dc };
+                            let nc2 = if abs_c2 { c2 as isize } else { c2 as isize + dc };
+                            if nc1 >= 0 && nc2 >= 0 {
+                                if abs_c { out.push('$'); }
+                                out.push_str(&anvilgrid_core::col_index_to_letters(nc1 as usize));
+                                out.push(':');
+                                if abs_c2 { out.push('$'); }
+                                out.push_str(&anvilgrid_core::col_index_to_letters(nc2 as usize));
+                            } else {
+                                out.push_str("#REF!");
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
             }
             if j > c_start && j < chars.len() && (chars[j] == '$' || chars[j].is_ascii_digit()) {
                 let col_str: String = chars[c_start..j].iter().collect();

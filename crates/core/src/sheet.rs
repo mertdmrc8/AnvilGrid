@@ -13,7 +13,9 @@ use crate::filter::{
 };
 use crate::string_pool::StringPool;
 use crate::style::{CellStyle, ColorRgb, RleStyleColumn, StyleId, StyleTable};
-use crate::undo::{BulkStorage, CompactUndoCell, DeletedRowSnapshot, UndoAction, UndoStack};
+use crate::undo::{
+    BulkStorage, CompactUndoCell, DeletedRowSnapshot, RowMetadataSnapshot, UndoAction, UndoStack,
+};
 
 pub const DEFAULT_COL_WIDTH: f32 = 96.0;
 pub const DEFAULT_ROW_HEIGHT: f32 = 22.0;
@@ -765,8 +767,44 @@ impl Sheet {
         }
     }
 
+    /// Satır bazlı tüm meta verilerin anlık görüntüsünü alır (Undo için).
+    pub fn snapshot_row_metadata(&self) -> RowMetadataSnapshot {
+        RowMetadataSnapshot {
+            merged_ranges: self.merged_ranges.clone(),
+            comments: self.comments.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            hyperlinks: self.hyperlinks.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            row_heights: self.row_heights.iter().map(|(&k, &v)| (k, v)).collect(),
+            hidden_rows: self.hidden_rows.iter().copied().collect(),
+            validations: self.validations.clone(),
+            cond_formats: self.cond_formats.clone(),
+            print_area: self.print_area,
+            page_setup_print_area: self.page_setup.print_area,
+            manual_row_breaks: self.manual_row_breaks.clone(),
+            tables: self.tables.clone(),
+            sparklines: self.sparklines.clone(),
+            row_groups: self.row_groups.clone(),
+        }
+    }
+
+    /// Kaydedilmiş satır meta veri anlık görüntüsünü sayfaya geri yükler (Undo için).
+    pub fn restore_row_metadata(&mut self, snap: &RowMetadataSnapshot) {
+        self.merged_ranges = snap.merged_ranges.clone();
+        self.comments = snap.comments.iter().cloned().collect();
+        self.hyperlinks = snap.hyperlinks.iter().cloned().collect();
+        self.row_heights = snap.row_heights.iter().copied().collect();
+        self.hidden_rows = snap.hidden_rows.iter().copied().collect();
+        self.validations = snap.validations.clone();
+        self.cond_formats = snap.cond_formats.clone();
+        self.print_area = snap.print_area;
+        self.page_setup.print_area = snap.page_setup_print_area;
+        self.manual_row_breaks = snap.manual_row_breaks.clone();
+        self.tables = snap.tables.clone();
+        self.sparklines = snap.sparklines.clone();
+        self.row_groups = snap.row_groups.clone();
+    }
+
     /// Sıralama sonrası (`perm[new_r] = old_r`) formüllerin göreceli satır başvurularını yeni
-    /// konumlarına göre kaydırır ve satır yüksekliği / gizli satır / yorum / köprü metaverilerini taşır.
+    /// konumlarına göre kaydırır ve tüm satır meta verilerini senkronize eder.
     pub fn remap_row_metadata_on_sort(&mut self, perm: &[u32]) {
         self.clear_all_spills();
         if self.formulas.is_empty()
@@ -774,6 +812,15 @@ impl Sheet {
             && self.hidden_rows.is_empty()
             && self.comments.is_empty()
             && self.hyperlinks.is_empty()
+            && self.merged_ranges.is_empty()
+            && self.validations.is_empty()
+            && self.cond_formats.is_empty()
+            && self.manual_row_breaks.is_empty()
+            && self.print_area.is_none()
+            && self.page_setup.print_area.is_none()
+            && self.tables.is_empty()
+            && self.sparklines.is_empty()
+            && self.row_groups.is_empty()
         {
             return;
         }
@@ -783,6 +830,27 @@ impl Sheet {
                 inv[old_r as usize] = new_r as u32;
             }
         }
+        let remap_range = |r0: usize, r1: usize| -> (usize, usize) {
+            if r0 == r1 {
+                if let Some(&nr) = inv.get(r0) {
+                    return (nr as usize, nr as usize);
+                }
+                return (r0, r1);
+            }
+            if r1 < inv.len() {
+                let mut mn = usize::MAX;
+                let mut mx = 0usize;
+                for r in r0..=r1 {
+                    let nr = inv[r] as usize;
+                    mn = mn.min(nr);
+                    mx = mx.max(nr);
+                }
+                if mx >= mn && (mx - mn) == (r1 - r0) {
+                    return (mn, mx);
+                }
+            }
+            (r0, r1)
+        };
         if !self.formulas.is_empty() {
             let old_formulas = std::mem::take(&mut self.formulas);
             for ((r, c), f) in old_formulas {
@@ -802,6 +870,8 @@ impl Sheet {
             for (r, h) in old {
                 if let Some(&nr) = inv.get(r as usize) {
                     self.row_heights.insert(nr, h);
+                } else {
+                    self.row_heights.insert(r, h);
                 }
             }
         }
@@ -810,6 +880,8 @@ impl Sheet {
             for r in old {
                 if let Some(&nr) = inv.get(r as usize) {
                     self.hidden_rows.insert(nr);
+                } else {
+                    self.hidden_rows.insert(r);
                 }
             }
         }
@@ -818,6 +890,8 @@ impl Sheet {
             for ((r, c), txt) in old {
                 if let Some(&nr) = inv.get(r as usize) {
                     self.comments.insert((nr, c), txt);
+                } else {
+                    self.comments.insert((r, c), txt);
                 }
             }
         }
@@ -826,8 +900,62 @@ impl Sheet {
             for ((r, c), url) in old {
                 if let Some(&nr) = inv.get(r as usize) {
                     self.hyperlinks.insert((nr, c), url);
+                } else {
+                    self.hyperlinks.insert((r, c), url);
                 }
             }
+        }
+        if !self.merged_ranges.is_empty() {
+            for mr in &mut self.merged_ranges {
+                let (nr0, nr1) = remap_range(mr.0 as usize, mr.2 as usize);
+                mr.0 = nr0 as u32;
+                mr.2 = nr1 as u32;
+            }
+        }
+        for dv in &mut self.validations {
+            let (nr0, nr1) = remap_range(dv.r0, dv.r1);
+            dv.r0 = nr0;
+            dv.r1 = nr1;
+        }
+        for cf in &mut self.cond_formats {
+            let (nr0, nr1) = remap_range(cf.r0, cf.r1);
+            cf.r0 = nr0;
+            cf.r1 = nr1;
+        }
+        if !self.manual_row_breaks.is_empty() {
+            for rb in &mut self.manual_row_breaks {
+                if let Some(&nr) = inv.get(*rb as usize) {
+                    *rb = nr;
+                }
+            }
+            self.manual_row_breaks.sort_unstable();
+            self.manual_row_breaks.dedup();
+        }
+        if let Some((r0, c0, r1, c1)) = self.print_area {
+            let (nr0, nr1) = remap_range(r0 as usize, r1 as usize);
+            self.print_area = Some((nr0 as u32, c0, nr1 as u32, c1));
+        }
+        if let Some((r0, c0, r1, c1)) = self.page_setup.print_area {
+            let (nr0, nr1) = remap_range(r0, r1);
+            self.page_setup.print_area = Some((nr0, c0, nr1, c1));
+        }
+        for tbl in &mut self.tables {
+            let (nr0, nr1) = remap_range(tbl.r0, tbl.r1);
+            tbl.r0 = nr0;
+            tbl.r1 = nr1;
+        }
+        for sp in &mut self.sparklines {
+            if let Some(&nr) = inv.get(sp.target_row) {
+                sp.target_row = nr as usize;
+            }
+            let (nr0, nr1) = remap_range(sp.src_r0, sp.src_r1);
+            sp.src_r0 = nr0;
+            sp.src_r1 = nr1;
+        }
+        for grp in &mut self.row_groups {
+            let (nr0, nr1) = remap_range(grp.0, grp.1);
+            grp.0 = nr0;
+            grp.1 = nr1;
         }
     }
 
@@ -853,7 +981,22 @@ impl Sheet {
             style_col.compact_keep(keep, old_count);
         }
 
-        if !self.formulas.is_empty() {
+        let has_any_row_meta = !self.formulas.is_empty()
+            || !self.merged_ranges.is_empty()
+            || !self.comments.is_empty()
+            || !self.hyperlinks.is_empty()
+            || !self.row_heights.is_empty()
+            || !self.hidden_rows.is_empty()
+            || !self.validations.is_empty()
+            || !self.cond_formats.is_empty()
+            || !self.manual_row_breaks.is_empty()
+            || self.print_area.is_some()
+            || self.page_setup.print_area.is_some()
+            || !self.tables.is_empty()
+            || !self.sparklines.is_empty()
+            || !self.row_groups.is_empty();
+
+        if has_any_row_meta {
             let mut old_to_new = vec![u32::MAX; old_count];
             let mut nr = 0u32;
             for r in 0..old_count {
@@ -862,13 +1005,177 @@ impl Sheet {
                     nr += 1;
                 }
             }
-            let old_formulas = std::mem::take(&mut self.formulas);
-            for ((r, c), f) in old_formulas {
-                if let Some(&mapped) = old_to_new.get(r as usize) {
-                    if mapped != u32::MAX {
-                        self.formulas.insert((mapped, c), f);
+            let map_point = |r: usize| -> Option<usize> {
+                if r < old_count {
+                    let m = old_to_new[r];
+                    if m != u32::MAX { Some(m as usize) } else { None }
+                } else {
+                    Some(r.saturating_sub(deleted))
+                }
+            };
+            let map_range = |r0: usize, r1: usize| -> Option<(usize, usize)> {
+                if r0 > r1 {
+                    return None;
+                }
+                if r0 >= old_count {
+                    return Some((r0.saturating_sub(deleted), r1.saturating_sub(deleted)));
+                }
+                let upper = r1.min(old_count - 1);
+                let mut first_kept: Option<usize> = None;
+                let mut last_kept: Option<usize> = None;
+                for r in r0..=upper {
+                    let m = old_to_new[r];
+                    if m != u32::MAX {
+                        let mu = m as usize;
+                        if first_kept.is_none() {
+                            first_kept = Some(mu);
+                        }
+                        last_kept = Some(mu);
                     }
                 }
+                if r1 >= old_count {
+                    let nr1 = r1.saturating_sub(deleted);
+                    let nr0 = first_kept.unwrap_or(new_count);
+                    if nr0 <= nr1 {
+                        Some((nr0, nr1))
+                    } else {
+                        None
+                    }
+                } else {
+                    match (first_kept, last_kept) {
+                        (Some(a), Some(b)) if a <= b => Some((a, b)),
+                        _ => None,
+                    }
+                }
+            };
+
+            if !self.formulas.is_empty() {
+                let old_formulas = std::mem::take(&mut self.formulas);
+                for ((r, c), f) in old_formulas {
+                    if let Some(mapped) = map_point(r as usize) {
+                        self.formulas.insert((mapped as u32, c), f);
+                    }
+                }
+            }
+            if !self.comments.is_empty() {
+                let old = std::mem::take(&mut self.comments);
+                for ((r, c), txt) in old {
+                    if let Some(mapped) = map_point(r as usize) {
+                        self.comments.insert((mapped as u32, c), txt);
+                    }
+                }
+            }
+            if !self.hyperlinks.is_empty() {
+                let old = std::mem::take(&mut self.hyperlinks);
+                for ((r, c), url) in old {
+                    if let Some(mapped) = map_point(r as usize) {
+                        self.hyperlinks.insert((mapped as u32, c), url);
+                    }
+                }
+            }
+            if !self.row_heights.is_empty() {
+                let old = std::mem::take(&mut self.row_heights);
+                for (r, h) in old {
+                    if let Some(mapped) = map_point(r as usize) {
+                        self.row_heights.insert(mapped as u32, h);
+                    }
+                }
+            }
+            if !self.hidden_rows.is_empty() {
+                let old = std::mem::take(&mut self.hidden_rows);
+                for r in old {
+                    if let Some(mapped) = map_point(r as usize) {
+                        self.hidden_rows.insert(mapped as u32);
+                    }
+                }
+            }
+            if !self.merged_ranges.is_empty() {
+                self.merged_ranges.retain_mut(|mr| {
+                    if let Some((nr0, nr1)) = map_range(mr.0 as usize, mr.2 as usize) {
+                        mr.0 = nr0 as u32;
+                        mr.2 = nr1 as u32;
+                        mr.0 < mr.2 || mr.1 < mr.3
+                    } else {
+                        false
+                    }
+                });
+            }
+            if !self.validations.is_empty() {
+                self.validations.retain_mut(|dv| {
+                    if let Some((nr0, nr1)) = map_range(dv.r0, dv.r1) {
+                        dv.r0 = nr0;
+                        dv.r1 = nr1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if !self.cond_formats.is_empty() {
+                self.cond_formats.retain_mut(|cf| {
+                    if let Some((nr0, nr1)) = map_range(cf.r0, cf.r1) {
+                        cf.r0 = nr0;
+                        cf.r1 = nr1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if !self.manual_row_breaks.is_empty() {
+                let mut next = Vec::with_capacity(self.manual_row_breaks.len());
+                for &rb in &self.manual_row_breaks {
+                    if let Some(mapped) = map_point(rb as usize) {
+                        next.push(mapped as u32);
+                    }
+                }
+                next.sort_unstable();
+                next.dedup();
+                self.manual_row_breaks = next;
+            }
+            if let Some((r0, c0, r1, c1)) = self.print_area {
+                self.print_area = map_range(r0 as usize, r1 as usize)
+                    .map(|(nr0, nr1)| (nr0 as u32, c0, nr1 as u32, c1));
+            }
+            if let Some((r0, c0, r1, c1)) = self.page_setup.print_area {
+                self.page_setup.print_area =
+                    map_range(r0, r1).map(|(nr0, nr1)| (nr0, c0, nr1, c1));
+            }
+            if !self.tables.is_empty() {
+                self.tables.retain_mut(|tbl| {
+                    if let Some((nr0, nr1)) = map_range(tbl.r0, tbl.r1) {
+                        tbl.r0 = nr0;
+                        tbl.r1 = nr1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if !self.sparklines.is_empty() {
+                self.sparklines.retain_mut(|sp| {
+                    let Some(new_tr) = map_point(sp.target_row) else {
+                        return false;
+                    };
+                    let Some((nr0, nr1)) = map_range(sp.src_r0, sp.src_r1) else {
+                        return false;
+                    };
+                    sp.target_row = new_tr;
+                    sp.src_r0 = nr0;
+                    sp.src_r1 = nr1;
+                    true
+                });
+            }
+            if !self.row_groups.is_empty() {
+                self.row_groups.retain_mut(|grp| {
+                    if let Some((nr0, nr1)) = map_range(grp.0, grp.1) {
+                        grp.0 = nr0;
+                        grp.1 = nr1;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
 
@@ -905,6 +1212,106 @@ impl Sheet {
             for ((r, c), f) in old {
                 let nr = if (r as usize) >= pos { r + 1 } else { r };
                 self.formulas.insert((nr, c), f);
+            }
+        }
+        if !self.comments.is_empty() {
+            let old = std::mem::take(&mut self.comments);
+            for ((r, c), txt) in old {
+                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                self.comments.insert((nr, c), txt);
+            }
+        }
+        if !self.hyperlinks.is_empty() {
+            let old = std::mem::take(&mut self.hyperlinks);
+            for ((r, c), url) in old {
+                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                self.hyperlinks.insert((nr, c), url);
+            }
+        }
+        if !self.row_heights.is_empty() {
+            let old = std::mem::take(&mut self.row_heights);
+            for (r, h) in old {
+                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                self.row_heights.insert(nr, h);
+            }
+        }
+        if !self.hidden_rows.is_empty() {
+            let old = std::mem::take(&mut self.hidden_rows);
+            for r in old {
+                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                self.hidden_rows.insert(nr);
+            }
+        }
+        for mr in &mut self.merged_ranges {
+            if mr.0 as usize >= pos {
+                mr.0 += 1;
+            }
+            if mr.2 as usize >= pos {
+                mr.2 += 1;
+            }
+        }
+        for dv in &mut self.validations {
+            if dv.r0 >= pos {
+                dv.r0 += 1;
+            }
+            if dv.r1 >= pos {
+                dv.r1 += 1;
+            }
+        }
+        for cf in &mut self.cond_formats {
+            if cf.r0 >= pos {
+                cf.r0 += 1;
+            }
+            if cf.r1 >= pos {
+                cf.r1 += 1;
+            }
+        }
+        for rb in &mut self.manual_row_breaks {
+            if *rb as usize >= pos {
+                *rb += 1;
+            }
+        }
+        if let Some((ref mut r0, _, ref mut r1, _)) = self.print_area {
+            if *r0 as usize >= pos {
+                *r0 += 1;
+            }
+            if *r1 as usize >= pos {
+                *r1 += 1;
+            }
+        }
+        if let Some((ref mut r0, _, ref mut r1, _)) = self.page_setup.print_area {
+            if *r0 >= pos {
+                *r0 += 1;
+            }
+            if *r1 >= pos {
+                *r1 += 1;
+            }
+        }
+        for tbl in &mut self.tables {
+            if tbl.r0 >= pos {
+                tbl.r0 += 1;
+            }
+            if tbl.r1 >= pos {
+                tbl.r1 += 1;
+            }
+        }
+        for sp in &mut self.sparklines {
+            if sp.target_row >= pos {
+                sp.target_row += 1;
+            }
+            if sp.src_r0 >= pos {
+                sp.src_r0 += 1;
+            }
+            if sp.src_r1 >= pos {
+                sp.src_r1 += 1;
+            }
+        }
+        for grp in &mut self.row_groups {
+            if grp.0 >= pos {
+                grp.0 += 1;
+            }
+            if grp.1 >= pos {
+                grp.1 += 1;
             }
         }
         self.row_count += 1;
@@ -972,6 +1379,46 @@ impl Sheet {
             }
             if mr.3 as usize >= pos {
                 mr.3 += 1;
+            }
+        }
+        for cb in &mut self.manual_col_breaks {
+            if *cb as usize >= pos {
+                *cb += 1;
+            }
+        }
+        if let Some((_, ref mut c0, _, ref mut c1)) = self.print_area {
+            if *c0 as usize >= pos {
+                *c0 += 1;
+            }
+            if *c1 as usize >= pos {
+                *c1 += 1;
+            }
+        }
+        if let Some((_, ref mut c0, _, ref mut c1)) = self.page_setup.print_area {
+            if *c0 >= pos {
+                *c0 += 1;
+            }
+            if *c1 >= pos {
+                *c1 += 1;
+            }
+        }
+        for tbl in &mut self.tables {
+            if tbl.c0 >= pos {
+                tbl.c0 += 1;
+            }
+            if tbl.c1 >= pos {
+                tbl.c1 += 1;
+            }
+        }
+        for sp in &mut self.sparklines {
+            if sp.target_col >= pos {
+                sp.target_col += 1;
+            }
+            if sp.src_c0 >= pos {
+                sp.src_c0 += 1;
+            }
+            if sp.src_c1 >= pos {
+                sp.src_c1 += 1;
             }
         }
     }
@@ -1941,6 +2388,11 @@ impl Workbook {
         } else {
             std::collections::BTreeMap::new()
         };
+        let prev_row_meta = if record_undo {
+            self.sheets[sheet_idx].snapshot_row_metadata()
+        } else {
+            RowMetadataSnapshot::default()
+        };
 
         let pending_undo_storage = if record_undo {
             // Sıfır `String` klonlamalı + akışlı LZ4 disk tamponlu Undo kaydı (500K satırda <4 MB geçici RAM!)
@@ -1992,6 +2444,7 @@ impl Workbook {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_row_meta,
             });
         }
         if deleted > 0 {
@@ -2103,17 +2556,9 @@ impl Workbook {
         let extra_cols = (max_parts - 1).min(64);
         let insert_at = col + 1;
 
-        // 2. Sağa `extra_cols` adet yeni boş sütun ekle
+        // 2. Sağa `extra_cols` adet yeni boş sütun ekle (`insert_empty_col` ile tüm meta verileri kaydır!)
         for offset in 0..extra_cols {
-            self.sheets[sheet_idx]
-                .columns
-                .insert(insert_at + offset, ColumnData::new_empty(row_count));
-            self.sheets[sheet_idx]
-                .styles
-                .insert(insert_at + offset, RleStyleColumn::new());
-            self.sheets[sheet_idx]
-                .col_widths
-                .insert(insert_at + offset, DEFAULT_COL_WIDTH);
+            self.sheets[sheet_idx].insert_empty_col(insert_at + offset);
         }
 
         // Başlık varsa yeni sütunlara anlamlı başlık adları yaz
@@ -2396,12 +2841,14 @@ impl Workbook {
                 prev_formulas,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_row_meta,
                 ..
             } => {
                 let s = *sheet_idx;
                 if let Ok(rows) = storage.load() {
                     self.restore_deleted_rows(s, rows);
                 }
+                self.sheets[s].restore_row_metadata(prev_row_meta);
                 if !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(prev_all_formulas);
                 } else if !prev_formulas.is_empty() {
@@ -2416,6 +2863,7 @@ impl Workbook {
                 prev_formulas,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_row_meta,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -2423,6 +2871,7 @@ impl Workbook {
                     .map(|r| r as u32)
                     .collect();
                 self.delete_rows_by_indices(s, &rows, false);
+                self.sheets[s].restore_row_metadata(prev_row_meta);
                 if !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(prev_all_formulas);
                 } else if !prev_formulas.is_empty() {

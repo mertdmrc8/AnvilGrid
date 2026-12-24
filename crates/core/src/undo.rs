@@ -4,9 +4,28 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::NamedTempFile;
 
 use crate::column::{CellValue, ColumnData, CompactValue};
-use crate::features::{CondFormatRule, DataValidation};
+use crate::features::{CondFormatRule, DataValidation, SparklineSpec};
 use crate::filter::ColumnFilterRule;
+use crate::sheet::TableSpec;
 use crate::style::{RleStyleColumn, StyleId};
+
+/// Satır bazlı yapısal işlemler (Sil / Ekle) için tam meta veri anlık görüntüsü.
+#[derive(Clone, Debug, Default)]
+pub struct RowMetadataSnapshot {
+    pub merged_ranges: Vec<(u32, u32, u32, u32)>,
+    pub comments: Vec<((u32, u32), String)>,
+    pub hyperlinks: Vec<((u32, u32), String)>,
+    pub row_heights: Vec<(u32, f32)>,
+    pub hidden_rows: Vec<u32>,
+    pub validations: Vec<DataValidation>,
+    pub cond_formats: Vec<CondFormatRule>,
+    pub print_area: Option<(u32, u32, u32, u32)>,
+    pub page_setup_print_area: Option<(usize, usize, usize, usize)>,
+    pub manual_row_breaks: Vec<u32>,
+    pub tables: Vec<TableSpec>,
+    pub sparklines: Vec<SparklineSpec>,
+    pub row_groups: Vec<(usize, usize, bool)>,
+}
 
 /// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
 const SPILL_TO_DISK_ROW_THRESHOLD: usize = 20_000;
@@ -202,6 +221,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        /// Satır silmeden önceki tüm satır meta verileri (birleştirme, yorum, köprü, yükseklik, gizli satır, kural, baskı alanı, sayfa sonu).
+        prev_row_meta: RowMetadataSnapshot,
     },
     InsertRow {
         sheet_idx: usize,
@@ -213,6 +234,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        /// Satır eklemeden önceki tüm satır meta verileri.
+        prev_row_meta: RowMetadataSnapshot,
     },
     /// G09: Yapısal Sütun Ekleme için tam geri alma kaydı (tüm sayfaların formülleri + tanımlı adlar).
     InsertCol {

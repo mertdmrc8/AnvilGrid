@@ -12,7 +12,7 @@ use crate::theme::ThemeMode;
 
 const MAX_RECENT_FILES: usize = 12;
 
-/// MS Excel Gelişmiş: Enter tuşuna basınca seçimin hareket edeceği yön.
+/// Gelişmiş: Enter tuşuna basınca seçimin hareket edeceği yön.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EnterMoveDirection {
     #[default]
@@ -43,7 +43,7 @@ impl EnterMoveDirection {
     }
 }
 
-/// MS Excel Formüller: Çalışma kitabı hesaplama modu.
+/// Formüller: Çalışma kitabı hesaplama modu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CalcMode {
     #[default]
@@ -60,7 +60,7 @@ impl CalcMode {
     }
 }
 
-/// MS Excel Kaydet: Varsayılan dosya kaydetme biçimi.
+/// Kaydet: Varsayılan dosya kaydetme biçimi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DefaultSaveFormat {
     #[default]
@@ -97,7 +97,7 @@ pub struct AppSettings {
     pub autorecover_enabled: bool,
     pub autorecover_minutes: u32,
     pub prompt_save_on_close: bool,
-    // Gelişmiş (MS Excel Advanced)
+    // Gelişmiş
     pub enter_move_dir: EnterMoveDirection,
     pub enable_fill_handle_and_drag: bool,
     pub show_gridlines: bool,
@@ -149,7 +149,7 @@ pub fn load_settings() -> AppSettings {
 
 pub fn save_settings(settings: &AppSettings) {
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(settings_path(), json);
+        let _ = anvilgrid_io::atomic_write_bytes(&settings_path(), json.as_bytes());
     }
 }
 
@@ -192,7 +192,7 @@ pub fn load_recent_files() -> Vec<PathBuf> {
 
 pub fn save_recent_files(list: &[PathBuf]) {
     if let Ok(json) = serde_json::to_string_pretty(list) {
-        let _ = std::fs::write(recent_files_path(), json);
+        let _ = anvilgrid_io::atomic_write_bytes(&recent_files_path(), json.as_bytes());
     }
 }
 
@@ -206,10 +206,15 @@ pub fn record_recent_file(list: &mut Vec<PathBuf>, path: &Path) {
 
 pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, String> {
     let target = autorecover_xlsx_path();
-    let tmp = app_data_dir().join("autorecover.tmp.xlsx");
-    anvilgrid_io::save_workbook(wb, &tmp).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&target);
-    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    let tmp = anvilgrid_io::make_sibling_temp_path(&target);
+    if let Err(e) = anvilgrid_io::save_workbook(wb, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = anvilgrid_io::atomic_replace_file(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
 
     let original_name = wb
         .file_path
@@ -229,7 +234,7 @@ pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, Strin
         saved_at: now,
     };
     if let Ok(json) = serde_json::to_string_pretty(&info) {
-        let _ = std::fs::write(autorecover_meta_path(), json);
+        let _ = anvilgrid_io::atomic_write_bytes(&autorecover_meta_path(), json.as_bytes());
     }
     Ok(info)
 }

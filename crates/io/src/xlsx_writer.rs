@@ -13,13 +13,13 @@ use anvilgrid_core::{
 
 use crate::IoError;
 
-/// Streams a `Workbook` directly into an MS Excel-compatible `.xlsx` archive with minimal RAM overhead.
-/// Writes atomically via a sibling temp file + rename so mid-write errors never truncate existing files.
+/// Streams a `Workbook` directly into a standard `.xlsx` archive with minimal RAM overhead.
+/// Writes atomically via a sibling temp file + sync_all + atomic replace so mid-write errors never truncate existing files.
 pub fn write_xlsx(wb: &Workbook, path: &Path) -> Result<(), IoError> {
     write_xlsx_atomic(wb, path, None)
 }
 
-/// Exports ONLY the currently visible (filtered) rows of `sheet_idx` to a new `.xlsx` file.
+/// Exports ONLY the currently visible (filtered & unhidden) rows/cols of `sheet_idx` to a new `.xlsx` file.
 pub fn export_visible_xlsx(wb: &Workbook, sheet_idx: usize, path: &Path) -> Result<(), IoError> {
     write_xlsx_atomic(wb, path, Some(sheet_idx))
 }
@@ -29,36 +29,9 @@ fn write_xlsx_atomic(
     path: &Path,
     only_visible_sheet: Option<usize>,
 ) -> Result<(), IoError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workbook.xlsx");
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{fname}.anvilgrid.tmp.{pid}.{ts}"));
-    let res = write_xlsx_internal(wb, &tmp_path, only_visible_sheet);
-    match res {
-        Ok(()) => {
-            if let Err(e) = std::fs::rename(&tmp_path, path) {
-                // Farklı birim / Windows kilit yedek planı: kopyala ve geçici dosyayı sil
-                if std::fs::copy(&tmp_path, path).is_ok() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(IoError::Io(e));
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
+    crate::atomic_write_file(path, |tmp_path| {
+        write_xlsx_internal(wb, tmp_path, only_visible_sheet)
+    })
 }
 
 fn write_xlsx_internal(
@@ -79,18 +52,20 @@ fn write_xlsx_internal(
 
     let visible_only = only_visible_sheet.is_some();
 
-    // Grafik, gömülü görsel ve Excel Tablo parçalarının global kimliklerini önceden planla
+    // Grafik, gömülü görsel, yorum ve Tablo parçalarının global kimliklerini önceden planla
     struct SheetExtraPlan {
         drawing_id: Option<usize>,
         chart_ids: Vec<usize>,
         image_ids: Vec<(usize, String)>, // (global_img_id, ext)
         table_ids: Vec<usize>,
+        comment_id: Option<usize>,
     }
     let mut plans: Vec<SheetExtraPlan> = Vec::with_capacity(sheet_indices.len());
     let mut next_drawing_id = 1usize;
     let mut next_chart_id = 1usize;
     let mut next_image_id = 1usize;
     let mut next_table_id = 1usize;
+    let mut next_comment_id = 1usize;
     let mut has_png = false;
     let mut has_jpg = false;
 
@@ -99,6 +74,7 @@ fn write_xlsx_internal(
         let mut chart_ids = Vec::new();
         let mut image_ids = Vec::new();
         let mut table_ids = Vec::new();
+        let mut comment_id = None;
         if !visible_only {
             for _ in &sh.charts {
                 chart_ids.push(next_chart_id);
@@ -118,6 +94,10 @@ fn write_xlsx_internal(
                 table_ids.push(next_table_id);
                 next_table_id += 1;
             }
+            if !sh.comments.is_empty() {
+                comment_id = Some(next_comment_id);
+                next_comment_id += 1;
+            }
         }
         let drawing_id = if !chart_ids.is_empty() || !image_ids.is_empty() {
             let d = next_drawing_id;
@@ -131,6 +111,7 @@ fn write_xlsx_internal(
             chart_ids,
             image_ids,
             table_ids,
+            comment_id,
         });
     }
 
@@ -183,6 +164,12 @@ fn write_xlsx_internal(
                 "\n  <Override PartName=\"/xl/tables/table{t}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
             )?;
         }
+        if let Some(cmt) = p.comment_id {
+            write!(
+                zip,
+                "\n  <Override PartName=\"/xl/comments{cmt}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>"
+            )?;
+        }
     }
     write!(zip, "\n</Types>")?;
 
@@ -224,7 +211,25 @@ fn write_xlsx_internal(
         )?;
     }
     write!(zip, "\n  </sheets>")?;
-    if !wb.defined_names.is_empty() {
+    let mut print_area_defs: Vec<(usize, String)> = Vec::new();
+    if !visible_only {
+        for (pos, &s_idx) in sheet_indices.iter().enumerate() {
+            let sh = &wb.sheets[s_idx];
+            if let Some((r0, c0, r1, c1)) = sh.effective_print_area() {
+                let q_sheet = format!("'{}'", sh.name.replace('\'', "''"));
+                let ref_str = format!(
+                    "{}!${}${}:${}${}",
+                    q_sheet,
+                    col_index_to_letters(c0),
+                    r0 + 1,
+                    col_index_to_letters(c1),
+                    r1 + 1
+                );
+                print_area_defs.push((pos, ref_str));
+            }
+        }
+    }
+    if !wb.defined_names.is_empty() || !print_area_defs.is_empty() {
         write!(zip, "\n  <definedNames>")?;
         for (name, refers_to) in &wb.defined_names {
             write!(
@@ -232,6 +237,13 @@ fn write_xlsx_internal(
                 "\n    <definedName name=\"{}\">{}</definedName>",
                 escape_xml(name),
                 escape_xml(refers_to)
+            )?;
+        }
+        for (local_sheet_id, ref_str) in &print_area_defs {
+            write!(
+                zip,
+                "\n    <definedName name=\"_xlnm.Print_Area\" localSheetId=\"{local_sheet_id}\">{}</definedName>",
+                escape_xml(ref_str)
             )?;
         }
         write!(zip, "\n  </definedNames>")?;
@@ -288,7 +300,7 @@ fn write_xlsx_internal(
     write_styles_xml(&mut zip, wb.style_table.all(), &dxf_list)?;
 
     // 6. xl/sharedStrings.xml
-    // `visible_only == true` iken yalnızca dışa aktarılan GÖRÜNÜR satırların metinlerini yaz (gizli satır sızıntısı SIFIR!)
+    // `visible_only == true` iken yalnızca dışa aktarılan GÖRÜNÜR satır ve sütunların metinlerini yaz (gizli satır/sütun sızıntısı SIFIR!)
     let mut visible_sst_remap: Option<std::collections::HashMap<u32, u32>> = None;
     zip.start_file("xl/sharedStrings.xml", opts)?;
     if visible_only {
@@ -296,6 +308,9 @@ fn write_xlsx_internal(
         let mut used_ids: Vec<u32> = Vec::new();
         for &s_idx in &sheet_indices {
             let sh = &wb.sheets[s_idx];
+            let vis_cols: Vec<usize> = (0..sh.col_count())
+                .filter(|c| !sh.hidden_cols.contains(c))
+                .collect();
             let row_iter_len = if sh.filter.has_active_rules() {
                 sh.filter.visible_rows.len()
             } else {
@@ -307,8 +322,11 @@ fn write_xlsx_internal(
                 } else {
                     out_idx
                 };
-                for col in &sh.columns {
-                    if let Some(tid) = col.get_text_id(phys_row) {
+                if sh.hidden_rows.contains(&(phys_row as u32)) {
+                    continue;
+                }
+                for &c in &vis_cols {
+                    if let Some(tid) = sh.columns[c].get_text_id(phys_row) {
                         if !remap.contains_key(&tid) {
                             let new_id = used_ids.len() as u32;
                             remap.insert(tid, new_id);
@@ -366,7 +384,7 @@ fn write_xlsx_internal(
             has_drawing,
             table_count,
         )?;
-        if !ext_rels.is_empty() || has_drawing || table_count > 0 {
+        if !ext_rels.is_empty() || has_drawing || table_count > 0 || plan.comment_id.is_some() {
             let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", pos + 1);
             zip.start_file(&rels_name, opts)?;
             write!(
@@ -393,7 +411,20 @@ fn write_xlsx_internal(
                     ti + 1
                 )?;
             }
+            if let Some(cmt_id) = plan.comment_id {
+                write!(
+                    zip,
+                    "\n  <Relationship Id=\"rIdCmt1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments{cmt_id}.xml\"/>"
+                )?;
+            }
             write!(zip, "\n</Relationships>")?;
+        }
+
+        // Hücre yorumları (xl/comments{id}.xml)
+        if let Some(cmt_id) = plan.comment_id {
+            let cmt_path = format!("xl/comments{cmt_id}.xml");
+            zip.start_file(&cmt_path, opts)?;
+            write_comments_xml(&mut zip, sh)?;
         }
 
         // Gerçek Excel Tablo XML dosyaları (xl/tables/table{id}.xml)
@@ -444,7 +475,31 @@ fn write_xlsx_internal(
         }
     }
 
-    zip.finish()?;
+    let mut bw = zip.finish()?;
+    bw.flush()?;
+    let file = bw.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_comments_xml<W: Write>(w: &mut W, sheet: &Sheet) -> Result<(), IoError> {
+    write!(
+        w,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n  <authors><author>AnvilGrid</author></authors>\n  <commentList>"
+    )?;
+    let mut sorted: Vec<((u32, u32), &String)> =
+        sheet.comments.iter().map(|(&k, v)| (k, v)).collect();
+    sorted.sort_by_key(|&(k, _)| k);
+    for ((r, c), txt) in sorted {
+        let cell_ref = format!("{}{}", col_index_to_letters(c as usize), r + 1);
+        write!(
+            w,
+            "\n    <comment ref=\"{cell_ref}\" authorId=\"0\"><text><r><t xml:space=\"preserve\">"
+        )?;
+        write_escaped_xml(w, txt)?;
+        write!(w, "</t></r></text></comment>")?;
+    }
+    write!(w, "\n  </commentList>\n</comments>")?;
     Ok(())
 }
 
@@ -721,33 +776,80 @@ fn write_sheet_xml<W: Write>(
         )?;
     }
 
+    let col_count = sheet.col_count();
+    let vis_cols: Vec<usize> = if visible_only {
+        (0..col_count)
+            .filter(|c| !sheet.hidden_cols.contains(c))
+            .collect()
+    } else {
+        (0..col_count).collect()
+    };
+
     // Column widths & hidden columns
     if !sheet.col_widths.is_empty() {
-        write!(w, "\n  <cols>")?;
-        for (i, &px) in sheet.col_widths.iter().enumerate() {
-            let excel_w = ((px - 8.0) / 7.5).max(4.0);
-            let idx1 = i + 1;
-            let hidden_attr = if sheet.hidden_cols.contains(&i) {
-                " hidden=\"1\""
-            } else {
-                ""
-            };
-            write!(
-                w,
-                "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"{hidden_attr}/>"
-            )?;
+        if visible_only {
+            if !vis_cols.is_empty() {
+                write!(w, "\n  <cols>")?;
+                for (out_ci, &orig_c) in vis_cols.iter().enumerate() {
+                    let px = sheet
+                        .col_widths
+                        .get(orig_c)
+                        .copied()
+                        .unwrap_or(anvilgrid_core::DEFAULT_COL_WIDTH);
+                    let excel_w = ((px - 8.0) / 7.5).max(4.0);
+                    let idx1 = out_ci + 1;
+                    write!(
+                        w,
+                        "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"/>"
+                    )?;
+                }
+                write!(w, "</cols>")?;
+            }
+        } else {
+            write!(w, "\n  <cols>")?;
+            for (i, &px) in sheet.col_widths.iter().enumerate() {
+                let excel_w = ((px - 8.0) / 7.5).max(4.0);
+                let idx1 = i + 1;
+                let hidden_attr = if sheet.hidden_cols.contains(&i) {
+                    " hidden=\"1\""
+                } else {
+                    ""
+                };
+                write!(
+                    w,
+                    "<col min=\"{idx1}\" max=\"{idx1}\" width=\"{excel_w:.2}\" customWidth=\"1\"{hidden_attr}/>"
+                )?;
+            }
+            write!(w, "</cols>")?;
         }
-        write!(w, "</cols>")?;
     }
 
-    // Precompute column letters once (`A`, `B`, ..., `AA`) to avoid per-cell allocations
-    let col_count = sheet.col_count();
-    let col_letters: Vec<String> = (0..col_count).map(col_index_to_letters).collect();
+    // Precompute output column letters once (`A`, `B`, ..., `AA`) to avoid per-cell allocations
+    let out_col_count = vis_cols.len();
+    let col_letters: Vec<String> = (0..out_col_count).map(col_index_to_letters).collect();
 
     write!(w, "\n  <sheetData>")?;
 
-    let row_iter_len = if visible_only && sheet.filter.has_active_rules() {
-        sheet.filter.visible_rows.len()
+    let vis_rows: Vec<usize> = if visible_only {
+        if sheet.filter.has_active_rules() {
+            sheet
+                .filter
+                .visible_rows
+                .iter()
+                .copied()
+                .filter(|r| !sheet.hidden_rows.contains(r))
+                .map(|r| r as usize)
+                .collect()
+        } else {
+            (0..sheet.row_count)
+                .filter(|&r| !sheet.hidden_rows.contains(&(r as u32)))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let row_iter_len = if visible_only {
+        vis_rows.len()
     } else {
         sheet.row_count
     };
@@ -760,8 +862,9 @@ fn write_sheet_xml<W: Write>(
     let has_row_heights = !visible_only && !sheet.row_heights.is_empty();
     let has_filter_hidden = !visible_only && sheet.filter.has_active_rules();
     let has_hidden_rows = !visible_only && (!sheet.hidden_rows.is_empty() || has_filter_hidden);
-    let col_has_styles: Vec<bool> = (0..col_count)
-        .map(|c| sheet.styles.get(c).map(|s| !s.is_empty()).unwrap_or(false))
+    let col_has_styles: Vec<bool> = vis_cols
+        .iter()
+        .map(|&c| sheet.styles.get(c).map(|s| !s.is_empty()).unwrap_or(false))
         .collect();
     let col_bytes: Vec<&[u8]> = col_letters.iter().map(|s| s.as_bytes()).collect();
 
@@ -806,8 +909,8 @@ fn write_sheet_xml<W: Write>(
     }
 
     for out_idx in 0..row_iter_len {
-        let phys_row = if visible_only && sheet.filter.has_active_rules() {
-            sheet.filter.visible_rows[out_idx] as usize
+        let phys_row = if visible_only {
+            vis_rows[out_idx]
         } else {
             out_idx
         };
@@ -815,9 +918,9 @@ fn write_sheet_xml<W: Write>(
 
         // Tamamen boş satırları hızlıca atla
         let mut has_any = false;
-        for c in 0..col_count {
+        for (out_ci, &c) in vis_cols.iter().enumerate() {
             if !sheet.columns[c].is_cell_empty(phys_row)
-                || (col_has_styles[c] && sheet.get_style_id(phys_row, c) != 0)
+                || (col_has_styles[out_ci] && sheet.get_style_id(phys_row, c) != 0)
                 || (has_formulas && sheet.formulas.contains_key(&(phys_row as u32, c as u32)))
             {
                 has_any = true;
@@ -861,9 +964,9 @@ fn write_sheet_xml<W: Write>(
         }
         xml_buf.push(b'>');
 
-        for c in 0..col_count {
+        for (out_ci, &c) in vis_cols.iter().enumerate() {
             let col = &sheet.columns[c];
-            let sid = if col_has_styles[c] {
+            let sid = if col_has_styles[out_ci] {
                 sheet.get_style_id(phys_row, c)
             } else {
                 0
@@ -878,7 +981,7 @@ fn write_sheet_xml<W: Write>(
                 continue;
             }
 
-            let col_b = col_bytes[c];
+            let col_b = col_bytes[out_ci];
 
             if empty {
                 push_cell_open(&mut xml_buf, col_b, row_b, sid, None, &mut ibuf);
@@ -1102,9 +1205,9 @@ fn write_sheet_xml<W: Write>(
     }
 
     // G03: AutoFilter kriterleri (<filterColumn> / <filters> / <customFilters>)
-    if sheet.filter.enabled && col_count > 0 && row_iter_len > 0 && (visible_only || table_count == 0)
+    if sheet.filter.enabled && out_col_count > 0 && row_iter_len > 0 && (visible_only || table_count == 0)
     {
-        let last_col = &col_letters[col_count - 1];
+        let last_col = &col_letters[out_col_count - 1];
         let hdr_row_1 = if visible_only {
             1
         } else {
@@ -1167,18 +1270,19 @@ fn write_sheet_xml<W: Write>(
                     )?;
                 }
                 CondFormatKind::EqualsText(s) => {
-                    let esc = escape_xml(s);
+                    let esc = escape_xml(&s.replace('"', "\"\""));
                     write!(
                         w,
                         "<cfRule type=\"cellIs\"{dxf_attr} priority=\"{priority}\" operator=\"equal\"><formula>&quot;{esc}&quot;</formula></cfRule>"
                     )?;
                 }
                 CondFormatKind::ContainsText(s) => {
-                    let esc = escape_xml(s);
+                    let text_attr_esc = escape_xml(s);
+                    let formula_esc = escape_xml(&s.replace('"', "\"\""));
                     let tl = format!("{}{}", col_index_to_letters(rule.c0), rule.r0 + 1);
                     write!(
                         w,
-                        "<cfRule type=\"containsText\"{dxf_attr} priority=\"{priority}\" operator=\"containsText\" text=\"{esc}\"><formula>NOT(ISERROR(SEARCH(&quot;{esc}&quot;,{tl})))</formula></cfRule>"
+                        "<cfRule type=\"containsText\"{dxf_attr} priority=\"{priority}\" operator=\"containsText\" text=\"{text_attr_esc}\"><formula>NOT(ISERROR(SEARCH(&quot;{formula_esc}&quot;,{tl})))</formula></cfRule>"
                     )?;
                 }
                 CondFormatKind::Duplicates => {
@@ -1239,7 +1343,7 @@ fn write_sheet_xml<W: Write>(
             );
             match &dv.kind {
                 ValidationKind::List(items) => {
-                    let joined = escape_xml(&items.join(","));
+                    let joined = escape_xml(&items.join(",").replace('"', "\"\""));
                     write!(
                         w,
                         "<dataValidation type=\"list\" allowBlank=\"1\" sqref=\"{sqref}\"><formula1>&quot;{joined}&quot;</formula1></dataValidation>"
@@ -1280,8 +1384,10 @@ fn write_sheet_xml<W: Write>(
         write!(w, "</hyperlinks>")?;
     }
 
-    // Sayfa Düzeni & Baskı Ayarları (OOXML XSD sırası: hyperlinks -> pageMargins -> pageSetup)
-    if sheet.page_setup != anvilgrid_core::PageSetup::default() {
+    // Sayfa Düzeni & Baskı Ayarları (OOXML XSD sırası: hyperlinks -> printOptions -> pageMargins -> pageSetup -> rowBreaks -> colBreaks)
+    if !visible_only && sheet.page_setup != anvilgrid_core::PageSetup::default() {
+        let gl = if sheet.page_setup.print_gridlines { 1 } else { 0 };
+        write!(w, "\n  <printOptions gridLines=\"{gl}\"/>")?;
         let (ml, mr, mt, mb) = sheet.page_setup.ooxml_margins_inches();
         write!(
             w,
@@ -1293,10 +1399,47 @@ fn write_sheet_xml<W: Write>(
             "portrait"
         };
         let paper = sheet.page_setup.paper_size.ooxml_code();
+        let ftw = if sheet.page_setup.fit_to_width { 1 } else { 0 };
         write!(
             w,
-            "\n  <pageSetup paperSize=\"{paper}\" orientation=\"{orient}\"/>"
+            "\n  <pageSetup paperSize=\"{paper}\" orientation=\"{orient}\" fitToWidth=\"{ftw}\" fitToHeight=\"0\"/>"
         )?;
+    }
+
+    if !visible_only {
+        let mut rbs: Vec<u32> = sheet
+            .manual_row_breaks
+            .iter()
+            .copied()
+            .filter(|&r| r > 0)
+            .collect();
+        rbs.sort_unstable();
+        rbs.dedup();
+        if !rbs.is_empty() {
+            let n = rbs.len();
+            write!(w, "\n  <rowBreaks count=\"{n}\" manualBreakCount=\"{n}\">")?;
+            for r in rbs {
+                write!(w, "<brk id=\"{r}\" max=\"16383\" man=\"1\"/>")?;
+            }
+            write!(w, "</rowBreaks>")?;
+        }
+
+        let mut cbs: Vec<u32> = sheet
+            .manual_col_breaks
+            .iter()
+            .copied()
+            .filter(|&c| c > 0)
+            .collect();
+        cbs.sort_unstable();
+        cbs.dedup();
+        if !cbs.is_empty() {
+            let n = cbs.len();
+            write!(w, "\n  <colBreaks count=\"{n}\" manualBreakCount=\"{n}\">")?;
+            for c in cbs {
+                write!(w, "<brk id=\"{c}\" max=\"1048575\" man=\"1\"/>")?;
+            }
+            write!(w, "</colBreaks>")?;
+        }
     }
 
     // Çizim / Grafik / Görsel bağlantısı (OOXML XSD sırası: pageSetup -> drawing -> tableParts)

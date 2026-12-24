@@ -3341,14 +3341,8 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         match anvilgrid_io::export_excel_print(&self.wb, s_idx, &path, &opts) {
             Ok(rows) => {
-                #[cfg(target_os = "windows")]
                 if !cfg!(test) {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", &path.to_string_lossy()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
+                    let _ = crate::win_icon::open_shell_target(&path.to_string_lossy());
                 }
                 self.status_message = format!(
                     "Yazdırma hazırlandı ({} satır · {}) — Yazdır penceresi açıldı",
@@ -3458,14 +3452,8 @@ impl AppState {
         };
         match anvilgrid_io::export_excel_print(&self.wb, s_idx, &path, &opts) {
             Ok(rows) => {
-                #[cfg(target_os = "windows")]
                 if !cfg!(test) {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", &path.to_string_lossy()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
+                    let _ = crate::win_icon::open_shell_target(&path.to_string_lossy());
                 }
                 self.status_message = format!(
                     "HTML Rapor oluşturuldu: {} ({} satır, {} ms) — tarayıcıdan Yazdır / PDF Kaydet yapabilirsiniz",
@@ -4437,6 +4425,7 @@ impl AppState {
         };
         let prev_all_formulas = self.wb.snapshot_all_formulas();
         let prev_defined_names = self.wb.defined_names.clone();
+        let prev_row_meta = self.wb.sheets[s_idx].snapshot_row_metadata();
         for _ in 0..count {
             self.wb.sheets[s_idx].insert_empty_row(at_phys_row);
         }
@@ -4470,6 +4459,7 @@ impl AppState {
             after_all_formulas,
             prev_defined_names,
             after_defined_names,
+            prev_row_meta,
         });
         self.wb.dirty = true;
         if self.wb.sheets[s_idx].filter.has_active_rules() {
@@ -5645,25 +5635,51 @@ impl AppState {
                 }
                 UpdateEvent::InstallerLaunched => {
                     self.updating_now = false;
-                    std::process::exit(0);
+                    if self.wb.has_unsaved_changes() {
+                        let _ = crate::persistence::save_autorecover_snapshot(&self.wb);
+                        self.update_status =
+                            "Kurulum başlatıldı — kaydedilmemiş verileriniz kurtarma yedeğine alındı; lütfen kaydedip kapatın."
+                                .to_string();
+                        self.status_message = self.update_status.clone();
+                        self.pending_dirty_action = PendingDirtyAction::CloseApp;
+                        self.confirm_close_open = true;
+                    } else if !cfg!(test) {
+                        crate::persistence::clear_autorecover();
+                        std::process::exit(0);
+                    }
                 }
                 UpdateEvent::DownloadFinished(new_exe) => {
                     self.updating_now = false;
-                    // Relaunch new binary and exit cleanly
-                    let mut cmd = std::process::Command::new(&new_exe);
-                    if let Some(ref p) = self.wb.file_path {
-                        cmd.arg(p);
-                    }
-                    if cmd.spawn().is_ok() {
-                        std::process::exit(0);
-                    } else {
+                    if self.wb.has_unsaved_changes() {
+                        let _ = crate::persistence::save_autorecover_snapshot(&self.wb);
                         self.update_status =
-                            "Güncelleme indirildi — lütfen uygulamayı yeniden başlatın.".to_string();
+                            "Güncelleme indirildi — kaydedilmemiş verileriniz kurtarma yedeğine alındı; kaydedip yeniden başlatın."
+                                .to_string();
+                        self.status_message = self.update_status.clone();
+                        self.pending_dirty_action = PendingDirtyAction::CloseApp;
+                        self.confirm_close_open = true;
+                    } else {
+                        // Relaunch new binary and exit cleanly
+                        let mut cmd = std::process::Command::new(&new_exe);
+                        if let Some(ref p) = self.wb.file_path {
+                            cmd.arg(p);
+                        }
+                        if cmd.spawn().is_ok() {
+                            if !cfg!(test) {
+                                crate::persistence::clear_autorecover();
+                                std::process::exit(0);
+                            }
+                        } else {
+                            self.update_status =
+                                "Güncelleme indirildi — lütfen uygulamayı yeniden başlatın."
+                                    .to_string();
+                        }
                     }
                 }
                 UpdateEvent::DownloadError(e) => {
                     self.updating_now = false;
-                    self.update_status = e;
+                    self.update_status = e.clone();
+                    self.status_message = format!("Güncelleme başarısız: {}", e);
                 }
             }
             ctx.request_repaint();
@@ -6852,21 +6868,9 @@ pub fn open_in_anvilpress(pdf_path: &std::path::Path) -> Result<String, String> 
             .map_err(|e| format!("AnvilPress başlatılamadı: {}", e))?;
         return Ok("PDF dosyası AnvilPress'te açıldı".to_string());
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &pdf_path.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("PDF açılamadı: {}", e))?;
-        Ok("PDF dosyası varsayılan görüntüleyicide açıldı".to_string())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok("PDF hazır".to_string())
-    }
+    crate::win_icon::open_shell_target(&pdf_path.to_string_lossy())
+        .map_err(|e| format!("PDF açılamadı: {}", e))?;
+    Ok("PDF dosyası varsayılan görüntüleyicide açıldı".to_string())
 }
 
 fn current_utc_iso_timestamp() -> String {

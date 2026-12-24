@@ -784,3 +784,120 @@ fn test_v910_qa_audit_g01_g04_g05_g10_g11_g13_g20_g22_and_9_functions() {
     );
     assert_eq!(num_val(&wb, 1, 40, 3), 624.0);
 }
+
+#[test]
+fn test_round6_subtotal_spec_lookup_dates_and_indirect_cycle() {
+    // 1. SUBTOTAL(9) vs SUBTOTAL(109), codes 7/8/10/11, and SUBTOTAL(2) with error cell
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Sub");
+    wb.sheets[0].ensure_dimensions(15, 6);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Cat".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Val".into()), &mut wb.string_pool);
+    // Rows 1..=4: 10, 20, 30, 40
+    for (i, (cat, v)) in [("A", 10.0), ("A", 20.0), ("B", 30.0), ("A", 40.0)].iter().enumerate() {
+        let r = i + 1;
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*cat).into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Float(*v), &mut wb.string_pool);
+    }
+    // Row 5 has an error cell
+    wb.sheets[0].set_cell_raw(5, 0, CellValue::Text("A".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(5, 1, CellValue::Error("#DIV/0!".into()), &mut wb.string_pool);
+
+    // Manually hide row 2 (value 20)
+    wb.sheets[0].hidden_rows.insert(2);
+    // AutoFilter Cat == "A" (filters out row 3 value 30)
+    let mut allowed = anvilgrid_core::AHashSet::new();
+    allowed.insert("A".to_string());
+    wb.set_column_filter(
+        0,
+        0,
+        Some(ColumnFilterRule {
+            allowed_values: Some(allowed),
+            include_blanks: false,
+            condition: None,
+        }),
+    );
+
+    // SUBTOTAL(9, B2:B5) includes manually hidden row 2 (10 + 20 + 40 = 70), excludes filtered row 3 (30)
+    wb.sheets[0].formulas.insert((6, 1), "=SUBTOTAL(9, B2:B5)".into());
+    // SUBTOTAL(109, B2:B5) excludes BOTH filtered row 3 AND manually hidden row 2 (10 + 40 = 50)
+    wb.sheets[0].formulas.insert((7, 1), "=SUBTOTAL(109, B2:B5)".into());
+    // SUBTOTAL(7, B2:B5) = STDEV.S(10, 20, 40) = sqrt(((10-23.333)^2 + (20-23.333)^2 + (40-23.333)^2)/2)
+    wb.sheets[0].formulas.insert((8, 1), "=SUBTOTAL(7, B2:B5)".into());
+    // SUBTOTAL(8, B2:B5) = STDEV.P(10, 20, 40)
+    wb.sheets[0].formulas.insert((9, 1), "=SUBTOTAL(8, B2:B5)".into());
+    // SUBTOTAL(10, B2:B5) = VAR.S(10, 20, 40) = 233.333333...
+    wb.sheets[0].formulas.insert((10, 1), "=SUBTOTAL(10, B2:B5)".into());
+    // SUBTOTAL(11, B2:B5) = VAR.P(10, 20, 40) = 155.555555...
+    wb.sheets[0].formulas.insert((11, 1), "=SUBTOTAL(11, B2:B5)".into());
+    // SUBTOTAL(2, B2:B6) counts valid numbers (10, 20, 40 = 3) even though B6 is #DIV/0!
+    wb.sheets[0].formulas.insert((12, 1), "=SUBTOTAL(2, B2:B6)".into());
+    // SUBTOTAL(102, B2:B6) counts unhidden valid numbers (10, 40 = 2) even though B6 is #DIV/0!
+    wb.sheets[0].formulas.insert((13, 1), "=SUBTOTAL(102, B2:B6)".into());
+
+    FormulaEngine::recalculate_all(&mut wb);
+    assert!((num_val(&wb, 0, 6, 1) - 70.0).abs() < 1e-9);
+    assert!((num_val(&wb, 0, 7, 1) - 50.0).abs() < 1e-9);
+    assert!((num_val(&wb, 0, 10, 1) - (700.0 / 3.0)).abs() < 1e-6);
+    assert!((num_val(&wb, 0, 11, 1) - (1400.0 / 9.0)).abs() < 1e-6);
+    assert!((num_val(&wb, 0, 8, 1) - (700.0_f64 / 3.0).sqrt()).abs() < 1e-6);
+    assert!((num_val(&wb, 0, 9, 1) - (1400.0_f64 / 9.0).sqrt()).abs() < 1e-6);
+    assert_eq!(num_val(&wb, 0, 12, 1), 3.0);
+    assert_eq!(num_val(&wb, 0, 13, 1), 2.0);
+
+    // 2. Lookups (HLOOKUP approx, MATCH(0, {empty, 0}, 0) == 2, VLOOKUP type mismatch == #N/A),
+    //    NETWORKDAYS with holiday, EDATE overflow #NUM!, INDIRECT cycle #CYCLE!
+    let mut wb2 = Workbook::new_empty();
+    wb2.sheets[0] = Sheet::new("Look");
+    wb2.sheets[0].ensure_dimensions(20, 10);
+    // HLOOKUP table in A1:C2 -> [10, 20, 30] / ["Low", "Mid", "High"]
+    wb2.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(0, 1, CellValue::Int(20), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(0, 2, CellValue::Int(30), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 0, CellValue::Text("Low".into()), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 1, CellValue::Text("Mid".into()), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 2, CellValue::Text("High".into()), &mut wb2.string_pool);
+    // HLOOKUP(25, A1:C2, 2, TRUE) == "Mid"
+    wb2.sheets[0].formulas.insert((2, 0), "=HLOOKUP(25, A1:C2, 2, TRUE)".into());
+    // HLOOKUP(25, A1:C2, 2, FALSE) == "#N/A"
+    wb2.sheets[0].formulas.insert((2, 1), "=HLOOKUP(25, A1:C2, 2, FALSE)".into());
+
+    // MATCH(0, {empty, 0}, 0) == 2 (D1 empty, D2 = 0)
+    wb2.sheets[0].set_cell_raw(1, 3, CellValue::Int(0), &mut wb2.string_pool);
+    wb2.sheets[0].formulas.insert((2, 3), "=MATCH(0, D1:D2, 0)".into());
+
+    // VLOOKUP("B", {100, "C"}, 2, TRUE) == "#N/A" (E1=100, F1="X", E2="C", F2="Y")
+    wb2.sheets[0].set_cell_raw(0, 4, CellValue::Int(100), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(0, 5, CellValue::Text("X".into()), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 4, CellValue::Text("C".into()), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 5, CellValue::Text("Y".into()), &mut wb2.string_pool);
+    wb2.sheets[0].formulas.insert((2, 4), "=VLOOKUP(\"B\", E1:F2, 2, TRUE)".into());
+
+    // NETWORKDAYS(2026-01-05 [Mon], 2026-01-09 [Fri], {2026-01-07 [Wed]}) == 4
+    wb2.sheets[0].formulas.insert((4, 0), "=DATE(2026,1,5)".into());
+    wb2.sheets[0].formulas.insert((4, 1), "=DATE(2026,1,9)".into());
+    wb2.sheets[0].formulas.insert((4, 2), "=DATE(2026,1,7)".into());
+    wb2.sheets[0].formulas.insert((4, 3), "=NETWORKDAYS(A5, B5, C5)".into());
+
+    // EDATE huge overflow -> #NUM!
+    wb2.sheets[0].formulas.insert((5, 0), "=EDATE(A5, 99999999999999)".into());
+
+    // Static INDIRECT cycle: A7 = INDIRECT("B7"), B7 = A7
+    wb2.sheets[0].formulas.insert((6, 0), "=INDIRECT(\"B7\")".into());
+    wb2.sheets[0].formulas.insert((6, 1), "=A7".into());
+    // Dynamic INDIRECT self-cycle: C8 = "A8", A8 = INDIRECT(C8)
+    wb2.sheets[0].set_cell_raw(7, 2, CellValue::Text("A8".into()), &mut wb2.string_pool);
+    wb2.sheets[0].formulas.insert((7, 0), "=INDIRECT(C8)".into());
+
+    let rep = FormulaEngine::recalculate_all(&mut wb2);
+    assert_eq!(wb2.sheets[0].get_cell(2, 0, &wb2.string_pool), CellValue::Text("Mid".into()));
+    assert_eq!(wb2.sheets[0].get_cell(2, 1, &wb2.string_pool), CellValue::Error("#N/A".into()));
+    assert_eq!(num_val(&wb2, 0, 2, 3), 2.0);
+    assert_eq!(wb2.sheets[0].get_cell(2, 4, &wb2.string_pool), CellValue::Error("#N/A".into()));
+    assert_eq!(num_val(&wb2, 0, 4, 3), 4.0);
+    assert_eq!(wb2.sheets[0].get_cell(5, 0, &wb2.string_pool), CellValue::Error("#NUM!".into()));
+    assert_eq!(wb2.sheets[0].get_cell(6, 0, &wb2.string_pool), CellValue::Error("#CYCLE!".into()));
+    assert_eq!(wb2.sheets[0].get_cell(6, 1, &wb2.string_pool), CellValue::Error("#CYCLE!".into()));
+    assert_eq!(wb2.sheets[0].get_cell(7, 0, &wb2.string_pool), CellValue::Error("#CYCLE!".into()));
+    assert!(rep.cycles_detected >= 3);
+}

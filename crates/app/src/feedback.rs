@@ -173,19 +173,15 @@ pub fn build_github_issue_url(
     )
 }
 
-/// Tarayıcıda GitHub Issues bağlantısını açar (testlerde sistem komutu tetiklemez).
+/// Tarayıcıda GitHub Issues bağlantısını `cmd.exe` olmadan Win32 `ShellExecuteW` ile güvenli açar.
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "windows")]
-    if !cfg!(test) {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.chars().any(|c| c.is_control()) {
+        return;
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = url;
+    if !cfg!(test) {
+        let _ = crate::win_icon::open_shell_target(trimmed);
+    }
 }
 
 /// Geri Bildirim / Sorun Bildir modal penceresini çizer.

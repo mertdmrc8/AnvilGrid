@@ -45,7 +45,37 @@ mod imp {
     #[link(name = "shell32")]
     extern "system" {
         fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        fn ShellExecuteW(
+            hwnd: Hwnd,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> Hinstance;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: Hwnd,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: Hinstance,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -290,6 +320,75 @@ mod imp {
         }
         LAST_TITLEBAR_SIG.store(sig, Ordering::Relaxed);
     }
+
+    /// Win32 `ShellExecuteW("open", target)` ile URL veya yerel dosyayı kabuk (`cmd.exe`) yorumlaması OLMADAN açar.
+    pub fn open_shell_target(target: &str) -> Result<(), String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err("Geçersiz hedef yolu/URL".to_string());
+        }
+        let verb_w = to_wide("open");
+        let target_w = to_wide(trimmed);
+        let hinst = unsafe {
+            ShellExecuteW(
+                0,
+                verb_w.as_ptr(),
+                target_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if hinst > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW başarısız oldu (kod: {})", hinst))
+        }
+    }
+
+    /// Win32 `ShellExecuteExW("runas", exe_path, params)` ile UAC yükseltmeli işlem başlatır.
+    /// Kullanıcı UAC onayını iptal ederse veya başlatma başarısız olursa `Err` döndürür.
+    pub fn launch_elevated_process(exe_path: &std::path::Path, params: &str) -> Result<(), String> {
+        let path_str = exe_path.to_string_lossy();
+        if path_str.is_empty() || path_str.contains('\0') || params.contains('\0') {
+            return Err("Geçersiz çalıştırılabilir dosya yolu".to_string());
+        }
+        let verb_w = to_wide("runas");
+        let file_w = to_wide(&path_str);
+        let params_w = to_wide(params);
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0,
+            hwnd: 0,
+            lp_verb: verb_w.as_ptr(),
+            lp_file: file_w.as_ptr(),
+            lp_parameters: if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params_w.as_ptr()
+            },
+            lp_directory: std::ptr::null(),
+            n_show: SW_SHOWNORMAL,
+            h_inst_app: 0,
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: 0,
+            dw_hot_key: 0,
+            h_icon_or_monitor: 0,
+            h_process: 0,
+        };
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(1223) {
+                Err("Kullanıcı UAC yönetici onayını iptal etti.".to_string())
+            } else {
+                Err(format!("Yönetici kurulumu başlatılamadı: {}", err))
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -297,6 +396,32 @@ mod imp {
     pub fn init_aumid() {}
     pub fn ensure_applied() {}
     pub fn sync_titlebar_theme(_: [u8; 3], _: [u8; 3], _: [u8; 3], _: bool) {}
+    pub fn open_shell_target(_target: &str) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn launch_elevated_process(exe_path: &std::path::Path, params: &str) -> Result<(), String> {
+        let mut cmd = std::process::Command::new(exe_path);
+        for arg in params.split_whitespace() {
+            cmd.arg(arg);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Hedef URL veya dosyayı kabuk (`cmd.exe`) olmadan doğrudan Win32 `ShellExecuteW` ile açar.
+pub fn open_shell_target(target: &str) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    imp::open_shell_target(target)
+}
+
+/// Kurulum paketini UAC (`runas`) ile doğrudan Win32 `ShellExecuteExW` üzerinden başlatır.
+pub fn launch_elevated_process(exe_path: &std::path::Path, params: &str) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    imp::launch_elevated_process(exe_path, params)
 }
 
 pub fn init_app_user_model_id() {

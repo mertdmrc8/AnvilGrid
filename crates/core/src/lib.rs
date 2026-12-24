@@ -42,7 +42,7 @@ pub use style::{
     BorderLine, CellBorders, CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId,
     StyleTable, VAlign,
 };
-pub use undo::{UndoAction, UndoStack};
+pub use undo::{RowMetadataSnapshot, UndoAction, UndoStack};
 
 #[cfg(test)]
 mod tests {
@@ -108,5 +108,97 @@ mod tests {
         assert_eq!(buf, "AKTIF");
         wb.sheets[0].format_cell_into(1, 2, &wb.string_pool, &wb.style_table, &mut buf);
         assert_eq!(buf, "IPTAL");
+    }
+
+    #[test]
+    fn test_round6_row_insert_delete_sort_metadata_and_split_col() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Meta");
+        wb.sheets[0].ensure_dimensions(6, 4);
+        // Header + 4 data rows
+        wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Key".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Val".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(30), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(10), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(3, 0, CellValue::Int(20), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(4, 0, CellValue::Text("A-B".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(4, 1, CellValue::Text("Right".into()), &mut wb.string_pool);
+
+        wb.sheets[0].merged_ranges.push((2, 1, 2, 2)); // horizontal merge on row 2
+        wb.sheets[0].comments.insert((2, 0), "Row2 Note".to_string());
+        wb.sheets[0].hyperlinks.insert((3, 0), "https://example.com".to_string());
+        wb.sheets[0].row_heights.insert(2, 40.0);
+        wb.sheets[0].hidden_rows.insert(3);
+        wb.sheets[0].manual_row_breaks.push(3);
+        wb.sheets[0].print_area = Some((1, 0, 4, 2));
+        wb.sheets[0].page_setup.print_area = Some((1, 0, 4, 2));
+        wb.sheets[0].validations.push(DataValidation {
+            r0: 2,
+            c0: 0,
+            r1: 3,
+            c1: 0,
+            kind: ValidationKind::NumberRange { min: 0.0, max: 100.0 },
+        });
+        wb.sheets[0].cond_formats.push(CondFormatRule {
+            r0: 2,
+            c0: 0,
+            r1: 3,
+            c1: 0,
+            kind: CondFormatKind::GreaterThan(15.0),
+            fill_color: None,
+            text_color: None,
+        });
+
+        // 1. Insert row at index 1 -> all metadata at row >= 1 shifts +1
+        wb.sheets[0].insert_empty_row(1);
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(3, 1, 3, 2)]);
+        assert_eq!(wb.sheets[0].comments.get(&(3, 0)).map(|s| s.as_str()), Some("Row2 Note"));
+        assert_eq!(wb.sheets[0].hyperlinks.get(&(4, 0)).map(|s| s.as_str()), Some("https://example.com"));
+        assert_eq!(wb.sheets[0].row_heights.get(&3).copied(), Some(40.0));
+        assert!(wb.sheets[0].hidden_rows.contains(&4));
+        assert_eq!(wb.sheets[0].manual_row_breaks, vec![4]);
+        assert_eq!(wb.sheets[0].print_area, Some((2, 0, 5, 2)));
+        assert_eq!(wb.sheets[0].validations[0].r0, 3);
+        assert_eq!(wb.sheets[0].cond_formats[0].r1, 4);
+
+        // 2. Delete inserted row 1 via delete_rows_by_indices (with undo) -> shifts back -1
+        let del = wb.delete_rows_by_indices(0, &[1], true);
+        assert_eq!(del, 1);
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(2, 1, 2, 2)]);
+        assert_eq!(wb.sheets[0].comments.get(&(2, 0)).map(|s| s.as_str()), Some("Row2 Note"));
+        assert_eq!(wb.sheets[0].manual_row_breaks, vec![3]);
+        assert_eq!(wb.sheets[0].print_area, Some((1, 0, 4, 2)));
+
+        // Delete row 2 (which owns the merge & comment), then Undo must restore them!
+        wb.delete_rows_by_indices(0, &[2], true);
+        assert!(wb.sheets[0].merged_ranges.is_empty());
+        assert!(!wb.sheets[0].comments.contains_key(&(2, 0)));
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(2, 1, 2, 2)]);
+        assert_eq!(wb.sheets[0].comments.get(&(2, 0)).map(|s| s.as_str()), Some("Row2 Note"));
+
+        // 3. Sort ascending on col 0 (rows 1..=3: 30, 10, 20 -> 10 moves from row 2 to row 1!)
+        wb.sort_sheet_multi(0, &[(0, true)], true);
+        assert_eq!(wb.sheets[0].comments.get(&(1, 0)).map(|s| s.as_str()), Some("Row2 Note"));
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(1, 1, 1, 2)]);
+        // Undo sort restores original row 2 positions
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].comments.get(&(2, 0)).map(|s| s.as_str()), Some("Row2 Note"));
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(2, 1, 2, 2)]);
+
+        // 4. split_column_by_delimiter routes through insert_empty_col so col 1+ metadata shifts right!
+        wb.sheets[0].comments.insert((4, 1), "Col1 Note".to_string());
+        let added = wb.split_column_by_delimiter(0, 0, "-", true);
+        assert_eq!(added, 1);
+        assert_eq!(
+            wb.sheets[0].comments.get(&(4, 2)).map(|s| s.as_str()),
+            Some("Col1 Note"),
+            "split_column_by_delimiter must shift comments in columns to the right!"
+        );
+        assert_eq!(
+            wb.sheets[0].merged_ranges,
+            vec![(2, 2, 2, 3)],
+            "split_column_by_delimiter must shift merged_ranges in columns to the right!"
+        );
     }
 }

@@ -145,3 +145,313 @@ fn test_g02_pdf_narrow_negative_number_never_clips_minus_sign() {
     );
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn test_round6_xlsx_comments_print_area_breaks_setup_date1904_quotes_charts_and_shared_ranges() {
+    use anvilgrid_core::{
+        ChartKind, ChartSpec, CondFormatKind, CondFormatRule, DataValidation, EmbeddedImage,
+        MarginPreset, PaperSize, ValidationKind,
+    };
+    use std::io::Write;
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Rapor 2026");
+    wb.sheets[0].ensure_dimensions(20, 6);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ürün".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("15\" Monitor".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(5000), &mut wb.string_pool);
+
+    // Comments, Print Area, Page Breaks, Page Setup
+    wb.sheets[0].comments.insert((1, 0), "İndirimli stok & kontrol".into());
+    wb.sheets[0].print_area = Some((0, 0, 10, 3));
+    wb.sheets[0].page_setup.print_area = Some((0, 0, 10, 3));
+    wb.sheets[0].manual_row_breaks = vec![5, 12];
+    wb.sheets[0].manual_col_breaks = vec![2];
+    wb.sheets[0].page_setup.landscape = true;
+    wb.sheets[0].page_setup.paper_size = PaperSize::A3;
+    wb.sheets[0].page_setup.apply_margin_preset(MarginPreset::Narrow);
+    wb.sheets[0].page_setup.print_gridlines = false;
+
+    // Double-quote validation & conditional formatting
+    wb.sheets[0].validations.push(DataValidation {
+        r0: 1,
+        c0: 0,
+        r1: 10,
+        c1: 0,
+        kind: ValidationKind::List(vec!["15\" Monitor".into(), "27\" Ekran".into()]),
+    });
+    wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 1,
+        c0: 0,
+        r1: 10,
+        c1: 0,
+        kind: CondFormatKind::EqualsText("15\" Monitor".into()),
+        fill_color: None,
+        text_color: None,
+    });
+    wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 1,
+        c0: 0,
+        r1: 10,
+        c1: 0,
+        kind: CondFormatKind::ContainsText("15\"".into()),
+        fill_color: None,
+        text_color: None,
+    });
+
+    // Chart + Embedded Image with specific anchor position
+    wb.sheets[0].charts.push(ChartSpec {
+        title: "Satış Grafiği".into(),
+        kind: ChartKind::Line,
+        label_col: 0,
+        value_col: 1,
+        r0: 1,
+        r1: 5,
+        linked_pivot: false,
+    });
+    wb.sheets[0].images.push(EmbeddedImage {
+        name: "logo.png".into(),
+        ext: "png".into(),
+        anchor_row: 3,
+        anchor_col: 2,
+        width_px: 288,
+        height_px: 110,
+        bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+    });
+
+    let tmp = std::env::temp_dir().join("anvilgrid_r6_full_roundtrip.xlsx");
+    write_xlsx(&wb, &tmp).expect("XLSX yazılabilmeli");
+
+    let reopened = read_xlsx(&tmp).expect("XLSX geri okunabilmeli");
+    let sh = &reopened.sheets[0];
+    assert_eq!(sh.comments.get(&(1, 0)).map(|s| s.as_str()), Some("İndirimli stok & kontrol"));
+    assert_eq!(sh.print_area, Some((0, 0, 10, 3)));
+    assert_eq!(sh.page_setup.print_area, Some((0, 0, 10, 3)));
+    assert_eq!(sh.manual_row_breaks, vec![5, 12]);
+    assert_eq!(sh.manual_col_breaks, vec![2]);
+    assert!(sh.page_setup.landscape);
+    assert_eq!(sh.page_setup.paper_size, PaperSize::A3);
+    assert_eq!(sh.page_setup.margin_preset, MarginPreset::Narrow);
+    assert!(!sh.page_setup.print_gridlines);
+    assert_eq!(
+        sh.validations[0].kind,
+        ValidationKind::List(vec!["15\" Monitor".into(), "27\" Ekran".into()])
+    );
+    assert!(matches!(
+        &sh.cond_formats[0].kind,
+        CondFormatKind::EqualsText(s) if s == "15\" Monitor"
+    ));
+    assert!(matches!(
+        &sh.cond_formats[1].kind,
+        CondFormatKind::ContainsText(s) if s == "15\""
+    ));
+    assert_eq!(sh.charts.len(), 1);
+    assert_eq!(sh.charts[0].kind, ChartKind::Line);
+    assert_eq!(sh.charts[0].title, "Satış Grafiği");
+    assert_eq!(sh.charts[0].label_col, 0);
+    assert_eq!(sh.charts[0].value_col, 1);
+    assert_eq!(sh.images.len(), 1);
+    assert_eq!((sh.images[0].anchor_row, sh.images[0].anchor_col), (3, 2));
+    let _ = std::fs::remove_file(&tmp);
+
+    // Synthesize a 1904-date + full-col/full-row shared formula .xlsx and verify parsing!
+    let tmp1904 = std::env::temp_dir().join("anvilgrid_r6_date1904_shared.xlsx");
+    {
+        let f = std::fs::File::create(&tmp1904).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("xl/workbook.xml", opts).unwrap();
+        write!(
+            z,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <workbookPr date1904="1"/>
+  <sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#
+        )
+        .unwrap();
+        z.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        write!(
+            z,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#
+        )
+        .unwrap();
+        z.start_file("xl/styles.xml", opts).unwrap();
+        write!(
+            z,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs>
+</styleSheet>"#
+        )
+        .unwrap();
+        z.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        write!(
+            z,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1"><v>0</v></c>
+      <c r="B1"><f t="shared" ref="B1:C1" si="0">SUM(A:A)</f><v>0</v></c>
+      <c r="C1"><f t="shared" si="0"/><v>0</v></c>
+    </row>
+    <row r="2">
+      <c r="D2"><f t="shared" ref="D2:D3" si="1">SUM(2:2)</f><v>0</v></c>
+    </row>
+    <row r="3">
+      <c r="D3"><f t="shared" si="1"/><v>0</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+        )
+        .unwrap();
+        z.finish().unwrap();
+    }
+    let wb1904 = read_xlsx(&tmp1904).expect("1904 xlsx okunabilmeli");
+    assert_eq!(
+        wb1904.sheets[0].get_cell(0, 0, &wb1904.string_pool),
+        CellValue::Date(1462.0),
+        "date1904='1' serial 0 must adjust to 1462.0!"
+    );
+    assert_eq!(
+        wb1904.sheets[0].formulas.get(&(0, 2)).map(|s| s.as_str()),
+        Some("=SUM(B:B)"),
+        "Shared formula SUM(A:A) must shift full-col to SUM(B:B)!"
+    );
+    assert_eq!(
+        wb1904.sheets[0].formulas.get(&(2, 3)).map(|s| s.as_str()),
+        Some("=SUM(3:3)"),
+        "Shared formula SUM(2:2) must shift full-row to SUM(3:3)!"
+    );
+    let _ = std::fs::remove_file(&tmp1904);
+}
+
+#[test]
+fn test_round6_export_visible_rows_excludes_manual_hidden_rows_and_cols() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Gizli");
+    wb.sheets[0].ensure_dimensions(4, 3);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ad".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("GizliSutun".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("Sehir".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Ali".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("SECRET_COL".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 2, CellValue::Text("Ankara".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("SECRET_ROW".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("SECRET_BOTH".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 2, CellValue::Text("Izmir".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 0, CellValue::Text("Veli".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 1, CellValue::Text("SECRET_COL2".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(3, 2, CellValue::Text("Bursa".into()), &mut wb.string_pool);
+
+    // Manually hide row 2 and col 1
+    wb.sheets[0].hidden_rows.insert(2);
+    wb.sheets[0].hidden_cols.insert(1);
+
+    let tmp_xlsx = std::env::temp_dir().join("anvilgrid_r6_visible_only.xlsx");
+    anvilgrid_io::export_visible_rows(&wb, 0, &tmp_xlsx).expect("visible xlsx");
+    let f = std::fs::File::open(&tmp_xlsx).unwrap();
+    let mut z = zip::ZipArchive::new(f).unwrap();
+    let mut sst = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("xl/sharedStrings.xml").unwrap(), &mut sst)
+        .unwrap();
+    assert!(!sst.contains("SECRET_ROW"), "Manual hidden row leaked into sharedStrings!");
+    assert!(!sst.contains("SECRET_COL"), "Manual hidden col leaked into sharedStrings!");
+    let reopened = read_xlsx(&tmp_xlsx).unwrap();
+    assert_eq!(reopened.sheets[0].row_count, 3);
+    assert_eq!(reopened.sheets[0].col_count(), 2);
+    assert_eq!(
+        reopened.sheets[0].get_cell(1, 1, &reopened.string_pool),
+        CellValue::Text("Ankara".into())
+    );
+    let _ = std::fs::remove_file(&tmp_xlsx);
+
+    let tmp_csv = std::env::temp_dir().join("anvilgrid_r6_visible_only.csv");
+    anvilgrid_io::export_visible_rows(&wb, 0, &tmp_csv).expect("visible csv");
+    let csv_txt = std::fs::read_to_string(&tmp_csv).unwrap();
+    assert!(!csv_txt.contains("SECRET_ROW"));
+    assert!(!csv_txt.contains("SECRET_COL"));
+    assert!(csv_txt.contains("Ali;Ankara"));
+    assert!(csv_txt.contains("Veli;Bursa"));
+    let _ = std::fs::remove_file(&tmp_csv);
+}
+
+#[test]
+fn test_round6_csv_strict_turkish_numbers_and_pdf_html_fixes() {
+    // 1. Strict Turkish number parsing in CSV
+    let tmp_csv = std::env::temp_dir().join("anvilgrid_r6_strict_tr.csv");
+    std::fs::write(
+        &tmp_csv,
+        "ID;Ham;Deger;Not\n1;1.2,3;1.234,56;a\n2;12.05,2026;-12,50;b\n3;1.234,;0,75;c\n",
+    )
+    .unwrap();
+    let wb_csv = anvilgrid_io::csv_io::read_csv(&tmp_csv).expect("CSV okunabilmeli");
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(1, 1, &wb_csv.string_pool),
+        CellValue::Text("1.2,3".into())
+    );
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(2, 1, &wb_csv.string_pool),
+        CellValue::Text("12.05,2026".into())
+    );
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(3, 1, &wb_csv.string_pool),
+        CellValue::Text("1.234,".into())
+    );
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(1, 2, &wb_csv.string_pool),
+        CellValue::Float(1234.56)
+    );
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(2, 2, &wb_csv.string_pool),
+        CellValue::Float(-12.50)
+    );
+    assert_eq!(
+        wb_csv.sheets[0].get_cell(3, 2, &wb_csv.string_pool),
+        CellValue::Float(0.75)
+    );
+    let _ = std::fs::remove_file(&tmp_csv);
+
+    // 2. HTML print plan when ALL columns in print area are hidden must stay empty (not vec![0]!)
+    let mut wb_hid = Workbook::new_empty();
+    wb_hid.sheets[0].ensure_dimensions(3, 2);
+    wb_hid.sheets[0].set_cell_raw(0, 0, CellValue::Text("A".into()), &mut wb_hid.string_pool);
+    wb_hid.sheets[0].print_area = Some((0, 0, 2, 1));
+    wb_hid.sheets[0].hidden_cols.insert(0);
+    wb_hid.sheets[0].hidden_cols.insert(1);
+    let pages = anvilgrid_io::html_export::build_excel_print_pages(
+        &wb_hid,
+        0,
+        &ExcelPrintOptions::default(),
+    );
+    assert!(
+        pages.iter().all(|p| p.vis_cols.is_empty()),
+        "All hidden print-area columns must NOT fall back to vec![0]!"
+    );
+
+    // 3. PDF merges + tall row pagination (0 dropped rows!) + ₺ width
+    let mut wb_pdf = Workbook::new_empty();
+    wb_pdf.sheets[0] = Sheet::new("PdfR6");
+    wb_pdf.sheets[0].ensure_dimensions(25, 3);
+    wb_pdf.sheets[0].set_cell_raw(0, 0, CellValue::Text("Birleşik Başlık".into()), &mut wb_pdf.string_pool);
+    wb_pdf.sheets[0].merged_ranges.push((0, 0, 0, 2));
+    for r in 1..25 {
+        wb_pdf.sheets[0].set_cell_raw(r, 0, CellValue::Text(format!("Satır {r} ₺")), &mut wb_pdf.string_pool);
+        wb_pdf.sheets[0].set_row_height(r, 64.0); // tall custom rows -> forces extra PDF pages
+    }
+    let tmp_pdf = std::env::temp_dir().join("anvilgrid_r6_merges_pages.pdf");
+    let rows_out = export_excel_print_pdf(&wb_pdf, 0, &tmp_pdf, &ExcelPrintOptions::default())
+        .expect("PDF yazılabilmeli");
+    assert!(
+        rows_out >= 25,
+        "PDF exporter must NEVER silently drop tall rows (wrote {})!",
+        rows_out
+    );
+    let _ = std::fs::remove_file(&tmp_pdf);
+}

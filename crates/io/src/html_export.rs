@@ -405,11 +405,6 @@ pub fn build_excel_print_pages(
         let vis_cols: Vec<usize> = (pa_c0..=pa_c1)
             .filter(|&c| c < col_count && (!opts.visible_only || !sheet.is_col_hidden(c)))
             .collect();
-        let vis_cols = if vis_cols.is_empty() {
-            vec![0]
-        } else {
-            vis_cols
-        };
 
         if is_blank_sheet {
             all_pages.push(ExcelPrintPagePlan {
@@ -552,6 +547,9 @@ pub fn build_excel_print_pages(
                     if !cur.is_empty() {
                         out_cols.push(cur);
                     }
+                    if out_cols.is_empty() {
+                        out_cols.push(Vec::new());
+                    }
                     out_cols
                 }
             }
@@ -627,10 +625,21 @@ pub fn export_sheet_html(
     export_excel_print_html(wb, sheet_idx, path, &opts)
 }
 
-/// Tam MS Excel 365 yazdırma seçenekleriyle (Etkin Sayfa / Tüm Kitap / Seçim / Çoklu Çalışma Sayfası,
+/// Tam yazdırma seçenekleriyle (Etkin Sayfa / Tüm Kitap / Seçim / Çoklu Çalışma Sayfası,
 /// Sayfa Aralığı / Çoklu Sayfa Seçimi `1, 3, 5-8`, A-B-1-2 başlıklar, 1. satır yineleme, siyah-beyaz,
 /// üst/alt bilgi, otomatik `window.print()`) baskıya hazır HTML üretir.
 pub fn export_excel_print_html(
+    wb: &Workbook,
+    sheet_idx: usize,
+    path: &Path,
+    opts: &ExcelPrintOptions,
+) -> Result<usize, IoError> {
+    crate::atomic_write_file(path, |tmp_path| {
+        export_excel_print_html_to_file(wb, sheet_idx, tmp_path, opts)
+    })
+}
+
+fn export_excel_print_html_to_file(
     wb: &Workbook,
     sheet_idx: usize,
     path: &Path,
@@ -1138,6 +1147,8 @@ pub fn export_excel_print_html(
     }
     writeln!(w, "</body>\n</html>")?;
     w.flush()?;
+    let file = w.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+    file.sync_all()?;
     Ok(total_rows_written)
 }
 

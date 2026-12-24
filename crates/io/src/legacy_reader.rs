@@ -2,7 +2,7 @@ use std::path::Path;
 
 use calamine::{open_workbook_auto, Data, Reader};
 
-use anvilgrid_core::{CellValue, Sheet, Workbook};
+use anvilgrid_core::{CellStyle, CellValue, NumberFormat, Sheet, StyleId, Workbook};
 
 use crate::IoError;
 
@@ -13,6 +13,7 @@ pub fn read_legacy_excel(path: &Path) -> Result<Workbook, IoError> {
     let mut wb = Workbook::new_empty();
     wb.sheets.clear();
     wb.file_path = Some(path.to_path_buf());
+    let mut date_style_id: Option<StyleId> = None;
 
     let sheet_names = cal_wb.sheet_names().to_vec();
     for name in sheet_names {
@@ -39,12 +40,28 @@ pub fn read_legacy_excel(path: &Path) -> Result<Workbook, IoError> {
                             sheet.set_cell_raw(r, c, CellValue::Bool(*b), &mut wb.string_pool);
                         }
                         Data::DateTime(dt) => {
-                            sheet.set_cell_raw(
-                                r,
-                                c,
-                                CellValue::Date(dt.as_f64()),
-                                &mut wb.string_pool,
-                            );
+                            let sid = *date_style_id.get_or_insert_with(|| {
+                                let mut st = CellStyle::default();
+                                st.num_fmt = NumberFormat::DateTr;
+                                wb.style_table.intern(st)
+                            });
+                            let raw = dt.as_f64();
+                            let serial = if !dt.is_duration() {
+                                let probe_1900 = calamine::ExcelDateTime::new(
+                                    raw,
+                                    calamine::ExcelDateTimeType::DateTime,
+                                    false,
+                                );
+                                if dt.to_ymd_hms_milli() != probe_1900.to_ymd_hms_milli() {
+                                    raw + 1462.0
+                                } else {
+                                    raw
+                                }
+                            } else {
+                                raw
+                            };
+                            sheet.set_cell_raw(r, c, CellValue::Date(serial), &mut wb.string_pool);
+                            sheet.set_style_id(r, c, sid);
                         }
                         Data::DateTimeIso(s) | Data::DurationIso(s) => {
                             let id = wb.string_pool.intern(s);

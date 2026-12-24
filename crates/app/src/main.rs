@@ -4206,7 +4206,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4707,7 +4707,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5076,7 +5076,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5452,6 +5452,98 @@ mod ui_smoke_tests {
         assert!(
             matches!(state.active_ribbon_popup, Some(state::RibbonPopup::BorderMenu(_))),
             "BorderMenu MUST stay at x=305!"
+        );
+    }
+
+    #[test]
+    fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
+        assert_eq!(updater::CURRENT_VERSION, "9.2.2");
+
+        // P0-2: Trusted HTTPS release URL validation
+        assert!(updater::is_trusted_download_url(
+            "https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.2/AnvilGrid-Setup-v9.2.2.exe"
+        ));
+        assert!(updater::is_trusted_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc"
+        ));
+        assert!(!updater::is_trusted_download_url(
+            "http://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.2/AnvilGrid-Setup-v9.2.2.exe"
+        ));
+        assert!(!updater::is_trusted_download_url(
+            "https://evil.example.com/AnvilGrid-Setup-v9.2.2.exe"
+        ));
+
+        use egui::{Event, Modifiers, Pos2};
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // P0-2: InstallerLaunched must NOT exit when workbook has unsaved changes; must warn & open confirm_close_open
+        state.wb.dirty = true;
+        state.wb.sheets[0].set_cell_raw(
+            0,
+            0,
+            anvilgrid_core::CellValue::Text("Kaydedilmemiş".into()),
+            &mut state.wb.string_pool,
+        );
+        let _ = state.update_tx.send(updater::UpdateEvent::InstallerLaunched);
+        state.poll_background_events(&ctx);
+        assert!(
+            state.confirm_close_open,
+            "Unsaved changes must trigger save/close warning instead of blind process exit!"
+        );
+        state.confirm_close_open = false;
+        crate::persistence::clear_autorecover();
+
+        // P0-3: insert_rows_at + undo restores merged_ranges, comments, print_area & breaks
+        state.reset_to_new_workbook();
+        state.wb.sheets[0].merged_ranges.push((2, 0, 2, 2));
+        state.wb.sheets[0].comments.insert((2, 0), "Not".into());
+        state.wb.sheets[0].print_area = Some((1, 0, 5, 2));
+        state.wb.sheets[0].manual_row_breaks.push(4);
+        state.insert_rows_at(1, 2);
+        assert_eq!(state.wb.sheets[0].merged_ranges, vec![(4, 0, 4, 2)]);
+        assert_eq!(
+            state.wb.sheets[0].comments.get(&(4, 0)).map(|s| s.as_str()),
+            Some("Not")
+        );
+        assert_eq!(state.wb.sheets[0].print_area, Some((3, 0, 7, 2)));
+        assert_eq!(state.wb.sheets[0].manual_row_breaks, vec![6]);
+        assert!(state.wb.undo());
+        assert_eq!(state.wb.sheets[0].merged_ranges, vec![(2, 0, 2, 2)]);
+        assert_eq!(
+            state.wb.sheets[0].comments.get(&(2, 0)).map(|s| s.as_str()),
+            Some("Not")
+        );
+        assert_eq!(state.wb.sheets[0].print_area, Some((1, 0, 5, 2)));
+        assert_eq!(state.wb.sheets[0].manual_row_breaks, vec![4]);
+
+        // BorderMenu stays pinned at x=305
+        state.active_ribbon_popup = None;
+        run_frame(&ctx, &mut state, vec![]);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(Pos2::new(305.0, 88.0)),
+                Event::PointerButton {
+                    pos: Pos2::new(305.0, 88.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: Pos2::new(305.0, 88.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(state::RibbonPopup::BorderMenu(_))),
+            "BorderMenu MUST stay at x=305 in v9.2.2!"
         );
     }
 }

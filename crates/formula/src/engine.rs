@@ -677,6 +677,9 @@ fn execute_eval_plan(
                 .next()
                 .and_then(|r| r.into_iter().next())
                 .unwrap_or(CellValue::Empty);
+            if matches!(&scalar, CellValue::Error(e) if e == "#CYCLE!") {
+                report.cycles_detected += 1;
+            }
             wb.sheets[s_idx].set_cell_raw(ar, ac, scalar, &mut wb.string_pool);
         } else {
             // Dinamik dizi (Spill) sonucu: hedef hücrelerde kullanıcı verisi/formülü çakışması var mı?
