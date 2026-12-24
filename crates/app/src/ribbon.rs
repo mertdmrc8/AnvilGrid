@@ -1751,12 +1751,27 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             ui,
             pal,
             Icon::Export,
+            "PDF Olarak",
+            "Dışa Aktar",
+            false,
+            false,
+            true,
+            "Aktif sayfayı stilleri, renkleri ve Türkçe karakter desteğiyle doğrudan PDF (.pdf) olarak kaydeder",
+        )
+        .clicked()
+        {
+            state.export_pdf_report_dialog(false);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::Export,
             "HTML Rapor",
             "Kaydet",
             false,
             false,
             true,
-            "Aktif sayfayı stilleri ve birleşik hücreleriyle yazdırılabilir HTML/PDF raporu olarak dışa aktarır",
+            "Aktif sayfayı stilleri ve birleşik hücreleriyle bağımsız HTML raporu olarak dışa aktarır",
         )
         .clicked()
         {

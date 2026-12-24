@@ -60,12 +60,19 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
     let mut close_clicked = false;
     let mut changed = false;
 
+    // Ekran boyutuna göre kesin sabit pencere boyutu — egui geri-besleme döngüsüyle
+    // kendi kendine büyüme hatasını %100 engeller!
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 48.0).clamp(560.0, 740.0).floor();
+    let win_h = (screen.height() - 72.0).clamp(400.0, 540.0).floor();
+    let body_h = (win_h - 94.0).max(220.0);
+    let right_w = (win_w - 174.0 - 44.0).max(320.0);
+
     egui::Window::new("AnvilGrid Seçenekleri (Ayarlar)")
         .open(&mut open)
         .collapsible(false)
-        .resizable(true)
-        .default_size(Vec2::new(720.0, 510.0))
-        .min_size(Vec2::new(580.0, 420.0))
+        .resizable(false)
+        .fixed_size(Vec2::new(win_w, win_h))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .frame(
             Frame::window(&ctx.style())
@@ -75,7 +82,8 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
                 .inner_margin(Margin::same(12)),
         )
         .show(ctx, |ui| {
-            let body_h = (ui.available_height() - 56.0).max(200.0);
+            ui.set_min_size(Vec2::new(win_w - 24.0, win_h - 48.0));
+            ui.set_max_size(Vec2::new(win_w - 24.0, win_h - 48.0));
             ui.horizontal(|ui| {
                 // SOL KATEGORİ KENAR ÇUBUĞU (MS Excel Seçenekleri stili)
                 ui.vertical(|ui| {
@@ -147,15 +155,15 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
 
                 ui.add_space(10.0);
 
-                // SAĞ İÇERİK PANELİ
+                // SAĞ İÇERİK PANELİ (sabit hesaplı genişlik — pencereyi itip büyütmez!)
                 ui.vertical(|ui| {
-                    let content_w = ui.available_width().max(360.0);
+                    ui.set_width(right_w);
                     egui::ScrollArea::vertical()
                         .id_salt("anvilgrid_settings_body")
                         .max_height(body_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(content_w - 8.0);
+                            ui.set_width((right_w - 14.0).max(280.0));
                             match state.settings_category {
                                 SettingsCategory::General => {
                                     changed |= draw_general_tab(ui, &pal, state);

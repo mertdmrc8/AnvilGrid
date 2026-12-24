@@ -8,6 +8,7 @@
 pub mod csv_io;
 pub mod html_export;
 pub mod legacy_reader;
+pub mod pdf_export;
 pub mod xlsx_reader;
 pub mod xlsx_writer;
 
@@ -59,6 +60,21 @@ pub fn save_workbook(wb: &Workbook, path: &Path) -> Result<(), IoError> {
     match ext.as_str() {
         "csv" => csv_io::write_csv(wb, wb.active_sheet, path, b';', false),
         "tsv" => csv_io::write_csv(wb, wb.active_sheet, path, b'\t', false),
+        "pdf" => {
+            let ps = &wb.sheets[wb.active_sheet].page_setup;
+            let opts = html_export::ExcelPrintOptions {
+                scope: html_export::ExcelPrintScope::ActiveSheet,
+                scaling: if ps.fit_to_width {
+                    html_export::ExcelPrintScaling::FitAllColumnsOnePage
+                } else {
+                    html_export::ExcelPrintScaling::NoScaling
+                },
+                visible_only: true,
+                print_gridlines: ps.print_gridlines,
+                ..Default::default()
+            };
+            pdf_export::export_excel_print_pdf(wb, wb.active_sheet, path, &opts).map(|_| ())
+        }
         _ => xlsx_writer::write_xlsx(wb, path),
     }
 }
@@ -88,7 +104,17 @@ pub fn export_html_report(
     html_export::export_sheet_html(wb, sheet_idx, path, visible_only)
 }
 
-/// MS Excel 365 yazdırma seçenekleriyle (kapsam, ölçekleme, başlıklar, siyah-beyaz, otomatik yazdır) HTML üretir.
+/// Yazdırma seçenekleriyle doğrudan yerel çok sayfalı `.pdf` dosyası üretir.
+pub fn export_excel_pdf(
+    wb: &Workbook,
+    sheet_idx: usize,
+    path: &Path,
+    opts: &html_export::ExcelPrintOptions,
+) -> Result<usize, IoError> {
+    pdf_export::export_excel_print_pdf(wb, sheet_idx, path, opts)
+}
+
+/// Yazdırma seçenekleriyle (kapsam, ölçekleme, başlıklar, siyah-beyaz, otomatik yazdır) HTML üretir.
 pub fn export_excel_print(
     wb: &Workbook,
     sheet_idx: usize,

@@ -1005,7 +1005,8 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
         (fx_lbl.as_str(), "fx", 10),
         ("Formülleri Göster / Gizle", "", 11),
         ("Özel Çoklu Sırala (3 Düzey)", "", 12),
-        ("HTML / Yazdırılabilir PDF Raporu Dışa Aktar", "", 13),
+        ("PDF Olarak Dışa Aktar (.pdf)", "", 29),
+        ("HTML Raporu Olarak Dışa Aktar", "", 13),
         ("Koyu / Açık Tema Değiştir", "", 14),
         ("Güncellemeleri Denetle (GitHub)", "", 15),
         ("Ad Yöneticisi / Ad Tanımla", "", 16),
@@ -1119,6 +1120,7 @@ fn draw_command_palette(ctx: &egui::Context, state: &mut AppState) {
                 state.sort_dialog.col = state.selection.anchor.col;
                 state.sort_dialog.open = true;
             }
+            29 => state.export_pdf_report_dialog(false),
             13 => state.export_html_report_dialog(false),
             14 => state.toggle_theme(),
             15 => {
@@ -3496,7 +3498,11 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 state.execute_print_now();
                                 state.print_dialog.open = false;
                             }
-                            if fluent_secondary_btn(ui, &pal, "HTML / PDF Kaydet").clicked() {
+                            if fluent_secondary_btn(ui, &pal, "PDF Kaydet").clicked() {
+                                state.print_dialog.open = false;
+                                state.export_pdf_report_dialog(true);
+                            }
+                            if fluent_secondary_btn(ui, &pal, "HTML Kaydet").clicked() {
                                 state.print_dialog.open = false;
                                 state.export_html_report_dialog(true);
                             }

@@ -2024,6 +2024,7 @@ impl AppState {
             _ => match rfd::FileDialog::new()
                 .set_file_name("kitap.xlsx")
                 .add_filter("Elektronik Tablo Çalışma Kitabı (*.xlsx)", &["xlsx"])
+                .add_filter("PDF Belgesi (*.pdf)", &["pdf"])
                 .add_filter("CSV (Noktalı Virgül — Türkçe) (*.csv)", &["csv"])
                 .add_filter("TSV (Sekme Ayırmalı) (*.tsv)", &["tsv"])
                 .save_file()
@@ -2033,15 +2034,23 @@ impl AppState {
             },
         };
 
+        let is_pdf_export = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
         let t0 = Instant::now();
         match anvilgrid_io::save_workbook(&self.wb, &path) {
             Ok(()) => {
-                self.wb.file_path = Some(path.clone());
-                self.wb.mark_clean();
-                crate::persistence::record_recent_file(&mut self.recent_files, &path);
-                crate::persistence::clear_autorecover();
+                if !is_pdf_export {
+                    self.wb.file_path = Some(path.clone());
+                    self.wb.mark_clean();
+                    crate::persistence::record_recent_file(&mut self.recent_files, &path);
+                    crate::persistence::clear_autorecover();
+                }
                 self.status_message = format!(
-                    "Kaydedildi: {} ({} ms)",
+                    "{}: {} ({} ms)",
+                    if is_pdf_export { "PDF olarak dışa aktarıldı" } else { "Kaydedildi" },
                     path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
                     t0.elapsed().as_millis()
                 );
@@ -2353,6 +2362,61 @@ impl AppState {
             Err(e) => {
                 self.status_message = format!("Yazdırma hatası: {}", e);
                 None
+            }
+        }
+    }
+
+    /// Aktif sayfayı veya Yazdır penceresi seçimini doğrudan gerçek `.pdf` dosyası olarak dışa aktarır.
+    pub fn export_pdf_report_dialog(&mut self, use_print_dialog_filters: bool) {
+        let safe_sheet: String = self
+            .wb
+            .active_sheet()
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' || c == ' ' { c } else { '_' })
+            .collect();
+        let base = if safe_sheet.trim().is_empty() { "Sayfa1" } else { safe_sheet.trim() };
+        let default_name = format!("{}.pdf", base);
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("PDF Olarak Dışa Aktar")
+            .set_file_name(&default_name)
+            .add_filter("PDF Belgesi (*.pdf)", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        let t0 = Instant::now();
+        let s_idx = self.wb.active_sheet;
+        let opts = if use_print_dialog_filters {
+            self.build_excel_print_options(false)
+        } else {
+            let ps = &self.wb.sheets[s_idx].page_setup;
+            anvilgrid_io::html_export::ExcelPrintOptions {
+                scope: anvilgrid_io::html_export::ExcelPrintScope::ActiveSheet,
+                scaling: if ps.fit_to_width {
+                    anvilgrid_io::html_export::ExcelPrintScaling::FitAllColumnsOnePage
+                } else {
+                    anvilgrid_io::html_export::ExcelPrintScaling::NoScaling
+                },
+                visible_only: true,
+                print_gridlines: ps.print_gridlines,
+                ..Default::default()
+            }
+        };
+        match anvilgrid_io::export_excel_pdf(&self.wb, s_idx, &path, &opts) {
+            Ok(rows) => {
+                self.status_message = format!(
+                    "PDF dışa aktarıldı ({} satır, {} ms): {}",
+                    rows,
+                    t0.elapsed().as_millis(),
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("rapor.pdf")
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("PDF dışa aktarma hatası: {}", e);
             }
         }
     }
