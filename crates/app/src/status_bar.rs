@@ -33,11 +33,55 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 let right_reserve = if has_stats { 560.0_f32 } else { 300.0_f32 }.min(total_w * 0.65);
                 let left_max_w = (total_w - right_reserve - 8.0).max(120.0);
 
+                let mut trigger_manual_recalc = false;
                 let left_resp = ui.allocate_ui_with_layout(
                     egui::vec2(left_max_w, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.set_max_width(left_max_w);
+                        // El İle hesaplama modunda kirli hücreler varsa keskin kehribar F9 rozeti göster!
+                        if state.settings.calc_mode == crate::persistence::CalcMode::Manual
+                            && state.needs_recalc
+                        {
+                            let badge_bg = if pal.dark {
+                                egui::Color32::from_rgb(92, 58, 12)
+                            } else {
+                                egui::Color32::from_rgb(254, 243, 199)
+                            };
+                            let badge_fg = if pal.dark {
+                                egui::Color32::from_rgb(253, 211, 77)
+                            } else {
+                                egui::Color32::from_rgb(146, 64, 14)
+                            };
+                            let badge_brd = egui::Color32::from_rgb(217, 119, 6);
+                            let rb = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Yeniden hesaplanmalı (F9)")
+                                            .font(bold_font(10.5))
+                                            .color(badge_fg),
+                                    )
+                                    .fill(badge_bg)
+                                    .stroke(Stroke::new(1.0_f32, badge_brd))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(egui::vec2(0.0, 18.0)),
+                                )
+                                .on_hover_text(
+                                    "El İle hesaplama modu: Formülleri güncellemek için tıklayın veya F9 tuşuna basın",
+                                );
+                            if rb.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if rb.clicked() {
+                                trigger_manual_recalc = true;
+                            }
+                            ui.add_space(6.0);
+                        }
+                        let cf_hint = if state.status_message == "Hazır" {
+                            state.active_cell_cf_description()
+                        } else {
+                            None
+                        };
                         let sheet = state.wb.active_sheet();
                         if let Some(ref busy) = state.busy_label {
                             ui.spinner();
@@ -101,22 +145,40 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                                 .truncate(),
                             );
                         } else {
+                            let status_text = if let Some(ref cf_desc) = cf_hint {
+                                format!(
+                                    "{}  |  {}  |  Toplam {} satır x {} sütun",
+                                    state.status_message,
+                                    cf_desc,
+                                    format_tr_int(sheet.row_count),
+                                    sheet.col_count()
+                                )
+                            } else {
+                                format!(
+                                    "{}  |  Toplam {} satır x {} sütun",
+                                    state.status_message,
+                                    format_tr_int(sheet.row_count),
+                                    sheet.col_count()
+                                )
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "{}  |  Toplam {} satır x {} sütun",
-                                        state.status_message,
-                                        format_tr_int(sheet.row_count),
-                                        sheet.col_count()
-                                    ))
-                                    .font(regular_font(11.0))
-                                    .color(pal.text_muted),
+                                    RichText::new(status_text)
+                                        .font(regular_font(11.0))
+                                        .color(pal.text_muted),
                                 )
                                 .truncate(),
                             );
                         }
                     },
                 );
+                if trigger_manual_recalc {
+                    let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                    state.needs_recalc = false;
+                    state.sync_formula_bar_from_selection();
+                    state.status_message =
+                        format!("F9: {} formül yeniden hesaplandı", rep.evaluated_cells);
+                }
                 let left_end_x = left_resp.response.rect.max.x;
                 let mut right_min_x = ui.max_rect().max.x;
 

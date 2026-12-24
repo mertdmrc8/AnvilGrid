@@ -25,6 +25,27 @@ pub enum RibbonPopup {
     BorderMenu(egui::Pos2),
     CellStyles(egui::Pos2),
     CondFormatMenu(egui::Pos2),
+    RibbonOverflow(egui::Pos2),
+}
+
+/// İzleme Penceresi satırı — kullanıcı tarafından satır içi düzenlenebilir özel etiket taşır.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEntry {
+    pub sheet_idx: usize,
+    pub row: u32,
+    pub col: u32,
+    pub label: String,
+}
+
+impl WatchEntry {
+    pub fn new(sheet_idx: usize, row: u32, col: u32) -> Self {
+        Self {
+            sheet_idx,
+            row,
+            col,
+            label: String::new(),
+        }
+    }
 }
 
 /// Hazır adlandırılmış hücre stili tanımı (`Giriş → Hücre Stilleri` galerisi için).
@@ -251,6 +272,8 @@ pub struct FormulaEvalDialogState {
     pub row: usize,
     pub col: usize,
     pub step_index: usize,
+    /// `false` = Hücre biçimi (örn. `937,73`), `true` = Tam hassasiyet (15–17 basamak, örn. `937.7249999999999`).
+    pub full_precision: bool,
     pub trace: Option<anvilgrid_formula::FormulaEvalTrace>,
 }
 
@@ -626,18 +649,13 @@ impl Default for GoalSeekDialogState {
     }
 }
 
+#[derive(Default)]
 pub struct ErrorAuditDialogState {
     pub open: bool,
     pub errors: Vec<(usize, usize, String)>,
-}
-
-impl Default for ErrorAuditDialogState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            errors: Vec::new(),
-        }
-    }
+    pub root_groups: Vec<anvilgrid_formula::RootCauseErrorGroup>,
+    pub omitted_sum_warnings: Vec<anvilgrid_formula::OmittedSumWarning>,
+    pub expanded_groups: Vec<bool>,
 }
 
 /// MS Excel "Sil" penceresindeki 4 seçenek.
@@ -856,7 +874,15 @@ pub struct AppState {
     pub cf_manager_dialog: CfManagerDialogState,
     pub formula_eval_dialog: FormulaEvalDialogState,
     pub watch_window_open: bool,
-    pub watch_cells: Vec<(usize, u32, u32)>,
+    pub watch_cells: Vec<WatchEntry>,
+    /// El İle (`Manual`) hesaplama modunda değişiklik yapılıp henüz F9 / Şimdi Hesapla çalıştırılmadıysa `true`.
+    pub needs_recalc: bool,
+    /// Dar ekranda `Giriş` şeridinde taşan ilk grup indeksi (`7` = taşma yok, `6` = Düzenleme, `5` = Hücreler+Düzenleme, `4` = Stiller+Hücreler+Düzenleme).
+    pub ribbon_overflow_home_start: usize,
+    /// Dar şeritteki `"Daha Fazla »"` düğmesinin son çizim dikdörtgeni.
+    pub last_ribbon_overflow_rect: Option<egui::Rect>,
+    /// Fare ile üzerine gelinen hücredeki aktif koşullu biçimlendirme kuralı erişilebilir açıklaması.
+    pub last_hovered_cf_hint: Option<String>,
     pub scenario_dialog: ScenarioManagerDialogState,
     pub data_table_dialog: DataTableDialogState,
     pub feedback_dialog: crate::feedback::FeedbackDialogState,
@@ -1032,6 +1058,10 @@ impl AppState {
             formula_eval_dialog: FormulaEvalDialogState::default(),
             watch_window_open: false,
             watch_cells: Vec::new(),
+            needs_recalc: false,
+            ribbon_overflow_home_start: 7,
+            last_ribbon_overflow_rect: None,
+            last_hovered_cf_hint: None,
             scenario_dialog: ScenarioManagerDialogState::default(),
             data_table_dialog: DataTableDialogState::default(),
             feedback_dialog: crate::feedback::FeedbackDialogState::default(),
@@ -1747,6 +1777,10 @@ impl AppState {
                 self.selection.set_single(vis_r, orig_c);
             }
         }
+        if self.last_validation_error {
+            self.last_validation_error = false;
+            self.status_message = "Hazır".to_string();
+        }
         self.sync_formula_bar_from_selection();
     }
 
@@ -1929,6 +1963,8 @@ impl AppState {
                     phys_row,
                     target_col,
                 );
+            } else {
+                self.needs_recalc = true;
             }
         }
         if self.last_validation_error {
@@ -2172,6 +2208,7 @@ impl AppState {
         self.cross_sheet_precedents.clear();
         // G12: Yeni çalışma kitabında İzleme Penceresini temizle
         self.watch_cells.clear();
+        self.needs_recalc = false;
         // G15: Senaryo taslaklarını sıfırla
         self.scenario_dialog = Default::default();
         self.floating_chart_layouts.clear();
@@ -2270,11 +2307,11 @@ impl AppState {
         }
     }
 
-    /// G12: Satır eklenince izlenen hücre koordinatlarını kaydırır.
+    /// G12: Satır eklenince izlenen hücre koordinatlarını kaydırır (etiketleri korur).
     pub fn shift_watch_cells_on_rows_inserted(&mut self, sheet_idx: usize, at_row: usize, count: usize) {
-        for (si, r, _c) in &mut self.watch_cells {
-            if *si == sheet_idx && (*r as usize) >= at_row {
-                *r = (*r as usize + count) as u32;
+        for entry in &mut self.watch_cells {
+            if entry.sheet_idx == sheet_idx && (entry.row as usize) >= at_row {
+                entry.row = (entry.row as usize + count) as u32;
             }
         }
     }
@@ -2284,24 +2321,24 @@ impl AppState {
         if deleted_sorted.is_empty() {
             return;
         }
-        self.watch_cells.retain_mut(|(si, r, _c)| {
-            if *si != sheet_idx {
+        self.watch_cells.retain_mut(|entry| {
+            if entry.sheet_idx != sheet_idx {
                 return true;
             }
-            if deleted_sorted.binary_search(r).is_ok() {
+            if deleted_sorted.binary_search(&entry.row).is_ok() {
                 return false;
             }
-            let before = deleted_sorted.partition_point(|&d| d < *r);
-            *r = r.saturating_sub(before as u32);
+            let before = deleted_sorted.partition_point(|&d| d < entry.row);
+            entry.row = entry.row.saturating_sub(before as u32);
             true
         });
     }
 
-    /// G12: Sütun eklenince izlenen hücre koordinatlarını kaydırır.
+    /// G12: Sütun eklenince izlenen hücre koordinatlarını kaydırır (etiketleri korur).
     pub fn shift_watch_cells_on_cols_inserted(&mut self, sheet_idx: usize, at_col: usize, count: usize) {
-        for (si, _r, c) in &mut self.watch_cells {
-            if *si == sheet_idx && (*c as usize) >= at_col {
-                *c = (*c as usize + count) as u32;
+        for entry in &mut self.watch_cells {
+            if entry.sheet_idx == sheet_idx && (entry.col as usize) >= at_col {
+                entry.col = (entry.col as usize + count) as u32;
             }
         }
     }
@@ -2312,16 +2349,16 @@ impl AppState {
             return;
         }
         let end_del = at_col + count - 1;
-        self.watch_cells.retain_mut(|(si, _r, c)| {
-            if *si != sheet_idx {
+        self.watch_cells.retain_mut(|entry| {
+            if entry.sheet_idx != sheet_idx {
                 return true;
             }
-            let cu = *c as usize;
+            let cu = entry.col as usize;
             if cu >= at_col && cu <= end_del {
                 return false;
             }
             if cu > end_del {
-                *c = (cu - count) as u32;
+                entry.col = (cu - count) as u32;
             }
             true
         });
@@ -4272,6 +4309,12 @@ impl AppState {
     pub fn open_error_audit(&mut self) {
         let s_idx = self.wb.active_sheet;
         self.error_audit_dialog.errors = anvilgrid_formula::audit_sheet_errors(&self.wb, s_idx);
+        self.error_audit_dialog.root_groups =
+            anvilgrid_formula::audit_workbook_error_groups(&self.wb);
+        self.error_audit_dialog.omitted_sum_warnings =
+            anvilgrid_formula::audit_omitted_adjacent_sum_cells(&self.wb);
+        self.error_audit_dialog.expanded_groups =
+            vec![true; self.error_audit_dialog.root_groups.len()];
         self.error_audit_dialog.open = true;
     }
 
@@ -5343,6 +5386,7 @@ impl AppState {
                         self.image_tex_cache.clear();
                         // G12: Yeni dosya açıldığında İzleme Penceresini ve denetim oklarını temizle
                         self.watch_cells.clear();
+                        self.needs_recalc = false;
                         self.audit_arrows.clear();
                         self.cross_sheet_precedents.clear();
                         // G15: Senaryo taslaklarını sıfırla
@@ -5674,12 +5718,14 @@ impl AppState {
         let vr = self.selection.anchor.row;
         let col = self.selection.anchor.col;
         let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-        let trace = anvilgrid_formula::build_formula_eval_trace(
+        let full_precision = self.formula_eval_dialog.full_precision;
+        let trace = anvilgrid_formula::build_formula_eval_trace_with_precision(
             &self.wb,
             s_idx,
             pr,
             col,
             self.turkish_formulas,
+            full_precision,
         );
         self.formula_eval_dialog = FormulaEvalDialogState {
             open: true,
@@ -5687,8 +5733,33 @@ impl AppState {
             row: pr,
             col,
             step_index: 0,
+            full_precision,
             trace: Some(trace),
         };
+    }
+
+    /// Formül Değerlendirme penceresinde hassasiyet modunu değiştirir (`Hücre biçimi` ↔ `Tam hassasiyet`).
+    pub fn set_formula_eval_precision(&mut self, full_precision: bool) {
+        if self.formula_eval_dialog.full_precision == full_precision
+            && self.formula_eval_dialog.trace.is_some()
+        {
+            return;
+        }
+        self.formula_eval_dialog.full_precision = full_precision;
+        let s_idx = self.formula_eval_dialog.sheet_idx;
+        let r = self.formula_eval_dialog.row;
+        let c = self.formula_eval_dialog.col;
+        let trace = anvilgrid_formula::build_formula_eval_trace_with_precision(
+            &self.wb,
+            s_idx,
+            r,
+            c,
+            self.turkish_formulas,
+            full_precision,
+        );
+        let max_step = trace.steps.len().saturating_sub(1);
+        self.formula_eval_dialog.step_index = self.formula_eval_dialog.step_index.min(max_step);
+        self.formula_eval_dialog.trace = Some(trace);
     }
 
     /// Formül Değerlendirme penceresinde bir adım ileri gider.
@@ -5705,12 +5776,14 @@ impl AppState {
         let s_idx = self.formula_eval_dialog.sheet_idx;
         let r = self.formula_eval_dialog.row;
         let c = self.formula_eval_dialog.col;
-        let trace = anvilgrid_formula::build_formula_eval_trace(
+        let full_precision = self.formula_eval_dialog.full_precision;
+        let trace = anvilgrid_formula::build_formula_eval_trace_with_precision(
             &self.wb,
             s_idx,
             r,
             c,
             self.turkish_formulas,
+            full_precision,
         );
         self.formula_eval_dialog.step_index = 0;
         self.formula_eval_dialog.trace = Some(trace);
@@ -5722,9 +5795,13 @@ impl AppState {
         let vr = self.selection.anchor.row;
         let col = self.selection.anchor.col;
         let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-        let item = (s_idx, pr as u32, col as u32);
-        if !self.watch_cells.contains(&item) {
-            self.watch_cells.push(item);
+        let already = self
+            .watch_cells
+            .iter()
+            .any(|e| e.sheet_idx == s_idx && e.row == pr as u32 && e.col == col as u32);
+        if !already {
+            self.watch_cells
+                .push(WatchEntry::new(s_idx, pr as u32, col as u32));
             self.status_message = format!(
                 "İzlemeye eklendi: {}!{}{}",
                 self.wb.sheets[s_idx].name,
@@ -5735,10 +5812,69 @@ impl AppState {
         self.watch_window_open = true;
     }
 
+    /// Belirtilen izleme girdisinin özel etiketini günceller.
+    pub fn set_watch_label(&mut self, idx: usize, label: impl Into<String>) {
+        if let Some(entry) = self.watch_cells.get_mut(idx) {
+            entry.label = label.into();
+        }
+    }
+
     /// Belirtilen izleme girdisini listeden kaldırır.
     pub fn remove_watch_cell(&mut self, idx: usize) {
         if idx < self.watch_cells.len() {
             self.watch_cells.remove(idx);
+        }
+    }
+
+    /// Etkin hücrede tetiklenmiş aktif koşullu biçimlendirme kurallarının erişilebilir açıklamasını döndürür.
+    pub fn active_cell_cf_description(&self) -> Option<String> {
+        let s_idx = self.wb.active_sheet;
+        let sheet = self.wb.sheets.get(s_idx)?;
+        if sheet.cond_formats.is_empty() {
+            return None;
+        }
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let pr = sheet.visual_to_physical_row(vr);
+        if !sheet.cond_formats.iter().any(|r| r.contains(pr, col)) {
+            return None;
+        }
+        let cache = anvilgrid_core::CondFormatCache::build(
+            sheet,
+            &self.wb.string_pool,
+            &self.wb.style_table,
+        );
+        let num_val = sheet.columns.get(col).and_then(|c| c.get_numeric(pr));
+        let mut buf = String::with_capacity(64);
+        sheet.format_cell_into(pr, col, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+        let mut vis = cache.evaluate_cell(sheet, pr, col, num_val, &buf);
+        for (r_idx, rule) in sheet.cond_formats.iter().enumerate() {
+            if let anvilgrid_core::CondFormatKind::Formula(ref raw) = rule.kind {
+                let canon = anvilgrid_formula::normalize_cf_formula(raw);
+                if rule.contains(pr, col)
+                    && anvilgrid_formula::evaluate_cf_formula_canonical(
+                        &self.wb, s_idx, &canon, rule.r0, rule.c0, pr, col,
+                    )
+                {
+                    if r_idx < 32 {
+                        vis.matched_mask |= 1u32 << r_idx;
+                    }
+                }
+            }
+        }
+        if vis.matched_mask == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (idx, rule) in sheet.cond_formats.iter().enumerate() {
+            if idx < 32 && (vis.matched_mask & (1u32 << idx)) != 0 {
+                parts.push(rule.accessible_description(&vis));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" | "))
         }
     }
 

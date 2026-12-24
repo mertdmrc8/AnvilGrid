@@ -539,9 +539,10 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 })
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    let ribbon_avail_w = ui.available_width();
+                    ui.set_min_width(ribbon_avail_w);
                     ui.set_max_height(RIBBON_CARD_HEIGHT - 8.0);
-                    // Geniş ekranda kaydırma çubuğu SIFIR görünür; yalnızca pencere daralınca yatay kaydırılabilir!
+                    // Geniş ekranda kaydırma çubuğu SIFIR görünür; dar pencerede taşan gruplar "Daha Fazla »" menüsünde toplanır!
                     egui::ScrollArea::horizontal()
                         .id_salt(("excel_ribbon_scroll", state.active_tab))
                         .scroll_bar_visibility(
@@ -552,7 +553,9 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                                 match state.active_tab {
                                     RibbonTab::File => draw_file_ribbon(ui, &pal, state),
-                                    RibbonTab::Home => draw_home_ribbon(ui, &pal, state),
+                                    RibbonTab::Home => {
+                                        draw_home_ribbon(ui, &pal, state, ribbon_avail_w)
+                                    }
                                     RibbonTab::Insert => draw_insert_ribbon(ui, &pal, state),
                                     RibbonTab::PageLayout => draw_page_layout_ribbon(ui, &pal, state),
                                     RibbonTab::Formulas => draw_formulas_ribbon(ui, &pal, state),
@@ -823,10 +826,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
 fn toggle_ribbon_popup(state: &mut AppState, popup: RibbonPopup, trigger_rect: Rect) {
     let same_kind = match (&state.active_ribbon_popup, &popup) {
         (Some(RibbonPopup::FontPicker(_)), RibbonPopup::FontPicker(_))
+        | (Some(RibbonPopup::FontSizeMenu(_)), RibbonPopup::FontSizeMenu(_))
         | (Some(RibbonPopup::FillColor(_)), RibbonPopup::FillColor(_))
         | (Some(RibbonPopup::FontColor(_)), RibbonPopup::FontColor(_))
         | (Some(RibbonPopup::BorderMenu(_)), RibbonPopup::BorderMenu(_))
-        | (Some(RibbonPopup::CellStyles(_)), RibbonPopup::CellStyles(_)) => true,
+        | (Some(RibbonPopup::CellStyles(_)), RibbonPopup::CellStyles(_))
+        | (Some(RibbonPopup::CondFormatMenu(_)), RibbonPopup::CondFormatMenu(_))
+        | (Some(RibbonPopup::RibbonOverflow(_)), RibbonPopup::RibbonOverflow(_)) => true,
         _ => false,
     };
     if same_kind {
@@ -866,6 +872,7 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
         RibbonPopup::BorderMenu(p) => Pos2::new(p.x.min(screen.max.x - 235.0).max(8.0), p.y),
         RibbonPopup::CellStyles(p) => Pos2::new(p.x.min(screen.max.x - 360.0).max(8.0), p.y),
         RibbonPopup::CondFormatMenu(p) => Pos2::new(p.x.min(screen.max.x - 250.0).max(8.0), p.y),
+        RibbonPopup::RibbonOverflow(p) => Pos2::new(p.x.min(screen.max.x - 278.0).max(8.0), p.y),
     };
 
     let area_resp = egui::Area::new(Id::new("ribbon_floating_popup"))
@@ -905,6 +912,9 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
                     }
                     RibbonPopup::CondFormatMenu(_) => {
                         close_now = draw_cond_format_menu_body(ui, &pal, state);
+                    }
+                    RibbonPopup::RibbonOverflow(_) => {
+                        close_now = draw_ribbon_overflow_body(ui, &pal, state);
                     }
                 });
         });
@@ -1574,9 +1584,188 @@ fn draw_cell_styles_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
     picked
 }
 
+fn draw_ribbon_overflow_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut close = false;
+    let start = state.ribbon_overflow_home_start;
+    let w = 252.0;
+    ui.set_width(w);
+    ui.label(
+        egui::RichText::new("Diğer Şerit Komutları")
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.add_space(4.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("ribbon_overflow_menu_scroll")
+        .max_height(360.0)
+        .show(ui, |ui| {
+            if start <= 4 {
+                ui.label(
+                    egui::RichText::new("Stiller")
+                        .font(bold_font(10.5))
+                        .color(pal.text_muted),
+                );
+                if popup_action_row(ui, pal, "Koşullu Biçimlendirme (Yeni Kural)...", w).clicked() {
+                    state.cond_fmt_dialog.kind_idx = 0;
+                    state.cond_fmt_dialog.open = true;
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Formülle Koşullu Biçim Ekle...", w).clicked() {
+                    state.open_cf_formula_dialog();
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Koşullu Biçim Kurallarını Yönet...", w).clicked() {
+                    state.open_cf_manager();
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Tablo Olarak Biçimlendir...", w).clicked() {
+                    state.table_format_dialog.open = true;
+                    close = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    if style_preset_chip(
+                        ui,
+                        pal,
+                        "Normal",
+                        pal.input_bg,
+                        pal.text_primary,
+                        false,
+                        56.0,
+                    )
+                    .clicked()
+                    {
+                        state.apply_style_to_selection(|st| *st = CellStyle::default());
+                        close = true;
+                    }
+                    if style_preset_chip(
+                        ui,
+                        pal,
+                        "Başlık",
+                        Color32::from_rgb(33, 115, 70),
+                        Color32::WHITE,
+                        true,
+                        56.0,
+                    )
+                    .clicked()
+                    {
+                        state.apply_style_to_selection(|st| {
+                            st.bold = true;
+                            st.bg_color = Some(ColorRgb::new(33, 115, 70));
+                            st.font_color = Some(ColorRgb::new(255, 255, 255));
+                            st.borders.bottom = BorderLine::Medium;
+                        });
+                        close = true;
+                    }
+                    if style_preset_chip(
+                        ui,
+                        pal,
+                        "İyi",
+                        Color32::from_rgb(198, 239, 206),
+                        Color32::from_rgb(0, 97, 0),
+                        false,
+                        56.0,
+                    )
+                    .clicked()
+                    {
+                        state.apply_style_to_selection(|st| {
+                            st.bg_color = Some(ColorRgb::new(198, 239, 206));
+                            st.font_color = Some(ColorRgb::new(0, 97, 0));
+                        });
+                        close = true;
+                    }
+                    if style_preset_chip(
+                        ui,
+                        pal,
+                        "Kötü",
+                        Color32::from_rgb(255, 199, 206),
+                        Color32::from_rgb(156, 0, 6),
+                        false,
+                        56.0,
+                    )
+                    .clicked()
+                    {
+                        state.apply_style_to_selection(|st| {
+                            st.bg_color = Some(ColorRgb::new(255, 199, 206));
+                            st.font_color = Some(ColorRgb::new(156, 0, 6));
+                        });
+                        close = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+            }
+
+            if start <= 5 {
+                ui.label(
+                    egui::RichText::new("Hücreler")
+                        .font(bold_font(10.5))
+                        .color(pal.text_muted),
+                );
+                if popup_action_row(ui, pal, "Satır Ekle", w).clicked() {
+                    insert_row_above_selection(state);
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Satır Sil (Ctrl+-)", w).clicked() {
+                    state.delete_selected_rows();
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Sütun Ekle", w).clicked() {
+                    let col = state.selection.anchor.col;
+                    state.insert_cols_at(col, 1);
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Sütun Sil", w).clicked() {
+                    let col = state.selection.anchor.col;
+                    state.delete_cols_range(col, col);
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Sütun Genişliğini Sığdır", w).clicked() {
+                    auto_fit_selected_columns(state);
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Hücre İçeriğini Temizle (Del)", w).clicked() {
+                    state.clear_selected_cells();
+                    close = true;
+                }
+                ui.add_space(4.0);
+                ui.separator();
+            }
+
+            if start <= 6 {
+                ui.label(
+                    egui::RichText::new("Düzenleme")
+                        .font(bold_font(10.5))
+                        .color(pal.text_muted),
+                );
+                let s_idx = state.wb.active_sheet;
+                let has_rules = state.wb.active_sheet().filter.has_active_rules();
+                if popup_action_row(ui, pal, "Sırala ve Filtre (Ctrl+Shift+L)", w).clicked() {
+                    state.wb.toggle_autofilter(s_idx);
+                    close = true;
+                }
+                if has_rules
+                    && popup_action_row(ui, pal, "Filtrelenen Satırları Sil...", w).clicked()
+                {
+                    state.confirm_delete_filtered_open = true;
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Bul ve Değiştir (Ctrl+F / Ctrl+H)", w).clicked() {
+                    state.find_dialog.open = true;
+                    state.find_dialog.replace_mode = true;
+                    close = true;
+                }
+            }
+        });
+
+    close
+}
+
 fn popup_action_row(ui: &mut Ui, pal: &ExcelPalette, label: &str, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
     if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         paint_hover_plate(ui.painter(), rect, pal, 4);
     }
     ui.painter().text(
@@ -2344,7 +2533,8 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 }
 
-fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
+fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbon_avail_w: f32) {
+    let start_x = ui.cursor().min.x;
     let active_st = state.active_cell_style();
 
     // 1. Pano
@@ -2956,7 +3146,30 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         });
     });
 
+    // Sağdaki grupların dar pencerede kesilmesini önle: taşan grupları "Daha Fazla »" açılır menüsüne al!
+    // (Pano + Yazı Tipi + Hizalama + Sayı konumu birebir korunur → BorderMenu x=305 ASLA kaymaz!)
+    let used_w = (ui.cursor().min.x - start_x).max(0.0);
+    let rem_w = (ribbon_avail_w - used_w).max(0.0);
+    let has_rules_for_w = state.wb.active_sheet().filter.has_active_rules();
+    const STILLER_W: f32 = 356.0;
+    const HUCRELER_W: f32 = 212.0;
+    let duzenleme_w: f32 = if has_rules_for_w { 206.0 } else { 140.0 };
+    const OVERFLOW_BTN_W: f32 = 76.0;
+
+    let overflow_start = if rem_w >= STILLER_W + HUCRELER_W + duzenleme_w {
+        7
+    } else if rem_w >= STILLER_W + HUCRELER_W + OVERFLOW_BTN_W {
+        6
+    } else if rem_w >= STILLER_W + OVERFLOW_BTN_W {
+        5
+    } else {
+        4
+    };
+    state.ribbon_overflow_home_start = overflow_start;
+    state.last_ribbon_overflow_rect = None;
+
     // 5. Stiller (Koşullu Biçimlendirme + Tablo Olarak Biçimlendir + Hazır Hücre Stilleri)
+    if overflow_start > 4 {
     ribbon_group(ui, pal, "Stiller", |ui| {
         let cf_menu_open = matches!(
             state.active_ribbon_popup,
@@ -3130,8 +3343,10 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             });
         });
     });
+    }
 
     // 6. Hücreler (Satır & Sütun Ekle/Sil + Sığdır + Temizle)
+    if overflow_start > 5 {
     ribbon_group(ui, pal, "Hücreler", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
@@ -3227,8 +3442,10 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             }
         });
     });
+    }
 
     // 7. Düzenleme
+    if overflow_start > 6 {
     ribbon_group(ui, pal, "Düzenleme", |ui| {
         let s_idx = state.wb.active_sheet;
         let filter_on = state.wb.active_sheet().filter.enabled;
@@ -3284,6 +3501,75 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.find_dialog.replace_mode = true;
         }
     });
+    }
+
+    // Dar pencerede taşan gruplar için sağ uçta temiz "Daha Fazla »" açılır düğmesi
+    if overflow_start < 7 {
+        let ov_open = matches!(
+            state.active_ribbon_popup,
+            Some(RibbonPopup::RibbonOverflow(_))
+        );
+        let (ov_rect, ov_resp) =
+            ui.allocate_exact_size(Vec2::new(66.0, RIBBON_CONTENT_HEIGHT), Sense::click());
+        if ov_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let p = ui.painter();
+        if ov_open {
+            paint_active_plate(p, ov_rect, pal, 5);
+        } else if ov_resp.hovered() {
+            paint_hover_plate(p, ov_rect, pal, 5);
+        }
+        // Çift ok (») vektör çizimi (sıfır emoji!)
+        let cx = ov_rect.center().x.round();
+        let cy = (ov_rect.min.y + 18.0).round();
+        let st = Stroke::new(
+            1.6_f32,
+            if ov_open {
+                pal.excel_green_bright
+            } else {
+                pal.text_primary
+            },
+        );
+        for dx in [-3.5_f32, 2.0_f32] {
+            p.line_segment([Pos2::new(cx + dx - 3.0, cy - 4.0), Pos2::new(cx + dx + 1.0, cy)], st);
+            p.line_segment([Pos2::new(cx + dx + 1.0, cy), Pos2::new(cx + dx - 3.0, cy + 4.0)], st);
+        }
+        p.text(
+            Pos2::new(ov_rect.center().x.round(), (ov_rect.min.y + 39.0).round()),
+            Align2::CENTER_CENTER,
+            "Daha",
+            regular_font(10.5),
+            pal.text_primary,
+        );
+        p.text(
+            Pos2::new(ov_rect.center().x.round(), (ov_rect.min.y + 52.0).round()),
+            Align2::CENTER_CENTER,
+            "Fazla »",
+            bold_font(10.5),
+            if ov_open {
+                pal.excel_green_bright
+            } else {
+                pal.text_primary
+            },
+        );
+        state.last_ribbon_overflow_rect = Some(ov_rect);
+        let tip = match overflow_start {
+            4 => "Daha Fazla: Stiller, Hücreler ve Düzenleme komutları",
+            5 => "Daha Fazla: Hücreler ve Düzenleme komutları",
+            _ => "Daha Fazla: Düzenleme komutları (Sırala/Filtre, Bul ve Seç)",
+        };
+        if ov_resp.on_hover_text(tip).clicked() {
+            toggle_ribbon_popup(
+                state,
+                RibbonPopup::RibbonOverflow(Pos2::new(
+                    ov_rect.max.x - 260.0,
+                    ov_rect.max.y + 4.0,
+                )),
+                ov_rect,
+            );
+        }
+    }
 }
 
 fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
@@ -4041,6 +4327,7 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             let t0 = std::time::Instant::now();
             let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+            state.needs_recalc = false;
             state.sync_formula_bar_from_selection();
             state.status_message = format!(
                 "{} formül yeniden hesaplandı ({} ms){}",

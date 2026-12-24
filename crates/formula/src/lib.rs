@@ -9,9 +9,11 @@ pub mod parser;
 pub mod shift;
 
 pub use audit::{
-    audit_sheet_errors, build_formula_eval_trace, evaluate_cf_formula_canonical,
-    evaluate_cf_formula_for_cell, goal_seek, normalize_cf_formula, trace_dependents,
-    trace_precedents, trace_precedents_detailed, FormulaEvalTrace, FormulaRefItem, PrecedentDetail,
+    audit_omitted_adjacent_sum_cells, audit_sheet_errors, audit_workbook_error_groups,
+    build_formula_eval_trace, build_formula_eval_trace_with_precision, error_code_description_tr,
+    evaluate_cf_formula_canonical, evaluate_cf_formula_for_cell, goal_seek, normalize_cf_formula,
+    trace_dependents, trace_precedents, trace_precedents_detailed, FormulaEvalTrace,
+    FormulaRefItem, OmittedSumWarning, PrecedentDetail, RootCauseErrorGroup, AUDITED_ERROR_TYPES,
 };
 pub use engine::{FormulaEngine, RecalcReport};
 pub use eval::{eval_expr, EvalCtx, Val};

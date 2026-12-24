@@ -504,12 +504,19 @@ fn draw_formulas_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> b
             .radio_value(&mut state.settings.calc_mode, mode, mode.label_tr())
             .changed()
         {
+            if mode == CalcMode::Automatic && state.needs_recalc {
+                let _ = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                state.needs_recalc = false;
+                state.sync_formula_bar_from_selection();
+            }
             changed = true;
         }
     }
     ui.add_space(4.0);
     if fluent_secondary_btn(ui, pal, "Şimdi Tüm Formülleri Hesapla (F9)").clicked() {
         let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        state.needs_recalc = false;
+        state.sync_formula_bar_from_selection();
         state.status_message = format!("{} formül yeniden hesaplandı", rep.evaluated_cells);
     }
 

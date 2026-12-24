@@ -490,6 +490,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         .collect();
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_comment: Option<(Pos2, String)> = None;
+    let mut hovered_cf_desc: Option<String> = None;
     let cell_painter = ui.painter_at(cells_rect);
     // 4-kadranlı dondurma kırpma alanları (kaydırılan hücreler asla dondurulmuş satır/sütunların üstüne taşmaz!)
     let frozen_split_x = (cells_rect.min.x + frozen_w).min(cells_rect.max.x);
@@ -579,6 +580,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             let mut borders = CellBorders::default();
             let mut data_bar: Option<(f32, Color32)> = None;
             let mut icon_arrow: Option<i8> = None;
+            let mut cell_cf_vis = anvilgrid_core::CondFormatVisual::default();
 
             if let Some(pr) = eff_pr {
                 let sheet = state.wb.active_sheet();
@@ -641,6 +643,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                                     eff_c,
                                 )
                             {
+                                if r_idx < 32 {
+                                    vis.matched_mask |= 1u32 << r_idx;
+                                }
                                 if rule.fill_color.is_some() {
                                     vis.bg_color = rule.fill_color;
                                 }
@@ -650,6 +655,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                             }
                         }
                     }
+                    cell_cf_vis = vis;
                     if let Some(bgc) = vis.bg_color {
                         bg = Color32::from_rgb(bgc.r, bgc.g, bgc.b);
                         let lum = 0.299 * bgc.r as f32 + 0.587 * bgc.g as f32 + 0.114 * bgc.b as f32;
@@ -985,6 +991,34 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                                 Pos2::new(rect.min.x, rect.max.y + 4.0),
                                 format!("Köprü: {} (Ctrl+Tık ile aç)", link),
                             ));
+                        }
+                    }
+                }
+
+                // Erişilebilir Koşullu Biçimlendirme kuralı hover açıklaması (Sayfa 38)
+                if cell_cf_vis.matched_mask != 0 {
+                    if let Some(hp) = hover_pos {
+                        if rect.contains(hp) {
+                            let sheet_cf = state.wb.active_sheet();
+                            let mut cf_parts: Vec<String> = Vec::new();
+                            for (r_idx, rule) in sheet_cf.cond_formats.iter().enumerate() {
+                                if r_idx < 32 && (cell_cf_vis.matched_mask & (1u32 << r_idx)) != 0 {
+                                    cf_parts.push(rule.accessible_description(&cell_cf_vis));
+                                }
+                            }
+                            if !cf_parts.is_empty() {
+                                let cf_txt = cf_parts.join(" | ");
+                                hovered_cf_desc = Some(cf_txt.clone());
+                                if let Some((_, ref mut existing)) = hovered_comment {
+                                    existing.push('\n');
+                                    existing.push_str(&cf_txt);
+                                } else {
+                                    hovered_comment = Some((
+                                        Pos2::new(rect.min.x, rect.max.y + 4.0),
+                                        cf_txt,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1806,7 +1840,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         freeze_cols,
     );
 
-    // Hücre Notu Hover Kartı (ekran kenarından taşmayı önler)
+    state.last_hovered_cf_hint = hovered_cf_desc;
+
+    // Hücre Notu / Erişilebilir Koşullu Biçimlendirme Hover Kartı (ekran kenarından taşmayı önler)
     if let Some((pos, text)) = hovered_comment {
         let screen = ui.ctx().screen_rect().shrink(6.0);
         egui::Area::new(egui::Id::new("cell_comment_tooltip"))
@@ -2184,7 +2220,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                             state.selection.set_single(anchor.row, next_c);
                             state.sync_formula_bar_from_selection();
                         }
-                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                         state.cancel_edit();
                     }
                 });
@@ -3271,8 +3307,7 @@ fn handle_grid_keyboard(
         // [H6] Düzenlenen hücre kaydırılarak ekran dışına çıktıysa dahi Escape / Enter klavyeyi kilitlemesin!
         if !ui.ctx().wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                state.editing = false;
-                state.sync_formula_bar_from_selection();
+                state.cancel_edit();
             } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 state.commit_edit();
             }
@@ -3620,6 +3655,7 @@ fn handle_grid_keyboard(
     // F9 : Tüm formülleri şimdi yeniden hesapla (El İle hesaplama modu dahil)
     if !ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::F9)) {
         let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        state.needs_recalc = false;
         state.sync_formula_bar_from_selection();
         state.status_message = format!("F9: {} formül yeniden hesaplandı", rep.evaluated_cells);
         return;
@@ -3673,18 +3709,39 @@ fn handle_grid_keyboard(
         state.perform_redo();
         return;
     }
-    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::C)) {
+    // Windows / egui-winit güvenilirliği: Ctrl+X/C/V bazen Key::X yerine doğrudan Event::Cut/Copy/Paste üretir!
+    let (has_cut_event, has_copy_event, has_paste_event) = ui.input(|i| {
+        let mut cut = false;
+        let mut copy = false;
+        let mut paste = false;
+        for ev in i.events.iter().chain(i.raw.events.iter()) {
+            match ev {
+                egui::Event::Cut => cut = true,
+                egui::Event::Copy => copy = true,
+                egui::Event::Paste(_) => paste = true,
+                _ => {}
+            }
+        }
+        (cut, copy, paste)
+    });
+    if has_copy_event || (ctrl_only && ui.input(|i| i.key_pressed(egui::Key::C))) {
         state.copy_selection_to_clipboard();
         return;
     }
-    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::X)) {
+    if has_cut_event || (ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::X))) {
         state.cut_selection_to_clipboard();
+        ui.ctx().request_repaint();
         return;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.cut_source_range = None;
         state.selected_floating_obj = None;
         state.format_painter_style = None;
+        if state.last_validation_error {
+            state.last_validation_error = false;
+            state.sync_formula_bar_from_selection();
+            state.status_message = "Hazır".to_string();
+        }
         return;
     }
     // Ctrl+Alt+V : Özel Yapıştır
@@ -3692,7 +3749,7 @@ fn handle_grid_keyboard(
         state.paste_special_open = true;
         return;
     }
-    if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::V)) {
+    if has_paste_event || (ctrl_only && ui.input(|i| i.key_pressed(egui::Key::V))) {
         state.paste_from_clipboard();
         return;
     }

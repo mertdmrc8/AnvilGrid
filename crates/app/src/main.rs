@@ -1286,7 +1286,8 @@ mod ui_smoke_tests {
                     | RibbonPopup::FontPicker(pos)
                     | RibbonPopup::FontSizeMenu(pos)
                     | RibbonPopup::CellStyles(pos)
-                    | RibbonPopup::CondFormatMenu(pos) => pos,
+                    | RibbonPopup::CondFormatMenu(pos)
+                    | RibbonPopup::RibbonOverflow(pos) => pos,
                 };
                 // Başlığın hemen altındaki ilk seçenek/renk kutusuna tıkla
                 click_at(&ctx, &mut state, Pos2::new(anchor.x + 22.0, anchor.y + 42.0));
@@ -3921,7 +3922,7 @@ mod ui_smoke_tests {
         state.selection.set_single(6, 2);
         state.add_active_cell_to_watch();
         assert!(state.watch_window_open);
-        assert_eq!(state.watch_cells, vec![(0, 6, 2)]);
+        assert_eq!(state.watch_cells, vec![state::WatchEntry::new(0, 6, 2)]);
         run_frame(&ctx, &mut state, vec![]);
         state.remove_watch_cell(0);
         assert!(state.watch_cells.is_empty());
@@ -4205,7 +4206,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.1.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.0");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4655,9 +4656,9 @@ mod ui_smoke_tests {
 
         // ==================== G12: Watch Window Shift & Clear on New Workbook ====================
         state.wb.active_sheet = dup_idx;
-        state.watch_cells = vec![(dup_idx, 5, 2)];
+        state.watch_cells = vec![state::WatchEntry::new(dup_idx, 5, 2)];
         state.insert_rows_at(2, 2);
-        assert_eq!(state.watch_cells, vec![(dup_idx, 7, 2)]);
+        assert_eq!(state.watch_cells, vec![state::WatchEntry::new(dup_idx, 7, 2)]);
         state.reset_to_new_workbook();
         assert!(state.watch_cells.is_empty(), "G12: Yeni kitapta İzleme Penceresi temizlenmeli!");
 
@@ -4702,5 +4703,367 @@ mod ui_smoke_tests {
             slicer.x,
             chart_layout.0 + chart_layout.2
         );
+    }
+
+    #[test]
+    fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
+        assert_eq!(updater::CURRENT_VERSION, "9.2.0");
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Ctrl+X / egui::Event::Cut güvenilirliği + marching-ants + kes-taşı + formül yönlendirme
+        state.wb.sheets[0].set_cell_raw(3, 1, CellValue::Int(12), &mut state.wb.string_pool); // B4
+        state.wb.sheets[0].set_cell_raw(3, 2, CellValue::Int(52), &mut state.wb.string_pool); // C4
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 3, "=B4*C4"); // D4 = 624
+        state.selection.set_single(3, 1); // B4
+        state.sync_formula_bar_from_selection();
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Fiziksel Windows/egui-winit Event::Cut olayı gönder
+        run_frame(&ctx, &mut state, vec![Event::Cut]);
+        assert_eq!(
+            state.cut_source_range,
+            Some((0, 3, 3, 1, 1)),
+            "Event::Cut seçili B4 hücresini cut_source_range olarak işaretlemeli!"
+        );
+        assert!(
+            state.status_message.contains("Kesildi (B4:B4)"),
+            "Event::Cut durum mesajı 'Kesildi (B4:B4)' içermeli, gelen: {}",
+            state.status_message
+        );
+        // Kesikli çerçeveyi çiz
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Hedef G4'e git ve Event::Paste ile yapıştır -> taşıma + formül yönlendirme!
+        state.selection.set_single(3, 6); // G4
+        run_frame(&ctx, &mut state, vec![Event::Paste("12".to_string())]);
+        assert!(state.cut_source_range.is_none(), "Yapıştırma sonrası cut_source_range temizlenmeli");
+        assert_eq!(state.wb.sheets[0].get_cell(3, 1, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(3, 6, &state.wb.string_pool), CellValue::Int(12));
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(3, 3)).map(|s| s.as_str()),
+            Some("=G4*C4"),
+            "Event::Cut + Paste formülü =G4*C4 olarak yönlendirmeli!"
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(3, 3, &state.wb.string_pool), CellValue::Int(624));
+
+        // 2. Dar Şerit "Daha Fazla »" Taşma Menüsü + BorderMenu x=305 koruması
+        let run_sized = |ctx: &egui::Context, state: &mut AppState, w: f32, events: Vec<Event>| {
+            let mut input = RawInput {
+                events,
+                ..Default::default()
+            };
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 820.0)));
+            let _ = ctx.run(input, |c| {
+                ribbon::draw_top_chrome(c, state);
+                status_bar::draw_bottom_bars(c, state);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(c, |ui| {
+                        draw_central_grid_or_split(ui, state);
+                    });
+                ribbon::draw_ribbon_popups(c, state);
+                dialogs::draw_dialogs(c, state);
+            });
+        };
+
+        // 1360px dar pencerede taşan gruplar "Daha Fazla »" menüsünde toplanmalı
+        state.active_tab = RibbonTab::Home;
+        state.active_ribbon_popup = None;
+        run_sized(&ctx, &mut state, 1360.0, vec![]);
+        assert!(
+            state.ribbon_overflow_home_start < 7,
+            "1360px genişlikte taşma menüsü etkinleşmeli!"
+        );
+        let ov_rect = state
+            .last_ribbon_overflow_rect
+            .expect("1360px genişlikte Daha Fazla » düğme dikdörtgeni kayıtlı olmalı!");
+        // Düğmeye gerçek tıklama ile RibbonPopup::RibbonOverflow açılmalı
+        let ov_pt = ov_rect.center();
+        run_sized(
+            &ctx,
+            &mut state,
+            1360.0,
+            vec![
+                Event::PointerMoved(ov_pt),
+                Event::PointerButton {
+                    pos: ov_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_sized(
+            &ctx,
+            &mut state,
+            1360.0,
+            vec![Event::PointerButton {
+                pos: ov_pt,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::RibbonOverflow(_))),
+            "Daha Fazla » düğmesine tıklanınca RibbonPopup::RibbonOverflow açılmalı!"
+        );
+        run_sized(&ctx, &mut state, 1360.0, vec![]);
+        state.active_ribbon_popup = None;
+
+        // BorderMenu hala TAM x=305, y=88 konumunda açılmalı!
+        let b_pt = Pos2::new(305.0, 88.0);
+        run_sized(
+            &ctx,
+            &mut state,
+            1360.0,
+            vec![
+                Event::PointerMoved(b_pt),
+                Event::PointerButton {
+                    pos: b_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_sized(
+            &ctx,
+            &mut state,
+            1360.0,
+            vec![Event::PointerButton {
+                pos: b_pt,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
+            "BorderMenu x=305 konumunda açılmaya devam etmeli!"
+        );
+        state.active_ribbon_popup = None;
+
+        // 1680px geniş pencerede 7 grubun tamamı sığmalı (overflow olmamalı)
+        run_sized(&ctx, &mut state, 1680.0, vec![]);
+        assert_eq!(state.ribbon_overflow_home_start, 7);
+        assert!(state.last_ribbon_overflow_rect.is_none());
+
+        // 3. Formülü Değerlendir: Uzun satır kaydırmalı formül + Hücre biçimi / Tam hassasiyet geçişi
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Float(937.7249999999999), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Float(1.0), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(
+            &mut state.wb,
+            0,
+            0,
+            2,
+            "=A1*B1+0+0+0+0+0+0+0+0+0+0",
+        );
+        state.wb.apply_style_to_range(0, 0, 0, 2, 2, |st| {
+            st.num_fmt = anvilgrid_core::NumberFormat::Decimal2;
+        });
+        state.selection.set_single(0, 2); // C1
+        state.open_formula_eval_dialog();
+        assert!(!state.formula_eval_dialog.full_precision);
+        let tr_fmt = state.formula_eval_dialog.trace.as_ref().unwrap().clone();
+        assert_eq!(
+            tr_fmt.final_result, "937,73",
+            "Hücre biçimi modunda 2 ondalık biçimli sonuç gösterilmeli!"
+        );
+        run_frame(&ctx, &mut state, vec![]);
+
+        // Tam hassasiyet moduna geç
+        state.set_formula_eval_precision(true);
+        let tr_full = state.formula_eval_dialog.trace.as_ref().unwrap().clone();
+        assert!(
+            tr_full.final_result.contains("937.7249999999999"),
+            "Tam hassasiyet modunda 15–17 basamaklı değer gösterilmeli, gelen: {}",
+            tr_full.final_result
+        );
+        assert!(
+            tr_full.refs.iter().any(|r| r.value_display.contains("937.7249999999999")),
+            "Tam hassasiyet modunda referans değerleri de tam hassasiyet göstermeli!"
+        );
+        run_frame(&ctx, &mut state, vec![]);
+        state.formula_eval_dialog.open = false;
+
+        // 4. Formül Hata Denetimi: Taranan hata türleri + Kök neden gruplama + Toplam dışı bitişik sayısal uyarı + Manual F9 rozeti
+        for err_ty in ["#DIV/0!", "#REF!", "#NAME?", "#VALUE!", "#N/A", "#NUM!", "#SPILL!"] {
+            assert!(
+                anvilgrid_formula::AUDITED_ERROR_TYPES.contains(&err_ty),
+                "Eksik taranan hata türü: {}",
+                err_ty
+            );
+        }
+        let h_idx = state.wb.add_sheet(Some("Hareket".to_string()));
+        let o_idx = state.wb.add_sheet(Some("Ozet".to_string()));
+        // Kök neden: Hareket!E2 = 100/0 -> #DIV/0!, etkilenenler: Hareket!F2 ve Ozet!B2
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, h_idx, 1, 4, "=100/0");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, h_idx, 1, 5, "=E2*2");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, o_idx, 1, 1, "=Hareket!F2+10");
+        // Bitişik unutulmuş sayısal hücreler: Hareket!L2:L5 toplanmış, Hareket!L6=450 dışarıda kalmış!
+        for r in 1..=4 {
+            state.wb.sheets[h_idx].set_cell_raw(r, 11, CellValue::Int(100), &mut state.wb.string_pool);
+        }
+        state.wb.sheets[h_idx].set_cell_raw(5, 11, CellValue::Int(450), &mut state.wb.string_pool); // L6
+        anvilgrid_formula::FormulaEngine::set_formula_cell(
+            &mut state.wb,
+            o_idx,
+            9,
+            1,
+            "=SUM(Hareket!L2:L5)",
+        );
+        // Yatay unutulmuş sayısal hücre: Ozet!A10:B10 toplanmış, C10=99 dışarıda kalmış!
+        state.wb.sheets[o_idx].set_cell_raw(9, 0, CellValue::Int(10), &mut state.wb.string_pool);
+        state.wb.sheets[o_idx].set_cell_raw(9, 2, CellValue::Int(99), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, o_idx, 9, 3, "=SUM(A10:B10)");
+
+        state.wb.active_sheet = o_idx;
+        state.open_error_audit();
+        assert_eq!(
+            state.error_audit_dialog.root_groups.len(),
+            1,
+            "3 bağlantılı hata tek bir Hareket!E2 kök nedeni altında gruplanmalı!"
+        );
+        let grp = &state.error_audit_dialog.root_groups[0];
+        assert_eq!(grp.root_sheet_name, "Hareket");
+        assert_eq!((grp.root_row, grp.root_col), (1, 4)); // E2
+        assert_eq!(grp.error_code, "#DIV/0!");
+        assert_eq!(grp.error_desc_tr, "Sıfıra bölme");
+        assert_eq!(
+            grp.affected_cells.len(),
+            2,
+            "Hareket!F2 ve Ozet!B2 etkilenen alt hücreler listesinde olmalı!"
+        );
+        assert!(
+            state.error_audit_dialog.omitted_sum_warnings.iter().any(|w| {
+                w.target_sheet_name == "Hareket" && w.omitted_row == 5 && w.omitted_col == 11 && w.direction == "aşağıda"
+            }),
+            "Hareket!L6 bitişik unutulmuş sayısal satır uyarısı üretilmeli!"
+        );
+        assert!(
+            state.error_audit_dialog.omitted_sum_warnings.iter().any(|w| {
+                w.target_sheet_name == "Ozet" && w.omitted_row == 9 && w.omitted_col == 2 && w.direction == "sağda"
+            }),
+            "Ozet!C10 bitişik unutulmuş sağ sayısal hücre uyarısı üretilmeli!"
+        );
+        run_frame(&ctx, &mut state, vec![]);
+        state.error_audit_dialog.open = false;
+
+        // Manual hesaplama modu -> needs_recalc bayrağı + kehribar F9 rozeti + F9 ile temizleme
+        state.settings.calc_mode = persistence::CalcMode::Manual;
+        state.wb.active_sheet = h_idx;
+        state.selection.set_single(1, 11);
+        state.editing = true;
+        state.edit_buffer = "250".to_string();
+        assert!(state.commit_edit());
+        assert!(state.needs_recalc, "El İle modda hücre düzenleyince needs_recalc=true olmalı!");
+        run_frame(&ctx, &mut state, vec![]); // Kehribar "Yeniden hesaplanmalı (F9)" rozetini çiz
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::F9,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.needs_recalc, "F9 sonrası needs_recalc=false olmalı!");
+        state.settings.calc_mode = persistence::CalcMode::Automatic;
+
+        // 5. İzleme Penceresi satır içi özel düzenlenebilir etiketler
+        state.watch_cells.clear();
+        state.wb.active_sheet = o_idx;
+        state.selection.set_single(9, 1); // Ozet!B10
+        state.add_active_cell_to_watch();
+        state.set_watch_label(0, "Toplam Bakiye");
+        state.selection.set_single(1, 1); // Ozet!B2
+        state.add_active_cell_to_watch();
+        state.set_watch_label(1, "Açık Fiş");
+        assert_eq!(state.watch_cells[0].label, "Toplam Bakiye");
+        assert_eq!(state.watch_cells[1].label, "Açık Fiş");
+        // Satır eklenince satır indeksi kayarken özel etiket korunmalı!
+        state.insert_rows_at(0, 1);
+        assert_eq!(state.watch_cells[0].row, 10);
+        assert_eq!(state.watch_cells[0].label, "Toplam Bakiye");
+        assert_eq!(state.watch_cells[1].row, 2);
+        assert_eq!(state.watch_cells[1].label, "Açık Fiş");
+        run_frame(&ctx, &mut state, vec![]);
+        state.watch_window_open = false;
+
+        // 6. Erişilebilir Koşullu Biçimlendirme İpucu + Veri Doğrulama Esc ile temiz geri alma
+        state.wb.active_sheet = 0;
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(1200.0), &mut state.wb.string_pool); // B2
+        state.wb.sheets[0].cond_formats.push(anvilgrid_core::CondFormatRule {
+            r0: 1,
+            c0: 1,
+            r1: 1,
+            c1: 1,
+            kind: anvilgrid_core::CondFormatKind::GreaterThan(500.0),
+            fill_color: Some(ColorRgb::new(198, 239, 206)),
+            text_color: Some(ColorRgb::new(0, 97, 0)),
+        });
+        state.selection.set_single(1, 1);
+        let cf_desc = state
+            .active_cell_cf_description()
+            .expect("Aktif koşullu biçimlendirme kuralı erişilebilir açıklama üretmeli!");
+        assert!(
+            cf_desc.contains("Koşullu Biçim") && cf_desc.contains("500"),
+            "CF açıklaması kural bilgisini içermeli, gelen: {}",
+            cf_desc
+        );
+        // Hücre üzerine fare ile gelince hover ipucu da dolmalı
+        run_frame(&ctx, &mut state, vec![]);
+        if let Some(cr) = state.last_cells_rect {
+            let b2_pt = Pos2::new(
+                cr.min.x + state.wb.sheets[0].col_width(0) + 20.0,
+                cr.min.y + 22.0 + 10.0,
+            );
+            run_frame(&ctx, &mut state, vec![Event::PointerMoved(b2_pt)]);
+            assert!(
+                state
+                    .last_hovered_cf_hint
+                    .as_deref()
+                    .map(|s| s.contains("500"))
+                    .unwrap_or(false),
+                "Hover ipucu aktif CF kuralını göstermeli, gelen: {:?}",
+                state.last_hovered_cf_hint
+            );
+        }
+
+        // Veri Doğrulama hatası sonrası Esc temizce durumu ve hücreyi eski haline döndürmeli
+        state.wb.sheets[0].set_cell_raw(1, 2, CellValue::Int(50), &mut state.wb.string_pool); // C2
+        state.wb.sheets[0].validations.push(anvilgrid_core::DataValidation {
+            r0: 1,
+            c0: 2,
+            r1: 1,
+            c1: 2,
+            kind: anvilgrid_core::ValidationKind::NumberRange { min: 1.0, max: 100.0 },
+        });
+        state.selection.set_single(1, 2);
+        state.editing = true;
+        state.edit_buffer = "999".to_string();
+        assert!(!state.commit_edit(), "Geçersiz 999 değeri reddedilmeli!");
+        assert!(state.last_validation_error);
+        assert_eq!(state.wb.sheets[0].columns[2].get_numeric(1), Some(50.0));
+        // Esc basınca doğrulama hata durumu temizce sıfırlanmalı
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.last_validation_error, "Esc doğrulama hata bayrağını temizlemeli!");
+        assert_eq!(state.status_message, "Hazır");
+        assert_eq!(state.edit_buffer, "50");
     }
 }

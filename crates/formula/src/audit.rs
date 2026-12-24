@@ -1,7 +1,12 @@
 //! Formül Denetleme (`Etkileyenleri İzle`, `Bağımlıları İzle`, `Hata Denetimi`)
 //! ve `Durum Çözümlemesi → Hedef Ara (Goal Seek)` sayısal çözücüsü.
 
-use anvilgrid_core::{col_index_to_letters, CellValue, CondFormatKind, CondFormatRule, Workbook};
+use std::collections::{BTreeMap, BTreeSet};
+
+use anvilgrid_core::{
+    col_index_to_letters, round_decimal_f64, CellValue, CondFormatKind, CondFormatRule,
+    NumberFormat, Workbook,
+};
 
 use crate::engine::FormulaEngine;
 use crate::eval::{eval_expr, EvalCtx, Val};
@@ -174,7 +179,66 @@ pub fn trace_dependents(
     out
 }
 
-/// Sayfadaki tüm Excel formül/hücre hatalarını (`#DIV/0!`, `#REF!`, `#NAME?`, `#VALUE!`, `#N/A`, `#NUM!`, `#CYCLE!`) tarar.
+/// Formül Hata Denetimi tarafından taranan standart hata türleri.
+pub const AUDITED_ERROR_TYPES: &[&str] = &[
+    "#DIV/0!", "#REF!", "#NAME?", "#VALUE!", "#N/A", "#NUM!", "#SPILL!",
+];
+
+/// Hata kodu için anlaşılır Türkçe açıklama.
+pub fn error_code_description_tr(code: &str) -> &'static str {
+    match code {
+        "#DIV/0!" => "Sıfıra bölme",
+        "#REF!" => "Geçersiz hücre başvurusu",
+        "#NAME?" => "Tanınmayan ad veya işlev",
+        "#VALUE!" => "Yanlış değer türü",
+        "#N/A" => "Değer bulunamadı",
+        "#NUM!" => "Geçersiz sayısal değer",
+        "#SPILL!" => "Taşma alanı engellendi",
+        "#CYCLE!" => "Döngüsel başvuru",
+        _ => "Formül hatası",
+    }
+}
+
+fn is_audited_error_str(s: &str) -> bool {
+    matches!(
+        s,
+        "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#N/A" | "#NUM!" | "#SPILL!" | "#CYCLE!" | "#ERROR!"
+    )
+}
+
+/// Kök neden bazlı gruplanmış formül hatası (`Formüller → Hata Denetimi`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootCauseErrorGroup {
+    pub root_sheet_idx: usize,
+    pub root_sheet_name: String,
+    pub root_row: usize,
+    pub root_col: usize,
+    pub error_code: String,
+    pub error_desc_tr: String,
+    /// Bu kök nedenden etkilenen alt (bağımlı) hatalı hücreler (tüm sayfalar dahil):
+    /// `(sheet_idx, sheet_name, row, col, error_code)`.
+    pub affected_cells: Vec<(usize, String, usize, usize, String)>,
+}
+
+/// `SUM`/`TOPLA` formülünün hemen altında veya sağında toplam dışında kalan bitişik sayısal hücre uyarısı.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmittedSumWarning {
+    pub formula_sheet_idx: usize,
+    pub formula_sheet_name: String,
+    pub formula_row: usize,
+    pub formula_col: usize,
+    pub target_sheet_idx: usize,
+    pub target_sheet_name: String,
+    pub summed_range_label: String,
+    pub omitted_row: usize,
+    pub omitted_col: usize,
+    pub omitted_cell_label: String,
+    pub omitted_value_preview: String,
+    /// `"aşağıda"` veya `"sağda"`
+    pub direction: &'static str,
+}
+
+/// Sayfadaki tüm formül/hücre hatalarını (`#DIV/0!`, `#REF!`, `#NAME?`, `#VALUE!`, `#N/A`, `#NUM!`, `#SPILL!`, `#CYCLE!`) tarar.
 pub fn audit_sheet_errors(wb: &Workbook, sheet_idx: usize) -> Vec<(usize, usize, String)> {
     let Some(sheet) = wb.sheets.get(sheet_idx) else {
         return Vec::new();
@@ -187,16 +251,321 @@ pub fn audit_sheet_errors(wb: &Workbook, sheet_idx: usize) -> Vec<(usize, usize,
                 continue;
             }
             sheet.format_cell_into(r, c, &wb.string_pool, &wb.style_table, &mut buf);
-            if matches!(
-                buf.as_str(),
-                "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#N/A" | "#NUM!" | "#CYCLE!" | "#ERROR!"
-            ) {
+            if is_audited_error_str(buf.as_str()) {
                 out.push((r, c, buf.clone()));
             }
         }
     }
     out.sort_by_key(|&(r, c, _)| (r, c));
     out
+}
+
+/// Tüm çalışma kitabındaki formül hatalarını etkileyen (DAG upstream) yürüyüşüyle ortak kök nedene göre gruplar.
+pub fn audit_workbook_error_groups(wb: &Workbook) -> Vec<RootCauseErrorGroup> {
+    let mut error_map: BTreeMap<(usize, usize, usize), String> = BTreeMap::new();
+    let mut buf = String::with_capacity(32);
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        for c in 0..sheet.col_count() {
+            for r in 0..sheet.row_count {
+                if sheet.columns[c].is_cell_empty(r) {
+                    continue;
+                }
+                sheet.format_cell_into(r, c, &wb.string_pool, &wb.style_table, &mut buf);
+                if is_audited_error_str(buf.as_str()) {
+                    error_map.insert((s_idx, r, c), buf.clone());
+                }
+            }
+        }
+    }
+    if error_map.is_empty() {
+        return Vec::new();
+    }
+
+    // Sayfa bazlı hızlı hata indeksi (büyük aralıklarda O(error_count) arama için)
+    let mut errors_by_sheet: Vec<Vec<(usize, usize)>> = vec![Vec::new(); wb.sheets.len()];
+    for &(s, r, c) in error_map.keys() {
+        if s < errors_by_sheet.len() {
+            errors_by_sheet[s].push((r, c));
+        }
+    }
+
+    let find_upstream_error = |cur: (usize, usize, usize)| -> Option<(usize, usize, usize)> {
+        let precs = trace_precedents_detailed(wb, cur.0, cur.1, cur.2);
+        for d in precs {
+            if d.r0 == d.r1 && d.c0 == d.c1 {
+                let cand = (d.sheet_idx, d.r0, d.c0);
+                if cand != cur && error_map.contains_key(&cand) {
+                    return Some(cand);
+                }
+            } else if let Some(s_errs) = errors_by_sheet.get(d.sheet_idx) {
+                for &(er, ec) in s_errs {
+                    if er >= d.r0 && er <= d.r1 && ec >= d.c0 && ec <= d.c1 {
+                        let cand = (d.sheet_idx, er, ec);
+                        if cand != cur {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut groups_map: BTreeMap<(usize, usize, usize), Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for &cell in error_map.keys() {
+        let mut cur = cell;
+        let mut visited: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+        visited.insert(cur);
+        for _ in 0..64 {
+            if let Some(up) = find_upstream_error(cur) {
+                if !visited.insert(up) {
+                    // Döngü: deterministik olarak en küçük koordinatı kök seç
+                    cur = *visited.iter().next().unwrap_or(&cur);
+                    break;
+                }
+                cur = up;
+            } else {
+                break;
+            }
+        }
+        let entry = groups_map.entry(cur).or_default();
+        if cell != cur {
+            entry.push(cell);
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups_map.len());
+    for ((rs, rr, rc), mut affected) in groups_map {
+        affected.sort_unstable();
+        let err_code = error_map
+            .get(&(rs, rr, rc))
+            .cloned()
+            .unwrap_or_else(|| "#ERROR!".to_string());
+        let root_sheet_name = wb
+            .sheets
+            .get(rs)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| format!("Sayfa{}", rs + 1));
+        let affected_cells = affected
+            .into_iter()
+            .map(|(s, r, c)| {
+                let sname = wb
+                    .sheets
+                    .get(s)
+                    .map(|sh| sh.name.clone())
+                    .unwrap_or_else(|| format!("Sayfa{}", s + 1));
+                let ec = error_map
+                    .get(&(s, r, c))
+                    .cloned()
+                    .unwrap_or_else(|| err_code.clone());
+                (s, sname, r, c, ec)
+            })
+            .collect();
+        out.push(RootCauseErrorGroup {
+            root_sheet_idx: rs,
+            root_sheet_name,
+            root_row: rr,
+            root_col: rc,
+            error_desc_tr: error_code_description_tr(&err_code).to_string(),
+            error_code: err_code,
+            affected_cells,
+        });
+    }
+    out
+}
+
+fn is_aggregate_total_formula(raw: &str) -> bool {
+    let up = raw.trim().to_ascii_uppercase();
+    up.starts_with("=SUM(")
+        || up.starts_with("=TOPLA(")
+        || up.starts_with("=SUBTOTAL(")
+        || up.starts_with("=ALTTOPLAM(")
+        || up.starts_with("=AVERAGE(")
+        || up.starts_with("=ORTALAMA(")
+}
+
+fn collect_sum_ranges<'a>(expr: &'a Expr, out: &mut Vec<&'a crate::parser::RangeRef>) {
+    match expr {
+        Expr::Call { name, args } => {
+            if name.eq_ignore_ascii_case("SUM") || name.eq_ignore_ascii_case("TOPLA") {
+                for a in args {
+                    if let Expr::Range(rr) = a {
+                        out.push(rr);
+                    }
+                }
+            }
+            for a in args {
+                collect_sum_ranges(a, out);
+            }
+        }
+        Expr::Unary(_, inner) => collect_sum_ranges(inner, out),
+        Expr::Binary(_, l, r) => {
+            collect_sum_ranges(l, out);
+            collect_sum_ranges(r, out);
+        }
+        _ => {}
+    }
+}
+
+/// Çalışma kitabındaki tüm `SUM`/`TOPLA` formüllerini tarayarak toplam aralığının hemen
+/// altında veya sağında unutulmuş bitişik sayısal hücreleri bildirir.
+pub fn audit_omitted_adjacent_sum_cells(wb: &Workbook) -> Vec<OmittedSumWarning> {
+    let mut warnings = Vec::new();
+    let mut seen: BTreeSet<(usize, usize, usize, usize, usize, usize)> = BTreeSet::new();
+    let mut val_buf = String::with_capacity(32);
+
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        let mut keys: Vec<(u32, u32)> = sheet.formulas.keys().copied().collect();
+        keys.sort_unstable();
+        for (fr_u32, fc_u32) in keys {
+            let fr = fr_u32 as usize;
+            let fc = fc_u32 as usize;
+            let Some(raw) = sheet.formulas.get(&(fr_u32, fc_u32)) else {
+                continue;
+            };
+            let canonical = normalize_to_canonical_en(raw);
+            let Ok(expr) = parse_formula(&canonical) else {
+                continue;
+            };
+            let mut ranges = Vec::new();
+            collect_sum_ranges(&expr, &mut ranges);
+            for rr in ranges {
+                if rr.sheet_end.is_some() || rr.r1 == usize::MAX || rr.c1 == usize::MAX {
+                    continue;
+                }
+                let Some(ts) = resolve_sheet_opt(wb, rr.sheet.as_deref(), s_idx) else {
+                    continue;
+                };
+                let t_sheet = &wb.sheets[ts];
+                if t_sheet.row_count == 0 || t_sheet.col_count() == 0 {
+                    continue;
+                }
+                let r0 = rr.r0.min(rr.r1);
+                let r1 = rr.r0.max(rr.r1);
+                let c0 = rr.c0.min(rr.c1);
+                let c1 = rr.c0.max(rr.c1);
+                let range_lbl = if let Some(ref sn) = rr.sheet {
+                    format!(
+                        "{}!{}{}:{}{}",
+                        sn,
+                        col_index_to_letters(c0),
+                        r0 + 1,
+                        col_index_to_letters(c1),
+                        r1 + 1
+                    )
+                } else {
+                    format!(
+                        "{}{}:{}{}",
+                        col_index_to_letters(c0),
+                        r0 + 1,
+                        col_index_to_letters(c1),
+                        r1 + 1
+                    )
+                };
+
+                // 1) Dikey aralık (veya 2B blok) altında hemen bitişik unutulmuş sayısal satır kontrolü
+                let below_r = r1 + 1;
+                if r1 > r0 && below_r < t_sheet.row_count {
+                    for c_chk in c0..=c1.min(t_sheet.col_count().saturating_sub(1)) {
+                        if ts == s_idx && below_r == fr && c_chk == fc {
+                            continue;
+                        }
+                        if t_sheet
+                            .formulas
+                            .get(&(below_r as u32, c_chk as u32))
+                            .map(|f| is_aggregate_total_formula(f))
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        if t_sheet.columns[c_chk].get_numeric(below_r).is_some() {
+                            if seen.insert((s_idx, fr, fc, ts, below_r, c_chk)) {
+                                t_sheet.format_cell_into(
+                                    below_r,
+                                    c_chk,
+                                    &wb.string_pool,
+                                    &wb.style_table,
+                                    &mut val_buf,
+                                );
+                                let omitted_cell_label = if ts != s_idx {
+                                    format!(
+                                        "{}!{}{}",
+                                        t_sheet.name,
+                                        col_index_to_letters(c_chk),
+                                        below_r + 1
+                                    )
+                                } else {
+                                    format!("{}{}", col_index_to_letters(c_chk), below_r + 1)
+                                };
+                                warnings.push(OmittedSumWarning {
+                                    formula_sheet_idx: s_idx,
+                                    formula_sheet_name: sheet.name.clone(),
+                                    formula_row: fr,
+                                    formula_col: fc,
+                                    target_sheet_idx: ts,
+                                    target_sheet_name: t_sheet.name.clone(),
+                                    summed_range_label: range_lbl.clone(),
+                                    omitted_row: below_r,
+                                    omitted_col: c_chk,
+                                    omitted_cell_label,
+                                    omitted_value_preview: val_buf.clone(),
+                                    direction: "aşağıda",
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 2) Yatay tek satırlı aralık sağında hemen bitişik unutulmuş sayısal sütun kontrolü
+                let right_c = c1 + 1;
+                if c1 > c0 && r0 == r1 && right_c < t_sheet.col_count() && r0 < t_sheet.row_count {
+                    if !(ts == s_idx && r0 == fr && right_c == fc)
+                        && !t_sheet
+                            .formulas
+                            .get(&(r0 as u32, right_c as u32))
+                            .map(|f| is_aggregate_total_formula(f))
+                            .unwrap_or(false)
+                        && t_sheet.columns[right_c].get_numeric(r0).is_some()
+                    {
+                        if seen.insert((s_idx, fr, fc, ts, r0, right_c)) {
+                            t_sheet.format_cell_into(
+                                r0,
+                                right_c,
+                                &wb.string_pool,
+                                &wb.style_table,
+                                &mut val_buf,
+                            );
+                            let omitted_cell_label = if ts != s_idx {
+                                format!(
+                                    "{}!{}{}",
+                                    t_sheet.name,
+                                    col_index_to_letters(right_c),
+                                    r0 + 1
+                                )
+                            } else {
+                                format!("{}{}", col_index_to_letters(right_c), r0 + 1)
+                            };
+                            warnings.push(OmittedSumWarning {
+                                formula_sheet_idx: s_idx,
+                                formula_sheet_name: sheet.name.clone(),
+                                formula_row: fr,
+                                formula_col: fc,
+                                target_sheet_idx: ts,
+                                target_sheet_name: t_sheet.name.clone(),
+                                summed_range_label: range_lbl.clone(),
+                                omitted_row: r0,
+                                omitted_col: right_c,
+                                omitted_cell_label,
+                                omitted_value_preview: val_buf.clone(),
+                                direction: "sağda",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings
 }
 
 /// MS Excel `Durum Çözümlemesi → Hedef Ara (Goal Seek)`:
@@ -388,6 +757,19 @@ pub fn build_formula_eval_trace(
     col: usize,
     turkish: bool,
 ) -> FormulaEvalTrace {
+    build_formula_eval_trace_with_precision(wb, sheet_idx, row, col, turkish, false)
+}
+
+/// Aktif hücredeki formülün adım adım değerlendirme izini seçilen hassasiyet moduyla
+/// (`full_precision = false` → Hücre biçimi, `true` → Tam 15–17 basamaklı IEEE-754 hassasiyet) üretir.
+pub fn build_formula_eval_trace_with_precision(
+    wb: &Workbook,
+    sheet_idx: usize,
+    row: usize,
+    col: usize,
+    turkish: bool,
+    full_precision: bool,
+) -> FormulaEvalTrace {
     let Some(sheet) = wb.sheets.get(sheet_idx) else {
         return FormulaEvalTrace {
             original_formula: String::new(),
@@ -397,11 +779,30 @@ pub fn build_formula_eval_trace(
         };
     };
 
+    let cell_num_fmt = wb
+        .style_table
+        .get(sheet.get_style_id(row, col))
+        .num_fmt
+        .clone();
+
     let mut cur_val_buf = String::new();
     sheet.format_cell_into(row, col, &wb.string_pool, &wb.style_table, &mut cur_val_buf);
+    let cur_raw_num = if col < sheet.col_count() && row < sheet.row_count {
+        sheet.columns[col].get_numeric(row)
+    } else {
+        None
+    };
 
     let Some(raw_formula) = sheet.formulas.get(&(row as u32, col as u32)) else {
-        let disp = if cur_val_buf.is_empty() {
+        let disp = if full_precision {
+            if let Some(n) = cur_raw_num {
+                format_num_full(n)
+            } else if cur_val_buf.is_empty() {
+                "(Boş hücre)".to_string()
+            } else {
+                cur_val_buf.clone()
+            }
+        } else if cur_val_buf.is_empty() {
             "(Boş hücre)".to_string()
         } else {
             cur_val_buf.clone()
@@ -443,10 +844,16 @@ pub fn build_formula_eval_trace(
         seen_labels.push(label.clone());
         let s_i = resolve_sheet(wb, cr.sheet.as_deref(), sheet_idx);
         cell_buf.clear();
+        let mut raw_n: Option<f64> = None;
         if let Some(sh) = wb.sheets.get(s_i) {
             sh.format_cell_into(cr.row, cr.col, &wb.string_pool, &wb.style_table, &mut cell_buf);
+            if full_precision && cr.col < sh.col_count() && cr.row < sh.row_count {
+                raw_n = sh.columns[cr.col].get_numeric(cr.row);
+            }
         }
-        let val_disp = if cell_buf.is_empty() {
+        let val_disp = if let Some(n) = raw_n {
+            format_num_full(n)
+        } else if cell_buf.is_empty() {
             "(Boş)".to_string()
         } else {
             cell_buf.clone()
@@ -506,6 +913,12 @@ pub fn build_formula_eval_trace(
                     for c in rr.c0..=max_c {
                         total_cells += 1;
                         if preview.len() < 6 {
+                            if full_precision {
+                                if let Some(n) = sh.columns[c].get_numeric(r) {
+                                    preview.push(format_num_full(n));
+                                    continue;
+                                }
+                            }
                             sh.format_cell_into(r, c, &wb.string_pool, &wb.style_table, &mut cell_buf);
                             preview.push(if cell_buf.is_empty() {
                                 "0".to_string()
@@ -536,7 +949,10 @@ pub fn build_formula_eval_trace(
     };
 
     let mut steps: Vec<String> = Vec::new();
-    steps.push(format!("={}", format_expr(&expr, turkish)));
+    steps.push(format!(
+        "={}",
+        format_expr(&expr, turkish, full_precision, &cell_num_fmt)
+    ));
 
     // En içteki indirgenebilir alt ifadeyi adım adım değerlendir (en fazla 32 adım).
     for _ in 0..32 {
@@ -544,9 +960,12 @@ pub fn build_formula_eval_trace(
             break;
         }
         let next_s = if is_literal_expr(&expr) {
-            format_expr(&expr, turkish)
+            format_expr(&expr, turkish, full_precision, &cell_num_fmt)
         } else {
-            format!("={}", format_expr(&expr, turkish))
+            format!(
+                "={}",
+                format_expr(&expr, turkish, full_precision, &cell_num_fmt)
+            )
         };
         if steps.last().map(|s| s.as_str()) != Some(next_s.as_str()) {
             steps.push(next_s);
@@ -557,9 +976,23 @@ pub fn build_formula_eval_trace(
     }
 
     let final_val = eval_expr(&expr, &ctx);
-    let final_result = format_val_display(&final_val);
+    let final_result = if !full_precision
+        && matches!(final_val.scalar_top_left(), Val::Num(_))
+        && !cur_val_buf.is_empty()
+        && !cur_val_buf.starts_with('#')
+    {
+        cur_val_buf.clone()
+    } else {
+        format_val_display(&final_val, turkish, full_precision, &cell_num_fmt)
+    };
     if steps.last().map(|s| s.as_str()) != Some(final_result.as_str()) {
-        steps.push(final_result.clone());
+        if is_literal_expr(&expr) && steps.len() > 1 {
+            if let Some(last) = steps.last_mut() {
+                *last = final_result.clone();
+            }
+        } else {
+            steps.push(final_result.clone());
+        }
     }
 
     FormulaEvalTrace {
@@ -641,21 +1074,58 @@ fn reduce_one_step(expr: &mut Expr, ctx: &EvalCtx<'_>) -> bool {
     }
 }
 
-fn format_num_clean(n: f64) -> String {
+fn format_num_full(n: f64) -> String {
+    if !n.is_finite() {
+        return "#NUM!".to_string();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    // Rust'ın shortest-roundtrip (Ryu) gösterimi: tam 15–17 anlamlı basamaklı IEEE-754 değer!
+    format!("{}", n)
+}
+
+fn format_num_clean(n: f64, turkish: bool, full_precision: bool, num_fmt: &NumberFormat) -> String {
+    if !n.is_finite() {
+        return "#NUM!".to_string();
+    }
+    if full_precision {
+        return format_num_full(n);
+    }
     if n.fract().abs() < 1e-12 && n.abs() < 1e15 {
-        format!("{}", n.round() as i64)
+        return format!("{}", n.round() as i64);
+    }
+    let formatted = match num_fmt {
+        NumberFormat::Decimal2 | NumberFormat::CurrencyTry | NumberFormat::CurrencyUsd => {
+            let r = round_decimal_f64(n, 2, 0);
+            format!("{:.2}", if r == 0.0 { 0.0 } else { r })
+        }
+        NumberFormat::Integer => {
+            let r = round_decimal_f64(n, 0, 0);
+            format!("{:.0}", if r == 0.0 { 0.0 } else { r })
+        }
+        NumberFormat::Percent => {
+            let r = round_decimal_f64(n * 100.0, 1, 0);
+            format!("{:.1}%", if r == 0.0 { 0.0 } else { r })
+        }
+        _ => {
+            let s = format!("{:.6}", n);
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+    };
+    if turkish {
+        formatted.replace('.', ",")
     } else {
-        let s = format!("{:.6}", n);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        formatted
     }
 }
 
-fn format_val_display(v: &Val) -> String {
+fn format_val_display(v: &Val, turkish: bool, full_precision: bool, num_fmt: &NumberFormat) -> String {
     match v.scalar_top_left() {
         Val::Empty => "0".to_string(),
         Val::Num(n) => {
             if n.is_finite() {
-                format_num_clean(*n)
+                format_num_clean(*n, turkish, full_precision, num_fmt)
             } else {
                 "#NUM!".to_string()
             }
@@ -667,10 +1137,10 @@ fn format_val_display(v: &Val) -> String {
     }
 }
 
-fn format_expr(expr: &Expr, turkish: bool) -> String {
+fn format_expr(expr: &Expr, turkish: bool, full_precision: bool, num_fmt: &NumberFormat) -> String {
     let sep = if turkish { "; " } else { ", " };
     match expr {
-        Expr::Number(n) => format_num_clean(*n),
+        Expr::Number(n) => format_num_clean(*n, turkish, full_precision, num_fmt),
         Expr::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
         Expr::Bool(b) => {
             if turkish {
@@ -706,9 +1176,9 @@ fn format_expr(expr: &Expr, turkish: bool) -> String {
             ),
         },
         Expr::Unary(op, e) => match op {
-            UnaryOp::Neg => format!("-{}", format_expr(e, turkish)),
-            UnaryOp::Pos => format!("+{}", format_expr(e, turkish)),
-            UnaryOp::Percent => format!("{}%", format_expr(e, turkish)),
+            UnaryOp::Neg => format!("-{}", format_expr(e, turkish, full_precision, num_fmt)),
+            UnaryOp::Pos => format!("+{}", format_expr(e, turkish, full_precision, num_fmt)),
+            UnaryOp::Percent => format!("{}%", format_expr(e, turkish, full_precision, num_fmt)),
         },
         Expr::Binary(op, l, r) => {
             let op_s = match op {
@@ -725,12 +1195,19 @@ fn format_expr(expr: &Expr, turkish: bool) -> String {
                 BinaryOp::Gt => ">",
                 BinaryOp::Ge => ">=",
             };
-            format!("({}{}{})", format_expr(l, turkish), op_s, format_expr(r, turkish))
+            format!(
+                "({}{}{})",
+                format_expr(l, turkish, full_precision, num_fmt),
+                op_s,
+                format_expr(r, turkish, full_precision, num_fmt)
+            )
         }
         Expr::Call { name, args } => {
             let fname = display_func_name(name, turkish);
-            let formatted_args: Vec<String> =
-                args.iter().map(|a| format_expr(a, turkish)).collect();
+            let formatted_args: Vec<String> = args
+                .iter()
+                .map(|a| format_expr(a, turkish, full_precision, num_fmt))
+                .collect();
             format!("{}({})", fname, formatted_args.join(sep))
         }
     }

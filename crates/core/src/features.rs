@@ -69,6 +69,34 @@ impl CondFormatRule {
             CondFormatKind::Formula(expr) => format!("Formül: {}", expr),
         }
     }
+
+    /// Erişilebilir (ekran okuyucu / hücre ipucu) koşullu biçimlendirme açıklaması.
+    pub fn accessible_description(&self, vis: &CondFormatVisual) -> String {
+        let base = self.summary_label();
+        match &self.kind {
+            CondFormatKind::DataBar { .. } => {
+                if let Some((frac, _)) = vis.data_bar {
+                    format!("Koşullu Biçim: {} (%{:.0})", base, frac * 100.0)
+                } else {
+                    format!("Koşullu Biçim: {}", base)
+                }
+            }
+            CondFormatKind::IconSet3Arrows => {
+                let dir_txt = match vis.icon_arrow {
+                    Some(1) => "Yüksek (Yukarı)",
+                    Some(0) => "Orta (Yatay)",
+                    Some(-1) => "Düşük (Aşağı)",
+                    _ => "",
+                };
+                if dir_txt.is_empty() {
+                    format!("Koşullu Biçim: {}", base)
+                } else {
+                    format!("Koşullu Biçim: {} — {}", base, dir_txt)
+                }
+            }
+            _ => format!("Koşullu Biçim: {}", base),
+        }
+    }
 }
 
 /// Bir hücreye uygulanacak koşullu biçimlendirme görsel çıktısı.
@@ -80,6 +108,8 @@ pub struct CondFormatVisual {
     pub data_bar: Option<(f32, ColorRgb)>,
     /// Simge kümesi oku: `Some(1)` yeşil yukarı ▲, `Some(0)` kehribar yatay ▶, `Some(-1)` kırmızı aşağı ▼.
     pub icon_arrow: Option<i8>,
+    /// Bu hücrede eşleşen koşullu biçimlendirme kural indeksleri bit maskesi (sıfır tahsis, erişilebilir ipucu için).
+    pub matched_mask: u32,
 }
 
 struct RuleStats {
@@ -165,6 +195,9 @@ impl CondFormatCache {
                 CondFormatKind::GreaterThan(thr) => {
                     if let Some(v) = num_val {
                         if v > *thr {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             if rule.fill_color.is_some() {
                                 out.bg_color = rule.fill_color;
                             }
@@ -177,6 +210,9 @@ impl CondFormatCache {
                 CondFormatKind::LessThan(thr) => {
                     if let Some(v) = num_val {
                         if v < *thr {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             if rule.fill_color.is_some() {
                                 out.bg_color = rule.fill_color;
                             }
@@ -191,6 +227,9 @@ impl CondFormatCache {
                         let lo = a.min(*b);
                         let hi = a.max(*b);
                         if v >= lo && v <= hi {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             if rule.fill_color.is_some() {
                                 out.bg_color = rule.fill_color;
                             }
@@ -202,6 +241,9 @@ impl CondFormatCache {
                 }
                 CondFormatKind::EqualsText(needle) => {
                     if text_val.trim().eq_ignore_ascii_case(needle.trim()) {
+                        if idx < 32 {
+                            out.matched_mask |= 1u32 << idx;
+                        }
                         if rule.fill_color.is_some() {
                             out.bg_color = rule.fill_color;
                         }
@@ -214,6 +256,9 @@ impl CondFormatCache {
                     if !needle.is_empty()
                         && text_val.to_lowercase().contains(&needle.to_lowercase())
                     {
+                        if idx < 32 {
+                            out.matched_mask |= 1u32 << idx;
+                        }
                         if rule.fill_color.is_some() {
                             out.bg_color = rule.fill_color;
                         }
@@ -225,6 +270,9 @@ impl CondFormatCache {
                 CondFormatKind::Duplicates => {
                     let low = text_val.trim().to_lowercase();
                     if !low.is_empty() && st.duplicates.contains(&low) {
+                        if idx < 32 {
+                            out.matched_mask |= 1u32 << idx;
+                        }
                         if rule.fill_color.is_some() {
                             out.bg_color = rule.fill_color;
                         }
@@ -236,6 +284,9 @@ impl CondFormatCache {
                 CondFormatKind::DataBar { color } => {
                     if let Some(v) = num_val {
                         if st.max.is_finite() && st.min.is_finite() {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             let span = (st.max - st.min).max(1e-9);
                             let frac = ((v - st.min) / span).clamp(0.05, 1.0) as f32;
                             out.data_bar = Some((frac, *color));
@@ -245,6 +296,9 @@ impl CondFormatCache {
                 CondFormatKind::ColorScale3 { low, mid, high } => {
                     if let Some(v) = num_val {
                         if st.max.is_finite() && st.min.is_finite() {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             let span = (st.max - st.min).max(1e-9);
                             let t = ((v - st.min) / span).clamp(0.0, 1.0) as f32;
                             let col_rgb = if t < 0.5 {
@@ -259,6 +313,9 @@ impl CondFormatCache {
                 CondFormatKind::IconSet3Arrows => {
                     if let Some(v) = num_val {
                         if st.max.is_finite() && st.min.is_finite() {
+                            if idx < 32 {
+                                out.matched_mask |= 1u32 << idx;
+                            }
                             let span = (st.max - st.min).max(1e-9);
                             let t = ((v - st.min) / span).clamp(0.0, 1.0);
                             out.icon_arrow = Some(if t >= 0.67 {
