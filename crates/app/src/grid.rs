@@ -556,9 +556,11 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             let mut is_bold = false;
             let mut is_italic = false;
             let mut is_underline = false;
+            let mut is_strike = false;
             let mut wrap_text = false;
             let mut borders = CellBorders::default();
             let mut data_bar: Option<(f32, Color32)> = None;
+            let mut icon_arrow: Option<i8> = None;
 
             if let Some(pr) = eff_pr {
                 let sheet = state.wb.active_sheet();
@@ -590,6 +592,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     is_bold = st.bold;
                     is_italic = st.italic;
                     is_underline = st.underline;
+                    is_strike = st.strikethrough;
                     wrap_text = st.wrap_text;
                     borders = st.borders;
                 }
@@ -623,6 +626,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                             Color32::from_rgba_unmultiplied(dbc.r, dbc.g, dbc.b, 125),
                         ));
                     }
+                    if vis.icon_arrow.is_some() {
+                        icon_arrow = vis.icon_arrow;
+                    }
                 }
             }
 
@@ -637,6 +643,54 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     Vec2::new(bar_w, (rect.height() - 4.0).max(2.0)),
                 );
                 row_painter.rect_filled(bar_rect, 2.0, bar_col);
+            }
+
+            // 3'lü Ok Simge Kümesi (Yeşil ▲ / Kehribar ▶ / Kırmızı ▼)
+            if let Some(dir) = icon_arrow {
+                let ic = Pos2::new(rect.min.x + 9.0, rect.center().y);
+                let (pts, col) = if dir > 0 {
+                    (
+                        vec![
+                            Pos2::new(ic.x, ic.y - 4.0),
+                            Pos2::new(ic.x + 4.2, ic.y + 3.5),
+                            Pos2::new(ic.x - 4.2, ic.y + 3.5),
+                        ],
+                        Color32::from_rgb(22, 163, 74),
+                    )
+                } else if dir == 0 {
+                    (
+                        vec![
+                            Pos2::new(ic.x + 4.2, ic.y),
+                            Pos2::new(ic.x - 3.5, ic.y - 4.0),
+                            Pos2::new(ic.x - 3.5, ic.y + 4.0),
+                        ],
+                        Color32::from_rgb(217, 119, 6),
+                    )
+                } else {
+                    (
+                        vec![
+                            Pos2::new(ic.x, ic.y + 4.0),
+                            Pos2::new(ic.x + 4.2, ic.y - 3.5),
+                            Pos2::new(ic.x - 4.2, ic.y - 3.5),
+                        ],
+                        Color32::from_rgb(220, 38, 38),
+                    )
+                };
+                row_painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            }
+
+            // Hücre İçi Mini Grafik (Sparkline — Çizgi / Sütun / Kazanç-Kayıp)
+            if let Some(pr) = eff_pr {
+                let sheet_sp = state.wb.active_sheet();
+                if !sheet_sp.sparklines.is_empty() {
+                    if let Some(sp) = sheet_sp
+                        .sparklines
+                        .iter()
+                        .find(|s| s.target_row == pr && s.target_col == eff_c)
+                    {
+                        paint_cell_sparkline(&row_painter, rect, sheet_sp, sp);
+                    }
+                }
             }
 
             let in_extra_row = state.selected_extra_rows.contains(&vr);
@@ -803,6 +857,13 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         clipped.line_segment(
                             [Pos2::new(text_pos.x, uy), Pos2::new(text_pos.x + gsize.x, uy)],
                             Stroke::new(1.0_f32, fg),
+                        );
+                    }
+                    if is_strike {
+                        let sy = (text_pos.y + gsize.y * 0.52).round();
+                        clipped.line_segment(
+                            [Pos2::new(text_pos.x, sy), Pos2::new(text_pos.x + gsize.x, sy)],
+                            Stroke::new(1.1_f32, fg),
                         );
                     }
                 }
@@ -987,6 +1048,90 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     arrow_col,
                     Stroke::NONE,
                 ));
+            }
+        }
+    }
+
+    // 1.85. Seçili Grafiğin Kaynak Veri Aralığını Renkli Çerçeveyle Vurgula (GridCraft tarzı!)
+    if let Some(FloatingObjId::Chart(ci)) = state.selected_floating_obj {
+        let sheet_ref = state.wb.active_sheet();
+        if let Some(ch) = sheet_ref.charts.get(ci) {
+            let draw_col_box = |col_idx: usize, color: Color32| {
+                let mut min_y: Option<f32> = None;
+                let mut max_y: Option<f32> = None;
+                for &(vr, sy, rh) in &visible_rows_layout {
+                    if let Some(pr) = sheet_ref.filter.physical_row(vr) {
+                        if pr >= ch.r0 && pr <= ch.r1 {
+                            min_y = Some(min_y.map_or(sy, |m| m.min(sy)));
+                            max_y = Some(max_y.map_or(sy + rh, |m| m.max(sy + rh)));
+                        }
+                    }
+                }
+                if let Some(&(_, sx, cw)) = visible_cols.iter().find(|(c, _, _)| *c == col_idx) {
+                    if let (Some(y0), Some(y1)) = (min_y, max_y) {
+                        let r = Rect::from_min_max(Pos2::new(sx, y0), Pos2::new(sx + cw, y1));
+                        cell_painter.rect_filled(
+                            r,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+                        );
+                        cell_painter.rect_stroke(
+                            r,
+                            0.0,
+                            Stroke::new(2.0_f32, color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            };
+            draw_col_box(ch.label_col, Color32::from_rgb(124, 58, 237));
+            draw_col_box(ch.value_col, Color32::from_rgb(37, 99, 235));
+        }
+    }
+
+    // 1.86. Sayfa Sonu Önizleme (Page Break Preview — mavi kesikli sınırlar + Sayfa 1 / Sayfa 2 filigranları)
+    if state.page_break_preview {
+        let pb_col = Color32::from_rgb(37, 99, 235);
+        let wm_col = Color32::from_rgba_unmultiplied(37, 99, 235, 38);
+        let page_cols = 8usize;
+        let page_rows = 40usize;
+        for &(c, sx, cw) in &visible_cols {
+            if c > 0 && c % page_cols == 0 {
+                let mut y = cells_rect.min.y;
+                while y < cells_rect.max.y {
+                    cell_painter.line_segment(
+                        [Pos2::new(sx, y), Pos2::new(sx, (y + 7.0).min(cells_rect.max.y))],
+                        Stroke::new(1.8_f32, pb_col),
+                    );
+                    y += 12.0;
+                }
+            }
+            if c % page_cols == 0 {
+                let px_mid = sx + (cw * 3.0).min(cells_rect.width() * 0.4);
+                for &(vr, sy, _rh) in &visible_rows_layout {
+                    if vr % page_rows == 8 {
+                        let page_num = (vr / page_rows) + (c / page_cols) * 10 + 1;
+                        cell_painter.text(
+                            Pos2::new(px_mid, sy),
+                            Align2::CENTER_CENTER,
+                            format!("Sayfa {}", page_num),
+                            bold_font(22.0),
+                            wm_col,
+                        );
+                    }
+                }
+            }
+        }
+        for &(vr, sy, _rh) in &visible_rows_layout {
+            if vr > 0 && vr % page_rows == 0 {
+                let mut x = cells_rect.min.x;
+                while x < cells_rect.max.x {
+                    cell_painter.line_segment(
+                        [Pos2::new(x, sy), Pos2::new((x + 7.0).min(cells_rect.max.x), sy)],
+                        Stroke::new(1.8_f32, pb_col),
+                    );
+                    x += 12.0;
+                }
             }
         }
     }
@@ -2959,6 +3104,17 @@ fn handle_grid_keyboard(
         state.apply_style_to_selection(|st| st.underline = target);
         return;
     }
+    // Ctrl+5 : Üstü Çizili (Strikethrough)
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::Num5)) {
+        let target = !state.active_cell_style().strikethrough;
+        state.apply_style_to_selection(|st| st.strikethrough = target);
+        return;
+    }
+    // Ctrl+Q : Hızlı Çözümleme (Quick Analysis)
+    if ctrl_only && !shift && ui.input(|i| i.key_pressed(egui::Key::Q)) {
+        state.quick_analysis_open = !state.quick_analysis_open;
+        return;
+    }
 
     // Ctrl+Shift+1/3/4/5/` : Hızlı Sayı / Tarih / Para Birimi / Yüzde / Genel biçimi
     if ctrl_only && shift && ui.input(|i| i.key_pressed(egui::Key::Num1)) {
@@ -4289,5 +4445,90 @@ mod row_metrics_tests {
         let (vr, top) = metrics.row_at_scroll_y(120.0);
         assert_eq!(vr, 2);
         assert_eq!(top, 44.0);
+    }
+}
+
+/// Hücre içi mini grafik (Sparkline: Çizgi / Sütun / Kazanç-Kayıp) çizer — sıfır ek bellek/GPU maliyeti!
+fn paint_cell_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    sheet: &anvilgrid_core::Sheet,
+    sp: &anvilgrid_core::SparklineSpec,
+) {
+    let mut vals: Vec<f64> = Vec::new();
+    let r_end = sp.src_r1.min(sheet.row_count.saturating_sub(1));
+    let c_end = sp.src_c1.min(sheet.col_count().saturating_sub(1));
+    if sp.src_r0 <= r_end && sp.src_c0 <= c_end {
+        for r in sp.src_r0..=r_end {
+            for c in sp.src_c0..=c_end {
+                if let Some(v) = sheet.columns[c].get_numeric(r) {
+                    if v.is_finite() {
+                        vals.push(v);
+                    }
+                }
+            }
+        }
+    }
+    if vals.len() < 2 {
+        return;
+    }
+    let inner = rect.shrink2(Vec2::new(4.0, 3.0));
+    if inner.width() < 8.0 || inner.height() < 6.0 {
+        return;
+    }
+    let min_v = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-9);
+    let col = Color32::from_rgb(sp.color.r, sp.color.g, sp.color.b);
+
+    match sp.kind {
+        anvilgrid_core::SparklineKind::Line => {
+            let n = vals.len();
+            let mut pts = Vec::with_capacity(n);
+            for (i, &v) in vals.iter().enumerate() {
+                let x = inner.min.x + inner.width() * (i as f32 / (n - 1) as f32);
+                let norm = ((v - min_v) / span) as f32;
+                let y = inner.max.y - inner.height() * norm;
+                pts.push(Pos2::new(x, y));
+            }
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5_f32, col)));
+            if let Some(&last) = pts.last() {
+                painter.circle_filled(last, 2.2, col);
+            }
+        }
+        anvilgrid_core::SparklineKind::Column => {
+            let n = vals.len();
+            let bw = (inner.width() / n as f32 - 1.5).max(2.0);
+            let step = inner.width() / n as f32;
+            for (i, &v) in vals.iter().enumerate() {
+                let norm = ((v - min_v) / span).clamp(0.1, 1.0) as f32;
+                let bh = (inner.height() * norm).max(2.0);
+                let x = inner.min.x + i as f32 * step + 0.5;
+                let bar = Rect::from_min_size(Pos2::new(x, inner.max.y - bh), Vec2::new(bw, bh));
+                painter.rect_filled(bar, 1.0, col);
+            }
+        }
+        anvilgrid_core::SparklineKind::WinLoss => {
+            let n = vals.len();
+            let bw = (inner.width() / n as f32 - 1.5).max(2.0);
+            let step = inner.width() / n as f32;
+            let mid_y = inner.center().y;
+            let half_h = (inner.height() * 0.45).max(2.0);
+            for (i, &v) in vals.iter().enumerate() {
+                let x = inner.min.x + i as f32 * step + 0.5;
+                let (bar, c) = if v >= 0.0 {
+                    (
+                        Rect::from_min_size(Pos2::new(x, mid_y - half_h), Vec2::new(bw, half_h)),
+                        Color32::from_rgb(22, 163, 74),
+                    )
+                } else {
+                    (
+                        Rect::from_min_size(Pos2::new(x, mid_y), Vec2::new(bw, half_h)),
+                        Color32::from_rgb(220, 38, 38),
+                    )
+                };
+                painter.rect_filled(bar, 1.0, c);
+            }
+        }
     }
 }

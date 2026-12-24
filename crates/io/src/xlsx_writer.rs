@@ -265,7 +265,9 @@ fn write_xlsx_internal(
         for rule in &wb.sheets[s_idx].cond_formats {
             if matches!(
                 rule.kind,
-                CondFormatKind::DataBar { .. } | CondFormatKind::ColorScale3 { .. }
+                CondFormatKind::DataBar { .. }
+                    | CondFormatKind::ColorScale3 { .. }
+                    | CondFormatKind::IconSet3Arrows
             ) {
                 ids.push(None);
             } else {
@@ -496,6 +498,9 @@ fn write_styles_xml<W: Write>(
         }
         if st.underline {
             write!(w, "<u/>")?;
+        }
+        if st.strikethrough {
+            write!(w, "<strike/>")?;
         }
         write!(w, "<sz val=\"{}\"/>", st.font_size)?;
         if let Some(c) = st.font_color {
@@ -1162,6 +1167,12 @@ fn write_sheet_xml<W: Write>(
                         low.to_argb_hex(),
                         mid.to_argb_hex(),
                         high.to_argb_hex()
+                    )?;
+                }
+                CondFormatKind::IconSet3Arrows => {
+                    write!(
+                        w,
+                        "<cfRule type=\"iconSet\" priority=\"{priority}\"><iconSet iconSet=\"3Arrows\"><cfvo type=\"percent\" val=\"0\"/><cfvo type=\"percent\" val=\"33\"/><cfvo type=\"percent\" val=\"67\"/></iconSet></cfRule>"
                     )?;
                 }
             }

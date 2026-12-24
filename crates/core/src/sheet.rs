@@ -208,6 +208,8 @@ pub struct Sheet {
     pub tables: Vec<TableSpec>,
     /// Sayfa içi gömülü görseller (`xl/media/*`).
     pub images: Vec<EmbeddedImage>,
+    /// Hücre içi mini grafikler (Sparklines — Çizgi / Sütun / Kazanç-Kayıp).
+    pub sparklines: Vec<crate::features::SparklineSpec>,
 }
 
 impl Sheet {
@@ -239,6 +241,7 @@ impl Sheet {
             protect_password: None,
             tables: Vec::new(),
             images: Vec::new(),
+            sparklines: Vec::new(),
         }
     }
 

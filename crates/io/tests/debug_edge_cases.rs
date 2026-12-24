@@ -492,6 +492,7 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
         bold: true,
         italic: true,
         underline: true,
+        strikethrough: false,
         font_size: 16,
         font_color: Some(ColorRgb::new(0, 112, 192)),
         bg_color: Some(ColorRgb::new(255, 242, 204)),

@@ -2239,6 +2239,36 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 if fc_drop {
                     toggle_ribbon_popup(state, RibbonPopup::FontColor(fc_pos), fc_trig);
                 }
+                let st_bg = if active_st.strikethrough {
+                    pal.btn_active_bg
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let st_btn = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("ab")
+                                .font(regular_font(10.5))
+                                .strikethrough()
+                                .color(pal.text_primary),
+                        )
+                        .fill(st_bg)
+                        .stroke(if active_st.strikethrough {
+                            Stroke::new(1.0_f32, pal.excel_green_bright)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::splat(22.0)),
+                    )
+                    .on_hover_text("Üstü Çizili (Ctrl+5)");
+                if st_btn.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if st_btn.clicked() {
+                    let target = !active_st.strikethrough;
+                    state.apply_style_to_selection(|st| st.strikethrough = target);
+                }
             });
         });
     });
@@ -2780,6 +2810,39 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.open_pivot_dialog();
+        }
+    });
+
+    ribbon_group(ui, pal, "Mini Grafik", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::ChartLine,
+            "Çizgi",
+            "Mini Grafik",
+            false,
+            false,
+            true,
+            "Seçili satır/sütun verileri için hücre içi çizgi mini grafik (Sparkline) ekler",
+        )
+        .clicked()
+        {
+            state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::Line);
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::ChartBar,
+            "Sütun",
+            "Mini Grafik",
+            false,
+            false,
+            true,
+            "Seçili satır/sütun verileri için hücre içi sütun mini grafik (Sparkline) ekler",
+        )
+        .clicked()
+        {
+            state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::Column);
         }
     });
 
@@ -4028,6 +4091,27 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 state.settings.show_headers = state.show_headers;
             }
         });
+        ui.add_space(6.0);
+        if big_btn(
+            ui,
+            pal,
+            Icon::PrintHtml,
+            "Sayfa Sonu",
+            "Önizleme",
+            state.page_break_preview,
+            false,
+            true,
+            "Yazdırma sınırlarını mavi kesikli çizgiler ve Sayfa 1/2 filigranıyla göster",
+        )
+        .clicked()
+        {
+            state.page_break_preview = !state.page_break_preview;
+            state.status_message = if state.page_break_preview {
+                "Sayfa Sonu Önizleme açıldı".to_string()
+            } else {
+                "Normal görünüm".to_string()
+            };
+        }
     });
 
     ribbon_group(ui, pal, "Yakınlaştır", |ui| {

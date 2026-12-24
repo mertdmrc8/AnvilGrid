@@ -191,6 +191,7 @@ struct FontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikethrough: bool,
     size: u8,
     color: Option<ColorRgb>,
 }
@@ -317,6 +318,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                 b"b" if in_font => cur_font.bold = attr_str(e, b"val").as_deref() != Some("0"),
                 b"i" if in_font => cur_font.italic = attr_str(e, b"val").as_deref() != Some("0"),
                 b"u" if in_font => cur_font.underline = attr_str(e, b"val").as_deref() != Some("none"),
+                b"strike" if in_font => cur_font.strikethrough = attr_str(e, b"val").as_deref() != Some("0"),
                 b"sz" if in_font => {
                     if let Some(v) = attr_str(e, b"val").and_then(|s| s.parse::<f32>().ok()) {
                         cur_font.size = v.round().clamp(6.0, 72.0) as u8;
@@ -504,6 +506,7 @@ fn build_cell_style(
         style.bold = f.bold;
         style.italic = f.italic;
         style.underline = f.underline;
+        style.strikethrough = f.strikethrough;
         if f.size > 0 {
             style.font_size = f.size;
         }

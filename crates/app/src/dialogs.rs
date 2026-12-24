@@ -22,12 +22,13 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     // Tek merkezli Escape kapatma: açık tüm modal/diyalog pencerelerini tutarlı biçimde kapatır
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         let mut closed_any = false;
-        let flags: [&mut bool; 29] = [
+        let flags: [&mut bool; 30] = [
             &mut state.confirm_close_open,
             &mut state.confirm_delete_filtered_open,
             &mut state.print_dialog.open,
             &mut state.stats_modal_open,
             &mut state.shortcuts_modal_open,
+            &mut state.quick_analysis_open,
             &mut state.update_modal_open,
             &mut state.fx_dialog_open,
             &mut state.find_dialog.open,
@@ -112,6 +113,7 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_rename_sheet_dialog(ctx, state);
     draw_stats_dialog(ctx, state);
     draw_shortcuts_dialog(ctx, state);
+    draw_quick_analysis_dialog(ctx, state);
     draw_print_dialog(ctx, state);
     draw_update_dialog(ctx, state);
     crate::settings::draw_settings_dialog(ctx, state);
@@ -4258,12 +4260,13 @@ fn draw_shortcuts_dialog(ctx: &egui::Context, state: &mut AppState) {
                     for (k, d) in [
                         ("Alt (bas-bırak)", "Şerit klavye ipuçlarını (KeyTips) aç/kapat (D, G, E, S, F, V, Z, R)"),
                         ("Alt+Q / Ctrl+Shift+P", "Komut Ara / Akıllı Komut Paleti"),
+                        ("Ctrl+Q", "Hızlı Çözümleme (Veri Çubuğu, Simge Kümesi, Sparkline, Toplam)"),
                         ("Ctrl+N / Ctrl+O", "Yeni Çalışma Kitabı / Dosya Aç"),
                         ("Ctrl+S / F12", "Kaydet / Farklı Kaydet (Ctrl+Shift+S)"),
                         ("Ctrl+P", "Yazdır ve PDF Dışa Aktar"),
                         ("Ctrl+Z / Ctrl+Y", "Geri Al / Yinele (Ctrl+Shift+Z)"),
                         ("Ctrl+X / C / V", "Kes / Kopyala / Yapıştır (Ctrl+Alt+V Özel Yapıştır)"),
-                        ("Ctrl+B / I / U (2/3/4)", "Kalın / İtalik / Altı Çizili"),
+                        ("Ctrl+B / I / U / 5", "Kalın / İtalik / Altı Çizili / Üstü Çizili"),
                         ("Ctrl+1", "Hücreleri Biçimlendir penceresi"),
                         ("Ctrl+Shift+1 / 3 / 4 / 5", "Sayı / Tarih / Para Birimi (₺) / Yüzde (%) biçimi"),
                         ("Alt+= / Ctrl+Shift+T", "Otomatik Toplam (canlı görsel aralık seçimi)"),
@@ -4302,5 +4305,91 @@ fn draw_shortcuts_dialog(ctx: &egui::Context, state: &mut AppState) {
     });
     if !open {
         state.shortcuts_modal_open = false;
+    }
+}
+
+/// Ctrl+Q — Hızlı Çözümleme (Quick Analysis) tek tıkla görselleştirme ve özetleme paneli.
+fn draw_quick_analysis_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.quick_analysis_open {
+        return;
+    }
+    let pal = state.palette();
+    let mut open = true;
+    egui::Window::new("Hızlı Çözümleme (Ctrl+Q)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(egui::vec2(460.0, 275.0))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Seçili aralığa tek tıkla biçimlendirme, mini grafik veya toplam uygulayın:")
+                    .font(crate::theme::regular_font(11.5))
+                    .color(pal.text_muted),
+            );
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("Koşullu Biçimlendirme").font(bold_font(11.5)));
+            ui.horizontal(|ui| {
+                if ui.button("Veri Çubukları").clicked() {
+                    state.apply_quick_cond_format(anvilgrid_core::CondFormatKind::DataBar {
+                        color: anvilgrid_core::ColorRgb::new(37, 99, 235),
+                    });
+                    state.quick_analysis_open = false;
+                }
+                if ui.button("3 Renkli Isı Ölçeği").clicked() {
+                    state.apply_quick_cond_format(anvilgrid_core::CondFormatKind::ColorScale3 {
+                        low: anvilgrid_core::ColorRgb::new(248, 105, 107),
+                        mid: anvilgrid_core::ColorRgb::new(255, 235, 132),
+                        high: anvilgrid_core::ColorRgb::new(99, 190, 123),
+                    });
+                    state.quick_analysis_open = false;
+                }
+                if ui.button("Ok Simgeleri (▲ ▶ ▼)").clicked() {
+                    state.apply_quick_cond_format(anvilgrid_core::CondFormatKind::IconSet3Arrows);
+                    state.quick_analysis_open = false;
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Hücre İçi Mini Grafikler (Sparklines)").font(bold_font(11.5)));
+            ui.horizontal(|ui| {
+                if ui.button("Çizgi Mini Grafik").clicked() {
+                    state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::Line);
+                    state.quick_analysis_open = false;
+                }
+                if ui.button("Sütun Mini Grafik").clicked() {
+                    state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::Column);
+                    state.quick_analysis_open = false;
+                }
+                if ui.button("Kazanç / Kayıp").clicked() {
+                    state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::WinLoss);
+                    state.quick_analysis_open = false;
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Toplamlar, Grafik ve Tablo").font(bold_font(11.5)));
+            ui.horizontal(|ui| {
+                if ui.button("Otomatik Toplam").clicked() {
+                    state.quick_analysis_open = false;
+                    state.insert_quick_aggregate("SUM");
+                }
+                if ui.button("Ortalama").clicked() {
+                    state.quick_analysis_open = false;
+                    state.insert_quick_aggregate("AVG");
+                }
+                if ui.button("Sütun Grafiği").clicked() {
+                    state.quick_analysis_open = false;
+                    state.open_chart_dialog_preset(anvilgrid_core::ChartKind::Bar);
+                }
+                if ui.button("Tablo Biçimlendir").clicked() {
+                    state.quick_analysis_open = false;
+                    state.table_format_dialog.open = true;
+                }
+            });
+        });
+    if !open {
+        state.quick_analysis_open = false;
     }
 }

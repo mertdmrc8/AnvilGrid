@@ -25,7 +25,7 @@ pub use column::{
 pub use features::{
     create_pivot_sheet, flash_fill_column, format_as_table, infer_fill_value, ChartKind, ChartSpec,
     CondFormatCache, CondFormatKind, CondFormatRule, CondFormatVisual, DataValidation, PivotAgg,
-    PivotSpec, TablePreset, ValidationKind,
+    PivotSpec, SparklineKind, SparklineSpec, TablePreset, ValidationKind,
 };
 pub use filter::{
     extract_unique_values_cascading, ColumnFilterRule, FilterCondition, SheetFilter,

@@ -158,6 +158,8 @@ pub struct CellStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub font_size: u8,
     pub font_color: Option<ColorRgb>,
     pub bg_color: Option<ColorRgb>,
@@ -175,6 +177,7 @@ impl Default for CellStyle {
             bold: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             font_size: 11,
             font_color: None,
             bg_color: None,

@@ -3597,5 +3597,34 @@ mod ui_smoke_tests {
         send(&mut state, egui::Key::E, egui::Modifiers::NONE);
         assert_eq!(state.active_tab, state::RibbonTab::Insert);
         assert!(!state.keytips_active);
+
+        // 8. v8.7.0: Ctrl+5 Üstü Çizili, Ctrl+Q Hızlı Çözümleme, Sparklines, IconSet3Arrows, Sayfa Sonu Önizleme, Grafik Kaynak Vurgusu
+        send(&mut state, egui::Key::Num5, ctrl);
+        assert!(state.active_cell_style().strikethrough);
+        send(&mut state, egui::Key::Q, ctrl);
+        assert!(state.quick_analysis_open);
+        send(&mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!state.quick_analysis_open);
+
+        for c in 0..4 {
+            state.wb.set_cell_with_undo(0, 1, c, CellValue::Int(((c + 1) * 10) as i64));
+        }
+        state.selection.anchor = state::CellCoord { row: 1, col: 0 };
+        state.selection.focus = state::CellCoord { row: 1, col: 3 };
+        state.add_sparkline_for_selection(anvilgrid_core::SparklineKind::Line);
+        assert_eq!(state.wb.sheets[0].sparklines.len(), 1);
+        state.apply_quick_cond_format(anvilgrid_core::CondFormatKind::IconSet3Arrows);
+        assert_eq!(state.wb.sheets[0].cond_formats.len(), 1);
+        state.page_break_preview = true;
+        state.wb.sheets[0].charts.push(anvilgrid_core::ChartSpec {
+            title: "Satış".into(),
+            kind: anvilgrid_core::ChartKind::Bar,
+            label_col: 0,
+            value_col: 1,
+            r0: 0,
+            r1: 2,
+        });
+        state.selected_floating_obj = Some(state::FloatingObjId::Chart(0));
+        run_frame(&ctx, &mut state, vec![]);
     }
 }

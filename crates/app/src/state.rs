@@ -778,6 +778,8 @@ pub struct AppState {
     pub fx_category: String,
     pub stats_modal_open: bool,
     pub shortcuts_modal_open: bool,
+    pub quick_analysis_open: bool,
+    pub page_break_preview: bool,
     pub keytips_active: bool,
     pub alt_held_alone: bool,
     pub last_fill_color: ColorRgb,
@@ -906,6 +908,8 @@ impl AppState {
             fx_category: "Tümü".to_string(),
             stats_modal_open: false,
             shortcuts_modal_open: false,
+            quick_analysis_open: false,
+            page_break_preview: false,
             keytips_active: false,
             alt_held_alone: false,
             last_fill_color: ColorRgb::new(255, 242, 204),
@@ -1341,6 +1345,86 @@ impl AppState {
         ExcelPalette::for_mode(self.theme_mode)
     }
 
+    /// Seçili aralık için satır bazlı (veya tek sütun seçildiyse alttaki boş hücreye) hücre içi Mini Grafik (Sparkline) ekler.
+    pub fn add_sparkline_for_selection(&mut self, kind: anvilgrid_core::SparklineKind) {
+        let s_idx = self.wb.active_sheet;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let color = match kind {
+            anvilgrid_core::SparklineKind::Line => ColorRgb::new(37, 99, 235),
+            anvilgrid_core::SparklineKind::Column => ColorRgb::new(13, 148, 136),
+            anvilgrid_core::SparklineKind::WinLoss => ColorRgb::new(22, 163, 74),
+        };
+        let mut added = 0usize;
+        if c1 > c0 {
+            // Her satır için sağdaki ilk boş sütuna mini grafik koy
+            let target_col = self.find_first_empty_col_right(s_idx, r0, c1 + 1);
+            for vr in r0..=r1 {
+                let pr = self.wb.sheets[s_idx].filter.physical_row(vr).unwrap_or(vr);
+                self.wb.sheets[s_idx]
+                    .sparklines
+                    .retain(|sp| !(sp.target_row == pr && sp.target_col == target_col));
+                self.wb.sheets[s_idx].sparklines.push(anvilgrid_core::SparklineSpec {
+                    target_row: pr,
+                    target_col,
+                    src_r0: pr,
+                    src_c0: c0,
+                    src_r1: pr,
+                    src_c1: c1,
+                    kind,
+                    color,
+                });
+                added += 1;
+            }
+        } else if r1 > r0 {
+            // Tek sütun: altındaki ilk boş satıra mini grafik koy
+            let target_vr = self.find_first_empty_vis_row_below(s_idx, r1 + 1, c0);
+            let target_pr = self.wb.sheets[s_idx].filter.physical_row(target_vr).unwrap_or(target_vr);
+            let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+            let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+            self.wb.sheets[s_idx]
+                .sparklines
+                .retain(|sp| !(sp.target_row == target_pr && sp.target_col == c0));
+            self.wb.sheets[s_idx].sparklines.push(anvilgrid_core::SparklineSpec {
+                target_row: target_pr,
+                target_col: c0,
+                src_r0: pr0.min(pr1),
+                src_c0: c0,
+                src_r1: pr0.max(pr1),
+                src_c1: c0,
+                kind,
+                color,
+            });
+            added = 1;
+        }
+        if added > 0 {
+            self.wb.dirty = true;
+            self.status_message = format!("{} hücre içi mini grafik (Sparkline) eklendi", added);
+        } else {
+            self.status_message = "Mini grafik için en az 2 sayısal hücre seçin".to_string();
+        }
+    }
+
+    /// Seçili aralığa tek tıkla Veri Çubuğu / Renk Ölçeği / 3'lü Ok Simge Kümesi ekler.
+    pub fn apply_quick_cond_format(&mut self, kind: anvilgrid_core::CondFormatKind) {
+        let s_idx = self.wb.active_sheet;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let pr0 = self.wb.sheets[s_idx].filter.physical_row(r0).unwrap_or(r0);
+        let pr1 = self.wb.sheets[s_idx].filter.physical_row(r1).unwrap_or(r1);
+        let rule = anvilgrid_core::CondFormatRule {
+            r0: pr0.min(pr1),
+            c0,
+            r1: pr0.max(pr1),
+            c1,
+            kind,
+            fill_color: None,
+            text_color: None,
+        };
+        let label = rule.summary_label();
+        self.wb.sheets[s_idx].cond_formats.push(rule);
+        self.wb.dirty = true;
+        self.status_message = format!("Koşullu biçimlendirme eklendi: {}", label);
+    }
+
     /// Belirtilen temayı anında uygular ve `settings.json`'a kalıcı olarak yazar.
     pub fn set_theme(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
@@ -1575,6 +1659,7 @@ impl AppState {
             || self.rename_sheet_modal.is_some()
             || self.stats_modal_open
             || self.shortcuts_modal_open
+            || self.quick_analysis_open
             || self.update_modal_open
             || self.fx_dialog_open
             || self.find_dialog.open
@@ -1614,6 +1699,7 @@ impl AppState {
             || self.rename_sheet_modal.is_some()
             || self.stats_modal_open
             || self.shortcuts_modal_open
+            || self.quick_analysis_open
             || self.update_modal_open
             || self.fx_dialog_open
             || self.find_dialog.open

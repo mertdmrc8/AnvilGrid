@@ -33,6 +33,8 @@ pub enum CondFormatKind {
         mid: ColorRgb,
         high: ColorRgb,
     },
+    /// 3'lü Ok Simge Kümesi (Yeşil ▲ / Kehribar ▶ / Kırmızı ▼ — GridCraft tarzı).
+    IconSet3Arrows,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,6 +63,7 @@ impl CondFormatRule {
             CondFormatKind::Duplicates => "Yinelenen Değerler".to_string(),
             CondFormatKind::DataBar { .. } => "Veri Çubuğu (Data Bar)".to_string(),
             CondFormatKind::ColorScale3 { .. } => "3 Renkli Isı Ölçeği".to_string(),
+            CondFormatKind::IconSet3Arrows => "3'lü Ok Simge Kümesi (▲▶▼)".to_string(),
         }
     }
 }
@@ -72,6 +75,8 @@ pub struct CondFormatVisual {
     pub text_color: Option<ColorRgb>,
     /// Veri çubuğu doluluk oranı (`0.0..=1.0`) ve rengi.
     pub data_bar: Option<(f32, ColorRgb)>,
+    /// Simge kümesi oku: `Some(1)` yeşil yukarı ▲, `Some(0)` kehribar yatay ▶, `Some(-1)` kırmızı aşağı ▼.
+    pub icon_arrow: Option<i8>,
 }
 
 struct RuleStats {
@@ -98,7 +103,9 @@ impl CondFormatCache {
             let c_end = rule.c1.min(sheet.col_count().saturating_sub(1));
             let need_minmax = matches!(
                 rule.kind,
-                CondFormatKind::DataBar { .. } | CondFormatKind::ColorScale3 { .. }
+                CondFormatKind::DataBar { .. }
+                    | CondFormatKind::ColorScale3 { .. }
+                    | CondFormatKind::IconSet3Arrows
             );
             let need_dups = matches!(rule.kind, CondFormatKind::Duplicates);
 
@@ -243,6 +250,21 @@ impl CondFormatCache {
                                 lerp_rgb(*mid, *high, (t - 0.5) * 2.0)
                             };
                             out.bg_color = Some(col_rgb);
+                        }
+                    }
+                }
+                CondFormatKind::IconSet3Arrows => {
+                    if let Some(v) = num_val {
+                        if st.max.is_finite() && st.min.is_finite() {
+                            let span = (st.max - st.min).max(1e-9);
+                            let t = ((v - st.min) / span).clamp(0.0, 1.0);
+                            out.icon_arrow = Some(if t >= 0.67 {
+                                1
+                            } else if t >= 0.33 {
+                                0
+                            } else {
+                                -1
+                            });
                         }
                     }
                 }
@@ -628,6 +650,27 @@ pub struct ChartSpec {
     pub value_col: usize,
     pub r0: usize,
     pub r1: usize,
+}
+
+// ======================= HÜCRE İÇİ MİNİ GRAFİKLER (SPARKLINES) =======================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SparklineKind {
+    Line,
+    Column,
+    WinLoss,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparklineSpec {
+    pub target_row: usize,
+    pub target_col: usize,
+    pub src_r0: usize,
+    pub src_c0: usize,
+    pub src_r1: usize,
+    pub src_c1: usize,
+    pub kind: SparklineKind,
+    pub color: ColorRgb,
 }
 
 // ======================= AKILLI SERİ DOLDURMA =======================
