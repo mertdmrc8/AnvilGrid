@@ -556,13 +556,17 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 }
                 if let Some(idx) = dup_req {
                     if let Some(ni) = state.wb.duplicate_sheet(idx) {
+                        state.recalc_if_needed();
                         state.sync_formula_bar_from_selection();
                         state.status_message =
                             format!("Sayfa çoğaltıldı: {}", state.wb.sheets[ni].name);
                     }
                 }
                 if let Some((idx, delta)) = move_req {
-                    state.wb.move_sheet(idx, delta);
+                    if state.wb.move_sheet(idx, delta).is_some() {
+                        state.recalc_if_needed();
+                        state.sync_formula_bar_from_selection();
+                    }
                 }
                 if let Some((idx, col)) = color_req {
                     if let Some(s) = state.wb.sheets.get_mut(idx) {
@@ -589,6 +593,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 if let Some(idx) = del_req {
                     if state.wb.delete_sheet(idx) {
                         state.selection = Default::default();
+                        state.recalc_if_needed();
                         state.sync_formula_bar_from_selection();
                         state.status_message = "Sayfa silindi".to_string();
                     }

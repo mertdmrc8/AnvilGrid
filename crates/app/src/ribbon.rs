@@ -40,7 +40,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
 
     // Hücre/formül düzenleme dışındayken Tab / Shift+Tab'ın egui odak yöneticisi tarafından
     // Ad Kutusu veya Formül Çubuğu TextEdit'ine kaçırılmasını önle ve doğrudan hücrede ilerlet!
-    if !state.editing && !state.formula_bar_focused && !state.any_modal_open() {
+    if !state.editing
+        && !state.formula_bar_focused
+        && !state.any_modal_open()
+        && !ctx.wants_keyboard_input()
+    {
         let tab_info = ctx.input(|i| {
             let has_tab = i.raw.events.iter().any(|e| {
                 matches!(
@@ -588,11 +592,15 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 ui.with_layout(row_layout, |ui| {
                     let nb_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.name_box_buffer)
+                            .id(Id::new("excel_name_box_input"))
                             .desired_width(84.0)
                             .horizontal_align(egui::Align::Center)
                             .font(regular_font(12.0)),
                     );
-                    if nb_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if (nb_resp.lost_focus() || nb_resp.has_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    {
+                        nb_resp.surrender_focus();
                         if let Some((r, c)) = parse_a1_ref(&state.name_box_buffer) {
                             let sheet = state.wb.active_sheet();
                             let clamped_c = c.min(sheet.col_count().saturating_sub(1));
@@ -1144,7 +1152,9 @@ fn draw_font_picker_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
                         Pos2::new(rect.min.x + left_pad, rect.min.y),
                         Pos2::new(rect.max.x - 42.0, rect.max.y),
                     );
-                    ui.painter().with_clip_rect(text_clip).text(
+                    ui.painter()
+                        .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+                        .text(
                         Pos2::new(rect.min.x + left_pad, rect.center().y.round()),
                         Align2::LEFT_CENTER,
                         name.clone(),
@@ -2146,7 +2156,9 @@ fn small_row_btn(
         Pos2::new(rect.min.x + 20.0, rect.min.y),
         Pos2::new((rect.max.x - 3.0).max(rect.min.x + 21.0), rect.max.y),
     );
-    painter.with_clip_rect(txt_clip).text(
+    painter
+        .with_clip_rect(txt_clip.intersect(painter.clip_rect()))
+        .text(
         Pos2::new((rect.min.x + 22.0).round(), rect.center().y.round()),
         Align2::LEFT_CENTER,
         label,
@@ -2696,8 +2708,10 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbo
                             if te_resp.gained_focus() {
                                 state.font_size_input_editing = true;
                             }
-                            let enter_pressed = te_resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter_pressed = (te_resp.has_focus() || te_resp.lost_focus())
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
                             if enter_pressed || (state.font_size_input_editing && te_resp.lost_focus()) {
                                 let txt = state.font_size_input.clone();
                                 if state.apply_font_size_text(&txt).is_none() {
@@ -4425,8 +4439,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 .clicked()
             {
                 let t0 = std::time::Instant::now();
-                state.wb.sort_sheet(s_idx, active_col, true);
-                state.sync_formula_bar_from_selection();
+                state.sort_active_sheet(&[(active_col, true)], None);
                 state.status_message =
                     format!("A'dan Z'ye sıralandı ({} ms)", t0.elapsed().as_millis());
             }
@@ -4434,8 +4447,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
                 .clicked()
             {
                 let t0 = std::time::Instant::now();
-                state.wb.sort_sheet(s_idx, active_col, false);
-                state.sync_formula_bar_from_selection();
+                state.sort_active_sheet(&[(active_col, false)], None);
                 state.status_message =
                     format!("Z'den A'ya sıralandı ({} ms)", t0.elapsed().as_millis());
             }
@@ -4669,16 +4681,7 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             )
             .clicked()
             {
-                let t0 = std::time::Instant::now();
-                let n = state.wb.delete_empty_rows(s_idx);
-                state.sync_formula_bar_from_selection();
-                state.refresh_ram_usage();
-                state.status_message = format!(
-                    "{} boş satır silindi ({} ms) — RAM: {:.0} MB",
-                    n,
-                    t0.elapsed().as_millis(),
-                    state.last_ram_mb
-                );
+                let _ = state.execute_delete_empty_rows();
             }
             if small_row_btn(
                 ui,

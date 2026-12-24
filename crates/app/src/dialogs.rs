@@ -3000,8 +3000,7 @@ fn draw_sort_dialog(ctx: &egui::Context, state: &mut AppState) {
             }
         }
         let has_hdr = state.sort_dialog.has_header;
-        state.wb.sort_sheet_multi(s_idx, &keys, has_hdr);
-        state.sync_formula_bar_from_selection();
+        state.sort_active_sheet(&keys, Some(has_hdr));
         state.status_message = format!(
             "{} düzeyli sıralama tamamlandı ({} ms)",
             keys.len(),

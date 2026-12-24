@@ -106,6 +106,22 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         sheet.hidden = is_hidden;
         // Varsa sayfanın gerçek Excel Tablolarını (`xl/tables/table*.xml`) ve gömülü görsellerini (`xl/media/*`) yükle!
         load_sheet_tables_and_images(&mut archive, &sheet_rels, &mut sheet);
+        // G03: Sayfa veya Tablo <autoFilter> kriterlerini uygula; filtre nedeniyle `hidden="1"` olan
+        // satırları manuel `hidden_rows` kümesinden çıkar ki "Filtreyi Temizle" tüm satırları geri göstersin!
+        if sheet.filter.has_active_rules() {
+            sheet.filter.recompute(
+                sheet.row_count,
+                &sheet.columns,
+                &sheet.styles,
+                &wb.string_pool,
+                &wb.style_table,
+            );
+            let hdr = sheet.filter.header_row;
+            let vis_mask = &sheet.filter.visible_mask;
+            sheet
+                .hidden_rows
+                .retain(|&r| (r as usize) <= hdr || vis_mask.get(r as usize));
+        }
         wb.sheets.push(sheet);
     }
 
@@ -1432,22 +1448,6 @@ fn parse_worksheet<R: Read>(
     } else {
         sheet.finalize_dimensions();
     }
-    // G03: Yüklenen aktif AutoFilter kriterlerini uygula; filtre nedeniyle `hidden="1"` olan
-    // satırları manuel `hidden_rows` kümesinden çıkar ki "Filtreyi Temizle" tüm satırları geri göstersin!
-    if sheet.filter.has_active_rules() {
-        sheet.filter.recompute(
-            sheet.row_count,
-            &sheet.columns,
-            &sheet.styles,
-            &wb.string_pool,
-            &wb.style_table,
-        );
-        let hdr = sheet.filter.header_row;
-        let vis_mask = &sheet.filter.visible_mask;
-        sheet
-            .hidden_rows
-            .retain(|&r| (r as usize) <= hdr || vis_mask.get(r as usize));
-    }
     Ok(sheet)
 }
 
@@ -1559,10 +1559,15 @@ fn load_sheet_tables_and_images(
 
         if resolved_xl.contains("/tables/") && resolved_xl.ends_with(".xml") {
             if let Ok(entry) = archive.by_name(&resolved_xl) {
-                if let Some(tbl) = parse_table_xml(BufReader::new(entry)) {
-                    if tbl.has_filter && !sheet.filter.enabled {
-                        sheet.filter.enabled = true;
-                        sheet.filter.header_row = tbl.r0;
+                if let Some((tbl, tbl_rules)) = parse_table_xml(BufReader::new(entry)) {
+                    if tbl.has_filter {
+                        if !sheet.filter.enabled {
+                            sheet.filter.enabled = true;
+                            sheet.filter.header_row = tbl.r0;
+                        }
+                        for (col_idx, rule) in tbl_rules {
+                            sheet.filter.rules.entry(col_idx).or_insert(rule);
+                        }
                     }
                     sheet.tables.push(tbl);
                 }
@@ -1618,7 +1623,9 @@ fn load_sheet_tables_and_images(
     }
 }
 
-fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::TableSpec> {
+fn parse_table_xml<R: Read>(
+    reader: BufReader<R>,
+) -> Option<(anvilgrid_core::TableSpec, Vec<(usize, ColumnFilterRule)>)> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::new();
     let mut name = String::new();
@@ -1626,9 +1633,75 @@ fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::Tabl
     let mut style_name = "TableStyleMedium2".to_string();
     let mut has_filter = false;
 
+    let mut in_autofilter = false;
+    let mut af_start_col: Option<usize> = None;
+    let mut cur_filter_col: Option<usize> = None;
+    let mut in_filters = false;
+    let mut cur_filter_vals: AHashSet<String> = AHashSet::new();
+    let mut cur_filter_blanks = false;
+    let mut in_custom_filters = false;
+    let mut cur_custom_and = false;
+    let mut cur_custom_conds: Vec<(String, String)> = Vec::new();
+    let mut parsed_rules: Vec<(usize, ColumnFilterRule)> = Vec::new();
+
     loop {
         match xml.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"table" => {
+                    name = attr_str(e, b"displayName")
+                        .or_else(|| attr_str(e, b"name"))
+                        .unwrap_or_else(|| "Tablo1".to_string());
+                    if let Some(rstr) = attr_str(e, b"ref") {
+                        range = parse_sqref_first(&rstr);
+                    }
+                }
+                b"autoFilter" => {
+                    has_filter = true;
+                    in_autofilter = true;
+                    if let Some(ref_str) = attr_str(e, b"ref") {
+                        let first_part = ref_str.split(':').next().unwrap_or(&ref_str);
+                        if let Some((_, c)) = parse_a1_ref(first_part) {
+                            af_start_col = Some(c);
+                        }
+                    }
+                }
+                b"filterColumn" if in_autofilter => {
+                    let base_c = af_start_col
+                        .or_else(|| range.map(|(_, c0, _, _)| c0))
+                        .unwrap_or(0);
+                    cur_filter_col = attr_usize(e, b"colId").map(|id| base_c + id);
+                    cur_filter_vals.clear();
+                    cur_filter_blanks = false;
+                    cur_custom_conds.clear();
+                }
+                b"filters" if in_autofilter && cur_filter_col.is_some() => {
+                    in_filters = true;
+                    cur_filter_vals.clear();
+                    cur_filter_blanks = attr_str(e, b"blank").as_deref() == Some("1");
+                }
+                b"filter" if in_filters => {
+                    if let Some(val) = attr_str(e, b"val") {
+                        cur_filter_vals.insert(val);
+                    }
+                }
+                b"customFilters" if in_autofilter && cur_filter_col.is_some() => {
+                    in_custom_filters = true;
+                    cur_custom_and = attr_str(e, b"and").as_deref() == Some("1");
+                    cur_custom_conds.clear();
+                }
+                b"customFilter" if in_custom_filters => {
+                    let op = attr_str(e, b"operator").unwrap_or_else(|| "equal".to_string());
+                    let val = attr_str(e, b"val").unwrap_or_default();
+                    cur_custom_conds.push((op, val));
+                }
+                b"tableStyleInfo" => {
+                    if let Some(sn) = attr_str(e, b"name") {
+                        style_name = sn;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
                 b"table" => {
                     name = attr_str(e, b"displayName")
                         .or_else(|| attr_str(e, b"name"))
@@ -1640,10 +1713,96 @@ fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::Tabl
                 b"autoFilter" => {
                     has_filter = true;
                 }
+                b"filters" if in_autofilter && cur_filter_col.is_some() => {
+                    if attr_str(e, b"blank").as_deref() == Some("1") {
+                        if let Some(col) = cur_filter_col {
+                            parsed_rules.push((
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: Some(AHashSet::new()),
+                                    include_blanks: true,
+                                    condition: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                b"filter" if in_filters => {
+                    if let Some(val) = attr_str(e, b"val") {
+                        cur_filter_vals.insert(val);
+                    }
+                }
+                b"customFilter" if in_custom_filters => {
+                    let op = attr_str(e, b"operator").unwrap_or_else(|| "equal".to_string());
+                    let val = attr_str(e, b"val").unwrap_or_default();
+                    cur_custom_conds.push((op, val));
+                }
+                b"dynamicFilter" if in_autofilter && cur_filter_col.is_some() => {
+                    if let Some(col) = cur_filter_col {
+                        let cond = match attr_str(e, b"type").as_deref() {
+                            Some("aboveAverage") => Some(FilterCondition::AboveAverage),
+                            Some("belowAverage") => Some(FilterCondition::BelowAverage),
+                            _ => None,
+                        };
+                        if let Some(c) = cond {
+                            parsed_rules.push((
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: None,
+                                    include_blanks: false,
+                                    condition: Some(c),
+                                },
+                            ));
+                        }
+                    }
+                }
                 b"tableStyleInfo" => {
                     if let Some(sn) = attr_str(e, b"name") {
                         style_name = sn;
                     }
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"filters" if in_filters => {
+                    in_filters = false;
+                    if let Some(col) = cur_filter_col {
+                        if !cur_filter_vals.is_empty() || cur_filter_blanks {
+                            parsed_rules.push((
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: Some(std::mem::take(&mut cur_filter_vals)),
+                                    include_blanks: cur_filter_blanks,
+                                    condition: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                b"customFilters" if in_custom_filters => {
+                    in_custom_filters = false;
+                    if let Some(col) = cur_filter_col {
+                        if let Some(cond) =
+                            parse_ooxml_custom_filters(&cur_custom_conds, cur_custom_and)
+                        {
+                            parsed_rules.push((
+                                col,
+                                ColumnFilterRule {
+                                    allowed_values: None,
+                                    include_blanks: false,
+                                    condition: Some(cond),
+                                },
+                            ));
+                        }
+                    }
+                    cur_custom_conds.clear();
+                }
+                b"filterColumn" if in_autofilter => {
+                    cur_filter_col = None;
+                }
+                b"autoFilter" if in_autofilter => {
+                    in_autofilter = false;
+                    cur_filter_col = None;
                 }
                 _ => {}
             },
@@ -1653,15 +1812,18 @@ fn parse_table_xml<R: Read>(reader: BufReader<R>) -> Option<anvilgrid_core::Tabl
         buf.clear();
     }
     let (r0, c0, r1, c1) = range?;
-    Some(anvilgrid_core::TableSpec {
-        name,
-        r0,
-        c0,
-        r1,
-        c1,
-        style_name,
-        has_filter,
-    })
+    Some((
+        anvilgrid_core::TableSpec {
+            name,
+            r0,
+            c0,
+            r1,
+            c1,
+            style_name,
+            has_filter,
+        },
+        parsed_rules,
+    ))
 }
 
 /// MS Excel `<f t="shared" si="N"/>` takipçi hücreleri için ana formüldeki göreli A1 başvurularını `(dr, dc)` kaydırır.

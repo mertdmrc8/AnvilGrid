@@ -516,24 +516,23 @@ fn references_sheet(
     false
 }
 
-/// Önbellekli DAG üzerinde Kahn topolojik sıralaması kurar.
-/// Dönen değer: `(sıralı_değerlendirilecekler, döngü_hücreleri)`.
-fn build_eval_plan(
+/// Belirli bir alt küme üzerinde Kahn topolojik sıralaması kurar.
+fn kahn_topo_sort(
     g: &CachedFormulaGraph,
-    targets: &AHashSet<CellAddr>,
+    phase: &AHashSet<CellAddr>,
 ) -> (Vec<(CellAddr, Result<Expr, String>)>, Vec<CellAddr>) {
-    if targets.is_empty() {
+    if phase.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
-    let mut in_degree: AHashMap<CellAddr, usize> = targets.iter().map(|&a| (a, 0)).collect();
+    let mut in_degree: AHashMap<CellAddr, usize> = phase.iter().map(|&a| (a, 0)).collect();
     let mut adj: AHashMap<CellAddr, Vec<CellAddr>> = AHashMap::new();
 
-    for &src in targets {
+    for &src in phase {
         if let Some(dsts) = g.formula_dependents.get(&src) {
             let mut seen = AHashSet::new();
             for &dst in dsts {
-                if targets.contains(&dst) && seen.insert(dst) {
+                if phase.contains(&dst) && seen.insert(dst) {
                     adj.entry(src).or_default().push(dst);
                     *in_degree.entry(dst).or_insert(0) += 1;
                 }
@@ -541,13 +540,15 @@ fn build_eval_plan(
         }
     }
 
-    let mut ready: VecDeque<CellAddr> = in_degree
+    let mut ready_vec: Vec<CellAddr> = in_degree
         .iter()
         .filter(|(_, &deg)| deg == 0)
         .map(|(&addr, _)| addr)
         .collect();
+    ready_vec.sort_unstable();
+    let mut ready: VecDeque<CellAddr> = ready_vec.into();
 
-    let mut order_addrs = Vec::with_capacity(targets.len());
+    let mut order_addrs = Vec::with_capacity(phase.len());
     while let Some(u) = ready.pop_front() {
         order_addrs.push(u);
         if let Some(nexts) = adj.get(&u) {
@@ -570,15 +571,65 @@ fn build_eval_plan(
     }
 
     let mut cycle_nodes = Vec::new();
-    if order_addrs.len() < targets.len() {
+    if order_addrs.len() < phase.len() {
         let done: AHashSet<CellAddr> = order_addrs.into_iter().collect();
-        for &addr in targets {
+        for &addr in phase {
             if !done.contains(&addr) {
                 cycle_nodes.push(addr);
             }
         }
     }
 
+    (order, cycle_nodes)
+}
+
+/// Önbellekli DAG üzerinde iki aşamalı Kahn topolojik sıralaması kurar:
+/// 1. Geçiş: Uçucu olmayan (non-volatile) tüm formüller topolojik sırada hesaplanır.
+/// 2. Geçiş: Uçucu formüller (`INDIRECT`, `OFFSET`, `NOW`, `TODAY`, `RAND` vb.) ve bunların
+///    geçişli bağımlıları, dinamik hedefleri güncellendikten SONRA topolojik sırada hesaplanır.
+/// Dönen değer: `(sıralı_değerlendirilecekler, döngü_hücreleri)`.
+fn build_eval_plan(
+    g: &CachedFormulaGraph,
+    targets: &AHashSet<CellAddr>,
+) -> (Vec<(CellAddr, Result<Expr, String>)>, Vec<CellAddr>) {
+    if targets.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Uçucu formülleri ve onların targets içindeki geçişli bağımlılarını 2. geçişe ayır
+    let mut volatile_phase: AHashSet<CellAddr> = AHashSet::new();
+    let mut vqueue: VecDeque<CellAddr> = VecDeque::new();
+    for &addr in targets {
+        if g.parsed.get(&addr).map(|e| e.deps.is_volatile).unwrap_or(false)
+            && volatile_phase.insert(addr)
+        {
+            vqueue.push_back(addr);
+        }
+    }
+    while let Some(u) = vqueue.pop_front() {
+        if let Some(nexts) = g.formula_dependents.get(&u) {
+            for &v in nexts {
+                if targets.contains(&v) && volatile_phase.insert(v) {
+                    vqueue.push_back(v);
+                }
+            }
+        }
+    }
+
+    if volatile_phase.is_empty() {
+        return kahn_topo_sort(g, targets);
+    }
+
+    let non_volatile_phase: AHashSet<CellAddr> = targets
+        .iter()
+        .copied()
+        .filter(|a| !volatile_phase.contains(a))
+        .collect();
+
+    let (mut order, mut cycle_nodes) = kahn_topo_sort(g, &non_volatile_phase);
+    let (v_order, v_cycles) = kahn_topo_sort(g, &volatile_phase);
+    order.extend(v_order);
+    cycle_nodes.extend(v_cycles);
     (order, cycle_nodes)
 }
 

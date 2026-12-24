@@ -454,15 +454,13 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             if matches_q("Sırala A'dan Z'ye")
                                 && ctx_row(ui, &pal, Some(Icon::SortAsc), "Sırala: A'dan Z'ye", "", false, menu_w).clicked()
                             {
-                                state.wb.sort_sheet(s_idx, col, true);
-                                state.sync_formula_bar_from_selection();
+                                state.sort_active_sheet(&[(col, true)], None);
                                 close_now = true;
                             }
                             if matches_q("Sırala Z'den A'ya")
                                 && ctx_row(ui, &pal, Some(Icon::SortDesc), "Sırala: Z'den A'ya", "", false, menu_w).clicked()
                             {
-                                state.wb.sort_sheet(s_idx, col, false);
-                                state.sync_formula_bar_from_selection();
+                                state.sort_active_sheet(&[(col, false)], None);
                                 close_now = true;
                             }
                             if matches_q("Özel Sırala")
@@ -705,15 +703,13 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                             if matches_q("Sırala A'dan Z'ye")
                                 && ctx_row(ui, &pal, Some(Icon::SortAsc), "A'dan Z'ye Sırala", "", false, menu_w).clicked()
                             {
-                                state.wb.sort_sheet(s_idx, col, true);
-                                state.sync_formula_bar_from_selection();
+                                state.sort_active_sheet(&[(col, true)], None);
                                 close_now = true;
                             }
                             if matches_q("Sırala Z'den A'ya")
                                 && ctx_row(ui, &pal, Some(Icon::SortDesc), "Z'den A'ya Sırala", "", false, menu_w).clicked()
                             {
-                                state.wb.sort_sheet(s_idx, col, false);
-                                state.sync_formula_bar_from_selection();
+                                state.sort_active_sheet(&[(col, false)], None);
                                 close_now = true;
                             }
                             if matches_q("Sütun Özeti")

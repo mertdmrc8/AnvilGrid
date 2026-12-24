@@ -1250,7 +1250,7 @@ fn eval_round(args: &[Expr], ctx: &EvalCtx<'_>, dir: i8) -> Val {
     if res.is_finite() {
         Val::Num(if res == 0.0 { 0.0 } else { res })
     } else {
-        Val::Num(0.0)
+        Val::Error("#NUM!".to_string())
     }
 }
 
@@ -1335,42 +1335,80 @@ fn matches_criteria(val: &Val, criteria: &Val) -> bool {
         Val::Error(ce) => matches!(val, Val::Error(ve) if ve == ce),
         Val::Array(_) => matches_criteria(val, criteria.scalar_top_left()),
         Val::Text(s) => {
+            if matches!(val, Val::Error(_)) {
+                return false;
+            }
             let t = s.trim();
             if let Some(rest) = t.strip_prefix(">=") {
-                if let (Ok(vn), Ok(cn)) = (val.as_num(), rest.trim().replace(',', ".").parse::<f64>()) {
-                    return !matches!(val, Val::Empty | Val::Text(_)) && vn >= cn;
+                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
+                    return matches!(val, Val::Num(vn) if *vn >= cn);
                 }
+                if let Val::Text(vt) = val {
+                    return lower_tr_str(vt) >= lower_tr_str(rest.trim());
+                }
+                return false;
             } else if let Some(rest) = t.strip_prefix("<=") {
-                if let (Ok(vn), Ok(cn)) = (val.as_num(), rest.trim().replace(',', ".").parse::<f64>()) {
-                    return !matches!(val, Val::Empty | Val::Text(_)) && vn <= cn;
+                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
+                    return matches!(val, Val::Num(vn) if *vn <= cn);
                 }
+                if let Val::Text(vt) = val {
+                    return lower_tr_str(vt) <= lower_tr_str(rest.trim());
+                }
+                return false;
             } else if let Some(rest) = t.strip_prefix("<>") {
                 if rest.is_empty() {
                     return !matches!(val, Val::Empty);
                 }
                 return !matches_criteria(val, &Val::Text(rest.to_string()));
             } else if let Some(rest) = t.strip_prefix('>') {
-                if let (Ok(vn), Ok(cn)) = (val.as_num(), rest.trim().replace(',', ".").parse::<f64>()) {
-                    return !matches!(val, Val::Empty | Val::Text(_)) && vn > cn;
+                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
+                    return matches!(val, Val::Num(vn) if *vn > cn);
                 }
+                if let Val::Text(vt) = val {
+                    return lower_tr_str(vt) > lower_tr_str(rest.trim());
+                }
+                return false;
             } else if let Some(rest) = t.strip_prefix('<') {
-                if let (Ok(vn), Ok(cn)) = (val.as_num(), rest.trim().replace(',', ".").parse::<f64>()) {
-                    return !matches!(val, Val::Empty | Val::Text(_)) && vn < cn;
+                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
+                    return matches!(val, Val::Num(vn) if *vn < cn);
                 }
+                if let Val::Text(vt) = val {
+                    return lower_tr_str(vt) < lower_tr_str(rest.trim());
+                }
+                return false;
             } else if let Some(rest) = t.strip_prefix('=') {
                 if rest.is_empty() {
                     return matches!(val, Val::Empty);
                 }
                 return matches_criteria(val, &Val::Text(rest.to_string()));
             }
+            if t.is_empty() {
+                return matches!(val, Val::Empty) || matches!(val, Val::Text(vt) if vt.is_empty());
+            }
             if let Ok(cn) = t.replace(',', ".").parse::<f64>() {
                 if let Val::Num(vn) = val {
                     return (vn - cn).abs() < 1e-12;
                 }
             }
-            let vtext = val.as_text().unwrap_or_default().to_lowercase();
-            let pat = t.to_lowercase();
-            wildcard_match(&pat, &vtext)
+            if t.eq_ignore_ascii_case("TRUE") || lower_tr_str(t) == "doğru" {
+                if let Val::Bool(b) = val {
+                    return *b;
+                }
+            } else if t.eq_ignore_ascii_case("FALSE") || lower_tr_str(t) == "yanlış" {
+                if let Val::Bool(b) = val {
+                    return !*b;
+                }
+            }
+            if t.contains('*') || t.contains('?') {
+                return match val {
+                    Val::Text(vt) => wildcard_match(&lower_tr_str(t), &lower_tr_str(vt)),
+                    _ => false,
+                };
+            }
+            match val {
+                Val::Text(vt) => lower_tr_str(vt) == lower_tr_str(t),
+                _ => false,
+            }
         }
     }
 }
@@ -1422,8 +1460,9 @@ fn eval_countifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
     let mut pairs = Vec::new();
     for ch in args.chunks_exact(2) {
-        let Ok(vals) = collect_arg_values(&ch[0..1], ctx, false) else {
-            return Val::Error("#VALUE!".to_string());
+        let vals = match collect_arg_values(&ch[0..1], ctx, false) {
+            Ok(v) => v,
+            Err(e) => return Val::Error(e),
         };
         let crit = eval_expr(&ch[1], ctx);
         pairs.push((vals, crit));
@@ -1442,8 +1481,9 @@ fn eval_sum_or_avg_if(args: &[Expr], ctx: &EvalCtx<'_>, is_avg: bool) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(check_vals) = collect_arg_values(&args[0..1], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let check_vals = match collect_arg_values(&args[0..1], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let crit = eval_expr(&args[1], ctx);
     let target_vals = if args.len() >= 3 {
@@ -1485,13 +1525,15 @@ fn eval_sumifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 || (args.len() - 1) % 2 != 0 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(sum_vals) = collect_arg_values(&args[0..1], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let sum_vals = match collect_arg_values(&args[0..1], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let mut pairs = Vec::new();
     for ch in args[1..].chunks_exact(2) {
-        let Ok(vals) = collect_arg_values(&ch[0..1], ctx, false) else {
-            return Val::Error("#VALUE!".to_string());
+        let vals = match collect_arg_values(&ch[0..1], ctx, false) {
+            Ok(v) => v,
+            Err(e) => return Val::Error(e),
         };
         let crit = eval_expr(&ch[1], ctx);
         pairs.push((vals, crit));
@@ -2604,24 +2646,49 @@ fn calc_fv_raw(rate: f64, nper: f64, pmt: f64, pv: f64, typ: f64) -> f64 {
     -(pv * factor + pmt * mult * (factor - 1.0) / rate)
 }
 
+fn eval_opt_num_arg(args: &[Expr], idx: usize, ctx: &EvalCtx<'_>, default: f64) -> Result<f64, String> {
+    match args.get(idx) {
+        None => Ok(default),
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) {
+                Ok(default)
+            } else {
+                v.as_num()
+            }
+        }
+    }
+}
+
 fn eval_rate(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(nper), Ok(pmt), Ok(pv)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let nper = match eval_expr(&args[0], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = if args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
-        1.0
-    } else {
-        0.0
+    let pmt = match eval_expr(&args[1], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let guess = args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.1);
+    let pv = match eval_expr(&args[2], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 3, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ_raw = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = if typ_raw != 0.0 { 1.0 } else { 0.0 };
+    let guess = match eval_opt_num_arg(args, 5, ctx, 0.1) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if nper <= 0.0 || !nper.is_finite() {
         return Val::Error("#NUM!".to_string());
     }
@@ -2692,20 +2759,31 @@ fn eval_ipmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 4 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(per), Ok(nper), Ok(pv)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-        eval_expr(&args[3], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_expr(&args[0], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = if args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
-        1.0
-    } else {
-        0.0
+    let per = match eval_expr(&args[1], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
+    let nper = match eval_expr(&args[2], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pv = match eval_expr(&args[3], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ_raw = match eval_opt_num_arg(args, 5, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = if typ_raw != 0.0 { 1.0 } else { 0.0 };
     if per < 1.0 || per > nper || nper <= 0.0 {
         return Val::Error("#NUM!".to_string());
     }
@@ -2732,20 +2810,31 @@ fn eval_ppmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 4 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(per), Ok(nper), Ok(pv)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-        eval_expr(&args[3], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_expr(&args[0], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = if args.get(5).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0) != 0.0 {
-        1.0
-    } else {
-        0.0
+    let per = match eval_expr(&args[1], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
+    let nper = match eval_expr(&args[2], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pv = match eval_expr(&args[3], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ_raw = match eval_opt_num_arg(args, 5, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = if typ_raw != 0.0 { 1.0 } else { 0.0 };
     if per < 1.0 || per > nper || nper <= 0.0 {
         return Val::Error("#NUM!".to_string());
     }
@@ -2789,22 +2878,37 @@ fn eval_db(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 4 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(cost), Ok(salvage), Ok(life), Ok(period)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-        eval_expr(&args[3], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let cost = match eval_expr(&args[0], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let month = args
-        .get(4)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(12.0);
-    if cost < 0.0
+    let salvage = match eval_expr(&args[1], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let life = match eval_expr(&args[2], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let period = match eval_expr(&args[3], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let month = match eval_opt_num_arg(args, 4, ctx, 12.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    if !cost.is_finite()
+        || !salvage.is_finite()
+        || !life.is_finite()
+        || !period.is_finite()
+        || !month.is_finite()
+        || cost < 0.0
         || salvage < 0.0
         || life <= 0.0
+        || life > 100_000.0
         || period < 1.0
+        || period > life + 1.0
         || month < 1.0
         || month > 12.0
     {
@@ -2831,6 +2935,13 @@ fn eval_db(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             dep = ((cost - total_dep) * rate * (12.0 - month)) / 12.0;
         }
         total_dep += dep;
+        let book = cost - total_dep;
+        if book <= salvage.min(0.0) || dep.abs() < 1e-15 {
+            if p < p_target {
+                dep = 0.0;
+            }
+            break;
+        }
     }
     Val::Num(if dep == 0.0 { 0.0 } else { dep })
 }
@@ -2839,27 +2950,53 @@ fn eval_ddb(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 4 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(cost), Ok(salvage), Ok(life), Ok(period)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-        eval_expr(&args[3], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let cost = match eval_expr(&args[0], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let factor = args
-        .get(4)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(2.0);
-    if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period < 1.0 || period > life || factor <= 0.0 {
+    let salvage = match eval_expr(&args[1], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let life = match eval_expr(&args[2], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let period = match eval_expr(&args[3], ctx).as_num() {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let factor = match eval_opt_num_arg(args, 4, ctx, 2.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    if !cost.is_finite()
+        || !salvage.is_finite()
+        || !life.is_finite()
+        || !period.is_finite()
+        || !factor.is_finite()
+        || cost < 0.0
+        || salvage < 0.0
+        || life <= 0.0
+        || life > 100_000.0
+        || period < 1.0
+        || period > life
+        || factor <= 0.0
+    {
         return Val::Error("#NUM!".to_string());
     }
     let p_target = period.floor() as usize;
     let mut book = cost;
     let mut dep = 0.0;
-    for _ in 1..=p_target {
+    for p in 1..=p_target {
         dep = (book * (factor / life)).min((book - salvage).max(0.0));
         book -= dep;
+        if book <= salvage || dep < 1e-15 {
+            if p < p_target {
+                dep = 0.0;
+            }
+            break;
+        }
     }
     Val::Num(if dep == 0.0 { 0.0 } else { dep })
 }
@@ -2895,6 +3032,16 @@ fn resolve_ref_box(
             let v0 = eval_expr(a0, ctx);
             if let Val::Error(e) = v0 {
                 return Err(e);
+            }
+            if let Some(a1_expr) = args.get(1) {
+                let v1 = eval_expr(a1_expr, ctx);
+                if let Val::Error(e) = v1 {
+                    return Err(e);
+                }
+                let a1 = v1.as_bool()?;
+                if !a1 {
+                    return Err("#REF!".to_string());
+                }
             }
             let ref_text = v0.as_text()?;
             let trimmed = ref_text.trim();
@@ -2992,6 +3139,19 @@ fn eval_indirect(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let v0 = eval_expr(&args[0], ctx);
     if v0.is_error() {
         return v0;
+    }
+    if let Some(a1_expr) = args.get(1) {
+        let v1 = eval_expr(a1_expr, ctx);
+        if v1.is_error() {
+            return v1;
+        }
+        let a1 = match v1.as_bool() {
+            Ok(b) => b,
+            Err(e) => return Val::Error(e),
+        };
+        if !a1 {
+            return Val::Error("#REF!".to_string());
+        }
     }
     let Ok(ref_text) = v0.as_text() else {
         return Val::Error("#REF!".to_string());
@@ -3232,15 +3392,17 @@ fn eval_multi_cond_agg(args: &[Expr], ctx: &EvalCtx<'_>, mode: u8) -> Val {
     if args.len() < 3 || (args.len() - 1) % 2 != 0 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(target_vals) = collect_arg_values(&args[0..1], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let target_vals = match collect_arg_values(&args[0..1], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let pair_count = (args.len() - 1) / 2;
     let mut crit_ranges = Vec::with_capacity(pair_count);
     let mut crits = Vec::with_capacity(pair_count);
     for p in 0..pair_count {
-        let Ok(cr) = collect_arg_values(&args[1 + p * 2..2 + p * 2], ctx, false) else {
-            return Val::Error("#VALUE!".to_string());
+        let cr = match collect_arg_values(&args[1 + p * 2..2 + p * 2], ctx, false) {
+            Ok(v) => v,
+            Err(e) => return Val::Error(e),
         };
         if cr.len() != target_vals.len() {
             return Val::Error("#VALUE!".to_string());

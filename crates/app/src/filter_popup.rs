@@ -366,8 +366,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
     let s_idx = state.wb.active_sheet;
     if let Some(asc) = sort_req {
         let t0 = std::time::Instant::now();
-        state.wb.sort_sheet(s_idx, col, asc);
-        state.sync_formula_bar_from_selection();
+        state.sort_active_sheet(&[(col, asc)], None);
         state.status_message = format!(
             "Sütun {} sıralandı ({} ms)",
             col_letter,

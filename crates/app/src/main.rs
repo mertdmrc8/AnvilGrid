@@ -4206,7 +4206,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.2.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4707,7 +4707,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5065,5 +5065,393 @@ mod ui_smoke_tests {
         assert!(!state.last_validation_error, "Esc doğrulama hata bayrağını temizlemeli!");
         assert_eq!(state.status_message, "Hazır");
         assert_eq!(state.edit_buffer, "50");
+    }
+
+    #[test]
+    fn test_v921_round5_audit_all_12_fixes() {
+        use anvilgrid_core::{
+            AHashSet, CellStyle, CellValue, ColumnFilterRule, DataValidation, Sheet, TableSpec,
+            ValidationKind,
+        };
+        use anvilgrid_formula::FormulaEngine;
+        use egui::{Event, Modifiers, Pos2};
+
+        assert_eq!(updater::CURRENT_VERSION, "9.2.1");
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        theme::apply_excel_theme(&ctx, state.theme_mode);
+
+        // === FIX 1: Volatile INDIRECT/OFFSET Two-Pass Evaluation Order ===
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut state.wb.string_pool); // A1 = 10
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 1, "=A1*2"); // B1 = 20
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 2, "=INDIRECT(\"B1\")+5"); // C1 = 25
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 3, "=C1*10"); // D1 = 250 (transitive dep of volatile)
+        assert_eq!(state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool), CellValue::Int(25));
+        assert_eq!(state.wb.sheets[0].get_cell(0, 3, &state.wb.string_pool), CellValue::Int(250));
+        // Update A1 -> 20: B1 must evaluate FIRST (=40), then INDIRECT C1 (=45), then D1 (=450)!
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(20), &mut state.wb.string_pool);
+        FormulaEngine::recalculate_from(&mut state.wb, 0, 0, 0);
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 1, &state.wb.string_pool),
+            CellValue::Int(40)
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool),
+            CellValue::Int(45),
+            "Volatile INDIRECT('B1')+5 must evaluate AFTER B1=A1*2!"
+        );
+        assert_eq!(
+            state.wb.sheets[0].get_cell(0, 3, &state.wb.string_pool),
+            CellValue::Int(450),
+            "Transitive dependent of volatile formula must evaluate after INDIRECT!"
+        );
+        // Also verify full recalculate_all determinism
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(30), &mut state.wb.string_pool);
+        FormulaEngine::recalculate_all(&mut state.wb);
+        assert_eq!(state.wb.sheets[0].get_cell(0, 2, &state.wb.string_pool), CellValue::Int(65));
+
+        // === FIX 2: Dynamic Array Spill Cleanup on Row Insert, Sort & Undo ===
+        state.reset_to_new_workbook();
+        state.selection.set_single(0, 0);
+        state.editing = true;
+        state.edit_buffer = "=SEQUENCE(3)".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(1));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(2));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool), CellValue::Int(3));
+        // Insert row inside spill region (row 1): must clear spills first -> NO false #SPILL!
+        state.insert_rows_at(1, 1);
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(1));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(2));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool), CellValue::Int(3));
+        // Undo row insert -> still cleanly 1, 2, 3 with NO #SPILL!
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Int(1));
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Int(2));
+        assert_eq!(state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool), CellValue::Int(3));
+        // Undo creating the ONLY spill formula -> spilled cells A2 & A3 must be cleanly cleared!
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[0].get_cell(0, 0, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(1, 0, &state.wb.string_pool), CellValue::Empty);
+        assert_eq!(state.wb.sheets[0].get_cell(2, 0, &state.wb.string_pool), CellValue::Empty);
+        assert!(state.wb.sheets[0].spill_ranges.is_empty());
+
+        // === FIX 3: XLSX Table AutoFilter Round-Trip ===
+        state.reset_to_new_workbook();
+        let sh = &mut state.wb.sheets[0];
+        sh.set_cell_raw(0, 1, CellValue::Text("Sehir".into()), &mut state.wb.string_pool);
+        sh.set_cell_raw(0, 2, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+        sh.set_cell_raw(1, 1, CellValue::Text("Ankara".into()), &mut state.wb.string_pool);
+        sh.set_cell_raw(1, 2, CellValue::Int(100), &mut state.wb.string_pool);
+        sh.set_cell_raw(2, 1, CellValue::Text("Izmir".into()), &mut state.wb.string_pool);
+        sh.set_cell_raw(2, 2, CellValue::Int(200), &mut state.wb.string_pool);
+        sh.set_cell_raw(3, 1, CellValue::Text("Ankara".into()), &mut state.wb.string_pool);
+        sh.set_cell_raw(3, 2, CellValue::Int(300), &mut state.wb.string_pool);
+        sh.tables.push(TableSpec {
+            name: "SatisTablo".to_string(),
+            r0: 0,
+            c0: 1,
+            r1: 3,
+            c1: 2,
+            style_name: "TableStyleMedium2".to_string(),
+            has_filter: true,
+        });
+        let mut allowed = AHashSet::new();
+        allowed.insert("Ankara".to_string());
+        state.wb.set_column_filter(
+            0,
+            1,
+            Some(ColumnFilterRule {
+                allowed_values: Some(allowed),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        // Also add an out-of-table rule on col 5 (> tbl.c1=2) to verify max_col skips it
+        let mut extra_allowed = AHashSet::new();
+        extra_allowed.insert("X".to_string());
+        state.wb.sheets[0].filter.rules.insert(
+            5,
+            ColumnFilterRule {
+                allowed_values: Some(extra_allowed),
+                include_blanks: false,
+                condition: None,
+            },
+        );
+        let tmp_xlsx = std::env::temp_dir().join("anvilgrid_v921_table_af_test.xlsx");
+        anvilgrid_io::xlsx_writer::write_xlsx(&state.wb, &tmp_xlsx).expect("write_xlsx failed");
+        let reloaded = anvilgrid_io::xlsx_reader::read_xlsx(&tmp_xlsx).expect("read_xlsx failed");
+        let _ = std::fs::remove_file(&tmp_xlsx);
+        let rsh = &reloaded.sheets[0];
+        assert!(rsh.filter.enabled, "Table filter must stay enabled after reopen");
+        assert!(
+            rsh.filter.rules.contains_key(&1),
+            "Table column B (idx 1) filter rule must survive round-trip!"
+        );
+        assert!(
+            !rsh.filter.rules.contains_key(&5),
+            "Out-of-table col_idx > tbl.c1 must be skipped in table autoFilter!"
+        );
+        assert!(
+            !rsh.hidden_rows.contains(&2),
+            "Filter-hidden row 2 (Izmir) must NOT be trapped in manual hidden_rows!"
+        );
+
+        // === FIX 4 & 5: Cross-Sheet Cut & Paste, 3D Span Protection, Active Filter Copy/Move ===
+        state.reset_to_new_workbook();
+        state.wb.sheets[0] = Sheet::new("Sayfa1");
+        state.wb.sheets.push(Sheet::new("Sayfa2"));
+        state.wb.sheets.push(Sheet::new("Sayfa3"));
+        for s in 0..3 {
+            state.wb.sheets[s].ensure_dimensions(20, 8);
+        }
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(10), &mut state.wb.string_pool); // Sayfa1!B2 = 10
+        state.wb.sheets[1].set_cell_raw(1, 1, CellValue::Int(20), &mut state.wb.string_pool); // Sayfa2!B2 = 20
+        state.wb.sheets[2].set_cell_raw(1, 1, CellValue::Int(30), &mut state.wb.string_pool); // Sayfa3!B2 = 30
+        FormulaEngine::set_formula_cell(&mut state.wb, 2, 0, 0, "=SUM(Sayfa1:Sayfa3!B2)"); // 3D span
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 2, "=B2*3"); // Sayfa1!C2 = 30
+        let bold_sid = state.wb.style_table.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        state.wb.sheets[0].set_style_id(1, 2, bold_sid);
+        // Put validation on Sayfa2!D5 that rejects numbers outside [1..5]
+        state.wb.sheets[1].validations.push(DataValidation {
+            r0: 4,
+            c0: 3,
+            r1: 4,
+            c1: 3,
+            kind: ValidationKind::NumberRange { min: 1.0, max: 5.0 },
+        });
+        // Put plain value 999 in Sayfa1!D2 and cut it -> paste onto Sayfa2!D5 (rejected by validation!)
+        state.wb.sheets[0].set_cell_raw(1, 3, CellValue::Int(999), &mut state.wb.string_pool);
+        state.wb.active_sheet = 0;
+        state.selection.set_single(1, 3);
+        state.cut_selection_to_clipboard();
+        assert!(state.cut_source_range.is_some());
+        state.wb.active_sheet = 1;
+        state.selection.set_single(4, 3);
+        state.paste_from_clipboard();
+        assert!(
+            state.cut_source_range.is_some(),
+            "cut_source_range must NOT be cleared when Data Validation rejects paste!"
+        );
+        assert_eq!(state.wb.sheets[0].get_cell(1, 3, &state.wb.string_pool), CellValue::Int(999));
+        // Now cut Sayfa1!C2 (=B2*3) and paste onto Sayfa2!E5: formula must qualify as =Sayfa1!B2*3, source style cleared!
+        state.wb.active_sheet = 0;
+        state.selection.set_single(1, 2);
+        state.cut_selection_to_clipboard();
+        assert!(state.cut_source_range.is_some());
+        state.wb.active_sheet = 1;
+        state.selection.set_single(4, 4);
+        state.paste_from_clipboard();
+        assert!(state.cut_source_range.is_none());
+        assert!(
+            matches!(
+                state.wb.sheets[1].formulas.get(&(4, 4)).map(|s| s.as_str()),
+                Some("=Sayfa1!B2*3") | Some("='Sayfa1'!B2*3")
+            ),
+            "Cross-sheet cut formula should qualify to Sayfa1!B2*3, got {:?}",
+            state.wb.sheets[1].formulas.get(&(4, 4))
+        );
+        assert_eq!(state.wb.sheets[1].get_cell(4, 4, &state.wb.string_pool), CellValue::Int(30));
+        assert_eq!(state.wb.sheets[0].get_style_id(1, 2), 0, "Source cell style must be cleared on cross-sheet cut!");
+        // Move Sayfa1!B2 -> Sayfa1!B5: 3D span =SUM(Sayfa1:Sayfa3!B2) MUST NOT be rewritten!
+        state.wb.active_sheet = 0;
+        state.move_cell_block((1, 1, 1, 1), 4, 1);
+        assert_eq!(
+            state.wb.sheets[2].formulas.get(&(0, 0)).map(|s| s.as_str()),
+            Some("=SUM(Sayfa1:Sayfa3!B2)"),
+            "3D sheet span must never be destroyed by moving a cell!"
+        );
+
+        // Active Filter G06: per-row copy/paste offsets & exact-cell move mapping
+        state.reset_to_new_workbook();
+        {
+            let sh = &mut state.wb.sheets[0];
+            sh.set_cell_raw(0, 0, CellValue::Text("Tag".into()), &mut state.wb.string_pool);
+            sh.set_cell_raw(0, 1, CellValue::Text("Val".into()), &mut state.wb.string_pool);
+            for r in 1..=4 {
+                let tag = if r == 2 || r == 3 { "HIDE" } else { "KEEP" };
+                sh.set_cell_raw(r, 0, CellValue::Text(tag.into()), &mut state.wb.string_pool);
+                sh.set_cell_raw(r, 1, CellValue::Int((r * 10) as i64), &mut state.wb.string_pool);
+            }
+        }
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 2, "=B2*2"); // phys 1 -> 20
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 4, 2, "=B5*2"); // phys 4 -> 80
+        FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 0, "=B3"); // references HIDDEN phys row 2 (B3=20)
+        let mut keep_set = AHashSet::new();
+        keep_set.insert("KEEP".to_string());
+        state.wb.set_column_filter(
+            0,
+            0,
+            Some(ColumnFilterRule {
+                allowed_values: Some(keep_set),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        // Visible rows are phys [0, 1, 4]. Copy visual rows 1..=2, col 2 (phys 1 and 4) to col 3 visual rows 1..=2!
+        state.selection.anchor = state::CellCoord { row: 1, col: 2 };
+        state.selection.focus = state::CellCoord { row: 2, col: 2 };
+        state.copy_selection_to_clipboard();
+        state.selection.set_single(1, 3);
+        state.paste_from_clipboard();
+        // phys 1 col 3 should have =C2*2, phys 4 col 3 should have =C5*2 (NOT =C3*2!)
+        assert_eq!(state.wb.sheets[0].formulas.get(&(1, 3)).map(|s| s.as_str()), Some("=C2*2"));
+        assert_eq!(state.wb.sheets[0].formulas.get(&(4, 3)).map(|s| s.as_str()), Some("=C5*2"));
+        // Move visual rows 1..=2, col 1 (phys 1 & phys 4 ONLY) to col 4: formula =B3 (hidden phys row 2) MUST NOT change!
+        state.move_cell_block((1, 2, 1, 1), 1, 4);
+        assert_eq!(
+            state.wb.sheets[0].formulas.get(&(6, 0)).map(|s| s.as_str()),
+            Some("=B3"),
+            "Formula referencing untouched hidden row must NOT be redirected on filtered move!"
+        );
+
+        // === FIX 6: Undo/Redo Integrity (DeleteCol filter.rules, defined_names) ===
+        state.reset_to_new_workbook();
+        state.wb.set_defined_name("VERGI", "Sayfa1!$B$2:$B$5");
+        state.insert_rows_at(1, 1);
+        assert_eq!(state.wb.defined_names.get("VERGI").map(|s| s.as_str()), Some("Sayfa1!$B$3:$B$6"));
+        assert!(state.perform_undo());
+        assert_eq!(
+            state.wb.defined_names.get("VERGI").map(|s| s.as_str()),
+            Some("Sayfa1!$B$2:$B$5"),
+            "defined_names must restore on Undo even when sheet has zero formulas!"
+        );
+        assert!(state.perform_redo());
+        assert_eq!(
+            state.wb.defined_names.get("VERGI").map(|s| s.as_str()),
+            Some("Sayfa1!$B$3:$B$6")
+        );
+
+        // === FIX 7: COUNTIF / SUMIF Criteria & Error Propagation ===
+        state.reset_to_new_workbook();
+        {
+            let sh = &mut state.wb.sheets[0];
+            sh.set_cell_raw(0, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+            sh.set_cell_raw(1, 0, CellValue::Bool(true), &mut state.wb.string_pool);
+            sh.set_cell_raw(2, 0, CellValue::Error("#DIV/0!".into()), &mut state.wb.string_pool);
+            sh.set_cell_raw(3, 0, CellValue::Int(50), &mut state.wb.string_pool);
+            sh.set_cell_raw(4, 0, CellValue::Empty, &mut state.wb.string_pool);
+            sh.set_cell_raw(0, 1, CellValue::Int(100), &mut state.wb.string_pool);
+            sh.set_cell_raw(1, 1, CellValue::Int(200), &mut state.wb.string_pool);
+            sh.set_cell_raw(2, 1, CellValue::Int(300), &mut state.wb.string_pool);
+            sh.set_cell_raw(3, 1, CellValue::Int(400), &mut state.wb.string_pool);
+            sh.set_cell_raw(4, 1, CellValue::Int(500), &mut state.wb.string_pool);
+        }
+        // "istanbul*" must match "İstanbul" (Turkish lower_tr_str)
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 0, 2, "=COUNTIF(A1:A5,\"istanbul*\")"),
+            CellValue::Int(1)
+        );
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 1, 2, "=SUMIF(A1:A5,\"istanbul*\",B1:B5)"),
+            CellValue::Int(100)
+        );
+        // Val::Bool(true) must NOT match ">0" (only A4=50 matches)
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 2, 2, "=COUNTIF(A1:A5,\">0\")"),
+            CellValue::Int(1)
+        );
+        // Val::Error must NOT match "" (only A5=Empty matches) or "*" (only A1="İstanbul" matches)
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 3, 2, "=COUNTIF(A1:A5,\"\")"),
+            CellValue::Int(1)
+        );
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 4, 2, "=COUNTIF(A1:A5,\"*\")"),
+            CellValue::Int(1)
+        );
+        // Error propagation from bad sheet ref in SUMIFS / COUNTIFS
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 5, 2, "=COUNTIFS(OlmayanSayfa!A1:A5,\">0\")"),
+            CellValue::Error("#REF!".into())
+        );
+
+        // === FIX 11: Formula Edge Cases (DB hang cap, ROUND overflow, INDIRECT 2nd arg) ===
+        let t_db = std::time::Instant::now();
+        let db_res = FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 2, "=DB(1000,100,1000000000,1000000000)");
+        assert!(t_db.elapsed().as_millis() < 50, "DB with huge life must not hang!");
+        assert_eq!(db_res, CellValue::Error("#NUM!".into()));
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 7, 2, "=ROUND(1.5e308,-308)"),
+            CellValue::Error("#NUM!".into())
+        );
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 8, 2, "=INDIRECT(\"A1\",FALSE)"),
+            CellValue::Error("#REF!".into())
+        );
+        assert_eq!(
+            FormulaEngine::set_formula_cell(&mut state.wb, 0, 9, 2, "=DB(1000,100,5,1,1/0)"),
+            CellValue::Error("#DIV/0!".into())
+        );
+
+        // === FIX 10 & BorderMenu x=305: F5/Ctrl+G Focus Name Box, Enter doesn't double-advance ===
+        state.reset_to_new_workbook();
+        state.selection.set_single(0, 0);
+        state.sync_formula_bar_from_selection();
+        run_frame(&ctx, &mut state, vec![]);
+        // Press F5 -> Name Box must gain focus
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(&ctx, &mut state, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("excel_name_box_input"))),
+            "F5 must focus Name Box TextEdit (excel_name_box_input)!"
+        );
+        // Type C5 and press Enter -> selection must land on C5 (row 4, col 2), NOT double-advance to C6 (row 5)!
+        state.name_box_buffer = "C5".to_string();
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            (state.selection.anchor.row, state.selection.anchor.col),
+            (4, 2),
+            "Enter in Name Box must navigate to C5 without leaking Enter to grid!"
+        );
+        // Verify BorderMenu still opens at x=305
+        state.active_ribbon_popup = None;
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(Pos2::new(305.0, 88.0)),
+                Event::PointerButton {
+                    pos: Pos2::new(305.0, 88.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: Pos2::new(305.0, 88.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(state::RibbonPopup::BorderMenu(_))),
+            "BorderMenu MUST stay at x=305!"
+        );
     }
 }

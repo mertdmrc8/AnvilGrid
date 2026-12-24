@@ -785,13 +785,15 @@ pub fn rewrite_formulas_on_sheet_rename(
 }
 
 /// Sayfa-duyarlı yapısal formül yeniden yazıcısı: `owner_sheet_idx` sayfasındaki `formula` içindeki
-/// `target_sheet_idx` sayfasına işaret eden (aynı sayfa VEYA çapraz sayfa VEYA 3B aralıklı)
+/// `target_sheet_idx` sayfasına işaret eden (aynı sayfa VEYA çapraz sayfa VEYA isteğe bağlı 3B aralıklı)
 /// tüm hücre ve aralık başvurularını günceller.
+/// `skip_3d_spans = true` ise `Sayfa1:Sayfa3!B2` gibi 3B sayfa aralıklarına dokunmaz.
 fn rewrite_refs_targeting_sheet<FCell, FRange>(
     formula: &str,
     owner_sheet_idx: usize,
     target_sheet_idx: usize,
     sheet_names: &[String],
+    skip_3d_spans: bool,
     mut map_cell: FCell,
     mut map_range: FRange,
 ) -> String
@@ -839,7 +841,9 @@ where
         if let Some((raw_prefix, s1, s2_opt, pref_len)) = try_parse_sheet_prefix_at(&chars, i) {
             let ref_start = i + pref_len;
             let matches_target = if let Some(s2) = s2_opt.as_deref() {
-                if let (Some(i1), Some(i2)) = (find_sheet(&s1), find_sheet(s2)) {
+                if skip_3d_spans {
+                    false
+                } else if let (Some(i1), Some(i2)) = (find_sheet(&s1), find_sheet(s2)) {
                     target_sheet_idx >= i1.min(i2) && target_sheet_idx <= i1.max(i2)
                 } else {
                     false
@@ -1004,6 +1008,7 @@ pub fn rewrite_workbook_formulas_on_rows_inserted(
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
+                false,
                 |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, c, ar, shift_r(r))),
                 |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
                     prepend_prefix(
@@ -1026,6 +1031,7 @@ pub fn rewrite_workbook_formulas_on_rows_inserted(
             usize::MAX,
             target_sheet_idx,
             &sheet_names,
+            false,
             |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, c, ar, shift_r(r))),
             |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
                 prepend_prefix(
@@ -1108,6 +1114,7 @@ pub fn rewrite_workbook_formulas_on_rows_deleted(
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
+                false,
                 map_cell_fn,
                 map_range_fn,
             );
@@ -1121,6 +1128,7 @@ pub fn rewrite_workbook_formulas_on_rows_deleted(
             usize::MAX,
             target_sheet_idx,
             &sheet_names,
+            false,
             map_cell_fn,
             map_range_fn,
         );
@@ -1153,6 +1161,7 @@ pub fn rewrite_workbook_formulas_on_cols_inserted(
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
+                false,
                 |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, shift_c(c), ar, r)),
                 |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
                     prepend_prefix(
@@ -1175,6 +1184,7 @@ pub fn rewrite_workbook_formulas_on_cols_inserted(
             usize::MAX,
             target_sheet_idx,
             &sheet_names,
+            false,
             |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, shift_c(c), ar, r)),
             |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
                 prepend_prefix(
@@ -1252,6 +1262,7 @@ pub fn rewrite_workbook_formulas_on_cols_deleted(
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
+                false,
                 map_cell_fn,
                 map_range_fn,
             );
@@ -1265,6 +1276,7 @@ pub fn rewrite_workbook_formulas_on_cols_deleted(
             usize::MAX,
             target_sheet_idx,
             &sheet_names,
+            false,
             map_cell_fn,
             map_range_fn,
         );
@@ -1310,6 +1322,7 @@ pub fn redirect_formulas_on_move(
                 owner_idx,
                 src_sheet,
                 &sheet_names,
+                true,
                 |pref, ac, c, ar, r| {
                     if in_src(r, c) {
                         let nr = (r as isize + dr) as usize;
@@ -1372,6 +1385,7 @@ pub fn redirect_formulas_on_move(
             usize::MAX,
             src_sheet,
             &sheet_names,
+            true,
             |pref, ac, c, ar, r| {
                 if in_src(r, c) {
                     let nr = (r as isize + dr) as usize;
@@ -1389,6 +1403,184 @@ pub fn redirect_formulas_on_move(
                     let nc1 = (c1 as isize + dc) as usize;
                     let nr2 = (r2 as isize + dr) as usize;
                     let nc2 = (c2 as isize + dc) as usize;
+                    format!(
+                        "{}{}:{}",
+                        dst_prefix,
+                        fmt_ref(ac1, nc1, ar1, nr1),
+                        fmt_ref(ac2, nc2, ar2, nr2)
+                    )
+                } else {
+                    prepend_prefix(
+                        pref,
+                        format!(
+                            "{}:{}",
+                            fmt_ref(ac1, c1, ar1, r1),
+                            fmt_ref(ac2, c2, ar2, r2)
+                        ),
+                    )
+                }
+            },
+        );
+        *val = if had_eq {
+            rewritten
+        } else {
+            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
+        };
+    }
+    wb.bump_formula_version();
+}
+
+/// Çapraz sayfa Kes & Yapıştır (Cut & Paste) sırasında taşınan formüldeki sayfa öneksiz (yerel)
+/// başvurulara kaynak sayfanın adını ekler (`=A1*2` → `=Sayfa1!A1*2`), mevcut sayfa öneklerine dokunmaz.
+pub fn qualify_unqualified_refs_for_sheet(formula: &str, sheet_name: &str) -> String {
+    if !formula.starts_with('=') || sheet_name.is_empty() {
+        return formula.to_string();
+    }
+    let src_prefix = format!("{}!", format_sheet_prefix(sheet_name));
+    let names = [sheet_name.to_string()];
+    rewrite_refs_targeting_sheet(
+        formula,
+        0,
+        0,
+        &names,
+        true,
+        |pref, ac, c, ar, r| {
+            let body = fmt_ref(ac, c, ar, r);
+            if let Some(p) = pref {
+                format!("{}{}", p, body)
+            } else {
+                format!("{}{}", src_prefix, body)
+            }
+        },
+        |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
+            let body = format!(
+                "{}:{}",
+                fmt_ref(ac1, c1, ar1, r1),
+                fmt_ref(ac2, c2, ar2, r2)
+            );
+            if let Some(p) = pref {
+                format!("{}{}", p, body)
+            } else {
+                format!("{}{}", src_prefix, body)
+            }
+        },
+    )
+}
+
+/// G06 / G10: Kes & Yapıştır (özellikle aktif filtre altında kesintili fiziksel satırlar için)
+/// tam birebir taşınan fiziksel hücre eşlemesine (`(src_r, src_c) -> (dst_r, dst_c)`) göre
+/// bağımlı formülleri ve tanımlı adları yönlendirir; dokunulmayan gizli satırlara ve 3B sayfa
+/// aralıklarına (`Sayfa1:Sayfa3!B2`) asla dokunmaz.
+pub fn redirect_formulas_on_cell_map(
+    wb: &mut anvilgrid_core::Workbook,
+    src_sheet: usize,
+    dst_sheet: usize,
+    moved_pairs: &[((usize, usize), (usize, usize))],
+) {
+    if moved_pairs.is_empty()
+        || src_sheet >= wb.sheets.len()
+        || dst_sheet >= wb.sheets.len()
+    {
+        return;
+    }
+    if src_sheet == dst_sheet && moved_pairs.iter().all(|(s, d)| s == d) {
+        return;
+    }
+    let map: ahash::AHashMap<(usize, usize), (usize, usize)> =
+        moved_pairs.iter().copied().collect();
+    let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let dst_prefix = format!("{}!", format_sheet_prefix(&sheet_names[dst_sheet]));
+
+    let map_range_uniform = |r1: usize, c1: usize, r2: usize, c2: usize| -> Option<((usize, usize), (usize, usize))> {
+        let (rlo, rhi) = (r1.min(r2), r1.max(r2));
+        let (clo, chi) = (c1.min(c2), c1.max(c2));
+        let area = (rhi - rlo + 1).saturating_mul(chi - clo + 1);
+        if area > map.len() {
+            return None;
+        }
+        let &(nr1, nc1) = map.get(&(r1, c1))?;
+        let &(nr2, nc2) = map.get(&(r2, c2))?;
+        let dr = nr1 as isize - r1 as isize;
+        let dc = nc1 as isize - c1 as isize;
+        for rr in rlo..=rhi {
+            for cc in clo..=chi {
+                let &(tr, tc) = map.get(&(rr, cc))?;
+                if tr as isize != rr as isize + dr || tc as isize != cc as isize + dc {
+                    return None;
+                }
+            }
+        }
+        Some(((nr1, nc1), (nr2, nc2)))
+    };
+
+    for (owner_idx, sheet) in wb.sheets.iter_mut().enumerate() {
+        for f in sheet.formulas.values_mut() {
+            *f = rewrite_refs_targeting_sheet(
+                f,
+                owner_idx,
+                src_sheet,
+                &sheet_names,
+                true,
+                |pref, ac, c, ar, r| {
+                    if let Some(&(nr, nc)) = map.get(&(r, c)) {
+                        let body = fmt_ref(ac, nc, ar, nr);
+                        if owner_idx == dst_sheet && (pref.is_none() || src_sheet != dst_sheet) {
+                            body
+                        } else if owner_idx != dst_sheet {
+                            format!("{}{}", dst_prefix, body)
+                        } else {
+                            prepend_prefix(pref, body)
+                        }
+                    } else {
+                        prepend_prefix(pref, fmt_ref(ac, c, ar, r))
+                    }
+                },
+                |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
+                    if let Some(((nr1, nc1), (nr2, nc2))) = map_range_uniform(r1, c1, r2, c2) {
+                        let body = format!(
+                            "{}:{}",
+                            fmt_ref(ac1, nc1, ar1, nr1),
+                            fmt_ref(ac2, nc2, ar2, nr2)
+                        );
+                        if owner_idx == dst_sheet && (pref.is_none() || src_sheet != dst_sheet) {
+                            body
+                        } else if owner_idx != dst_sheet {
+                            format!("{}{}", dst_prefix, body)
+                        } else {
+                            prepend_prefix(pref, body)
+                        }
+                    } else {
+                        prepend_prefix(
+                            pref,
+                            format!(
+                                "{}:{}",
+                                fmt_ref(ac1, c1, ar1, r1),
+                                fmt_ref(ac2, c2, ar2, r2)
+                            ),
+                        )
+                    }
+                },
+            );
+        }
+    }
+    for val in wb.defined_names.values_mut() {
+        let had_eq = val.trim_start().starts_with('=');
+        let temp = if had_eq { val.clone() } else { format!("={}", val) };
+        let rewritten = rewrite_refs_targeting_sheet(
+            &temp,
+            usize::MAX,
+            src_sheet,
+            &sheet_names,
+            true,
+            |pref, ac, c, ar, r| {
+                if let Some(&(nr, nc)) = map.get(&(r, c)) {
+                    format!("{}{}", dst_prefix, fmt_ref(ac, nc, ar, nr))
+                } else {
+                    prepend_prefix(pref, fmt_ref(ac, c, ar, r))
+                }
+            },
+            |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
+                if let Some(((nr1, nc1), (nr2, nc2))) = map_range_uniform(r1, c1, r2, c2) {
                     format!(
                         "{}{}:{}",
                         dst_prefix,

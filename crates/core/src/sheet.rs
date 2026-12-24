@@ -435,6 +435,30 @@ impl Sheet {
         }
     }
 
+    /// Sayfadaki tüm aktif dinamik dizi taşma (spill) hücrelerini temizler.
+    /// Yapısal satır/sütun ekleme-silme ve sıralama öncesinde çağrılarak bayat taşmış değerlerin
+    /// kaydırılıp sahte `#SPILL!` hatası üretmesini engeller.
+    pub fn clear_all_spills(&mut self) {
+        if self.spill_ranges.is_empty() && self.spill_sources.is_empty() {
+            return;
+        }
+        let mut dummy_pool = StringPool::new();
+        let anchors: Vec<(u32, u32)> = self.spill_ranges.keys().copied().collect();
+        for (ar, ac) in anchors {
+            self.clear_spill_for_anchor(ar as usize, ac as usize, &mut dummy_pool);
+        }
+        if !self.spill_sources.is_empty() {
+            let leftover: Vec<(u32, u32)> = self.spill_sources.drain().map(|(k, _)| k).collect();
+            for (r, c) in leftover {
+                let ru = r as usize;
+                let cu = c as usize;
+                if cu < self.columns.len() && ru < self.row_count {
+                    self.columns[cu].set_cell(ru, CellValue::Empty, &mut dummy_pool);
+                }
+            }
+        }
+    }
+
     /// Belirtilen hücrenin aktif sayfa koruması nedeniyle kilitli olup olmadığını döndürür.
     pub fn is_cell_locked(&self, phys_row: usize, col: usize) -> bool {
         if !self.protected {
@@ -712,6 +736,7 @@ impl Sheet {
         if start_row >= self.row_count {
             return;
         }
+        self.clear_all_spills();
 
         let mut perm: Vec<u32> = (0..self.row_count as u32).collect();
         let target_col = &self.columns[col];
@@ -743,6 +768,7 @@ impl Sheet {
     /// Sıralama sonrası (`perm[new_r] = old_r`) formüllerin göreceli satır başvurularını yeni
     /// konumlarına göre kaydırır ve satır yüksekliği / gizli satır / yorum / köprü metaverilerini taşır.
     pub fn remap_row_metadata_on_sort(&mut self, perm: &[u32]) {
+        self.clear_all_spills();
         if self.formulas.is_empty()
             && self.row_heights.is_empty()
             && self.hidden_rows.is_empty()
@@ -808,6 +834,7 @@ impl Sheet {
     /// Core in-place deletion by `keep` mask (`keep.get(r) == false` rows are deleted).
     /// Returns number of deleted rows.
     pub fn compact_by_keep_mask(&mut self, keep: &BitMask) -> usize {
+        self.clear_all_spills();
         let old_count = self.row_count;
         let new_count = keep.count_ones();
         let deleted = old_count.saturating_sub(new_count);
@@ -865,6 +892,7 @@ impl Sheet {
     }
 
     pub fn insert_empty_row(&mut self, at_row: usize) {
+        self.clear_all_spills();
         let pos = at_row.min(self.row_count);
         for col in &mut self.columns {
             col.insert_empty_row(pos);
@@ -884,6 +912,7 @@ impl Sheet {
 
     /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül/meta verileri sağa kaydırır).
     pub fn insert_empty_col(&mut self, at_col: usize) {
+        self.clear_all_spills();
         let pos = at_col.min(self.columns.len());
         self.columns.insert(pos, ColumnData::new_empty(self.row_count));
         self.styles.insert(pos, RleStyleColumn::new());
@@ -952,6 +981,7 @@ impl Sheet {
         if self.columns.len() <= 1 || col >= self.columns.len() {
             return false;
         }
+        self.clear_all_spills();
         self.columns.remove(col);
         if col < self.styles.len() {
             self.styles.remove(col);
@@ -1717,6 +1747,7 @@ impl Workbook {
             .collect();
 
         let sheet = &mut self.sheets[sheet_idx];
+        sheet.clear_all_spills();
         let pool = &self.string_pool;
 
         // Metin sütun anahtarları için `StringPool` küçük harf sıralama derecesini tek seferde
@@ -1887,6 +1918,7 @@ impl Workbook {
             return 0;
         }
         deleted_sorted.sort_unstable();
+        self.sheets[sheet_idx].clear_all_spills();
 
         let prev_formulas: Vec<((u32, u32), String)> = if record_undo
             && !self.sheets[sheet_idx].formulas.is_empty()
@@ -2146,15 +2178,17 @@ impl Workbook {
         extra_cols
     }
 
-    /// Tamamen boş satırları yerinde sıkıştırarak siler (Undo destekli).
-    pub fn delete_empty_rows(&mut self, sheet_idx: usize) -> usize {
+    /// Tamamen boş satırları yerinde sıkıştırarak siler (Undo destekli) ve silinen fiziksel satır indekslerini döndürür.
+    pub fn delete_empty_rows_detailed(&mut self, sheet_idx: usize) -> Vec<u32> {
         let sheet = &self.sheets[sheet_idx];
         let col_count = sheet.col_count();
         let mut empty_rows = Vec::new();
         for r in 0..sheet.row_count {
             let mut all_empty = true;
             for c in 0..col_count {
-                if !sheet.columns[c].is_cell_empty(r) {
+                if !sheet.columns[c].is_cell_empty(r)
+                    || sheet.formulas.contains_key(&(r as u32, c as u32))
+                {
                     all_empty = false;
                     break;
                 }
@@ -2163,7 +2197,18 @@ impl Workbook {
                 empty_rows.push(r as u32);
             }
         }
-        self.delete_rows_by_indices(sheet_idx, &empty_rows, true)
+        let deleted = self.delete_rows_by_indices(sheet_idx, &empty_rows, true);
+        if deleted > 0 {
+            empty_rows.sort_unstable();
+            empty_rows
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Tamamen boş satırları yerinde sıkıştırarak siler (Undo destekli).
+    pub fn delete_empty_rows(&mut self, sheet_idx: usize) -> usize {
+        self.delete_empty_rows_detailed(sheet_idx).len()
     }
 
     /// Seçili sütun(lar)daki metinlerin baş/son ve fazla iç boşluklarını temizler (Excel KIRP / TRIM).
@@ -2359,10 +2404,10 @@ impl Workbook {
                 }
                 if !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(prev_all_formulas);
-                    self.defined_names = prev_defined_names.clone();
                 } else if !prev_formulas.is_empty() {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
                 }
+                self.defined_names = prev_defined_names.clone();
             }
             UndoAction::InsertRow {
                 sheet_idx,
@@ -2380,10 +2425,10 @@ impl Workbook {
                 self.delete_rows_by_indices(s, &rows, false);
                 if !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(prev_all_formulas);
-                    self.defined_names = prev_defined_names.clone();
                 } else if !prev_formulas.is_empty() {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
                 }
+                self.defined_names = prev_defined_names.clone();
             }
             UndoAction::InsertCol {
                 sheet_idx,
@@ -2417,11 +2462,13 @@ impl Workbook {
                 prev_validations,
                 prev_cond_formats,
                 prev_merged_ranges,
+                prev_filter_rules,
                 prev_all_formulas,
                 prev_defined_names,
                 ..
             } => {
                 let s = *sheet_idx;
+                self.sheets[s].clear_all_spills();
                 let pos = (*at_col).min(self.sheets[s].columns.len());
                 self.sheets[s].columns.insert(pos, col_data.clone());
                 self.sheets[s].styles.insert(pos, col_styles.clone());
@@ -2440,6 +2487,7 @@ impl Workbook {
                 self.sheets[s].validations = prev_validations.clone();
                 self.sheets[s].cond_formats = prev_cond_formats.clone();
                 self.sheets[s].merged_ranges = prev_merged_ranges.clone();
+                self.sheets[s].filter.rules = prev_filter_rules.iter().cloned().collect();
                 self.restore_all_formulas(prev_all_formulas);
                 self.defined_names = prev_defined_names.clone();
                 self.sheets[s].finalize_dimensions();
@@ -2497,6 +2545,7 @@ impl Workbook {
                         }
                     }
                     let sh = &mut self.sheets[s];
+                    sh.clear_all_spills();
                     for c in &mut sh.columns {
                         if c.len() < sh.row_count {
                             c.resize_empty(sh.row_count);
@@ -2594,6 +2643,7 @@ impl Workbook {
                 sheet_idx,
                 deleted_indices,
                 after_formulas,
+                prev_all_formulas,
                 after_all_formulas,
                 after_defined_names,
                 ..
@@ -2601,18 +2651,19 @@ impl Workbook {
                 let s = *sheet_idx;
                 let idxs = deleted_indices.clone();
                 self.delete_rows_by_indices(s, &idxs, false);
-                if !after_all_formulas.is_empty() {
+                if !after_all_formulas.is_empty() || !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(after_all_formulas);
-                    self.defined_names = after_defined_names.clone();
                 } else if !after_formulas.is_empty() || !self.sheets[s].formulas.is_empty() {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
                 }
+                self.defined_names = after_defined_names.clone();
             }
             UndoAction::InsertRow {
                 sheet_idx,
                 at_row,
                 count,
                 after_formulas,
+                prev_all_formulas,
                 after_all_formulas,
                 after_defined_names,
                 ..
@@ -2621,11 +2672,14 @@ impl Workbook {
                 for _ in 0..(*count).max(1) {
                     self.sheets[s].insert_empty_row(*at_row);
                 }
-                if !after_all_formulas.is_empty() {
+                if !after_all_formulas.is_empty() || !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(after_all_formulas);
-                    self.defined_names = after_defined_names.clone();
                 } else if !after_formulas.is_empty() {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
+                }
+                self.defined_names = after_defined_names.clone();
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
                 }
             }
             UndoAction::InsertCol {
@@ -2707,6 +2761,7 @@ impl Workbook {
                 let s = *sheet_idx;
                 if perm.len() == self.sheets[s].row_count {
                     let sh = &mut self.sheets[s];
+                    sh.clear_all_spills();
                     for c in &mut sh.columns {
                         if c.len() < sh.row_count {
                             c.resize_empty(sh.row_count);
@@ -2741,6 +2796,7 @@ impl Workbook {
         deleted.sort_unstable_by_key(|d| d.row_index);
 
         let sheet = &mut self.sheets[sheet_idx];
+        sheet.clear_all_spills();
         let restored_total = sheet.row_count + deleted.len();
         let mut final_col_count = sheet.col_count();
 

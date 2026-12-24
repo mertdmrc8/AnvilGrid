@@ -301,7 +301,9 @@ fn draw_general_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bo
             Pos2::new(sw.max.x + 12.0, rect.min.y),
             Pos2::new((rect.max.x - 56.0).max(sw.max.x + 24.0), rect.max.y),
         );
-        ui.painter().with_clip_rect(desc_clip).text(
+        ui.painter()
+            .with_clip_rect(desc_clip.intersect(ui.clip_rect()))
+            .text(
             Pos2::new(sw.max.x + 12.0, rect.min.y + 32.0),
             Align2::LEFT_CENTER,
             mode.desc_tr(),

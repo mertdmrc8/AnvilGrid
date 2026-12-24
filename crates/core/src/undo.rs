@@ -5,6 +5,7 @@ use tempfile::NamedTempFile;
 
 use crate::column::{CellValue, ColumnData, CompactValue};
 use crate::features::{CondFormatRule, DataValidation};
+use crate::filter::ColumnFilterRule;
 use crate::style::{RleStyleColumn, StyleId};
 
 /// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
@@ -236,6 +237,7 @@ pub enum UndoAction {
         prev_validations: Vec<DataValidation>,
         prev_cond_formats: Vec<CondFormatRule>,
         prev_merged_ranges: Vec<(u32, u32, u32, u32)>,
+        prev_filter_rules: Vec<(usize, ColumnFilterRule)>,
         prev_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
@@ -309,6 +311,187 @@ impl UndoAction {
             | Self::SortSheet { sheet_idx, .. } => sheet_idx,
         }
     }
+    fn remap_inner_on_sheet_deleted(&mut self, deleted_idx: usize) {
+        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+            vec.retain_mut(|(si, _)| {
+                if *si == deleted_idx {
+                    false
+                } else {
+                    if *si > deleted_idx {
+                        *si -= 1;
+                    }
+                    true
+                }
+            });
+        };
+        match self {
+            Self::DeleteRows {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertRow {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::DeleteCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            Self::MoveCellsWithFormulas {
+                cell_changes,
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                cell_changes.retain_mut(|c| {
+                    if c.0 == deleted_idx {
+                        false
+                    } else {
+                        if c.0 > deleted_idx {
+                            c.0 -= 1;
+                        }
+                        true
+                    }
+                });
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            _ => {}
+        }
+    }
+
+    fn remap_inner_on_sheet_inserted(&mut self, inserted_idx: usize) {
+        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+            for (si, _) in vec.iter_mut() {
+                if *si >= inserted_idx {
+                    *si += 1;
+                }
+            }
+        };
+        match self {
+            Self::DeleteRows {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertRow {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::DeleteCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            Self::MoveCellsWithFormulas {
+                cell_changes,
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                for c in cell_changes.iter_mut() {
+                    if c.0 >= inserted_idx {
+                        c.0 += 1;
+                    }
+                }
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            _ => {}
+        }
+    }
+
+    fn remap_inner_on_sheet_moved(&mut self, from: usize, to: usize) {
+        let map_idx = |si: usize| -> usize {
+            if si == from {
+                to
+            } else if from < to && si > from && si <= to {
+                si - 1
+            } else if to < from && si >= to && si < from {
+                si + 1
+            } else {
+                si
+            }
+        };
+        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+            for (si, _) in vec.iter_mut() {
+                *si = map_idx(*si);
+            }
+        };
+        match self {
+            Self::DeleteRows {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertRow {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::InsertCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::DeleteCol {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            }
+            | Self::RenameSheet {
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            Self::MoveCellsWithFormulas {
+                cell_changes,
+                prev_all_formulas,
+                after_all_formulas,
+                ..
+            } => {
+                for c in cell_changes.iter_mut() {
+                    c.0 = map_idx(c.0);
+                }
+                remap_all(prev_all_formulas);
+                remap_all(after_all_formulas);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -337,19 +520,43 @@ impl Default for UndoStack {
 impl UndoStack {
     /// Sayfa silindiğinde ilgili sayfanın geri alma kayıtlarını temizler ve sonraki indeksleri kaydırır (çökme önleme!).
     pub fn remap_on_sheet_deleted(&mut self, deleted_idx: usize) {
-        for stack in [&mut self.undo, &mut self.redo] {
-            stack.retain_mut(|a| {
-                let s = a.sheet_idx_mut();
-                if *s == deleted_idx {
-                    false
-                } else {
-                    if *s > deleted_idx {
-                        *s -= 1;
-                    }
-                    true
+        let mut keep_undo = Vec::with_capacity(self.undo.len());
+        let mut keep_undo_revs = Vec::with_capacity(self.undo_revs.len());
+        for (i, mut a) in self.undo.drain(..).enumerate() {
+            let rev = self.undo_revs.get(i).copied();
+            let s = a.sheet_idx_mut();
+            if *s != deleted_idx {
+                if *s > deleted_idx {
+                    *s -= 1;
                 }
-            });
+                a.remap_inner_on_sheet_deleted(deleted_idx);
+                keep_undo.push(a);
+                if let Some(r) = rev {
+                    keep_undo_revs.push(r);
+                }
+            }
         }
+        self.undo = keep_undo;
+        self.undo_revs = keep_undo_revs;
+
+        let mut keep_redo = Vec::with_capacity(self.redo.len());
+        let mut keep_redo_revs = Vec::with_capacity(self.redo_revs.len());
+        for (i, mut a) in self.redo.drain(..).enumerate() {
+            let rev = self.redo_revs.get(i).copied();
+            let s = a.sheet_idx_mut();
+            if *s != deleted_idx {
+                if *s > deleted_idx {
+                    *s -= 1;
+                }
+                a.remap_inner_on_sheet_deleted(deleted_idx);
+                keep_redo.push(a);
+                if let Some(r) = rev {
+                    keep_redo_revs.push(r);
+                }
+            }
+        }
+        self.redo = keep_redo;
+        self.redo_revs = keep_redo_revs;
     }
 
     /// Sayfa araya eklendiğinde (kopyalandığında) sonraki sayfa indekslerini +1 kaydırır.
@@ -360,6 +567,7 @@ impl UndoStack {
                 if *s >= inserted_idx {
                     *s += 1;
                 }
+                a.remap_inner_on_sheet_inserted(inserted_idx);
             }
         }
     }
@@ -379,6 +587,7 @@ impl UndoStack {
                 } else if to < from && *s >= to && *s < from {
                     *s += 1;
                 }
+                a.remap_inner_on_sheet_moved(from, to);
             }
         }
     }

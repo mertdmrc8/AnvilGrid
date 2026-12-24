@@ -1111,7 +1111,7 @@ fn write_sheet_xml<W: Write>(
             (sheet.filter.header_row + 1).min(row_iter_len)
         };
         let ref_str = format!("A{hdr_row_1}:{last_col}{row_iter_len}");
-        write_autofilter_xml(w, sheet, &ref_str, visible_only, 0)?;
+        write_autofilter_xml(w, sheet, &ref_str, visible_only, 0, None)?;
     }
 
     if !visible_only && !sheet.merged_ranges.is_empty() {
@@ -1349,7 +1349,7 @@ fn write_table_xml<W: Write>(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{table_id}\" name=\"{final_name}\" displayName=\"{final_name}\" ref=\"{ref_str}\" totalsRowShown=\"0\">"
     )?;
     if tbl.has_filter {
-        write_autofilter_xml(w, sheet, &ref_str, false, tbl.c0)?;
+        write_autofilter_xml(w, sheet, &ref_str, false, tbl.c0, Some(tbl.c1))?;
     }
     write!(w, "\n  <tableColumns count=\"{col_cnt}\">")?;
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1562,13 +1562,28 @@ fn write_autofilter_xml<W: Write>(
     ref_str: &str,
     visible_only: bool,
     col_offset: usize,
+    max_col: Option<usize>,
 ) -> std::io::Result<()> {
-    if !visible_only && sheet.filter.has_active_rules() {
+    let matching_rules: Vec<(usize, &anvilgrid_core::ColumnFilterRule)> = if !visible_only
+        && sheet.filter.has_active_rules()
+    {
+        sheet
+            .filter
+            .rules
+            .iter()
+            .filter(|(&col_idx, rule)| {
+                rule.is_active()
+                    && col_idx >= col_offset
+                    && max_col.map_or(true, |mc| col_idx <= mc)
+            })
+            .map(|(&col_idx, rule)| (col_idx, rule))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !matching_rules.is_empty() {
         write!(w, "\n  <autoFilter ref=\"{ref_str}\">")?;
-        for (&col_idx, rule) in &sheet.filter.rules {
-            if !rule.is_active() || col_idx < col_offset {
-                continue;
-            }
+        for (col_idx, rule) in matching_rules {
             let rel_col = col_idx - col_offset;
             write!(w, "\n    <filterColumn colId=\"{rel_col}\">")?;
             if let Some(ref allowed) = rule.allowed_values {

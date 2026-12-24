@@ -3839,28 +3839,28 @@ fn handle_grid_keyboard(
     let page_rows = (cells_rect.height() / row_h).floor().max(1.0) as usize;
 
     if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-        next.row = if ctrl {
+        next.row = if ctrl_only {
             jump_row_edge(state, cur.row, cur.col, 1, vis_rows_total)
         } else {
             (cur.row + 1).min(vis_rows_total.saturating_sub(1))
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-        next.row = if ctrl {
+        next.row = if ctrl_only {
             jump_row_edge(state, cur.row, cur.col, -1, vis_rows_total)
         } else {
             cur.row.saturating_sub(1)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-        next.col = if ctrl {
+        next.col = if ctrl_only {
             jump_col_edge(state, cur.row, cur.col, 1, col_count)
         } else {
             (cur.col + 1).min(col_count.saturating_sub(1))
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-        next.col = if ctrl {
+        next.col = if ctrl_only {
             jump_col_edge(state, cur.row, cur.col, -1, col_count)
         } else {
             cur.col.saturating_sub(1)
@@ -3868,11 +3868,11 @@ fn handle_grid_keyboard(
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
         next.col = 0;
-        if ctrl {
+        if ctrl_only {
             next.row = 0;
         }
         moved = true;
-    } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::End)) {
+    } else if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::End)) {
         let s = state.wb.active_sheet();
         let last_r = s.row_count.saturating_sub(1).min(vis_rows_total.saturating_sub(1));
         let last_c = s.col_count().saturating_sub(1).min(col_count.saturating_sub(1));
@@ -5019,7 +5019,7 @@ fn draw_floating_objects_overlay(
                         .max_rect(body_rect)
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                 );
-                child_ui.set_clip_rect(body_rect);
+                child_ui.set_clip_rect(body_rect.intersect(cells_rect).intersect(ui.clip_rect()));
                 egui::ScrollArea::vertical()
                     .id_salt(("slicer_scroll", s_idx, sl.id))
                     .max_height(body_rect.height())
@@ -5075,10 +5075,16 @@ fn draw_floating_objects_overlay(
                                     pal.text_muted
                                 };
                                 ui.painter()
-                                    .with_clip_rect(Rect::from_min_max(
-                                        pr.min,
-                                        Pos2::new((pr.max.x - 32.0).max(pr.min.x + 12.0), pr.max.y),
-                                    ))
+                                    .with_clip_rect(
+                                        Rect::from_min_max(
+                                            pr.min,
+                                            Pos2::new(
+                                                (pr.max.x - 32.0).max(pr.min.x + 12.0),
+                                                pr.max.y,
+                                            ),
+                                        )
+                                        .intersect(ui.clip_rect()),
+                                    )
                                     .text(
                                         Pos2::new(pr.min.x + 7.0, pr.center().y),
                                         Align2::LEFT_CENTER,
