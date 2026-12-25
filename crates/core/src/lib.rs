@@ -36,9 +36,9 @@ pub use filter::{
     UniqueColumnValues,
 };
 pub use sheet::{
-    cmp_tr_collation, lower_tr_char, lower_tr_str, tr_sort_key, ColumnSummary, EmbeddedImage,
-    FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats, Sheet, TableSpec, Workbook,
-    WorkbookFindMatch, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
+    cmp_tr_collation, lower_tr_char, lower_tr_str, tr_sort_key, upper_tr_char, upper_tr_str,
+    ColumnSummary, EmbeddedImage, FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats,
+    Sheet, TableSpec, Workbook, WorkbookFindMatch, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
 };
 pub use string_pool::StringPool;
 pub use style::{

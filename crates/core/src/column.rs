@@ -23,16 +23,17 @@ impl CellValue {
         matches!(self, CellValue::Empty)
     }
 
-    /// Parses user input the way MS Excel does (numbers, booleans, dates, or text).
+    /// Parses user input the way spreadsheets do (numbers, Turkish/international grouped numbers, booleans, or text).
     pub fn parse_user_input(raw: &str) -> Self {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return CellValue::Empty;
         }
-        if trimmed.eq_ignore_ascii_case("TRUE") || trimmed.eq_ignore_ascii_case("DOĞRU") {
+        let low_tr = crate::lower_tr_str(trimmed);
+        if low_tr == "true" || low_tr == "doğru" {
             return CellValue::Bool(true);
         }
-        if trimmed.eq_ignore_ascii_case("FALSE") || trimmed.eq_ignore_ascii_case("YANLIŞ") {
+        if low_tr == "false" || low_tr == "yanlış" {
             return CellValue::Bool(false);
         }
         if let Ok(v) = trimmed.parse::<i64>() {
@@ -43,17 +44,113 @@ impl CellValue {
                 return CellValue::Float(v);
             }
         }
-        // Turkish decimal comma support (e.g. "123,45" without multiple commas)
+        // Türkçe ondalık virgül desteği (ör. "123,45" — tek virgül, nokta yok)
         if trimmed.contains(',') && !trimmed.contains('.') {
-            let normalized = trimmed.replace(',', ".");
-            if let Ok(v) = normalized.parse::<f64>() {
-                if v.is_finite() {
-                    return CellValue::Float(v);
+            if trimmed.matches(',').count() == 1 {
+                let normalized = trimmed.replace(',', ".");
+                if let Ok(v) = normalized.parse::<f64>() {
+                    if v.is_finite() {
+                        return CellValue::Float(v);
+                    }
+                }
+            } else if let Some(iv) = parse_strict_grouped_int(trimmed, ',') {
+                return CellValue::Int(iv);
+            }
+        }
+        // Çoklu noktalı binlik tamsayı (ör. "1.234.567" — tarih "12.05.2026" veya IP "1.2.3" hariç!)
+        if trimmed.contains('.') && !trimmed.contains(',') && trimmed.matches('.').count() >= 2 {
+            if let Some(iv) = parse_strict_grouped_int(trimmed, '.') {
+                return CellValue::Int(iv);
+            }
+        }
+        // Binlik + ondalık karma biçimler: Türkçe "1.234,56" ve Uluslararası "1,234.56"
+        if trimmed.contains('.') && trimmed.contains(',') {
+            if let Some(fv) = parse_strict_grouped_decimal(trimmed) {
+                if fv.is_finite() {
+                    return CellValue::Float(fv);
                 }
             }
         }
         CellValue::Text(raw.to_string())
     }
+}
+
+fn validate_thousands_groups(int_part: &str, sep: char) -> bool {
+    let mut parts = int_part.split(sep);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty()
+        || first.len() > 3
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || first.starts_with('0')
+    {
+        return false;
+    }
+    let mut group_count = 0usize;
+    for g in parts {
+        if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        group_count += 1;
+    }
+    group_count >= 1
+}
+
+fn parse_strict_grouped_int(s: &str, sep: char) -> Option<i64> {
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    if !validate_thousands_groups(body, sep) {
+        return None;
+    }
+    let compact: String = body.chars().filter(|&c| c != sep).collect();
+    let mut v = compact.parse::<i64>().ok()?;
+    if neg {
+        v = v.checked_neg()?;
+    }
+    Some(v)
+}
+
+fn parse_strict_grouped_decimal(s: &str) -> Option<f64> {
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let last_dot = body.rfind('.')?;
+    let last_comma = body.rfind(',')?;
+    let (thou_sep, dec_sep, dec_idx) = if last_comma > last_dot {
+        ('.', ',', last_comma)
+    } else {
+        (',', '.', last_dot)
+    };
+    let int_part = &body[..dec_idx];
+    let frac_part = &body[dec_idx + dec_sep.len_utf8()..];
+    if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !validate_thousands_groups(int_part, thou_sep) {
+        return None;
+    }
+    let mut norm = String::with_capacity(body.len() + 1);
+    if neg {
+        norm.push('-');
+    }
+    for ch in int_part.chars() {
+        if ch != thou_sep {
+            norm.push(ch);
+        }
+    }
+    norm.push('.');
+    norm.push_str(frac_part);
+    norm.parse::<f64>().ok()
 }
 
 /// Compact 16-byte tagged cell used only for heterogeneous (`Mixed`) columns.

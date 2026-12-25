@@ -254,14 +254,6 @@ fn recent_files_path() -> PathBuf {
     app_data_dir().join("recent_files.json")
 }
 
-fn autorecover_xlsx_path() -> PathBuf {
-    app_data_dir().join("autorecover.xlsx")
-}
-
-fn autorecover_meta_path() -> PathBuf {
-    app_data_dir().join("autorecover.json")
-}
-
 pub fn load_recent_files() -> Vec<PathBuf> {
     let p = recent_files_path();
     let Ok(raw) = std::fs::read_to_string(&p) else {
@@ -285,8 +277,13 @@ pub fn record_recent_file(list: &mut Vec<PathBuf>, path: &Path) {
     save_recent_files(list);
 }
 
-pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, String> {
-    let target = autorecover_xlsx_path();
+pub fn save_autorecover_snapshot_in_dir(
+    wb: &Workbook,
+    dir: &Path,
+) -> Result<AutoRecoverInfo, String> {
+    let _ = std::fs::create_dir_all(dir);
+    let target = dir.join("autorecover.xlsx");
+    let meta_p = dir.join("autorecover.json");
     let tmp = anvilgrid_io::make_sibling_temp_path(&target);
     if let Err(e) = anvilgrid_io::save_workbook(wb, &tmp) {
         let _ = std::fs::remove_file(&tmp);
@@ -315,24 +312,64 @@ pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, Strin
         saved_at: now,
     };
     if let Ok(json) = serde_json::to_string_pretty(&info) {
-        let _ = anvilgrid_io::atomic_write_bytes(&autorecover_meta_path(), json.as_bytes());
+        let _ = anvilgrid_io::atomic_write_bytes(&meta_p, json.as_bytes());
     }
     Ok(info)
 }
 
-pub fn check_autorecover_available() -> Option<AutoRecoverInfo> {
-    let meta_p = autorecover_meta_path();
-    let raw = std::fs::read_to_string(&meta_p).ok()?;
-    let info: AutoRecoverInfo = serde_json::from_str(&raw).ok()?;
-    if info.backup_path.exists() {
-        Some(info)
-    } else {
+pub fn check_autorecover_in_dir(dir: &Path) -> Option<AutoRecoverInfo> {
+    let meta_p = dir.join("autorecover.json");
+    let meta_stat = std::fs::metadata(&meta_p).ok()?;
+    if meta_stat.len() == 0 || meta_stat.len() > MAX_SETTINGS_FILE_BYTES {
         let _ = std::fs::remove_file(&meta_p);
-        None
+        return None;
     }
+    let raw = std::fs::read_to_string(&meta_p).ok()?;
+    let info: AutoRecoverInfo = match serde_json::from_str(&raw) {
+        Ok(i) => i,
+        Err(_) => {
+            let _ = std::fs::remove_file(&meta_p);
+            return None;
+        }
+    };
+    // Güvenlik: yedek dosya kesinlikle `dir/autorecover.xlsx` olmalı ve 0 bayttan büyük olmalıdır!
+    let expected_dir = std::fs::canonicalize(dir).ok()?;
+    let expected_backup = expected_dir.join("autorecover.xlsx");
+    let resolved_backup = match std::fs::canonicalize(&info.backup_path) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&meta_p);
+            return None;
+        }
+    };
+    if resolved_backup != expected_backup {
+        let _ = std::fs::remove_file(&meta_p);
+        return None;
+    }
+    let backup_len = std::fs::metadata(&resolved_backup)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if backup_len == 0 {
+        let _ = std::fs::remove_file(&meta_p);
+        let _ = std::fs::remove_file(&resolved_backup);
+        return None;
+    }
+    Some(info)
+}
+
+pub fn clear_autorecover_in_dir(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("autorecover.xlsx"));
+    let _ = std::fs::remove_file(dir.join("autorecover.json"));
+}
+
+pub fn save_autorecover_snapshot(wb: &Workbook) -> Result<AutoRecoverInfo, String> {
+    save_autorecover_snapshot_in_dir(wb, &app_data_dir())
+}
+
+pub fn check_autorecover_available() -> Option<AutoRecoverInfo> {
+    check_autorecover_in_dir(&app_data_dir())
 }
 
 pub fn clear_autorecover() {
-    let _ = std::fs::remove_file(autorecover_xlsx_path());
-    let _ = std::fs::remove_file(autorecover_meta_path());
+    clear_autorecover_in_dir(&app_data_dir());
 }

@@ -1705,15 +1705,26 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                 if fluent_primary_btn(ui, &pal, "Hedefi Bul").clicked() {
                     let t_ref = parse_a1_ref(&state.goal_seek_dialog.target_ref);
                     let c_ref = parse_a1_ref(&state.goal_seek_dialog.change_ref);
-                    let goal_v = state
-                        .goal_seek_dialog
-                        .goal_str
-                        .trim()
-                        .replace(',', ".")
-                        .parse::<f64>();
+                    let goal_v = crate::state::parse_text_stored_number(&state.goal_seek_dialog.goal_str)
+                        .or_else(|| {
+                            state
+                                .goal_seek_dialog
+                                .goal_str
+                                .trim()
+                                .replace(',', ".")
+                                .parse::<f64>()
+                                .ok()
+                        })
+                        .filter(|v| v.is_finite());
                     match (t_ref, c_ref, goal_v) {
-                        (Some((tr, tc)), Some((cr, cc)), Ok(gv)) => {
+                        (Some((tr, tc)), Some((cr, cc)), Some(gv)) => {
                             let s_idx = state.wb.active_sheet;
+                            if state.wb.is_cell_locked(s_idx, cr, cc) {
+                                state.goal_seek_dialog.pending_apply = None;
+                                state.goal_seek_dialog.result_msg =
+                                    "Değiştirilecek hücre korumalı! Önce Gözden Geçir → Korumayı Kaldır kullanın."
+                                        .to_string();
+                            } else {
                             let orig_val = state.wb.sheets[s_idx].get_cell(cr, cc, &state.wb.string_pool);
                             let mut orig_disp = String::new();
                             state.wb.sheets[s_idx].format_cell_into(
@@ -1758,6 +1769,7 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     state.goal_seek_dialog.result_msg = e;
                                 }
                             }
+                            }
                         }
                         _ => {
                             state.goal_seek_dialog.pending_apply = None;
@@ -1771,22 +1783,26 @@ fn draw_goal_seek_dialog(ctx: &egui::Context, state: &mut AppState) {
                     state.goal_seek_dialog.pending_apply.clone()
                 {
                     if fluent_primary_btn(ui, &pal, "Uygula").clicked() {
-                        state.apply_goal_seek_solution_with_undo(ps, pcr, pcc, orig_v, sol);
-                        let mut sol_str = String::new();
-                        anvilgrid_core::format_general_float(
-                            anvilgrid_core::round_decimal_f64(sol, 4, 0),
-                            &mut sol_str,
-                        );
-                        let msg = format!(
-                            "Hedef Ara uygulandı: {}{} = {} ({} adımda, Ctrl+Z ile geri alınabilir)",
-                            col_index_to_letters(pcc),
-                            pcr + 1,
-                            sol_str,
-                            iters
-                        );
-                        state.goal_seek_dialog.pending_apply = None;
-                        state.goal_seek_dialog.result_msg = msg.clone();
-                        state.status_message = msg;
+                        if state.apply_goal_seek_solution_with_undo(ps, pcr, pcc, orig_v, sol) {
+                            let mut sol_str = String::new();
+                            anvilgrid_core::format_general_float(
+                                anvilgrid_core::round_decimal_f64(sol, 4, 0),
+                                &mut sol_str,
+                            );
+                            let msg = format!(
+                                "Hedef Ara uygulandı: {}{} = {} ({} adımda, Ctrl+Z ile geri alınabilir)",
+                                col_index_to_letters(pcc),
+                                pcr + 1,
+                                sol_str,
+                                iters
+                            );
+                            state.goal_seek_dialog.pending_apply = None;
+                            state.goal_seek_dialog.result_msg = msg.clone();
+                            state.status_message = msg;
+                        } else {
+                            state.goal_seek_dialog.pending_apply = None;
+                            state.goal_seek_dialog.result_msg = state.status_message.clone();
+                        }
                     }
                 }
                 if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
@@ -3661,18 +3677,22 @@ fn draw_text_to_cols_dialog(ctx: &egui::Context, state: &mut AppState) {
         let col = state.text_to_cols_dialog.col;
         let has_hdr = state.text_to_cols_dialog.has_header;
         let t0 = std::time::Instant::now();
-        let added = state.wb.split_column_by_delimiter(s_idx, col, &delim, has_hdr);
-        state.sync_formula_bar_from_selection();
-        state.status_message = if added > 0 {
-            format!(
-                "Sütun {} bölündü: {} yeni sütun eklendi ({} ms)",
-                col_index_to_letters(col),
-                added,
-                t0.elapsed().as_millis()
-            )
-        } else {
-            "Seçilen ayırıcıyla bölünecek veri bulunamadı".to_string()
-        };
+        match state.execute_text_to_columns(s_idx, col, &delim, has_hdr) {
+            Ok(added) if added > 0 => {
+                state.status_message = format!(
+                    "Sütun {} bölündü: {} yeni sütun eklendi ({} ms, Ctrl+Z ile geri alınabilir)",
+                    col_index_to_letters(col),
+                    added,
+                    t0.elapsed().as_millis()
+                );
+            }
+            Ok(_) => {
+                state.status_message = "Seçilen ayırıcıyla bölünecek veri bulunamadı".to_string();
+            }
+            Err(e) => {
+                state.status_message = e;
+            }
+        }
     }
 }
 

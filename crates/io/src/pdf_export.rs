@@ -230,13 +230,18 @@ pub fn export_excel_print_pdf(
 
         let mut cur_y = page_h - margin_top;
 
-        // Üstbilgi
+        // Üstbilgi (sayfa kenar boşlukları içine sığacak şekilde güvenli kırpma)
         if !header_line.is_empty() {
-            let enc = encode_pdf_tr_bytes(header_line);
-            let est_w = pdf_display_char_len(header_line) as f32 * 4.6;
+            let hdr_max_chars = ((usable_w / 4.6).floor() as usize).max(8);
+            let hdr_fit = truncate_pdf_cell(header_line, hdr_max_chars);
+            let enc = encode_pdf_tr_bytes(&hdr_fit);
+            let est_w = pdf_display_char_len(&hdr_fit) as f32 * 4.6;
             let hx = (margin_left + (usable_w - est_w) * 0.5).max(margin_left);
             s.push_str(&format!(
-                "BT /F2 8.5 Tf 0.30 0.34 0.40 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
+                "q {:.2} {:.2} {:.2} 16.00 re W n BT /F2 8.5 Tf 0.30 0.34 0.40 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET Q\n",
+                margin_left,
+                cur_y - 13.0,
+                usable_w,
                 hx,
                 cur_y - 8.0,
                 enc
@@ -545,19 +550,25 @@ pub fn export_excel_print_pdf(
             }
         }
 
-        // Altbilgi + Sayfa numarası
+        // Altbilgi + Sayfa numarası (altbilgi sağdaki sayfa numarasıyla asla çakışmaz!)
         let footer_y = margin_bottom + 6.0;
-        let footer_txt = opts.footer_text.trim();
-        if !footer_txt.is_empty() {
-            s.push_str(&format!(
-                "BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
-                margin_left,
-                footer_y,
-                encode_pdf_tr_bytes(footer_txt)
-            ));
-        }
         let pg_lbl = format!("Sayfa {} / {}", page_i + 1, total_pages);
         let pg_w = pdf_display_char_len(&pg_lbl) as f32 * 4.3;
+        let footer_txt = opts.footer_text.trim();
+        if !footer_txt.is_empty() {
+            let footer_avail_w = (usable_w - pg_w - 14.0).max(24.0);
+            let footer_max_chars = ((footer_avail_w / 4.4).floor() as usize).max(4);
+            let footer_fit = truncate_pdf_cell(footer_txt, footer_max_chars);
+            s.push_str(&format!(
+                "q {:.2} {:.2} {:.2} 14.00 re W n BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET Q\n",
+                margin_left,
+                footer_y - 3.0,
+                footer_avail_w,
+                margin_left,
+                footer_y,
+                encode_pdf_tr_bytes(&footer_fit)
+            ));
+        }
         s.push_str(&format!(
             "BT /F1 8.0 Tf 0.40 0.44 0.50 rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
             (page_w - margin_right - pg_w).max(margin_left),

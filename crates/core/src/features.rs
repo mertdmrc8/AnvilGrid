@@ -515,13 +515,15 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
     }
 
     let mut base_name = format!("Özet_{}", src_name);
-    if base_name.chars().count() > 28 {
-        base_name = base_name.chars().take(28).collect();
+    if base_name.chars().count() > 26 {
+        base_name = base_name.chars().take(26).collect();
     }
     let mut final_name = base_name.clone();
     let mut suffix = 2usize;
-    while wb.sheets.iter().any(|s| s.name == final_name) {
-        final_name = format!("{}_{}", base_name, suffix);
+    while wb.sheets.iter().any(|s| {
+        crate::lower_tr_str(&s.name) == crate::lower_tr_str(&final_name)
+    }) {
+        final_name = format!("{}_{}", base_name, suffix).chars().take(31).collect();
         suffix += 1;
     }
 
@@ -545,6 +547,12 @@ pub fn rebuild_pivot_sheet(
     }
     if target_sheet >= wb.sheets.len() {
         return Err("Hedef özet sayfası bulunamadı".to_string());
+    }
+    if wb.sheets[target_sheet].protected {
+        return Err(
+            "Hedef özet tablo sayfası korumalı! Yenilemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                .to_string(),
+        );
     }
     if spec.source_sheet == target_sheet {
         return Err("Kaynak ve hedef sayfa aynı olamaz".to_string());
@@ -608,7 +616,7 @@ pub fn rebuild_pivot_sheet(
             } else {
                 fk_buf.trim()
             };
-            if !fval.eq_ignore_ascii_case(expected) && fval != expected {
+            if crate::lower_tr_str(fval) != crate::lower_tr_str(expected) {
                 continue;
             }
         }
@@ -1249,11 +1257,16 @@ pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize)
         }
     }
 
-    // 2. Tek sol sütun dönüşümleri
+    // 2. Tek sol sütun dönüşümleri (Türkçe i↔İ, ı↔I duyarlı)
     if pattern.is_none() && !left_ex.is_empty() {
-        if example_out == left_ex.to_uppercase() && example_out != left_ex {
+        let up_tr = crate::upper_tr_str(&left_ex);
+        let low_tr = crate::lower_tr_str(&left_ex);
+        if (example_out == up_tr || example_out == left_ex.to_uppercase()) && example_out != left_ex
+        {
             pattern = Some(FlashPattern::Upper(left_c));
-        } else if example_out == left_ex.to_lowercase() && example_out != left_ex {
+        } else if (example_out == low_tr || example_out == left_ex.to_lowercase())
+            && example_out != left_ex
+        {
             pattern = Some(FlashPattern::Lower(left_c));
         } else {
             // Ayırıcı bazlı önek/sonek (`-`, `_`, `/`, `@`, `.`, ` `)
@@ -1300,6 +1313,8 @@ pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize)
     };
 
     let mut filled = 0usize;
+    let mut skipped_locked = 0usize;
+    let mut changes: Vec<(usize, usize, CellValue, CellValue)> = Vec::new();
     let mut b1 = String::new();
     let mut b2 = String::new();
     for r in 1..row_count {
@@ -1311,16 +1326,20 @@ pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize)
         {
             continue; // Kullanıcının zaten doldurduğu satıra dokunma
         }
+        if wb.is_cell_locked(sheet_idx, r, target_col) {
+            skipped_locked += 1;
+            continue;
+        }
         let val_opt: Option<String> = match &pat {
             FlashPattern::Upper(c) => {
                 wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
                 let t = b1.trim();
-                if t.is_empty() { None } else { Some(t.to_uppercase()) }
+                if t.is_empty() { None } else { Some(crate::upper_tr_str(t)) }
             }
             FlashPattern::Lower(c) => {
                 wb.sheets[sheet_idx].format_cell_into(r, *c, &wb.string_pool, &wb.style_table, &mut b1);
                 let t = b1.trim();
-                if t.is_empty() { None } else { Some(t.to_lowercase()) }
+                if t.is_empty() { None } else { Some(crate::lower_tr_str(t)) }
             }
             FlashPattern::PrefixBefore { src_col, delim } => {
                 wb.sheets[sheet_idx].format_cell_into(r, *src_col, &wb.string_pool, &wb.style_table, &mut b1);
@@ -1359,18 +1378,33 @@ pub fn flash_fill_column(wb: &mut Workbook, sheet_idx: usize, target_col: usize)
             }
         };
         if let Some(res) = val_opt {
+            let old_val = wb.sheets[sheet_idx].get_cell(r, target_col, &wb.string_pool);
+            let new_val = CellValue::parse_user_input(&res);
             wb.sheets[sheet_idx].set_cell_raw(
                 r,
                 target_col,
-                CellValue::parse_user_input(&res),
+                new_val.clone(),
                 &mut wb.string_pool,
             );
+            changes.push((r, target_col, old_val, new_val));
             filled += 1;
         }
     }
 
+    if filled == 0 && skipped_locked > 0 {
+        return Err(
+            "Hedef hücreler korumalı! Hızlı Doldurma için Gözden Geçir → Korumayı Kaldır kullanın."
+                .to_string(),
+        );
+    }
+
     if filled > 0 {
         wb.sheets[sheet_idx].finalize_dimensions();
+        wb.undo_stack.push(crate::UndoAction::SetCellsBatch {
+            sheet_idx,
+            changes,
+        });
+        wb.undo_stack.set_last_label("Hızlı Doldurma");
         wb.dirty = true;
     }
     Ok(filled)

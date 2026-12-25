@@ -4272,6 +4272,24 @@ pub fn lower_tr_str(s: &str) -> String {
     s.chars().map(lower_tr_char).collect()
 }
 
+pub fn upper_tr_char(ch: char) -> char {
+    match ch {
+        'i' => 'İ',
+        'ı' => 'I',
+        'ç' => 'Ç',
+        'ğ' => 'Ğ',
+        'ö' => 'Ö',
+        'ş' => 'Ş',
+        'ü' => 'Ü',
+        'a'..='z' => (ch as u8 - 32) as char,
+        other => other.to_uppercase().next().unwrap_or(other),
+    }
+}
+
+pub fn upper_tr_str(s: &str) -> String {
+    s.chars().map(upper_tr_char).collect()
+}
+
 #[inline]
 fn tr_char_sort_key(ch: char) -> u32 {
     match lower_tr_char(ch) {

@@ -510,3 +510,75 @@ fn test_v943_audit_xlsx_cell_protection_locked_and_hidden_formula_roundtrip() {
     assert!(!loaded.is_cell_locked(0, 0, 0));
     assert!(loaded.is_cell_locked(0, 1, 0));
 }
+
+#[test]
+fn test_v952_round10_turkish_number_parsing_formula_xlsx_and_pdf_header_footer() {
+    // 1. Türkçe ve uluslararası binlik + ondalık sayı ve Türkçe mantıksal giriş ayrıştırması
+    assert_eq!(CellValue::parse_user_input("1.234,56"), CellValue::Float(1234.56));
+    assert_eq!(CellValue::parse_user_input("-12.345.678,90"), CellValue::Float(-12345678.90));
+    assert_eq!(CellValue::parse_user_input("1,234.56"), CellValue::Float(1234.56));
+    assert_eq!(CellValue::parse_user_input("1.234.567"), CellValue::Int(1234567));
+    assert_eq!(CellValue::parse_user_input("1,234,567"), CellValue::Int(1234567));
+    assert_eq!(CellValue::parse_user_input("123,45"), CellValue::Float(123.45));
+    assert_eq!(CellValue::parse_user_input("1.234"), CellValue::Float(1.234));
+    assert_eq!(CellValue::parse_user_input("doğru"), CellValue::Bool(true));
+    assert_eq!(CellValue::parse_user_input("Yanlış"), CellValue::Bool(false));
+    // Tarih, IP, sürüm ve baştan sıfırlı kodlar asla sayıya çevrilmemeli
+    assert_eq!(CellValue::parse_user_input("12.05.2026"), CellValue::Text("12.05.2026".into()));
+    assert_eq!(CellValue::parse_user_input("192.168.1.1"), CellValue::Text("192.168.1.1".into()));
+    assert_eq!(CellValue::parse_user_input("01.234,56"), CellValue::Text("01.234,56".into()));
+    assert_eq!(CellValue::parse_user_input("0.100.200"), CellValue::Text("0.100.200".into()));
+    assert_eq!(CellValue::parse_user_input("0.123,45"), CellValue::Text("0.123,45".into()));
+    assert_eq!(CellValue::parse_user_input("0.000.000"), CellValue::Text("0.000.000".into()));
+
+    // 2. Uzun üstbilgi/altbilgi + dar negatif sayı + çoklu sayfa Native PDF kırpma & çakışmasızlık testi
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Finans Özeti");
+    wb.sheets[0].ensure_dimensions(60, 4);
+    wb.sheets[0].col_widths.insert(1, 44.0);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kalem".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+    for r in 1..60 {
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text(format!("Satır ŞĞİ {}", r)), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Float(-12345.6789 - r as f64), &mut wb.string_pool);
+    }
+    let pdf_path = std::env::temp_dir().join("anvilgrid_v952_pdf_hdr_ftr.pdf");
+    let opts = anvilgrid_io::html_export::ExcelPrintOptions {
+        header_text: "2026 Yılı Kapsamlı Finansal Denetim ve Yönetim Kurulu Ayrıntılı Karşılaştırma Raporu — Çok Uzun Üstbilgi Başlığı".into(),
+        footer_text: "Gizli Kurumsal İç Rapor — İstanbul Bölge Müdürlüğü Mali İşler Daire Başkanlığı Tarafından Hazırlanmıştır".into(),
+        print_gridlines: true,
+        print_headers: true,
+        repeat_header_row: true,
+        ..Default::default()
+    };
+    let rows_out = anvilgrid_io::pdf_export::export_excel_print_pdf(&wb, 0, &pdf_path, &opts)
+        .expect("PDF dışa aktarım başarılı olmalı");
+    assert!(rows_out >= 60);
+    let pdf_bytes = std::fs::read(&pdf_path).expect("PDF okunabilmeli");
+    let _ = std::fs::remove_file(&pdf_path);
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+    let pdf_latin = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_latin.contains("re W n"), "PDF üstbilgi/altbilgi/hücre kırpma dikdörtgeni içermeli");
+    assert!(pdf_latin.contains("Sayfa 1 / "), "Sayfa numarası yazılmalı");
+    assert!(!pdf_latin.contains("(12346)"), "Dar negatif sayıda eksi işareti asla düşmemeli!");
+
+    // 3. 3D formül + XLOOKUP/VLOOKUP/INDEX/MATCH/SUMIFS/COUNTIFS/SUBTOTAL/IFERROR XLSX gidiş-dönüşü
+    let mut wb_f = Workbook::new_empty();
+    wb_f.sheets[0] = Sheet::new("Ocak");
+    wb_f.add_sheet(Some("Şubat".into()));
+    wb_f.add_sheet(Some("Mart".into()));
+    for s in 0..3 {
+        wb_f.sheets[s].ensure_dimensions(5, 4);
+        wb_f.sheets[s].set_cell_raw(0, 0, CellValue::Int((s as i64 + 1) * 10), &mut wb_f.string_pool);
+    }
+    wb_f.sheets[0].formulas.insert((1, 0), "=SUM(Ocak:Mart!A1)".into());
+    wb_f.sheets[0].formulas.insert((2, 0), "=XLOOKUP(\"Elma\",B1:B3,C1:C3,\"Yok\")".into());
+    wb_f.sheets[0].formulas.insert((3, 0), "=IFERROR(VLOOKUP(\"A\",B1:C3,2,FALSE),0)".into());
+    let xlsx_path = std::env::temp_dir().join("anvilgrid_v952_formulas_rt.xlsx");
+    anvilgrid_io::save_workbook(&wb_f, &xlsx_path).expect("Formüllü XLSX yazılmalı");
+    let loaded = anvilgrid_io::open_workbook(&xlsx_path).expect("Formüllü XLSX okunmalı");
+    let _ = std::fs::remove_file(&xlsx_path);
+    assert_eq!(loaded.sheets[0].formulas.get(&(1, 0)).map(String::as_str), Some("=SUM(Ocak:Mart!A1)"));
+    assert_eq!(loaded.sheets[0].formulas.get(&(2, 0)).map(String::as_str), Some("=XLOOKUP(\"Elma\",B1:B3,C1:C3,\"Yok\")"));
+    assert_eq!(loaded.sheets[0].formulas.get(&(3, 0)).map(String::as_str), Some("=IFERROR(VLOOKUP(\"A\",B1:C3,2,FALSE),0)"));
+}

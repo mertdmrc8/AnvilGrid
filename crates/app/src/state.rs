@@ -3531,7 +3531,7 @@ impl AppState {
         });
     }
 
-    /// G07: Hedef Ara çözümünü tek bir adanmış Undo kaydıyla uygular.
+    /// G07: Hedef Ara çözümünü tek bir adanmış Undo kaydıyla uygular (sayfa koruması + aktif filtre uyumlu).
     pub fn apply_goal_seek_solution_with_undo(
         &mut self,
         sheet_idx: usize,
@@ -3539,7 +3539,16 @@ impl AppState {
         change_c: usize,
         old_val: CellValue,
         solution: f64,
-    ) {
+    ) -> bool {
+        if sheet_idx >= self.wb.sheets.len() {
+            return false;
+        }
+        if self.wb.is_cell_locked(sheet_idx, change_r, change_c) {
+            self.status_message =
+                "Değiştirilecek hücre korumalı! Hedef Ara için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return false;
+        }
         let old_style = self.wb.sheets[sheet_idx].get_style_id(change_r, change_c);
         let new_val = if (solution - solution.round()).abs() < 1e-9 && solution.abs() < 1e15 {
             CellValue::Int(solution.round() as i64)
@@ -3561,21 +3570,35 @@ impl AppState {
             old_style,
             new_style: old_style,
         });
+        self.wb.undo_stack.set_last_label("Hedef Ara");
         self.wb.dirty = true;
         self.wb.bump_formula_version();
         anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        if self.wb.sheets[sheet_idx].filter.has_active_rules() {
+            self.wb.recompute_filter(sheet_idx);
+        }
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
+        true
     }
 
-    /// G17 & G18: Yinelenenleri kaldırır (tamamen boş satırları atlar), hayatta kalan formülleri
-    /// yeni satır konumlarına eşler ve anında yeniden hesaplar.
+    /// G17 & G18: Yinelenenleri kaldırır (sayfa korumalıysa reddeder, tamamen boş satırları atlar),
+    /// hayatta kalan formülleri yeni satır konumlarına eşler ve anında yeniden hesaplar.
     pub fn execute_remove_duplicates(
         &mut self,
         sheet_idx: usize,
         cols: &[usize],
         has_header: bool,
     ) -> (usize, usize, usize) {
+        if sheet_idx >= self.wb.sheets.len() {
+            return (0, 0, 0);
+        }
+        if self.wb.sheets[sheet_idx].protected {
+            self.status_message =
+                "Sayfa korumalı! Yinelenenleri kaldırmak için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return (0, 0, 0);
+        }
         let (total_non_empty, removed, kept, mut deleted_rows) =
             self.wb.remove_duplicates_detailed(sheet_idx, cols, has_header);
         if removed > 0 && !deleted_rows.is_empty() {
@@ -3601,6 +3624,10 @@ impl AppState {
             if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
                 anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
             }
+            if self.wb.sheets[sheet_idx].filter.has_active_rules() {
+                self.wb.recompute_filter(sheet_idx);
+            }
+            self.stats_dirty = true;
         }
         self.sync_formula_bar_from_selection();
         self.refresh_ram_usage();
@@ -3609,6 +3636,68 @@ impl AppState {
             total_non_empty, removed, kept
         );
         (total_non_empty, removed, kept)
+    }
+
+    /// Metni Sütunlara Dönüştür: sayfa koruması denetimli, tek adımda `Ctrl+Z` / `Ctrl+Y` geri alınabilir
+    /// ve eklenen sütunlara göre tüm çalışma kitabı formüllerini otomatik kaydırarak yeniden hesaplar!
+    pub fn execute_text_to_columns(
+        &mut self,
+        sheet_idx: usize,
+        col: usize,
+        delimiter: &str,
+        has_header: bool,
+    ) -> Result<usize, String> {
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err("Geçersiz sayfa indeksi.".to_string());
+        }
+        if self.wb.sheets[sheet_idx].protected {
+            return Err(
+                "Sayfa korumalı! Metni Sütunlara Dönüştürmek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string(),
+            );
+        }
+        if delimiter.is_empty() {
+            return Err("Ayırıcı karakter boş olamaz.".to_string());
+        }
+        let prev_sheet = Box::new(self.wb.sheets[sheet_idx].clone());
+        let prev_all_formulas = self.wb.snapshot_all_formulas();
+        let prev_defined_names = self.wb.defined_names.clone();
+
+        let added = self
+            .wb
+            .split_column_by_delimiter(sheet_idx, col, delimiter, has_header);
+        if added > 0 {
+            anvilgrid_formula::rewrite_workbook_formulas_on_cols_inserted(
+                &mut self.wb,
+                sheet_idx,
+                col + 1,
+                added,
+            );
+            self.wb.bump_formula_version();
+            self.recalc_if_needed();
+            if self.wb.sheets[sheet_idx].filter.has_active_rules() {
+                self.wb.recompute_filter(sheet_idx);
+            }
+            let after_sheet = Box::new(self.wb.sheets[sheet_idx].clone());
+            let after_all_formulas = self.wb.snapshot_all_formulas();
+            let after_defined_names = self.wb.defined_names.clone();
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::ReplaceSheetSnapshot {
+                    sheet_idx,
+                    prev_sheet,
+                    after_sheet,
+                    prev_all_formulas,
+                    after_all_formulas,
+                    prev_defined_names,
+                    after_defined_names,
+                });
+            self.wb.undo_stack.set_last_label("Metni Sütunlara Dönüştür");
+            self.wb.dirty = true;
+            self.stats_dirty = true;
+        }
+        self.sync_formula_bar_from_selection();
+        Ok(added)
     }
 
     /// Kaydedilmemiş değişiklik varsa onay sorar, yoksa dosya açma diyaloğunu başlatır.
@@ -4820,16 +4909,47 @@ impl AppState {
         }
     }
 
-    /// Aktif Pivot yapılandırmasına göre hedef özet sayfasını anında yeniden hesaplar.
+    /// Aktif Pivot yapılandırmasına göre hedef özet sayfasını anında yeniden hesaplar
+    /// (koruma denetimli, tek adımda `Ctrl+Z` geri alınabilir ve çapraz formülleri tazeler).
     pub fn recalculate_active_pivot(&mut self) -> Result<(), String> {
         let Some(cfg) = self.active_pivot.clone() else {
             return Err("Aktif özet tablo bulunamadı".to_string());
         };
+        if cfg.target_sheet >= self.wb.sheets.len() {
+            return Err("Hedef özet sayfası bulunamadı".to_string());
+        }
+        if self.wb.sheets[cfg.target_sheet].protected {
+            let msg =
+                "Hedef özet tablo sayfası korumalı! Yenilemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            self.status_message = msg.clone();
+            return Err(msg);
+        }
+        let prev_sheet = Box::new(self.wb.sheets[cfg.target_sheet].clone());
+        let prev_all_formulas = self.wb.snapshot_all_formulas();
+        let prev_defined_names = self.wb.defined_names.clone();
         let filter = cfg
             .filter_col
             .zip(cfg.filter_value.as_deref())
             .filter(|(_, v)| !v.is_empty() && *v != "(Tümü)");
         anvilgrid_core::rebuild_pivot_sheet(&mut self.wb, cfg.target_sheet, &cfg.spec, filter)?;
+        self.wb.bump_formula_version();
+        self.recalc_if_needed();
+        let after_sheet = Box::new(self.wb.sheets[cfg.target_sheet].clone());
+        let after_all_formulas = self.wb.snapshot_all_formulas();
+        let after_defined_names = self.wb.defined_names.clone();
+        self.wb
+            .undo_stack
+            .push(anvilgrid_core::UndoAction::ReplaceSheetSnapshot {
+                sheet_idx: cfg.target_sheet,
+                prev_sheet,
+                after_sheet,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+            });
+        self.wb.undo_stack.set_last_label("Özet Tablo Yenile");
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
         self.status_message = format!(
@@ -5723,12 +5843,21 @@ impl AppState {
         self.name_manager_dialog.open = true;
     }
 
-    /// `Ctrl+E` / `Veri → Hızlı Doldurma`: aktif sütunu sol sütunlarla örüntü çıkararak doldurur.
+    /// `Ctrl+E` / `Veri → Hızlı Doldurma`: aktif sütunu sol sütunlarla örüntü çıkararak doldurur
+    /// (koruma denetimli, Undo destekli ve bağımlı formülleri/filtreleri tazeler).
     pub fn run_flash_fill(&mut self) {
         let s_idx = self.wb.active_sheet;
         let col = self.selection.anchor.col;
         match flash_fill_column(&mut self.wb, s_idx, col) {
             Ok(n) => {
+                if n > 0 {
+                    self.wb.bump_formula_version();
+                    self.recalc_if_needed();
+                    if self.wb.sheets[s_idx].filter.has_active_rules() {
+                        self.wb.recompute_filter(s_idx);
+                    }
+                    self.stats_dirty = true;
+                }
                 self.sync_formula_bar_from_selection();
                 self.status_message = format!("Hızlı Doldurma tamamlandı: {} hücre dolduruldu", n);
             }
@@ -8792,10 +8921,16 @@ impl AppState {
         self.subtotal_dialog.open = true;
     }
 
-    /// Alt toplamları uygular, mevcut sayfa/çapraz-sayfa formüllerini kaydırır, tek adımda `Ctrl+Z`
-    /// geri alınabilir anlık görüntü kaydeder ve canlı `SUBTOTAL` formülleriyle yeniden hesaplar.
+    /// Alt toplamları uygular (sayfa koruması denetimli), mevcut sayfa/çapraz-sayfa formüllerini kaydırır,
+    /// canlı `SUBTOTAL` değerlerini hesaplayıp tek adımda `Ctrl+Z` / `Ctrl+Y` anlık görüntüsü kaydeder.
     pub fn execute_apply_subtotals(&mut self) -> Result<usize, String> {
         let s_idx = self.wb.active_sheet;
+        if self.wb.sheets[s_idx].protected {
+            return Err(
+                "Sayfa korumalı! Alt Toplam eklemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string(),
+            );
+        }
         let targets: Vec<usize> = self
             .subtotal_dialog
             .target_cols
@@ -8844,6 +8979,10 @@ impl AppState {
             self.wb.sheets[s_idx].formulas.insert(coord, formula);
         }
         self.wb.bump_formula_version();
+        self.recalc_if_needed();
+        if self.wb.sheets[s_idx].filter.has_active_rules() {
+            self.wb.recompute_filter(s_idx);
+        }
         let after_sheet = Box::new(self.wb.sheets[s_idx].clone());
         let after_all_formulas = self.wb.snapshot_all_formulas();
         let after_defined_names = self.wb.defined_names.clone();
@@ -8858,7 +8997,7 @@ impl AppState {
                 prev_defined_names,
                 after_defined_names,
             });
-        self.recalc_if_needed();
+        self.wb.undo_stack.set_last_label("Alt Toplam Ekle");
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
         let count = inserted_positions.len();
@@ -8866,10 +9005,16 @@ impl AppState {
         Ok(count)
     }
 
-    /// Sayfadaki tüm alt toplam satırlarını kaldırır, mevcut formülleri satır silmeye göre kaydırır,
-    /// tek adımda `Ctrl+Z` geri alınabilir anlık görüntü kaydeder ve yeniden hesaplar.
+    /// Sayfadaki tüm alt toplam satırlarını kaldırır (sayfa koruması denetimli), mevcut formülleri satır
+    /// silmeye göre kaydırır, tek adımda `Ctrl+Z` / `Ctrl+Y` anlık görüntüsü kaydeder ve yeniden hesaplar.
     pub fn execute_remove_subtotals(&mut self) -> usize {
         let s_idx = self.wb.active_sheet;
+        if self.wb.sheets[s_idx].protected {
+            self.status_message =
+                "Sayfa korumalı! Alt Toplamları kaldırmak için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return 0;
+        }
         let prev_sheet = Box::new(self.wb.sheets[s_idx].clone());
         let prev_all_formulas = self.wb.snapshot_all_formulas();
         let prev_defined_names = self.wb.defined_names.clone();
@@ -8882,6 +9027,11 @@ impl AppState {
                 s_idx,
                 &deleted_rows,
             );
+            self.wb.bump_formula_version();
+            self.recalc_if_needed();
+            if self.wb.sheets[s_idx].filter.has_active_rules() {
+                self.wb.recompute_filter(s_idx);
+            }
             let after_sheet = Box::new(self.wb.sheets[s_idx].clone());
             let after_all_formulas = self.wb.snapshot_all_formulas();
             let after_defined_names = self.wb.defined_names.clone();
@@ -8896,7 +9046,7 @@ impl AppState {
                     prev_defined_names,
                     after_defined_names,
                 });
-            self.recalc_if_needed();
+            self.wb.undo_stack.set_last_label("Alt Toplamları Kaldır");
         }
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;

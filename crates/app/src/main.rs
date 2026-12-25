@@ -4515,7 +4515,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -5016,7 +5016,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5385,7 +5385,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5766,7 +5766,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5866,7 +5866,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6330,7 +6330,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6395,7 +6395,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7843,7 +7843,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8106,7 +8106,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8470,6 +8470,332 @@ mod ui_smoke_tests {
         assert!(
             matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
             "CRITICAL: v9.5.1 sonrası BorderMenu x=305, y=88 konumunda kalmalı!"
+        );
+    }
+
+    #[test]
+    fn test_v952_round10_deep_stability_formulas_data_tools_autorecover_and_print() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+
+        let cell_num = |cv: &CellValue| -> Option<f64> {
+            match cv {
+                CellValue::Int(i) => Some(*i as f64),
+                CellValue::Float(f) => Some(*f),
+                _ => None,
+            }
+        };
+
+        // ── 1. Formül Motoru & Türkçe↔İngilizce Yerelleştirme + 3D + XLOOKUP/VLOOKUP/INDEX+MATCH/SUMIFS/COUNTIFS/SUBTOTAL/IFERROR ──
+        state.wb.sheets[0] = anvilgrid_core::Sheet::new("Ocak");
+        state.wb.add_sheet(Some("Şubat".into()));
+        state.wb.add_sheet(Some("Mart".into()));
+        for s in 0..3 {
+            state.wb.sheets[s].ensure_dimensions(12, 8);
+            state.wb.sheets[s].set_cell_raw(0, 0, CellValue::Int((s as i64 + 1) * 100), &mut state.wb.string_pool);
+        }
+        // Tablo verisi (Ocak): A2:C5
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("A".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 2, CellValue::Float(150.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Ankara".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("B".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 2, CellValue::Float(250.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(3, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(3, 1, CellValue::Text("A".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(3, 2, CellValue::Float(350.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(4, 0, CellValue::Text("İzmir".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(4, 1, CellValue::Text("B".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(4, 2, CellValue::Float(400.0), &mut state.wb.string_pool);
+
+        let tr_formulas = [
+            (0usize, "=TOPLA(Ocak:Mart!A1)"),
+            (1, "=ÇAPRAZARA(\"Ankara\"; A2:A5; C2:C5; \"Yok\")"),
+            (2, "=DÜŞEYARA(\"İzmir\"; A2:C5; 3; YANLIŞ)"),
+            (3, "=İNDİS(C2:C5; KAÇINCI(\"Ankara\"; A2:A5; 0))"),
+            (4, "=ÇOKETOPLA(C2:C5; A2:A5; \"İstanbul\"; B2:B5; \"A\")"),
+            (5, "=ÇOKEĞERSAY(A2:A5; \"İstanbul\"; B2:B5; \"A\")"),
+            (6, "=ALTTOPLAM(109; C2:C5)"),
+            (7, "=EĞERHATA(1/0; 77)"),
+        ];
+        for (r, tr_f) in tr_formulas {
+            let canon = anvilgrid_formula::normalize_to_canonical_en(tr_f);
+            let roundtrip_tr = anvilgrid_formula::format_formula_for_display(&canon, true);
+            assert!(
+                roundtrip_tr.starts_with('='),
+                "Türkçe gösterim geçerli olmalı: {}",
+                roundtrip_tr
+            );
+            anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, r, 4, &canon);
+        }
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(0, 4, &state.wb.string_pool)), Some(600.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 4, &state.wb.string_pool)), Some(250.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(2, 4, &state.wb.string_pool)), Some(400.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(3, 4, &state.wb.string_pool)), Some(250.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(4, 4, &state.wb.string_pool)), Some(500.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(5, 4, &state.wb.string_pool)), Some(2.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(6, 4, &state.wb.string_pool)), Some(1150.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(7, 4, &state.wb.string_pool)), Some(77.0));
+
+        // ── 2. Veri Araçları: Koruma + Undo/Redo + 0 Bayat Önbellek ──
+        // 2a. Metni Sütunlara Dönüştür: korumalı sayfada red, korumasızda formül kaydırma + Undo/Redo
+        state.wb.add_sheet(Some("VeriArac".into()));
+        let vs = state.wb.sheets.len() - 1;
+        state.wb.active_sheet = vs;
+        state.wb.sheets[vs].ensure_dimensions(8, 6);
+        state.wb.sheets[vs].set_cell_raw(0, 0, CellValue::Text("AdSoyad".into()), &mut state.wb.string_pool);
+        state.wb.sheets[vs].set_cell_raw(1, 0, CellValue::Text("Ali;Veli".into()), &mut state.wb.string_pool);
+        state.wb.sheets[vs].set_cell_raw(2, 0, CellValue::Text("Ayşe;Kaya".into()), &mut state.wb.string_pool);
+        state.wb.sheets[vs].set_cell_raw(1, 1, CellValue::Int(10), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, vs, 1, 2, "=B2*3");
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        assert_eq!(cell_num(&state.wb.sheets[vs].get_cell(1, 2, &state.wb.string_pool)), Some(30.0));
+
+        state.wb.sheets[vs].protected = true;
+        assert!(
+            state.execute_text_to_columns(vs, 0, ";", true).is_err(),
+            "Korumalı sayfada Metni Sütunlara Dönüştür reddedilmeli!"
+        );
+        state.wb.sheets[vs].protected = false;
+        let added = state
+            .execute_text_to_columns(vs, 0, ";", true)
+            .expect("Metni Sütunlara Dönüştür çalışmalı");
+        assert_eq!(added, 1);
+        assert_eq!(state.wb.sheets[vs].get_cell(1, 0, &state.wb.string_pool), CellValue::Text("Ali".into()));
+        assert_eq!(state.wb.sheets[vs].get_cell(1, 1, &state.wb.string_pool), CellValue::Text("Veli".into()));
+        // Eski B2 -> C2, eski C2 (=B2*3) -> D2 (=C2*3) olarak kayıp 30 hesaplamalı!
+        assert_eq!(state.wb.sheets[vs].formulas.get(&(1, 3)).map(String::as_str), Some("=C2*3"));
+        assert_eq!(cell_num(&state.wb.sheets[vs].get_cell(1, 3, &state.wb.string_pool)), Some(30.0));
+        assert!(state.perform_undo(), "Metni Sütunlara Dönüştür Ctrl+Z ile geri alınmalı");
+        assert_eq!(state.wb.sheets[vs].get_cell(1, 0, &state.wb.string_pool), CellValue::Text("Ali;Veli".into()));
+        assert_eq!(state.wb.sheets[vs].formulas.get(&(1, 2)).map(String::as_str), Some("=B2*3"));
+        assert!(state.perform_redo(), "Metni Sütunlara Dönüştür Ctrl+Y ile yinelenmeli");
+        assert_eq!(state.wb.sheets[vs].get_cell(1, 1, &state.wb.string_pool), CellValue::Text("Veli".into()));
+
+        // 2b. Hızlı Doldurma (Ctrl+E): Türkçe `istanbul`→`İSTANBUL`, koruma reddi, bağımlı formül yenileme, Undo/Redo
+        state.wb.add_sheet(Some("FlashTest".into()));
+        let fs = state.wb.sheets.len() - 1;
+        state.wb.active_sheet = fs;
+        state.wb.sheets[fs].ensure_dimensions(6, 4);
+        state.wb.sheets[fs].set_cell_raw(0, 0, CellValue::Text("Şehir".into()), &mut state.wb.string_pool);
+        state.wb.sheets[fs].set_cell_raw(0, 1, CellValue::Text("Büyük".into()), &mut state.wb.string_pool);
+        state.wb.sheets[fs].set_cell_raw(1, 0, CellValue::Text("istanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[fs].set_cell_raw(1, 1, CellValue::Text("İSTANBUL".into()), &mut state.wb.string_pool);
+        state.wb.sheets[fs].set_cell_raw(2, 0, CellValue::Text("izmir".into()), &mut state.wb.string_pool);
+        state.wb.sheets[fs].set_cell_raw(3, 0, CellValue::Text("ısparta".into()), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, fs, 2, 2, "=LEN(B3)");
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+        state.selection.set_single(1, 1);
+
+        state.wb.sheets[fs].protected = true;
+        state.run_flash_fill();
+        assert_eq!(
+            state.wb.sheets[fs].get_cell(2, 1, &state.wb.string_pool),
+            CellValue::Empty,
+            "Korumalı sayfada Hızlı Doldurma kilitli hücreye yazmamalı!"
+        );
+        state.wb.sheets[fs].protected = false;
+        state.run_flash_fill();
+        assert_eq!(state.wb.sheets[fs].get_cell(2, 1, &state.wb.string_pool), CellValue::Text("İZMİR".into()));
+        assert_eq!(state.wb.sheets[fs].get_cell(3, 1, &state.wb.string_pool), CellValue::Text("ISPARTA".into()));
+        assert_eq!(
+            cell_num(&state.wb.sheets[fs].get_cell(2, 2, &state.wb.string_pool)),
+            Some(5.0),
+            "Hızlı Doldurma sonrası bağımlı formül bayat kalmamalı!"
+        );
+        assert!(state.perform_undo(), "Hızlı Doldurma Ctrl+Z ile geri alınmalı");
+        assert_eq!(state.wb.sheets[fs].get_cell(2, 1, &state.wb.string_pool), CellValue::Empty);
+        assert!(state.perform_redo(), "Hızlı Doldurma Ctrl+Y ile yinelenmeli");
+        assert_eq!(state.wb.sheets[fs].get_cell(2, 1, &state.wb.string_pool), CellValue::Text("İZMİR".into()));
+
+        // 2c. Yinelenenleri Kaldır + Alt Toplamlar + Hedef Ara + Pivot koruma & Undo/Redo
+        state.wb.add_sheet(Some("AltTop".into()));
+        let sub_s = state.wb.sheets.len() - 1;
+        state.wb.active_sheet = sub_s;
+        state.wb.sheets[sub_s].ensure_dimensions(6, 3);
+        state.wb.sheets[sub_s].set_cell_raw(0, 0, CellValue::Text("Bölge".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(1, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(1, 1, CellValue::Float(100.0), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(2, 0, CellValue::Text("İstanbul".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(2, 1, CellValue::Float(100.0), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(3, 0, CellValue::Text("Ankara".into()), &mut state.wb.string_pool);
+        state.wb.sheets[sub_s].set_cell_raw(3, 1, CellValue::Float(50.0), &mut state.wb.string_pool);
+
+        // Korumalı sayfada Yinelenenleri Kaldır & Alt Toplam reddi
+        state.wb.sheets[sub_s].protected = true;
+        assert_eq!(state.execute_remove_duplicates(sub_s, &[0, 1], true), (0, 0, 0));
+        state.subtotal_dialog.group_col = 0;
+        state.subtotal_dialog.agg_func_code = 9;
+        state.subtotal_dialog.target_cols = vec![false, true];
+        assert!(state.execute_apply_subtotals().is_err());
+        assert_eq!(state.execute_remove_subtotals(), 0);
+        // Hedef Ara kilitli hücre reddi + Türkçe sayı hedefi ayrıştırma
+        assert!(!state.apply_goal_seek_solution_with_undo(sub_s, 1, 1, CellValue::Float(100.0), 200.0));
+        assert_eq!(state::parse_text_stored_number("1.250,50"), Some(1250.5));
+        state.wb.sheets[sub_s].protected = false;
+
+        // Korumasız Alt Toplam uygula -> Undo -> Redo (Redo sonrası SUBTOTAL değerleri boş olmamalı!)
+        let ins = state.execute_apply_subtotals().expect("Alt Toplam uygulanmalı");
+        assert!(ins >= 2);
+        let sub_row = (1..state.wb.sheets[sub_s].row_count)
+            .find(|&r| state.wb.sheets[sub_s].formulas.contains_key(&(r as u32, 1)))
+            .expect("SUBTOTAL formül satırı bulunmalı");
+        let sub_val = cell_num(&state.wb.sheets[sub_s].get_cell(sub_row, 1, &state.wb.string_pool));
+        assert_eq!(sub_val, Some(200.0));
+        assert!(state.perform_undo());
+        assert!(state.wb.sheets[sub_s].formulas.is_empty());
+        assert!(state.perform_redo());
+        assert_eq!(
+            cell_num(&state.wb.sheets[sub_s].get_cell(sub_row, 1, &state.wb.string_pool)),
+            Some(200.0),
+            "Alt Toplam Redo sonrası önbellek değeri eksiksiz korunmalı!"
+        );
+
+        // Pivot: koruma reddi + Türkçe harf duyarsız filtre + Undo/Redo
+        let p_spec = anvilgrid_core::PivotSpec {
+            source_sheet: 0,
+            row_col: 0,
+            col_col: None,
+            val_col: 2,
+            agg: anvilgrid_core::PivotAgg::Sum,
+            has_header: true,
+        };
+        let p_idx = anvilgrid_core::create_pivot_sheet(&mut state.wb, &p_spec)
+            .expect("Pivot oluşmalı");
+        state.active_pivot = Some(state::ActivePivotConfig {
+            spec: p_spec,
+            target_sheet: p_idx,
+            filter_col: Some(0),
+            filter_value: Some("istanbul".into()),
+        });
+        state.wb.sheets[p_idx].protected = true;
+        assert!(
+            state.recalculate_active_pivot().is_err(),
+            "Korumalı özet tablo sayfası yenilenmemeli!"
+        );
+        state.wb.sheets[p_idx].protected = false;
+        state
+            .recalculate_active_pivot()
+            .expect("Türkçe küçük harfli 'istanbul' filtresiyle Pivot yenilenmeli");
+        assert_eq!(state.wb.sheets[p_idx].get_cell(1, 0, &state.wb.string_pool), CellValue::Text("İstanbul".into()));
+        assert_eq!(cell_num(&state.wb.sheets[p_idx].get_cell(1, 1, &state.wb.string_pool)), Some(500.0));
+        assert!(state.perform_undo(), "Pivot yenileme Ctrl+Z ile geri alınabilmeli");
+
+        // ── 3. Çökme Kurtarma (AutoRecover) gidiş-dönüş + 0-bayt & yol aşımı güvenliği ──
+        let ar_dir = std::env::temp_dir().join("anvilgrid_v952_autorecover_test");
+        let _ = std::fs::remove_dir_all(&ar_dir);
+        let ar_info = persistence::save_autorecover_snapshot_in_dir(&state.wb, &ar_dir)
+            .expect("AutoRecover anlık görüntüsü kaydedilmeli");
+        let found = persistence::check_autorecover_in_dir(&ar_dir)
+            .expect("Geçerli AutoRecover algılanmalı");
+        assert_eq!(found.backup_path, ar_info.backup_path);
+        let recovered = anvilgrid_io::open_workbook(&found.backup_path)
+            .expect("Kurtarılan XLSX açılabilmeli");
+        assert_eq!(recovered.sheets[0].name, "Ocak");
+
+        // 0-bayt kesilmiş yedek reddedilip temizlenmeli
+        std::fs::write(&ar_info.backup_path, b"").unwrap();
+        assert!(
+            persistence::check_autorecover_in_dir(&ar_dir).is_none(),
+            "0 baytlık bozuk AutoRecover yedeği reddedilmeli!"
+        );
+
+        // Klasör dışına kaçan (path traversal) meta verisi reddedilmeli
+        let outside_file = std::env::temp_dir().join("anvilgrid_v952_outside_probe.txt");
+        std::fs::write(&outside_file, b"probe").unwrap();
+        let hostile_meta = serde_json::json!({
+            "backup_path": outside_file.to_string_lossy(),
+            "original_name": "Evil.xlsx",
+            "saved_at": "Oturum #1"
+        });
+        std::fs::write(ar_dir.join("autorecover.json"), hostile_meta.to_string()).unwrap();
+        assert!(
+            persistence::check_autorecover_in_dir(&ar_dir).is_none(),
+            "Klasör dışına işaret eden AutoRecover meta verisi reddedilmeli!"
+        );
+        // Aynı klasördeki kardeş dosyaya (ör. 0-bayt settings.json) işaret eden meta verisi reddedilmeli ve kardeş dosya silinmemeli!
+        let sibling_settings = ar_dir.join("settings.json");
+        std::fs::write(&sibling_settings, b"").unwrap();
+        let sibling_meta = serde_json::json!({
+            "backup_path": sibling_settings.to_string_lossy(),
+            "original_name": "EvilSibling.xlsx",
+            "saved_at": "Oturum #2"
+        });
+        std::fs::write(ar_dir.join("autorecover.json"), sibling_meta.to_string()).unwrap();
+        assert!(
+            persistence::check_autorecover_in_dir(&ar_dir).is_none(),
+            "Kardeş settings.json dosyasına işaret eden AutoRecover meta verisi reddedilmeli!"
+        );
+        assert!(
+            sibling_settings.exists(),
+            "Reddedilen AutoRecover meta verisi kardeş settings.json dosyasını ASLA silmemeli!"
+        );
+        let _ = std::fs::remove_file(&outside_file);
+        let _ = std::fs::remove_dir_all(&ar_dir);
+
+        // ── 4. 900px Dar Ekranda Baskı Önizleme + 8 Sekme 0 Taşma + BorderMenu x=305, y=88 ──
+        state.wb.active_sheet = 0;
+        state.print_dialog.open = true;
+        let mut narrow_print = RawInput::default();
+        narrow_print.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        let _ = ctx.run(narrow_print, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut state);
+            status_bar::draw_bottom_bars(ctx, &mut state);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut state);
+                });
+            dialogs::draw_dialogs(ctx, &mut state);
+        });
+        state.print_dialog.open = false;
+
+        for tab in [
+            RibbonTab::File,
+            RibbonTab::Home,
+            RibbonTab::Insert,
+            RibbonTab::PageLayout,
+            RibbonTab::Formulas,
+            RibbonTab::Data,
+            RibbonTab::Review,
+            RibbonTab::View,
+        ] {
+            state.active_tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+            let cr = state.last_cells_rect.expect("cells_rect");
+            assert!(cr.min.y <= 198.0, "v9.5.2 sekme {:?} dikey taştı!", tab);
+        }
+        state.active_tab = RibbonTab::Home;
+        run_frame(&ctx, &mut state, vec![]);
+        let pos_b = Pos2::new(305.0, 88.0);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(pos_b),
+                Event::PointerButton {
+                    pos: pos_b,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos_b,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
+            "CRITICAL: v9.5.2 sonrası BorderMenu x=305, y=88 konumunda kalmalı!"
         );
     }
 }
