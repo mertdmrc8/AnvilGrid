@@ -443,6 +443,7 @@ impl FormulaEngine {
         col: usize,
         raw_input: &str,
     ) -> CellValue {
+        wb.sheets[sheet_idx].ensure_dimensions(row + 1, col + 1);
         let canonical = normalize_to_canonical_en(raw_input);
         wb.sheets[sheet_idx]
             .formulas

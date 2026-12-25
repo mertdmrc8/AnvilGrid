@@ -698,7 +698,9 @@ impl Sheet {
         while self.columns.len() < min_cols {
             self.columns.push(ColumnData::new_empty(self.row_count));
             self.styles.push(RleStyleColumn::new());
-            self.col_widths.push(DEFAULT_COL_WIDTH);
+            if self.col_widths.len() < self.columns.len() {
+                self.col_widths.push(DEFAULT_COL_WIDTH);
+            }
         }
     }
 

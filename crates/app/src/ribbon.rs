@@ -736,7 +736,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         nb_resp.surrender_focus();
                         if let Some((r, c)) = parse_a1_ref(&state.name_box_buffer) {
                             let sheet = state.wb.active_sheet();
-                            let clamped_c = c.min(sheet.col_count().saturating_sub(1));
+                            let clamped_c = c.min(crate::grid::EXCEL_MAX_COLS - 1);
                             let vis_r = if sheet.filter.has_active_rules() {
                                 sheet
                                     .filter
@@ -745,16 +745,25 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                     .position(|&pr| pr as usize == r)
                                     .unwrap_or(0)
                             } else {
-                                r.min(sheet.row_count.saturating_sub(1))
+                                r.min(crate::grid::EXCEL_MAX_ROWS - 1)
                             };
-                            let target_x: f32 = (0..clamped_c)
-                                .filter(|&col_i| !sheet.is_col_hidden(col_i))
-                                .map(|col_i| sheet.col_width(col_i) * state.zoom)
-                                .sum();
+                            let row_h = (anvilgrid_core::DEFAULT_ROW_HEIGHT * state.zoom)
+                                .round()
+                                .max(1.0) as f64;
+                            let freeze_c = sheet.freeze_cols.min(clamped_c);
+                            let target_x = crate::grid::col_scroll_x_offset(
+                                sheet,
+                                freeze_c,
+                                clamped_c,
+                                state.zoom,
+                            );
+                            state.is_full_row_selection = false;
+                            state.is_full_col_selection = false;
+                            state.selected_extra_rows.clear();
+                            state.selected_extra_cols.clear();
                             state.selection.set_single(vis_r, clamped_c);
-                            state.scroll_y =
-                                (vis_r as f64 * 22.0 * state.zoom as f64 - 120.0).max(0.0);
-                            state.scroll_x = ((target_x - 120.0).max(0.0)) as f64;
+                            state.scroll_y = (vis_r as f64 * row_h - 120.0).max(0.0);
+                            state.scroll_x = (target_x - 120.0).max(0.0);
                             state.sync_formula_bar_from_selection();
                         }
                     }

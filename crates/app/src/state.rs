@@ -1106,6 +1106,13 @@ pub struct AppState {
     pub formula_popup_rect: Option<egui::Rect>,
     /// Son çizilen hücre ızgarasının ekran alanı (formül çubuğunda fareyle hücre seçimi için odak koruması).
     pub last_cells_rect: Option<egui::Rect>,
+    /// Son çizilen tam ızgara + kaydırma çubuğu alanı (`avail`) ve görünen en büyük satır/sütun (test/diagnostik).
+    pub last_grid_avail_rect: Option<egui::Rect>,
+    pub last_visible_col_max: usize,
+    pub last_visible_row_max: usize,
+    /// Sonsuz (Excel 1.048.576 × 16.384) sanal kaydırma ufku — boşta 0 ekstra RAM, kaydırdıkça pürüzsüz büyür.
+    pub virtual_row_horizon: usize,
+    pub virtual_col_horizon: usize,
     /// Son çizilen sayfa sekme çubuğunun ekran alanı (formül yazarken sayfa değişiminde odak koruması).
     pub last_sheet_tab_bar_rect: Option<egui::Rect>,
     /// Sayfalar arası formül seçerken orijinal formül hücresi: `(origin_sheet_idx, origin_phys_row, origin_col)`.
@@ -1352,6 +1359,11 @@ impl AppState {
             formula_picking_drag: false,
             formula_popup_rect: None,
             last_cells_rect: None,
+            last_grid_avail_rect: None,
+            last_visible_col_max: 0,
+            last_visible_row_max: 0,
+            virtual_row_horizon: crate::grid::BASE_VIRTUAL_ROWS,
+            virtual_col_horizon: crate::grid::BASE_VIRTUAL_COLS,
             last_sheet_tab_bar_rect: None,
             formula_origin: None,
             formula_bar_expanded: false,
@@ -1531,15 +1543,82 @@ impl AppState {
         self.wb.style_table.get(sid).clone()
     }
 
+    /// Seçili aralığın güvenli biçimlendirme sınırlarını hesaplar:
+    /// - Tam satır / tam sütun / Ctrl+A gibi devasa sanal seçimlerde veri sınırına kıstırır (0 ekstra RAM!).
+    /// - Kullanıcının bilinçli seçtiği sınırlı sanal hücre/aralıklarda (ör. `AZ250` veya `AZ250:BB260`)
+    ///   `ensure_dimensions` ile tembel olarak boyutları açar.
+    fn resolve_style_selection_bounds(
+        &mut self,
+        s_idx: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let has_filter = self.wb.sheets[s_idx].filter.has_active_rules();
+        let data_rows = self.wb.sheets[s_idx].row_count;
+        let data_cols = self.wb.sheets[s_idx].col_count();
+
+        if has_filter {
+            let vis_total = self.wb.sheets[s_idx].filter.visible_row_count(data_rows);
+            let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+            let is_select_all = r0 == 0 && c0 == 0 && r1 >= vis_total.saturating_sub(1) && c1 >= data_cols;
+            let huge_c = self.is_full_row_selection
+                || is_select_all
+                || (c0 == 0 && c1 >= data_cols && (c1 - c0) >= 200);
+            let end_c = if huge_c {
+                c1.min(data_cols.saturating_sub(1))
+            } else {
+                c1.min(crate::grid::EXCEL_MAX_COLS - 1)
+            };
+            if r0 > end_r || c0 > end_c {
+                return None;
+            }
+            let cell_count = (end_r - r0 + 1).saturating_mul(end_c - c0 + 1);
+            if end_c >= data_cols && cell_count <= 200_000 {
+                self.wb.sheets[s_idx].ensure_dimensions(data_rows, end_c + 1);
+            }
+            return Some((r0, end_r, c0, end_c));
+        }
+
+        let is_select_all = r0 == 0 && c0 == 0 && r1 >= data_rows && c1 >= data_cols;
+        let huge_r = self.is_full_col_selection
+            || is_select_all
+            || (r0 == 0 && r1 >= data_rows && (r1 - r0) >= 500);
+        let huge_c = self.is_full_row_selection
+            || is_select_all
+            || (c0 == 0 && c1 >= data_cols && (c1 - c0) >= 200);
+        let end_r = if huge_r {
+            r1.min(data_rows.saturating_sub(1)).min(r0 + 100_000)
+        } else {
+            r1.min(crate::grid::EXCEL_MAX_ROWS - 1).min(r0 + 100_000)
+        };
+        let end_c = if huge_c {
+            c1.min(data_cols.saturating_sub(1))
+        } else {
+            c1.min(crate::grid::EXCEL_MAX_COLS - 1)
+        };
+        if r0 > end_r || c0 > end_c {
+            return None;
+        }
+        let cell_count = (end_r - r0 + 1).saturating_mul(end_c - c0 + 1);
+        if (end_r >= data_rows || end_c >= data_cols) && cell_count <= 200_000 {
+            self.wb.sheets[s_idx].ensure_dimensions(end_r + 1, end_c + 1);
+        } else if end_r >= data_rows || end_c >= data_cols {
+            let clamped_r = end_r.min(data_rows.saturating_sub(1));
+            let clamped_c = end_c.min(data_cols.saturating_sub(1));
+            if r0 > clamped_r || c0 > clamped_c {
+                return None;
+            }
+            return Some((r0, clamped_r, c0, clamped_c));
+        }
+        Some((r0, end_r, c0, end_c))
+    }
+
     /// Seçili tüm hücre aralığına (filtreli görünümde yalnızca görünür satırlara) stil değişikliği uygular
     /// ve tek bir `Ctrl+Z` / `Ctrl+Y` geri alma kaydı oluşturur (Biçim Boyacısı dahil!).
     pub fn apply_style_to_selection(&mut self, mutate: impl Fn(&mut CellStyle)) {
-        let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
-        let vis_total = self.wb.sheets[s_idx]
-            .filter
-            .visible_row_count(self.wb.sheets[s_idx].row_count);
-        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        let Some((r0, end_r, c0, end_c)) = self.resolve_style_selection_bounds(s_idx) else {
+            return;
+        };
         let mut changes = Vec::new();
         for vr in r0..=end_r {
             if let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) {
@@ -1548,7 +1627,7 @@ impl AppState {
                     pr,
                     pr,
                     c0,
-                    c1,
+                    end_c,
                     &mutate,
                     &mut changes,
                     true,
@@ -1568,22 +1647,20 @@ impl AppState {
     /// Seçili aralığın yalnızca dış çerçevesine (Üst/Alt/Sol/Sağ) kenarlık çizer (MS Excel Dış Kenarlık)
     /// ve `Ctrl+Z` / `Ctrl+Y` geri alma kaydı oluşturur.
     pub fn apply_outside_border(&mut self, line: BorderLine, color: Option<ColorRgb>) {
-        let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
-        let vis_total = self.wb.sheets[s_idx]
-            .filter
-            .visible_row_count(self.wb.sheets[s_idx].row_count);
-        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 100_000);
+        let Some((r0, end_r, c0, end_c)) = self.resolve_style_selection_bounds(s_idx) else {
+            return;
+        };
         let mut changes = Vec::new();
         for vr in r0..=end_r {
             let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
                 continue;
             };
-            for c in c0..=c1 {
+            for c in c0..=end_c {
                 let is_top = vr == r0;
                 let is_bot = vr == end_r;
                 let is_left = c == c0;
-                let is_right = c == c1;
+                let is_right = c == end_c;
                 if is_top || is_bot || is_left || is_right {
                     self.wb.apply_style_to_range_collecting(
                         s_idx,
@@ -2791,6 +2868,8 @@ impl AppState {
         self.formula_pick_range = None;
         self.formula_popup_rect = None;
         self.formula_origin = None;
+        self.virtual_row_horizon = crate::grid::BASE_VIRTUAL_ROWS;
+        self.virtual_col_horizon = crate::grid::BASE_VIRTUAL_COLS;
         // Yeni/açılan kitapta eski Yazdır filtreleri ve kopya sayıları asla sızmamalı!
         self.print_dialog.page_range_mode = 0;
         self.print_dialog.page_range_text.clear();
@@ -3457,13 +3536,8 @@ impl AppState {
             }
         }
         if col >= freeze_c {
-            let mut target_x = 0.0_f64;
-            for c in freeze_c..col {
-                if !sheet.is_col_hidden(c) {
-                    target_x += (sheet.col_width(c) * zoom) as f64;
-                }
-            }
-            let col_w = (sheet.col_width(col) * zoom) as f64;
+            let target_x = crate::grid::col_scroll_x_offset(sheet, freeze_c, col, zoom);
+            let col_w = (sheet.col_width(col) * zoom).round() as f64;
             let view_w = self
                 .last_cells_rect
                 .map(|r| r.width() as f64)

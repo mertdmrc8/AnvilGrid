@@ -268,8 +268,9 @@ impl eframe::App for AnvilGridApp {
         // 64-bit Sanal Elektronik Tablo Izgarası (+ Bölünmüş Görünüm / Split View desteği!)
         let t_grid = std::time::Instant::now();
         diagnostics::set_phase(diagnostics::UiPhase::Grid);
+        let central_bg = self.state.palette().grid_bg;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::NONE.fill(central_bg))
             .show(ctx, |ui| {
                 draw_central_grid_or_split(ui, &mut self.state);
             });
@@ -4515,7 +4516,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -5016,7 +5017,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5385,7 +5386,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5766,7 +5767,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5866,7 +5867,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6330,7 +6331,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6395,7 +6396,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7846,7 +7847,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8109,7 +8110,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8482,7 +8483,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8799,6 +8800,368 @@ mod ui_smoke_tests {
         assert!(
             matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
             "CRITICAL: v9.5.2 sonrası BorderMenu x=305, y=88 konumunda kalmalı!"
+        );
+    }
+
+    #[test]
+    fn test_v954_scrollbar_corners_50pct_zoom_and_infinite_virtual_grid() {
+        use egui::{Color32, Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
+
+        assert_eq!(updater::CURRENT_VERSION, "9.5.4");
+
+        // Yardımcı: boyanan egui şekillerinden belirtilen noktayı örten en üst dolgu rengini bul
+        fn find_fill_at_point(shapes: &[egui::epaint::ClippedShape], pt: Pos2) -> Option<Color32> {
+            fn walk(shape: &Shape, clip: Rect, pt: Pos2, out: &mut Option<Color32>) {
+                if !clip.contains(pt) {
+                    return;
+                }
+                match shape {
+                    Shape::Rect(rs) => {
+                        if rs.fill != Color32::TRANSPARENT && rs.rect.contains(pt) {
+                            *out = Some(rs.fill);
+                        }
+                    }
+                    Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, clip, pt, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut hit = None;
+            for cs in shapes {
+                walk(&cs.shape, cs.clip_rect, pt, &mut hit);
+            }
+            hit
+        }
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        // 1. Tüm 5 temada kaydırma çubuğu köşeleri (Sağ-Üst, Sol-Alt, Sağ-Alt) boyanmış ve 0 siyah artifakt!
+        for mode in [
+            theme::ThemeMode::Dark,
+            theme::ThemeMode::DarkGray,
+            theme::ThemeMode::Light,
+            theme::ThemeMode::White,
+            theme::ThemeMode::Midnight,
+        ] {
+            state.theme_mode = mode;
+            theme::apply_excel_theme(&ctx, mode);
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)));
+            let out = ctx.run(input, |ctx| {
+                ribbon::draw_top_chrome(ctx, &mut state);
+                status_bar::draw_bottom_bars(ctx, &mut state);
+                let bg = state.palette().grid_bg;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(bg))
+                    .show(ctx, |ui| {
+                        draw_central_grid_or_split(ui, &mut state);
+                    });
+            });
+            let avail = state.last_grid_avail_rect.expect("avail rect");
+            let cells = state.last_cells_rect.expect("cells rect");
+            let grid_max_x = cells.max.x;
+            let grid_max_y = cells.max.y;
+            let tr_center = Pos2::new((grid_max_x + avail.max.x) * 0.5, (avail.min.y + cells.min.y) * 0.5);
+            let bl_center = Pos2::new((avail.min.x + cells.min.x) * 0.5, (grid_max_y + avail.max.y) * 0.5);
+            let br_center = Pos2::new((grid_max_x + avail.max.x) * 0.5, (grid_max_y + avail.max.y) * 0.5);
+            for (name, pt) in [
+                ("top-right", tr_center),
+                ("bottom-left", bl_center),
+                ("bottom-right", br_center),
+            ] {
+                let col = find_fill_at_point(&out.shapes, pt).unwrap_or_else(|| {
+                    panic!("{:?} temasında {} köşesi boyanmamış!", mode, name)
+                });
+                assert_ne!(
+                    col,
+                    Color32::BLACK,
+                    "{:?} temasında {} köşesi ham siyah olmamalı!",
+                    mode,
+                    name
+                );
+            }
+        }
+
+        // Bölünmüş & Yan Yana görünümde de köşeler boyanmış ve 0 siyah artifakt!
+        state.theme_mode = theme::ThemeMode::Light;
+        theme::apply_excel_theme(&ctx, theme::ThemeMode::Light);
+        state.split_view_enabled = true;
+        let mut split_in = RawInput::default();
+        split_in.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)));
+        let split_out = ctx.run(split_in, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut state);
+            status_bar::draw_bottom_bars(ctx, &mut state);
+            let bg = state.palette().grid_bg;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(bg))
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut state);
+                });
+        });
+        let split_avail = state.last_grid_avail_rect.expect("split avail rect");
+        let split_cells = state.last_cells_rect.expect("split cells rect");
+        for (name, pt) in [
+            (
+                "split top-right",
+                Pos2::new(
+                    (split_cells.max.x + split_avail.max.x) * 0.5,
+                    (split_avail.min.y + split_cells.min.y) * 0.5,
+                ),
+            ),
+            (
+                "split bottom-left",
+                Pos2::new(
+                    (split_avail.min.x + split_cells.min.x) * 0.5,
+                    (split_cells.max.y + split_avail.max.y) * 0.5,
+                ),
+            ),
+            (
+                "split bottom-right",
+                Pos2::new(
+                    (split_cells.max.x + split_avail.max.x) * 0.5,
+                    (split_cells.max.y + split_avail.max.y) * 0.5,
+                ),
+            ),
+        ] {
+            let col = find_fill_at_point(&split_out.shapes, pt)
+                .unwrap_or_else(|| panic!("{} köşesi boyanmamış!", name));
+            assert_ne!(col, Color32::BLACK, "{} köşesi ham siyah olmamalı!", name);
+        }
+        state.split_view_enabled = false;
+        state.wb.add_sheet(Some("Sayfa2".into()));
+        assert!(state.toggle_side_by_side_view());
+        let mut sbs_in = RawInput::default();
+        sbs_in.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)));
+        let sbs_out = ctx.run(sbs_in, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut state);
+            status_bar::draw_bottom_bars(ctx, &mut state);
+            let bg = state.palette().grid_bg;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(bg))
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut state);
+                });
+        });
+        let sbs_avail = state.last_grid_avail_rect.expect("sbs avail rect");
+        let sbs_cells = state.last_cells_rect.expect("sbs cells rect");
+        for (name, pt) in [
+            (
+                "side-by-side top-right",
+                Pos2::new(
+                    (sbs_cells.max.x + sbs_avail.max.x) * 0.5,
+                    (sbs_avail.min.y + sbs_cells.min.y) * 0.5,
+                ),
+            ),
+            (
+                "side-by-side bottom-left",
+                Pos2::new(
+                    (sbs_avail.min.x + sbs_cells.min.x) * 0.5,
+                    (sbs_cells.max.y + sbs_avail.max.y) * 0.5,
+                ),
+            ),
+            (
+                "side-by-side bottom-right",
+                Pos2::new(
+                    (sbs_cells.max.x + sbs_avail.max.x) * 0.5,
+                    (sbs_cells.max.y + sbs_avail.max.y) * 0.5,
+                ),
+            ),
+        ] {
+            let col = find_fill_at_point(&sbs_out.shapes, pt)
+                .unwrap_or_else(|| panic!("{} köşesi boyanmamış!", name));
+            assert_ne!(col, Color32::BLACK, "{} köşesi ham siyah olmamalı!", name);
+        }
+        assert!(!state.toggle_side_by_side_view());
+
+        // 2. %50 zoom-out'ta hücre ve başlık fontları < 8.0px ve metin 11px satır içine kırpılmadan sığar!
+        state.wb.active_sheet = 0;
+        state.zoom = 0.5;
+        let cell_sz = grid::scaled_cell_font_px(11.0, 0.5);
+        let hdr_sz = grid::scaled_header_font_px(0.5);
+        assert!(cell_sz < 8.0 && cell_sz >= 5.5, "50% zoom cell_sz={}", cell_sz);
+        assert!(hdr_sz < 8.0 && hdr_sz >= 5.5, "50% zoom hdr_sz={}", hdr_sz);
+        let fid = state.fonts.resolve_cell_font("Segoe UI", false, false, 11.0 * 0.5);
+        assert!(
+            fid.size < 8.0 && fid.size >= 5.5,
+            "resolve_cell_font 50% zoomda < 8.0px olmalı, gelen: {}",
+            fid.size
+        );
+        let galley_h = ctx.fonts(|f| {
+            f.layout_no_wrap("esdfef".to_string(), fid.clone(), Color32::WHITE)
+                .size()
+                .y
+        });
+        let row_h_50 = (anvilgrid_core::DEFAULT_ROW_HEIGHT * 0.5).round(); // 11.0 px
+        assert!(
+            galley_h <= row_h_50 - 1.5,
+            "50% zoomda 'esdfef' (h={:.2}px) 11px hücre içine üst/alt boşlukla sığmalı!",
+            galley_h
+        );
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("esdfef".into()), &mut state.wb.string_pool);
+        state.selection.set_single(0, 0);
+        state.editing = true;
+        state.edit_buffer = "esdfef".to_string();
+        let _ = run_frame(&ctx, &mut state, vec![]);
+        let inline_r = state.last_inline_edit_rect.expect("50% zoom inline edit rect");
+        assert!(inline_r.height() <= 14.0, "50% zoom inline editör yüksekliği kompakt olmalı: {}", inline_r.height());
+        state.cancel_edit();
+
+        // 3. Boş çalışma kitabında %50 zoom & 1920×1080'de sonsuz sanal ızgara (Z ve 100 ötesi, 0 ekstra RAM!)
+        let mut blank = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        blank.zoom = 0.5;
+        assert_eq!(blank.wb.sheets[0].row_count, 100);
+        assert_eq!(blank.wb.sheets[0].col_count(), 26);
+
+        let mut wide_in = RawInput::default();
+        wide_in.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)));
+        let _ = ctx.run(wide_in, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut blank);
+            status_bar::draw_bottom_bars(ctx, &mut blank);
+            let bg = blank.palette().grid_bg;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(bg))
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut blank);
+                });
+        });
+        assert!(
+            blank.last_visible_col_max > 25,
+            "1920x1080 %50 zoomda Z(25) ötesi (AA, AB...) çizilmeli! max_col={}",
+            blank.last_visible_col_max
+        );
+        // 100. satırın altına kaydırıldığında 101, 102... kesintisiz çizilmeli ve veri RAM'i hâlâ 100×26 kalmalı!
+        blank.scroll_y = 600.0;
+        let mut wide_in2 = RawInput::default();
+        wide_in2.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)));
+        let _ = ctx.run(wide_in2, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut blank);
+            status_bar::draw_bottom_bars(ctx, &mut blank);
+            let bg = blank.palette().grid_bg;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(bg))
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut blank);
+                });
+        });
+        assert!(
+            blank.last_visible_row_max > 100,
+            "100. satırın altına kaydırınca 101+ sanal satırlar çizilmeli! max_row={}",
+            blank.last_visible_row_max
+        );
+        assert_eq!(blank.wb.sheets[0].row_count, 100, "Sanal gezinti veri satırlarını şişirmemeli!");
+        assert_eq!(blank.wb.sheets[0].col_count(), 26, "Sanal gezinti veri sütunlarını şişirmemeli!");
+
+        // Ad Kutusu (Name Box) ile ZZ500 ve XFD1048576'ya zıplama: 0 ekstra RAM!
+        for (addr, exp_r, exp_c) in [("ZZ500", 499usize, 701usize), ("XFD1048576", 1_048_575, 16_383)] {
+            blank.name_box_buffer = addr.to_string();
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("excel_name_box_input")));
+            let _ = run_frame(
+                &ctx,
+                &mut blank,
+                vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: Some(Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(blank.selection.anchor.row, exp_r, "Name Box {} satır hatası", addr);
+            assert_eq!(blank.selection.anchor.col, exp_c, "Name Box {} sütun hatası", addr);
+            assert_eq!(blank.wb.sheets[0].row_count, 100, "{} gezintisi RAM şişirmemeli!", addr);
+            assert_eq!(blank.wb.sheets[0].col_count(), 26, "{} gezintisi RAM şişirmemeli!", addr);
+        }
+
+        // Sanal hücre AZ250 (r=249, c=51) düzenleme + biçimlendirme + Undo (tembel boyut genişletme)
+        blank.selection.set_single(249, 51);
+        blank.sync_formula_bar_from_selection();
+        assert_eq!(blank.name_box_buffer, "AZ250");
+        blank.editing = true;
+        blank.edit_buffer = "SanalHücre".to_string();
+        assert!(blank.commit_edit());
+        assert_eq!(
+            blank.wb.sheets[0].get_cell(249, 51, &blank.wb.string_pool),
+            CellValue::Text("SanalHücre".into())
+        );
+        assert_eq!(blank.wb.sheets[0].row_count, 250);
+        assert_eq!(blank.wb.sheets[0].col_count(), 52);
+
+        // AZ250'ye Kalın biçim uygula ve geri al
+        blank.apply_style_to_selection(|st| st.bold = true);
+        let sid = blank.wb.sheets[0].get_style_id(249, 51);
+        assert!(blank.wb.style_table.get(sid).bold);
+        assert!(blank.perform_undo());
+        let sid2 = blank.wb.sheets[0].get_style_id(249, 51);
+        assert!(!blank.wb.style_table.get(sid2).bold);
+        assert!(blank.perform_undo());
+        assert_eq!(
+            blank.wb.sheets[0].get_cell(249, 51, &blank.wb.string_pool),
+            CellValue::Empty
+        );
+
+        // Ctrl+A benzeri tüm sanal seçimde biçimlendirme ve istatistik 1M×16K tahsisi YAPMAMALI!
+        blank.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        blank.selection.focus = state::CellCoord { row: 999_999, col: 16_383 };
+        let stats = blank.wb.selection_stats(0, 0, 999_999, 0, 16_383);
+        assert_eq!(stats.count, 0);
+        blank.apply_style_to_selection(|st| st.italic = true);
+        assert_eq!(blank.wb.sheets[0].row_count, 250, "Ctrl+A sanal satırları tahsis etmemeli!");
+        assert_eq!(blank.wb.sheets[0].col_count(), 52, "Ctrl+A sanal sütunları tahsis etmemeli!");
+
+        // AutoFilter aktifken sanal satır ufku filtre sonuçlarını AŞMAMALI!
+        let mut af_state = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        af_state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kategori".into()), &mut af_state.wb.string_pool);
+        af_state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("A".into()), &mut af_state.wb.string_pool);
+        af_state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("B".into()), &mut af_state.wb.string_pool);
+        af_state.wb.sheets[0].set_cell_raw(3, 0, CellValue::Text("A".into()), &mut af_state.wb.string_pool);
+        let mut allowed = anvilgrid_core::AHashSet::new();
+        allowed.insert("A".to_string());
+        af_state.wb.set_column_filter(
+            0,
+            0,
+            Some(anvilgrid_core::ColumnFilterRule {
+                allowed_values: Some(allowed),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        let _ = run_frame(&ctx, &mut af_state, vec![]);
+        assert_eq!(
+            af_state.last_visible_row_max, 2,
+            "AutoFilter aktifken yalnızca başlık + 2 eşleşen satır (0..=2) çizilmeli! got={}",
+            af_state.last_visible_row_max
+        );
+        assert!(
+            af_state.last_visible_col_max >= 12,
+            "AutoFilter aktifken dahi sütunlar görünür alanı doldurmalı!"
+        );
+
+        // Ctrl+Up: XFD1048576'dan yukarı zıplama boş sanal kuyrukta O(1) atlayıp satır 0'a ulaşmalı!
+        blank.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Başlık".into()), &mut blank.wb.string_pool);
+        blank.selection.set_single(1_048_575, 0);
+        let _ = run_frame(
+            &ctx,
+            &mut blank,
+            vec![Event::Key {
+                key: Key::ArrowUp,
+                physical_key: Some(Key::ArrowUp),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Modifiers::NONE
+                },
+            }],
+        );
+        assert_eq!(
+            blank.selection.anchor.row, 0,
+            "Ctrl+Up 1.048.576. satırdan doğrudan dolu satır 0'a zıplamalı!"
         );
     }
 }

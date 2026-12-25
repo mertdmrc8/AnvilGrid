@@ -143,7 +143,8 @@ impl SystemFontManager {
         italic: bool,
         size: f32,
     ) -> FontId {
-        let sz = size.round().clamp(8.0, 72.0);
+        // %50 uzaklaştırmada (11pt * 0.5 = 5.5px) metnin 11px hücre içine kırpılmadan sığması için 0.5px adımlı ölçekleme
+        let sz = ((size * 2.0).round() * 0.5).clamp(5.5, 96.0);
 
         if (family_name.is_empty() || family_name.eq_ignore_ascii_case("Segoe UI")) && !italic {
             return if bold {

@@ -182,6 +182,134 @@ impl RowMetrics {
     }
 }
 
+/// Özel sütun genişlikleri ve gizli sütunlar için O(log K) yatay konum hesaplayıcısı
+/// (`16.384` sütuna (`A..XFD`) kadar 0 ek bellek ve mikrosaniye hızında çalışır).
+pub(crate) struct ColMetrics {
+    freeze_cols: usize,
+    col_count: usize,
+    default_col_w: f32,
+    frozen_cols: Vec<(usize, f32, f32)>,
+    frozen_w: f32,
+    special_scroll_cols: Vec<(usize, f32)>,
+    special_left_x: Vec<f64>,
+    total_scrollable_w: f64,
+}
+
+impl ColMetrics {
+    #[inline]
+    fn col_pixel_width(sheet: &Sheet, col: usize, zoom: f32, default_col_w: f32) -> f32 {
+        if sheet.is_col_hidden(col) {
+            0.0
+        } else if let Some(&w) = sheet.col_widths.get(col) {
+            if (w - anvilgrid_core::DEFAULT_COL_WIDTH).abs() <= 0.01 {
+                default_col_w
+            } else {
+                (w * zoom).round().max(1.0)
+            }
+        } else {
+            default_col_w
+        }
+    }
+
+    fn build(sheet: &Sheet, col_count: usize, freeze_cols: usize, zoom: f32, default_col_w: f32) -> Self {
+        let mut frozen_cols = Vec::with_capacity(freeze_cols);
+        let mut frozen_w = 0.0_f32;
+        for fc in 0..freeze_cols.min(col_count) {
+            let cw = Self::col_pixel_width(sheet, fc, zoom, default_col_w);
+            if cw > 0.0 {
+                frozen_cols.push((fc, frozen_w, cw));
+                frozen_w += cw;
+            }
+        }
+
+        let mut special_scroll_cols: Vec<(usize, f32)> = Vec::new();
+        let mut indices: Vec<usize> = Vec::new();
+        for (c, &w) in sheet.col_widths.iter().enumerate() {
+            if c >= freeze_cols && c < col_count && (w - anvilgrid_core::DEFAULT_COL_WIDTH).abs() > 0.01 {
+                indices.push(c);
+            }
+        }
+        for &hc in &sheet.hidden_cols {
+            if hc >= freeze_cols && hc < col_count {
+                indices.push(hc);
+            }
+        }
+        if !indices.is_empty() {
+            indices.sort_unstable();
+            indices.dedup();
+            for c in indices {
+                let cw = Self::col_pixel_width(sheet, c, zoom, default_col_w);
+                if (cw - default_col_w).abs() > 0.01 {
+                    special_scroll_cols.push((c, cw));
+                }
+            }
+        }
+
+        let def = default_col_w as f64;
+        let mut special_left_x = Vec::with_capacity(special_scroll_cols.len());
+        let mut cum_delta = 0.0_f64;
+        for &(c, cw) in &special_scroll_cols {
+            let left = ((c - freeze_cols) as f64 * def + cum_delta).max(0.0);
+            special_left_x.push(left);
+            cum_delta += cw as f64 - def;
+        }
+
+        let total_scrollable_w =
+            (col_count.saturating_sub(freeze_cols) as f64 * def + cum_delta).max(0.0);
+
+        Self {
+            freeze_cols,
+            col_count,
+            default_col_w,
+            frozen_cols,
+            frozen_w,
+            special_scroll_cols,
+            special_left_x,
+            total_scrollable_w,
+        }
+    }
+
+    #[inline]
+    fn total_content_w(&self) -> f64 {
+        self.frozen_w as f64 + self.total_scrollable_w
+    }
+
+    fn col_at_scroll_x(&self, scroll_x: f64) -> (usize, f64) {
+        let scroll_x = scroll_x.max(0.0);
+        if self.col_count <= self.freeze_cols {
+            return (self.freeze_cols, 0.0);
+        }
+        let def = self.default_col_w as f64;
+        if self.special_scroll_cols.is_empty() {
+            let off = (scroll_x / def).floor().max(0.0) as usize;
+            let c = (self.freeze_cols + off).min(self.col_count - 1);
+            return (c, (c - self.freeze_cols) as f64 * def);
+        }
+
+        let pos = self.special_left_x.partition_point(|&lx| lx <= scroll_x);
+        if pos > 0 {
+            let prev = pos - 1;
+            let (spec_c, spec_w) = self.special_scroll_cols[prev];
+            let prev_left = self.special_left_x[prev];
+            if spec_w > 0.0 && scroll_x < prev_left + spec_w as f64 {
+                return (spec_c, prev_left);
+            }
+            let cur_c = spec_c + 1;
+            let cur_x = prev_left + spec_w as f64;
+            if cur_c >= self.col_count {
+                return (self.col_count - 1, cur_x);
+            }
+            let off = ((scroll_x - cur_x).max(0.0) / def).floor() as usize;
+            let c = (cur_c + off).min(self.col_count - 1);
+            return (c, cur_x + (c - cur_c) as f64 * def);
+        }
+
+        let off = (scroll_x / def).floor().max(0.0) as usize;
+        let c = (self.freeze_cols + off).min(self.col_count - 1);
+        (c, (c - self.freeze_cols) as f64 * def)
+    }
+}
+
 use crate::context_menu::{collect_column_pick_list, ContextMenuTarget};
 use crate::filter_popup::open_filter_popup;
 use crate::state::{AppState, CellCoord, FloatingObjId};
@@ -190,6 +318,24 @@ use crate::theme::{bold_font, regular_font, ExcelPalette};
 const ROW_HEADER_W: f32 = 56.0;
 const COL_HEADER_H: f32 = 24.0;
 const SCROLLBAR_THICKNESS: f32 = 13.0;
+/// Excel standart maksimum sanal sayfa sınırları (`1.048.576` satır × `16.384` sütun `A..XFD`).
+pub const EXCEL_MAX_ROWS: usize = 1_048_576;
+pub const EXCEL_MAX_COLS: usize = 16_384;
+/// Boş çalışma sayfası için ilk sanal ufuk (0 ekstra veri belleği ile tüm geniş monitörleri %50 zoom'da dahi tamamen doldurur).
+pub const BASE_VIRTUAL_ROWS: usize = 1_000;
+pub const BASE_VIRTUAL_COLS: usize = 64;
+
+/// Hücre ve satır içi düzenleyici yazı tipini zoom oranıyla orantılı (`5.5..=96.0 px`) ölçekler.
+#[inline]
+pub fn scaled_cell_font_px(base_pt: f32, zoom: f32) -> f32 {
+    ((base_pt * zoom * 2.0).round() * 0.5).clamp(5.5, 96.0)
+}
+
+/// Satır/sütun başlığı yazı tipini zoom oranıyla orantılı (`5.5..=96.0 px`) ölçekler.
+#[inline]
+pub fn scaled_header_font_px(zoom: f32) -> f32 {
+    ((11.0 * zoom * 2.0).round() * 0.5).clamp(5.5, 96.0)
+}
 
 pub fn draw_spreadsheet_grid(ui: &mut Ui, state: &mut AppState) {
     draw_spreadsheet_grid_pane(ui, state, true);
@@ -227,19 +373,84 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         grid_outer.max,
     );
     state.last_cells_rect = Some(cells_rect);
+    state.last_grid_avail_rect = Some(avail);
+
+    let default_col_w = (anvilgrid_core::DEFAULT_COL_WIDTH * zoom).round().max(1.0);
+    let vp_cols_needed = ((cells_rect.width() / default_col_w).ceil() as usize) + 8;
+    let vp_rows_needed = ((cells_rect.height() / row_h.max(1.0)).ceil() as usize) + 16;
+
+    // Tam satır / tam sütun seçiminde `focus` ufkun kendisini yapay olarak şişirmesin
+    let sel_max_r = if state.is_full_col_selection {
+        state.selection.anchor.row
+    } else {
+        state.selection.anchor.row.max(state.selection.focus.row)
+    };
+    let sel_max_c = if state.is_full_row_selection {
+        state.selection.anchor.col
+    } else {
+        state.selection.anchor.col.max(state.selection.focus.col)
+    };
+    let scroll_right_c =
+        ((state.scroll_x + cells_rect.width() as f64) / default_col_w as f64).ceil() as usize + 2;
+    let scroll_bot_r =
+        ((state.scroll_y + cells_rect.height() as f64) / row_h.max(1.0) as f64).ceil() as usize + 2;
 
     let (vis_rows_total, col_count, filter_enabled, header_row, has_active_filter, freeze_rows, freeze_cols) = {
         let sheet = state.wb.active_sheet();
-        let vr = sheet.filter.visible_row_count(sheet.row_count).max(50);
-        let cc = sheet.col_count().max(26);
+        let has_filter = sheet.filter.has_active_rules();
+
+        // Sütunlar her zaman görünür alanı doldurur ve kaydırdıkça/gezdikçe XFD (16.384)'e kadar pürüzsüz büyür (0 ekstra RAM!)
+        let base_c = sheet
+            .col_count()
+            .max(BASE_VIRTUAL_COLS)
+            .max(vp_cols_needed)
+            .max(sel_max_c.saturating_add(26));
+        let mut v_cols = if !state.side_by_side_in_right_draw {
+            state.virtual_col_horizon.max(base_c)
+        } else {
+            base_c
+        };
+        if scroll_right_c.saturating_add(16) >= v_cols {
+            v_cols = v_cols.max(scroll_right_c.saturating_add(32));
+        }
+        v_cols = v_cols.min(EXCEL_MAX_COLS);
+        if !state.side_by_side_in_right_draw {
+            state.virtual_col_horizon = v_cols;
+        }
+
+        // Satırlar: aktif AutoFilter varsa yalnızca eşleşen görünür satırlar (G06);
+        // aksi halde 1.048.576 satıra kadar sanal olarak büyür (0 ekstra veri belleği!)
+        let vr = if has_filter {
+            sheet.filter.visible_row_count(sheet.row_count).max(1)
+        } else {
+            let base_r = sheet
+                .row_count
+                .max(BASE_VIRTUAL_ROWS)
+                .max(vp_rows_needed)
+                .max(sel_max_r.saturating_add(200));
+            let mut v_rows = if !state.side_by_side_in_right_draw {
+                state.virtual_row_horizon.max(base_r)
+            } else {
+                base_r
+            };
+            if scroll_bot_r.saturating_add(100) >= v_rows {
+                v_rows = v_rows.max(scroll_bot_r.saturating_add(500));
+            }
+            v_rows = v_rows.min(EXCEL_MAX_ROWS);
+            if !state.side_by_side_in_right_draw {
+                state.virtual_row_horizon = v_rows;
+            }
+            v_rows
+        };
+
         (
             vr,
-            cc,
+            v_cols,
             sheet.filter.enabled,
             sheet.filter.header_row,
-            sheet.filter.has_active_rules(),
+            has_filter,
             sheet.freeze_rows.min(vr.saturating_sub(1)),
-            sheet.freeze_cols.min(cc.saturating_sub(1)),
+            sheet.freeze_cols.min(v_cols.saturating_sub(1)),
         )
     };
 
@@ -282,24 +493,16 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
     };
     let row_metrics: &RowMetrics = &row_metrics_arc;
     let total_content_h = row_metrics.total_content_h();
-    let (frozen_w, total_scrollable_w): (f32, f64) = {
-        let sheet = state.wb.active_sheet();
-        let mut fw = 0.0_f32;
-        let mut sw = 0.0_f64;
-        for c in 0..col_count {
-            if sheet.is_col_hidden(c) {
-                continue;
-            }
-            let w = (sheet.col_width(c) * zoom).round();
-            if c < freeze_cols {
-                fw += w;
-            } else {
-                sw += w as f64;
-            }
-        }
-        (fw, sw)
-    };
-    let total_content_w = frozen_w as f64 + total_scrollable_w;
+    let col_metrics = ColMetrics::build(
+        state.wb.active_sheet(),
+        col_count,
+        freeze_cols,
+        zoom,
+        default_col_w,
+    );
+    let frozen_w = col_metrics.frozen_w;
+    let total_scrollable_w = col_metrics.total_scrollable_w;
+    let total_content_w = col_metrics.total_content_w();
 
     let scrollable_viewport_h = (cells_rect.height() - row_metrics.frozen_h).max(1.0) as f64;
     let scrollable_viewport_w = (cells_rect.width() - frozen_w).max(1.0) as f64;
@@ -385,38 +588,33 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         }
     }
 
-    // Görünür sütunları hesapla (önce dondurulmuş sütunlar, sonra kaydırılabilir sütunlar; gizli sütunları atla!)
-    let mut visible_cols: Vec<(usize, f32, f32)> = Vec::with_capacity(32);
+    // Görünür sütunları O(log K) ColMetrics ile hesapla (önce dondurulmuş sütunlar, sonra kaydırılabilir görünür pencere!)
+    let mut visible_cols: Vec<(usize, f32, f32)> = Vec::with_capacity(vp_cols_needed.min(128));
+    for &(fc, rel_x, cw) in &col_metrics.frozen_cols {
+        let sx = (cells_rect.min.x + rel_x).round();
+        if sx > cells_rect.max.x {
+            break;
+        }
+        visible_cols.push((fc, sx, cw));
+    }
     {
         let sheet = state.wb.active_sheet();
-        let mut fx = cells_rect.min.x;
-        for c in 0..freeze_cols {
-            if sheet.is_col_hidden(c) {
-                continue;
-            }
-            let w = (sheet.col_width(c) * zoom).round();
-            if fx > cells_rect.max.x {
-                break;
-            }
-            visible_cols.push((c, fx.round(), w));
-            fx += w;
-        }
-        let mut x_acc = 0.0f64;
+        let (mut c, first_col_x) = col_metrics.col_at_scroll_x(state.scroll_x);
+        let mut cur_x = cells_rect.min.x + frozen_w + (first_col_x - state.scroll_x) as f32;
         let scroll_left_x = cells_rect.min.x + frozen_w;
-        for c in freeze_cols..col_count {
-            if sheet.is_col_hidden(c) {
-                continue;
-            }
-            let w = (sheet.col_width(c) * zoom).round();
-            let x_end = x_acc + w as f64;
-            if x_end >= state.scroll_x {
-                let sx = (scroll_left_x + (x_acc - state.scroll_x) as f32).round();
-                if sx > cells_rect.max.x {
-                    break;
+        let max_emitted = vp_cols_needed + 64;
+        let mut emitted = 0usize;
+        while c < col_count && cur_x <= cells_rect.max.x && emitted < max_emitted {
+            let cw = ColMetrics::col_pixel_width(sheet, c, zoom, default_col_w);
+            if cw > 0.0 {
+                let sx = cur_x.round();
+                if sx + cw >= scroll_left_x {
+                    visible_cols.push((c, sx, cw));
+                    emitted += 1;
                 }
-                visible_cols.push((c, sx, w));
+                cur_x += cw;
             }
-            x_acc = x_end;
+            c += 1;
         }
     }
 
@@ -503,13 +701,21 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         );
     }
 
+    if !state.side_by_side_in_right_draw {
+        state.last_visible_col_max = visible_cols.iter().map(|&(c, _, _)| c).max().unwrap_or(0);
+        state.last_visible_row_max = visible_rows_layout.iter().map(|&(vr, _, _)| vr).max().unwrap_or(0);
+    }
+
     // ===================== ÇİZİM (KESKİN TAM PİKSEL) =====================
+    // Tüm `avail` alanını önce tema kaydırma çubuğu rengiyle boya → 0 siyah OpenGL köşe artifaktı!
+    let avail_painter = ui.painter_at(avail);
+    avail_painter.rect_filled(avail, 0.0, pal.scrollbar_track);
+
     let painter = ui.painter_at(grid_outer);
     painter.rect_filled(grid_outer, 0.0, pal.grid_bg);
 
     let (sel_r0, sel_r1, sel_c0, sel_c1) = state.selection.normalized();
-    let cell_font_px = (12.0 * zoom).round().max(9.0);
-    let hdr_font_px = (11.0 * zoom).round().max(9.0);
+    let hdr_font_px = scaled_header_font_px(zoom);
     let font_header = regular_font(hdr_font_px);
     let font_header_bold = bold_font(hdr_font_px);
 
@@ -911,8 +1117,14 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     is_underline = true;
                 }
                 if has_text {
-                    let right_pad = if is_header_row { 20.0 } else { 6.0 };
-                    let cy = rect.center().y.round();
+                    let pad_x = (4.0 * zoom).max(1.5);
+                    let pad_y = (1.5 * zoom).max(0.5);
+                    let right_pad = if is_header_row {
+                        (20.0 * zoom).max(10.0)
+                    } else {
+                        pad_x
+                    };
+                    let cy = rect.center().y;
                     let (align, pos) = match h_align {
                         HAlign::Right => (
                             Align2::RIGHT_CENTER,
@@ -924,7 +1136,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         ),
                         HAlign::Left => (
                             Align2::LEFT_CENTER,
-                            Pos2::new((rect.min.x + 6.0).round(), cy),
+                            Pos2::new((rect.min.x + pad_x).round(), cy),
                         ),
                         HAlign::General => {
                             if is_num {
@@ -935,7 +1147,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                             } else {
                                 (
                                     Align2::LEFT_CENTER,
-                                    Pos2::new((rect.min.x + 6.0).round(), cy),
+                                    Pos2::new((rect.min.x + pad_x).round(), cy),
                                 )
                             }
                         }
@@ -945,17 +1157,18 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         .fonts
                         .resolve_cell_font(&font_name, is_bold, is_italic, font_size as f32 * zoom);
                     let clipped = row_painter.with_clip_rect(
-                        rect.shrink2(Vec2::new(2.0, 1.0)).intersect(row_painter.clip_rect()),
+                        rect.shrink2(Vec2::new((2.0 * zoom).max(0.5), (1.0 * zoom).max(0.5)))
+                            .intersect(row_painter.clip_rect()),
                     );
                     let mut numeric_overflow_full: Option<String> = None;
                     let galley = if wrap_text {
-                        let wrap_w = (rect.width() - right_pad - 6.0).max(16.0);
+                        let wrap_w = (rect.width() - right_pad - pad_x).max(12.0);
                         clipped.layout(text_buf.clone(), fid, fg, wrap_w)
                     } else if text_buf.contains('\n') {
                         clipped.layout(text_buf.clone(), fid, fg, f32::INFINITY)
                     } else if is_num && !state.show_formulas {
                         // G02: Sayısal hücrede eksi işareti veya baş basamaklar ASLA sessizce kırpılmaz!
-                        let avail_w = (rect.width() - right_pad - 4.0).max(8.0);
+                        let avail_w = (rect.width() - right_pad - pad_x).max(6.0);
                         let raw_g = clipped.layout_no_wrap(text_buf.clone(), fid.clone(), fg);
                         if raw_g.size().x <= avail_w {
                             raw_g
@@ -1002,13 +1215,13 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                         }
                     }
                     let gsize = galley.size();
-                    let text_y = if gsize.y > rect.height() - 4.0 {
-                        (rect.min.y + 2.0).round()
+                    let text_y = if gsize.y > rect.height() - 2.0 * pad_y {
+                        (rect.center().y - gsize.y * 0.5).max(rect.min.y + pad_y)
                     } else {
                         match v_align {
-                            VAlign::Top => (rect.min.y + 3.0).round(),
+                            VAlign::Top => (rect.min.y + pad_y).round(),
                             VAlign::Center => (pos.y - gsize.y * 0.5).round(),
-                            VAlign::Bottom => (rect.max.y - gsize.y - 3.0).round(),
+                            VAlign::Bottom => (rect.max.y - gsize.y - pad_y).round(),
                         }
                     };
                     let text_pos = match align {
@@ -2492,16 +2705,18 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                 }
             };
             let explicit_lines = state.edit_buffer.split('\n').count().max(1);
-            let line_h = cell_font_px + 4.0;
+            let inline_font_px = scaled_cell_font_px(11.0, zoom);
+            let line_h = inline_font_px + (4.0 * zoom).max(1.5);
             let wanted_h = if explicit_lines > 1 {
-                cell_span_h.max(explicit_lines as f32 * line_h + 6.0)
+                cell_span_h.max(explicit_lines as f32 * line_h + (6.0 * zoom).max(2.0))
             } else {
                 cell_span_h
             };
-            let max_h = (cells_rect.max.y - sy - 1.0).max(20.0);
+            let min_edit_h = (row_h - 1.0).clamp(10.0, 18.0);
+            let max_h = (cells_rect.max.y - sy - 1.0).max(min_edit_h);
             let max_w = (cells_rect.max.x - sx - 1.0).max(16.0);
             let edit_w = (cell_span_w - 2.0).clamp(16.0, max_w);
-            let edit_h = (wanted_h - 2.0).clamp(18.0, max_h);
+            let edit_h = (wanted_h - 2.0).clamp(min_edit_h, max_h);
             let edit_rect = Rect::from_min_size(
                 Pos2::new(sx + 1.0, sy + 1.0),
                 Vec2::new(edit_w, edit_h),
@@ -2667,7 +2882,11 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             } else {
                 let inline_text_col = pal.text_primary;
                 let inline_dark = pal.dark;
-                let inline_font = regular_font(cell_font_px);
+                let inline_font = regular_font(inline_font_px);
+                let inline_margin = egui::Margin::symmetric(
+                    (3.0 * zoom).round().clamp(1.0, 4.0) as i8,
+                    if zoom < 0.75 { 0 } else { 1 },
+                );
                 let mut inline_layouter =
                     |ui: &egui::Ui, buf: &str, _wrap_width: f32| {
                         let job = crate::formula_ui::build_formula_syntax_layout_job(
@@ -2694,9 +2913,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                                 .desired_width((edit_rect.width() - 6.0).max(12.0))
                                 .desired_rows(explicit_lines.min(8))
                                 .clip_text(true)
-                                .font(regular_font(cell_font_px))
+                                .font(regular_font(inline_font_px))
                                 .frame(true)
-                                .margin(egui::Margin::symmetric(3, 1))
+                                .margin(inline_margin)
                                 .layouter(&mut inline_layouter),
                         );
                         if !state.formula_picking_drag {
@@ -2781,6 +3000,51 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         max_scroll_x,
         cells_rect.width() as f64,
         total_content_w,
+    );
+
+    // 6.5. Kaydırma çubuğu köşeleri (Sağ-Üst, Sol-Alt, Sağ-Alt) — tüm 5 temada 0 siyah OpenGL köşe artifaktı!
+    if col_header_h > 0.0 {
+        let tr_corner = Rect::from_min_max(
+            Pos2::new(grid_outer.max.x, grid_outer.min.y),
+            Pos2::new(avail.max.x, cells_rect.min.y),
+        );
+        avail_painter.rect_filled(tr_corner, 0.0, pal.header_bg);
+        avail_painter.line_segment(
+            [tr_corner.left_top(), tr_corner.left_bottom()],
+            Stroke::new(1.0_f32, pal.ribbon_border),
+        );
+        avail_painter.line_segment(
+            [tr_corner.left_bottom(), tr_corner.right_bottom()],
+            Stroke::new(1.0_f32, pal.header_border),
+        );
+    }
+    if row_header_w > 0.0 {
+        let bl_corner = Rect::from_min_max(
+            Pos2::new(grid_outer.min.x, grid_outer.max.y),
+            Pos2::new(cells_rect.min.x, avail.max.y),
+        );
+        avail_painter.rect_filled(bl_corner, 0.0, pal.scrollbar_track);
+        avail_painter.line_segment(
+            [bl_corner.left_top(), bl_corner.right_top()],
+            Stroke::new(1.0_f32, pal.ribbon_border),
+        );
+        avail_painter.line_segment(
+            [bl_corner.right_top(), bl_corner.right_bottom()],
+            Stroke::new(1.0_f32, pal.header_border),
+        );
+    }
+    let br_corner = Rect::from_min_max(
+        Pos2::new(grid_outer.max.x, grid_outer.max.y),
+        Pos2::new(avail.max.x, avail.max.y),
+    );
+    avail_painter.rect_filled(br_corner, 0.0, pal.scrollbar_track);
+    avail_painter.line_segment(
+        [br_corner.left_top(), br_corner.right_top()],
+        Stroke::new(1.0_f32, pal.ribbon_border),
+    );
+    avail_painter.line_segment(
+        [br_corner.left_top(), br_corner.left_bottom()],
+        Stroke::new(1.0_f32, pal.ribbon_border),
     );
 }
 
@@ -4925,7 +5189,32 @@ fn jump_row_edge(
     }
     let cur_filled = is_filled(start_vr);
     let next_filled = is_filled(next_r);
+    // Boş sanal kuyrukta O(1) hızlı zıplama (1M sanal satırda döngüye girmez!)
+    let has_filter = sheet.filter.has_active_rules();
+    let data_end_vr = if has_filter {
+        vis_total
+    } else {
+        sheet.row_count.min(vis_total)
+    };
     let mut r = next_r;
+    if !cur_filled && !next_filled {
+        if dir > 0 && next_r >= data_end_vr {
+            return vis_total.saturating_sub(1);
+        }
+        if dir < 0 && next_r >= data_end_vr {
+            if data_end_vr == 0 {
+                return first_visible_row(sheet, vis_total);
+            }
+            let mut jump_r = data_end_vr - 1;
+            while jump_r > 0 && is_vis_row_hidden(sheet, jump_r) {
+                jump_r -= 1;
+            }
+            if is_filled(jump_r) {
+                return jump_r;
+            }
+            r = jump_r;
+        }
+    }
     // Güvenlik sınırı: en fazla 200.000 satır tara
     for _ in 0..200_000 {
         let nru = step_visible_row(sheet, r, dir, vis_total);
@@ -4936,8 +5225,13 @@ fn jump_row_edge(
             if !is_filled(nru) {
                 return r;
             }
-        } else if is_filled(r) {
-            return r;
+        } else {
+            if is_filled(r) {
+                return r;
+            }
+            if dir > 0 && nru >= data_end_vr {
+                return vis_total.saturating_sub(1);
+            }
         }
         r = nru;
     }
@@ -4972,7 +5266,26 @@ fn jump_col_edge(
     }
     let cur_filled = is_filled(start_col);
     let next_filled = is_filled(next_c);
+    let data_end_c = sheet.col_count().min(col_count);
     let mut c = next_c;
+    if !cur_filled && !next_filled {
+        if dir > 0 && next_c >= data_end_c {
+            return col_count.saturating_sub(1);
+        }
+        if dir < 0 && next_c >= data_end_c {
+            if data_end_c == 0 {
+                return first_visible_col(sheet, col_count);
+            }
+            let mut jump_c = data_end_c - 1;
+            while jump_c > 0 && sheet.is_col_hidden(jump_c) {
+                jump_c -= 1;
+            }
+            if is_filled(jump_c) {
+                return jump_c;
+            }
+            c = jump_c;
+        }
+    }
     for _ in 0..16_384 {
         let ncu = step_visible_col(sheet, c, dir, col_count);
         if ncu == c {
@@ -4982,8 +5295,13 @@ fn jump_col_edge(
             if !is_filled(ncu) {
                 return c;
             }
-        } else if is_filled(c) {
-            return c;
+        } else {
+            if is_filled(c) {
+                return c;
+            }
+            if dir > 0 && ncu >= data_end_c {
+                return col_count.saturating_sub(1);
+            }
         }
         c = ncu;
     }
@@ -5130,15 +5448,29 @@ fn paint_cell_border_side(
 
 
 
-/// `freeze_cols` sonrasındaki sütunlar için `target_col` sol X ofsetini (piksel) hesaplar.
-fn col_scroll_x_offset(sheet: &Sheet, freeze_cols: usize, target_col: usize, zoom: f32) -> f64 {
-    let mut x = 0.0_f64;
-    for c in freeze_cols..target_col {
-        if !sheet.is_col_hidden(c) {
-            x += (sheet.col_width(c) * zoom).round() as f64;
+/// `freeze_cols` sonrasındaki sütunlar için `target_col` sol X ofsetini (piksel) O(K) hızda hesaplar
+/// (`16.384` sütuna kadar mikrosaniye altında çalışır!).
+pub(crate) fn col_scroll_x_offset(sheet: &Sheet, freeze_cols: usize, target_col: usize, zoom: f32) -> f64 {
+    if target_col <= freeze_cols {
+        return 0.0;
+    }
+    let def_w = (anvilgrid_core::DEFAULT_COL_WIDTH * zoom).round().max(1.0) as f64;
+    let mut x = (target_col - freeze_cols) as f64 * def_w;
+    let custom_end = sheet.col_widths.len().min(target_col);
+    for c in freeze_cols..custom_end {
+        if sheet.is_col_hidden(c) {
+            x -= def_w;
+        } else {
+            let w = (sheet.col_widths[c] * zoom).round().max(1.0) as f64;
+            x += w - def_w;
         }
     }
-    x
+    for &hc in &sheet.hidden_cols {
+        if hc >= custom_end && hc < target_col {
+            x -= def_w;
+        }
+    }
+    x.max(0.0)
 }
 
 /// Kesikli (Marching Ants / önizleme) dikdörtgen kenarlığı çizer.
@@ -5204,19 +5536,10 @@ fn cell_content_origin(
 
 /// Ekran koordinatındaki bir X değerine en yakın sütun indeksini bulur.
 fn content_x_to_col(sheet: &Sheet, x_px: f32, zoom: f32) -> usize {
-    let mut acc = 0.0_f32;
-    let max_c = sheet.col_count().max(26);
-    for c in 0..max_c {
-        if sheet.is_col_hidden(c) {
-            continue;
-        }
-        let w = (sheet.col_width(c) * zoom).round();
-        if x_px < acc + w {
-            return c;
-        }
-        acc += w;
-    }
-    max_c.saturating_sub(1)
+    let default_col_w = (anvilgrid_core::DEFAULT_COL_WIDTH * zoom).round().max(1.0);
+    let cm = ColMetrics::build(sheet, EXCEL_MAX_COLS, 0, zoom, default_col_w);
+    let (c, _) = cm.col_at_scroll_x(x_px.max(0.0) as f64);
+    c
 }
 
 fn default_chart_layout(idx: usize) -> (f32, f32, f32, f32) {
