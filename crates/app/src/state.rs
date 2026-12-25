@@ -264,6 +264,7 @@ pub struct SheetDiffEntry {
     pub location: String,
     pub row_a: Option<usize>,
     pub row_b: Option<usize>,
+    pub col_a: usize,
     pub col: usize,
     pub val_a: String,
     pub val_b: String,
@@ -356,6 +357,8 @@ pub struct LastPasteContext {
     pub mode: PasteSpecialMode,
     pub transpose: bool,
     pub post_paste_rev: u64,
+    pub prev_row_heights: Vec<(usize, Option<f32>)>,
+    pub prev_col_widths: Vec<(usize, f32)>,
 }
 
 /// Arka plan hesaplama / sıralama işleminin canlı ilerleme ve iptal bağlamı.
@@ -364,6 +367,49 @@ pub struct ActiveBgProgress {
     pub progress_tenths: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub started_at: Instant,
+}
+
+/// KDV & Tevkifat hesaplama yönü.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VatCalcMode {
+    /// Matrah (KDV Hariç) -> KDV + (Tevkifat) + KDV Dahil
+    #[default]
+    ExcludeToInclude,
+    /// KDV Dahil -> KDV Hariç + KDV + (Tevkifat)
+    IncludeToExclude,
+}
+
+/// Tek Tıkla KDV & Tevkifat Hesaplayıcı (Muhasebe Paketi) penceresi durumu.
+#[derive(Clone, Debug)]
+pub struct VatTevkifatDialogState {
+    pub open: bool,
+    pub source_col: usize,
+    pub target_start_col: usize,
+    pub start_row: usize,
+    pub end_row: usize,
+    pub mode: VatCalcMode,
+    pub vat_rate_pct: u32,
+    /// Tevkifat payı (`0` = Yok, `2` = 2/10, `3` = 3/10, `5` = 5/10, `7` = 7/10, `9` = 9/10).
+    pub tevkifat_num: u32,
+    pub add_grand_total: bool,
+    pub error_msg: String,
+}
+
+impl Default for VatTevkifatDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            source_col: 0,
+            target_start_col: 1,
+            start_row: 1,
+            end_row: 1,
+            mode: VatCalcMode::ExcludeToInclude,
+            vat_rate_pct: 20,
+            tevkifat_num: 0,
+            add_grand_total: true,
+            error_msg: String::new(),
+        }
+    }
 }
 
 /// Özelleştirilebilir Hızlı Erişim Araç Çubuğu (QAT) komut kataloğu.
@@ -376,6 +422,7 @@ pub const QAT_CATALOG: &[(&str, &str)] = &[
     ("autofilter", "Otomatik Filtre"),
     ("formula_guard", "Formül Koruması"),
     ("compare_sheets", "Tablo Karşılaştır"),
+    ("vat_tevkifat", "KDV & Tevkifat"),
     ("export_pdf", "PDF Dışa Aktar"),
     ("recalc_now", "Şimdi Hesapla (F9)"),
 ];
@@ -1157,6 +1204,15 @@ pub struct AppState {
     pub split_view_enabled: bool,
     pub split_scroll_y: f64,
     pub split_ratio: f32,
+    /// v9.5.0: Senkronize İki Sayfa Yan Yana Görünüm.
+    pub side_by_side_enabled: bool,
+    pub side_by_side_sheet_idx: usize,
+    pub side_by_side_ratio: f32,
+    pub side_by_side_sync_scroll: bool,
+    pub side_by_side_scroll_x: f64,
+    pub side_by_side_scroll_y: f64,
+    pub side_by_side_selection: Selection,
+    pub side_by_side_active_pane: bool,
     /// Formül denetleme okları: `(from_phys_r, from_c), (to_phys_r, to_c), is_dependent`
     pub audit_arrows: Vec<((usize, usize), (usize, usize), bool)>,
     /// G13: Çapraz sayfa etkileyen başvurular (tıklanabilir şerit için).
@@ -1173,6 +1229,8 @@ pub struct AppState {
     pub last_paste_ctx: Option<LastPasteContext>,
     pub smart_paste_menu_open: bool,
     pub debit_credit_dialog: DebitCreditDialogState,
+    pub vat_tevkifat_dialog: VatTevkifatDialogState,
+    pub saved_style_name_input: String,
     pub compare_sheets_dialog: CompareSheetsDialogState,
     pub formula_overwrite_guard: bool,
     pub pending_formula_overwrite: Option<PendingFormulaOverwrite>,
@@ -1363,6 +1421,14 @@ impl AppState {
             split_view_enabled: false,
             split_scroll_y: 0.0,
             split_ratio: 0.5,
+            side_by_side_enabled: false,
+            side_by_side_sheet_idx: 0,
+            side_by_side_ratio: 0.5,
+            side_by_side_sync_scroll: true,
+            side_by_side_scroll_x: 0.0,
+            side_by_side_scroll_y: 0.0,
+            side_by_side_selection: Selection::default(),
+            side_by_side_active_pane: false,
             audit_arrows: Vec::new(),
             cross_sheet_precedents: Vec::new(),
             last_clicked_sheet_tab: None,
@@ -1375,6 +1441,8 @@ impl AppState {
             last_paste_ctx: None,
             smart_paste_menu_open: false,
             debit_credit_dialog: DebitCreditDialogState::default(),
+            vat_tevkifat_dialog: VatTevkifatDialogState::default(),
+            saved_style_name_input: String::new(),
             compare_sheets_dialog: CompareSheetsDialogState::default(),
             formula_overwrite_guard: false,
             pending_formula_overwrite: None,
@@ -2583,6 +2651,7 @@ impl AppState {
             || self.unhide_sheets_modal_open
             || self.large_copy_warning.is_some()
             || self.debit_credit_dialog.open
+            || self.vat_tevkifat_dialog.open
             || self.compare_sheets_dialog.open
             || self.pending_formula_overwrite.is_some()
             || self.text_numbers_dialog.open
@@ -2637,10 +2706,12 @@ impl AppState {
             || self.unhide_sheets_modal_open
             || self.large_copy_warning.is_some()
             || self.debit_credit_dialog.open
+            || self.vat_tevkifat_dialog.open
             || self.compare_sheets_dialog.open
             || self.pending_formula_overwrite.is_some()
             || self.text_numbers_dialog.open
             || self.smart_paste_menu_open
+            || self.bg_progress.is_some()
             || self.charts_window_open
             || self.validation_dropdown_cell.is_some()
     }
@@ -3061,6 +3132,9 @@ impl AppState {
                 *s += 1;
             }
         }
+        if self.side_by_side_sheet_idx >= inserted_idx {
+            self.side_by_side_sheet_idx += 1;
+        }
         let old_charts = std::mem::take(&mut self.floating_chart_layouts);
         for ((s, ci), rect) in old_charts {
             let ns = if s >= inserted_idx { s + 1 } else { s };
@@ -3107,6 +3181,7 @@ impl AppState {
         if let Some((ref mut s, _)) = self.rename_sheet_modal {
             *s = map_s(*s);
         }
+        self.side_by_side_sheet_idx = map_s(self.side_by_side_sheet_idx);
         let old_charts = std::mem::take(&mut self.floating_chart_layouts);
         for ((s, ci), rect) in old_charts {
             self.floating_chart_layouts.insert((map_s(s), ci), rect);
@@ -3153,6 +3228,17 @@ impl AppState {
                     *cs -= 1;
                 }
             }
+        }
+        if self.wb.sheets.len() < 2 {
+            self.side_by_side_enabled = false;
+            self.side_by_side_sheet_idx = 0;
+            self.side_by_side_active_pane = false;
+        } else if self.side_by_side_sheet_idx == deleted_idx {
+            self.side_by_side_sheet_idx = (0..self.wb.sheets.len())
+                .find(|&i| i != self.wb.active_sheet && !self.wb.sheets[i].hidden)
+                .unwrap_or(0);
+        } else if self.side_by_side_sheet_idx > deleted_idx {
+            self.side_by_side_sheet_idx -= 1;
         }
         if let Some((s, ..)) = self.formula_origin {
             if s == deleted_idx {
@@ -3552,7 +3638,7 @@ impl AppState {
         let (r0, r1, c0, c1) = self.selection.normalized();
         let s_idx = self.wb.active_sheet;
         let anchor_pr = self.wb.sheets[s_idx].visual_to_physical_row(r0);
-        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, c0) {
+        if self.wb.is_cell_locked(s_idx, anchor_pr, c0) {
             self.status_message =
                 "Sayfa korumalı! Kesmek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
             return;
@@ -3587,7 +3673,7 @@ impl AppState {
             return;
         }
         let anchor_pr = self.wb.sheets[s_idx].visual_to_physical_row(dst_r0);
-        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, dst_c0) {
+        if self.wb.is_cell_locked(s_idx, anchor_pr, dst_c0) {
             self.status_message = "Sayfa korumalı! Hücre taşınamadı.".to_string();
             return;
         }
@@ -3602,7 +3688,7 @@ impl AppState {
             let spr = self.wb.sheets[s_idx].visual_to_physical_row(sr0 + dr);
             for dc in 0..cols {
                 let sc = sc0 + dc;
-                if self.wb.sheets[s_idx].is_cell_locked(spr, sc) {
+                if self.wb.is_cell_locked(s_idx, spr, sc) {
                     self.status_message = "Sayfa korumalı! Kilitli hücre taşınamadı.".to_string();
                     return;
                 }
@@ -3619,7 +3705,7 @@ impl AppState {
         for dr in 0..rows {
             let dpr = self.wb.sheets[s_idx].visual_to_physical_row(dst_r0 + dr);
             for dc in 0..cols {
-                if self.wb.sheets[s_idx].is_cell_locked(dpr, dst_c0 + dc) {
+                if self.wb.is_cell_locked(s_idx, dpr, dst_c0 + dc) {
                     self.status_message = "Sayfa korumalı! Hedef hücre kilitli.".to_string();
                     return;
                 }
@@ -3782,7 +3868,7 @@ impl AppState {
 
                 for &vr in &dst_vrs {
                     let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-                    if self.wb.sheets[s_idx].is_cell_locked(pr, c) {
+                    if self.wb.is_cell_locked(s_idx, pr, c) {
                         skipped_locked += 1;
                         continue;
                     }
@@ -3886,7 +3972,7 @@ impl AppState {
                 }
 
                 for &c in &dst_cols {
-                    if self.wb.sheets[s_idx].is_cell_locked(pr, c) {
+                    if self.wb.is_cell_locked(s_idx, pr, c) {
                         skipped_locked += 1;
                         continue;
                     }
@@ -5353,6 +5439,7 @@ impl AppState {
                         let (nv, nf) = if let Some(f) = formula {
                             let shifted = anvilgrid_formula::shift_formula_references(f, row_delta, col_delta);
                             self.wb.sheets[s_idx].formulas.insert((pr as u32, tc as u32), shifted.clone());
+                            self.wb.sheets[s_idx].set_cell_raw(pr, tc, val.clone(), &mut self.wb.string_pool);
                             (val.clone(), Some(shifted))
                         } else {
                             self.wb.sheets[s_idx].formulas.remove(&(pr as u32, tc as u32));
@@ -5373,6 +5460,7 @@ impl AppState {
                         let (nv, nf) = if let Some(f) = formula {
                             let shifted = anvilgrid_formula::shift_formula_references(f, row_delta, col_delta);
                             self.wb.sheets[s_idx].formulas.insert((pr as u32, tc as u32), shifted.clone());
+                            self.wb.sheets[s_idx].set_cell_raw(pr, tc, val.clone(), &mut self.wb.string_pool);
                             (val.clone(), Some(shifted))
                         } else {
                             self.wb.sheets[s_idx].formulas.remove(&(pr as u32, tc as u32));
@@ -5401,16 +5489,23 @@ impl AppState {
         ) {
             self.apply_pasted_merges(s_idx, start_vr, start_c, &clip.merged_ranges, transpose);
         }
+        let mut prev_row_heights = Vec::new();
+        let mut prev_col_widths = Vec::new();
         if mode == PasteSpecialMode::AllWithSourceSizes && !transpose {
             for (dr, h_opt) in clip.row_heights.iter().enumerate() {
                 if let Some(h) = *h_opt {
                     let pr = self.wb.sheets[s_idx].visual_to_physical_row(start_vr + dr);
+                    let old_h = self.wb.sheets[s_idx].row_heights.get(&(pr as u32)).copied();
+                    prev_row_heights.push((pr, old_h));
                     self.wb.sheets[s_idx].set_row_height(pr, h);
                 }
             }
             for (dc, w_opt) in clip.col_widths.iter().enumerate() {
                 if let Some(w) = *w_opt {
-                    self.wb.sheets[s_idx].set_col_width(start_c + dc, w);
+                    let tc = start_c + dc;
+                    let old_w = self.wb.sheets[s_idx].col_width(tc);
+                    prev_col_widths.push((tc, old_w));
+                    self.wb.sheets[s_idx].set_col_width(tc, w);
                 }
             }
             self.wb.dirty = true;
@@ -5442,6 +5537,8 @@ impl AppState {
             mode,
             transpose,
             post_paste_rev: self.wb.undo_stack.current_rev(),
+            prev_row_heights,
+            prev_col_widths,
         });
         self.smart_paste_menu_open = false;
         self.sync_formula_bar_from_selection();
@@ -5466,6 +5563,18 @@ impl AppState {
         if self.wb.undo_stack.current_rev() == ctx.post_paste_rev && self.wb.undo_stack.can_undo() {
             let _ = self.wb.undo();
         }
+        // Önceki mod `AllWithSourceSizes` idiyse eski satır yüksekliği ve sütun genişliklerini de geri al!
+        for &(pr, old_h) in &ctx.prev_row_heights {
+            if let Some(h) = old_h {
+                self.wb.sheets[ctx.sheet_idx].set_row_height(pr, h);
+            } else {
+                self.wb.sheets[ctx.sheet_idx].row_heights.remove(&(pr as u32));
+                self.wb.sheets[ctx.sheet_idx].bump_layout_revision();
+            }
+        }
+        for &(tc, old_w) in &ctx.prev_col_widths {
+            self.wb.sheets[ctx.sheet_idx].set_col_width(tc, old_w);
+        }
         self.selection.set_single(ctx.start_vr, ctx.start_c);
         self.paste_special(mode, transpose);
         if mode == PasteSpecialMode::ColumnWidths {
@@ -5480,6 +5589,8 @@ impl AppState {
                     mode,
                     transpose,
                     post_paste_rev: self.wb.undo_stack.current_rev(),
+                    prev_row_heights: Vec::new(),
+                    prev_col_widths: Vec::new(),
                 });
             }
         }
@@ -6658,7 +6769,7 @@ impl AppState {
                     ));
                 }
                 for &((r, c), _) in &moved_pairs_for_cut {
-                    if self.wb.sheets[cut_s].is_cell_locked(r, c) {
+                    if self.wb.is_cell_locked(cut_s, r, c) {
                         continue;
                     }
                     self.wb.sheets[cut_s].clear_spill_for_anchor(r, c, &mut self.wb.string_pool);
@@ -6745,6 +6856,8 @@ impl AppState {
                     mode: PasteSpecialMode::All,
                     transpose: false,
                     post_paste_rev: self.wb.undo_stack.current_rev(),
+                    prev_row_heights: Vec::new(),
+                    prev_col_widths: Vec::new(),
                 });
                 self.smart_paste_menu_open = false;
             }
@@ -7212,8 +7325,17 @@ impl AppState {
                         self.cached_row_metrics = None;
                         self.fonts.clear_cell_used_keys();
                         self.find_dialog.matches.clear();
+                        self.find_dialog.detailed_matches.clear();
+                        self.find_dialog.total_match_count = 0;
                         self.find_dialog.current_match = 0;
                         self.find_dialog.status.clear();
+                        self.compare_sheets_dialog = Default::default();
+                        self.vat_tevkifat_dialog = Default::default();
+                        self.text_numbers_dialog = Default::default();
+                        self.side_by_side_enabled = false;
+                        self.side_by_side_active_pane = false;
+                        self.last_paste_ctx = None;
+                        self.smart_paste_menu_open = false;
                         // G12: Yeni dosya açıldığında İzleme Penceresini ve denetim oklarını temizle
                         self.watch_cells.clear();
                         self.needs_recalc = false;
@@ -7289,6 +7411,12 @@ impl AppState {
                         }
                         new_wb.undo_stack = prev_undo;
                         self.wb = new_wb;
+                        self.last_paste_ctx = None;
+                        self.smart_paste_menu_open = false;
+                        self.cached_row_metrics = None;
+                        self.cached_cf = None;
+                        self.needs_recalc =
+                            self.settings.calc_mode == crate::persistence::CalcMode::Manual;
                         self.sync_formula_bar_from_selection();
                         self.stats_dirty = true;
                         self.refresh_ram_usage();
@@ -8344,7 +8472,7 @@ impl AppState {
         }
         for r in out_r..=out_r1 {
             for c in out_c..=out_c1 {
-                if self.wb.sheets[s_idx].is_cell_locked(r, c) {
+                if self.wb.is_cell_locked(s_idx, r, c) {
                     return Err("Sayfa korumalı! Çıktı aralığında kilitli hücre var.".to_string());
                 }
             }
@@ -8802,6 +8930,7 @@ impl AppState {
             "autofilter" => self.wb.toggle_autofilter(s_idx),
             "formula_guard" => self.toggle_formula_overwrite_guard(),
             "compare_sheets" => self.open_compare_sheets_dialog(),
+            "vat_tevkifat" => self.open_vat_tevkifat_dialog(),
             "export_pdf" => self.export_pdf_report_dialog(false),
             "recalc_now" => self.trigger_recalculate_all(),
             _ => {}
@@ -8872,6 +9001,16 @@ impl AppState {
         }
         if end_r < start_r {
             return Err("Bitiş satırı başlangıç satırından küçük olamaz.".to_string());
+        }
+        if self.wb.sheets[s_idx].protected {
+            for r in start_r..=end_r {
+                if self.wb.is_cell_locked(s_idx, r, b_col) {
+                    return Err(
+                        "Sayfa korumalı! Bakiye sütununda kilitli hücreler var; önce Gözden Geçir → Korumayı Kaldır kullanın."
+                            .to_string(),
+                    );
+                }
+            }
         }
         let opening = parse_text_stored_number(&self.debit_credit_dialog.opening_balance_str)
             .or_else(|| {
@@ -9207,6 +9346,7 @@ impl AppState {
                                     location: format!("{} / {}", key, col_index_to_letters(c)),
                                     row_a: Some(ra),
                                     row_b: Some(rb),
+                                    col_a: c,
                                     col: c,
                                     val_a: buf_a.clone(),
                                     val_b: buf_b.clone(),
@@ -9223,6 +9363,7 @@ impl AppState {
                             location: format!("{} (Satır {})", key, ra + 1),
                             row_a: Some(ra),
                             row_b: None,
+                            col_a: kcol,
                             col: kcol,
                             val_a: key.clone(),
                             val_b: String::new(),
@@ -9240,6 +9381,7 @@ impl AppState {
                             location: format!("{} (Satır {})", key, rb + 1),
                             row_a: None,
                             row_b: Some(rb),
+                            col_a: kcol,
                             col: kcol,
                             val_a: String::new(),
                             val_b: key.clone(),
@@ -9307,6 +9449,7 @@ impl AppState {
                             location: loc,
                             row_a: (!empty_a).then_some(ra),
                             row_b: (!empty_b).then_some(rb),
+                            col_a: ca,
                             col: cb,
                             val_a: buf_a.clone(),
                             val_b: buf_b.clone(),
@@ -9350,6 +9493,9 @@ impl AppState {
             match e.kind {
                 SheetDiffKind::ValueDiff => {
                     if let Some(rb) = e.row_b {
+                        if self.wb.is_cell_locked(sb, rb, e.col) {
+                            continue;
+                        }
                         let fill = ColorRgb::new(254, 240, 138); // yumuşak kehribar
                         let old_sid = self.wb.sheets[sb].get_style_id(rb, e.col);
                         let mut st = self.wb.style_table.get(old_sid).clone();
@@ -9363,6 +9509,9 @@ impl AppState {
                 }
                 SheetDiffKind::OnlyInB => {
                     if let Some(rb) = e.row_b {
+                        if self.wb.is_cell_locked(sb, rb, e.col) {
+                            continue;
+                        }
                         let fill = ColorRgb::new(254, 205, 211); // yumuşak gül
                         let old_sid = self.wb.sheets[sb].get_style_id(rb, e.col);
                         let mut st = self.wb.style_table.get(old_sid).clone();
@@ -9376,14 +9525,17 @@ impl AppState {
                 }
                 SheetDiffKind::OnlyInA => {
                     if let Some(ra) = e.row_a {
+                        if self.wb.is_cell_locked(sa, ra, e.col_a) {
+                            continue;
+                        }
                         let fill = ColorRgb::new(254, 205, 211); // yumuşak gül
-                        let old_sid = self.wb.sheets[sa].get_style_id(ra, e.col);
+                        let old_sid = self.wb.sheets[sa].get_style_id(ra, e.col_a);
                         let mut st = self.wb.style_table.get(old_sid).clone();
                         st.bg_color = Some(fill);
                         let new_sid = self.wb.style_table.intern(st);
                         if old_sid != new_sid {
-                            self.wb.sheets[sa].set_style_id(ra, e.col, new_sid);
-                            style_changes_a.push((ra, e.col, old_sid, new_sid));
+                            self.wb.sheets[sa].set_style_id(ra, e.col_a, new_sid);
+                            style_changes_a.push((ra, e.col_a, old_sid, new_sid));
                         }
                     }
                 }
@@ -9484,42 +9636,64 @@ impl AppState {
     }
 
     /// Seçili aralıkta veya aktif sayfanın tamamında metin olarak saklanmış sayıları tarar.
+    /// Aktif filtre varken `selection_only == true` yalnızca görünür (filtrelenmemiş) satırları tarar!
     pub fn scan_text_stored_numbers(&self, selection_only: bool) -> Vec<(usize, usize, String, f64)> {
         let s_idx = self.wb.active_sheet;
         let sheet = &self.wb.sheets[s_idx];
         let mut out = Vec::new();
-        let (r0, r1, c0, c1) = if selection_only {
-            let (vr0, vr1, sc0, sc1) = self.selection.normalized();
-            let vis_total = sheet.filter.visible_row_count(sheet.row_count);
-            let er = vr1.min(vis_total.saturating_sub(1));
-            let ec = sc1.min(sheet.col_count().saturating_sub(1));
-            let pr0 = sheet.visual_to_physical_row(vr0);
-            let pr1 = sheet.visual_to_physical_row(er);
-            (pr0.min(pr1), pr0.max(pr1), sc0, ec)
-        } else {
-            (
-                0,
-                sheet.row_count.saturating_sub(1),
-                0,
-                sheet.col_count().saturating_sub(1),
-            )
-        };
-        if r0 > r1 || c0 > c1 || sheet.row_count == 0 || sheet.col_count() == 0 {
+        if sheet.row_count == 0 || sheet.col_count() == 0 {
             return out;
         }
         let mut scanned = 0usize;
-        for r in r0..=r1.min(sheet.row_count.saturating_sub(1)) {
-            for c in c0..=c1.min(sheet.col_count().saturating_sub(1)) {
-                scanned += 1;
-                if scanned > 250_000 {
-                    return out;
-                }
-                if sheet.formulas.contains_key(&(r as u32, c as u32)) {
+        if selection_only {
+            let (vr0, vr1, sc0, sc1) = self.selection.normalized();
+            let vis_total = sheet.filter.visible_row_count(sheet.row_count);
+            if vis_total == 0 {
+                return out;
+            }
+            let er = vr1.min(vis_total.saturating_sub(1));
+            let ec = sc1.min(sheet.col_count().saturating_sub(1));
+            if vr0 > er || sc0 > ec {
+                return out;
+            }
+            for vr in vr0..=er {
+                let Some(r) = sheet.filter.physical_row(vr) else {
+                    continue;
+                };
+                if r >= sheet.row_count {
                     continue;
                 }
-                if let CellValue::Text(txt) = sheet.get_cell(r, c, &self.wb.string_pool) {
-                    if let Some(num) = parse_text_stored_number(&txt) {
-                        out.push((r, c, txt, num));
+                for c in sc0..=ec {
+                    scanned += 1;
+                    if scanned > 250_000 {
+                        return out;
+                    }
+                    if sheet.formulas.contains_key(&(r as u32, c as u32)) {
+                        continue;
+                    }
+                    if let CellValue::Text(txt) = sheet.get_cell(r, c, &self.wb.string_pool) {
+                        if let Some(num) = parse_text_stored_number(&txt) {
+                            out.push((r, c, txt, num));
+                        }
+                    }
+                }
+            }
+        } else {
+            let max_r = sheet.row_count.saturating_sub(1);
+            let max_c = sheet.col_count().saturating_sub(1);
+            for r in 0..=max_r {
+                for c in 0..=max_c {
+                    scanned += 1;
+                    if scanned > 250_000 {
+                        return out;
+                    }
+                    if sheet.formulas.contains_key(&(r as u32, c as u32)) {
+                        continue;
+                    }
+                    if let CellValue::Text(txt) = sheet.get_cell(r, c, &self.wb.string_pool) {
+                        if let Some(num) = parse_text_stored_number(&txt) {
+                            out.push((r, c, txt, num));
+                        }
                     }
                 }
             }
@@ -9616,6 +9790,735 @@ impl AppState {
         self.status_message = format!("{} metin hücresi gerçek sayıya dönüştürüldü", converted);
         converted
     }
+
+    // ==================== v9.5.0 YENİ ÖZELLİKLER ====================
+
+    /// 1. Tek Tıkla KDV & Tevkifat Hesaplayıcı penceresini sütun başlıklarını otomatik algılayarak açar.
+    pub fn open_vat_tevkifat_dialog(&mut self) {
+        self.commit_edit();
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let mut src_col: Option<usize> = None;
+        let mut buf = String::new();
+        for c in 0..sheet.col_count().min(64) {
+            buf.clear();
+            sheet.format_cell_into(0, c, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+            let low = anvilgrid_core::lower_tr_str(buf.trim());
+            if low.contains("tutar")
+                || low.contains("matrah")
+                || low.contains("fiyat")
+                || low.contains("bedel")
+                || low.contains("amount")
+            {
+                src_col = Some(c);
+                break;
+            }
+        }
+        let s_col = src_col.unwrap_or(self.selection.anchor.col.min(sheet.col_count().saturating_sub(1)));
+        let mut last_data_r = 1usize;
+        for r in (1..sheet.row_count).rev() {
+            if s_col < sheet.col_count() && !sheet.columns[s_col].is_cell_empty(r) {
+                last_data_r = r;
+                break;
+            }
+        }
+        // Hedef için ilk boş sütunu öner (yoksa s_col + 1)
+        let mut tgt_col = s_col + 1;
+        while tgt_col < sheet.col_count()
+            && !matches!(sheet.columns[tgt_col], anvilgrid_core::ColumnData::Empty { .. })
+            && (0..=last_data_r).any(|r| !sheet.columns[tgt_col].is_cell_empty(r))
+        {
+            tgt_col += 1;
+        }
+        self.vat_tevkifat_dialog.source_col = s_col;
+        self.vat_tevkifat_dialog.target_start_col = tgt_col;
+        self.vat_tevkifat_dialog.start_row = 1;
+        self.vat_tevkifat_dialog.end_row = last_data_r.max(1);
+        self.vat_tevkifat_dialog.error_msg.clear();
+        self.vat_tevkifat_dialog.open = true;
+    }
+
+    /// KDV Hariç/Dahil (%1, %10, %20 vb.) ve isteğe bağlı Tevkifat (2/10, 5/10, 7/10, 9/10 vb.)
+    /// canlı formül sütunlarını, ₺ #,##0.00 para biçimini ve Genel Toplam satırını TEK Undo kaydıyla uygular!
+    pub fn apply_vat_tevkifat(&mut self) -> Result<usize, String> {
+        let s_idx = self.wb.active_sheet;
+        let src_col = self.vat_tevkifat_dialog.source_col;
+        let tgt_start = self.vat_tevkifat_dialog.target_start_col;
+        let start_r = self.vat_tevkifat_dialog.start_row;
+        let end_r = self.vat_tevkifat_dialog.end_row;
+        let mode = self.vat_tevkifat_dialog.mode;
+        let rate_pct = self.vat_tevkifat_dialog.vat_rate_pct;
+        let tev_num = self.vat_tevkifat_dialog.tevkifat_num;
+        let add_total = self.vat_tevkifat_dialog.add_grand_total;
+
+        if end_r < start_r {
+            return Err("Bitiş satırı başlangıç satırından küçük olamaz.".to_string());
+        }
+        if rate_pct == 0 || rate_pct > 100 {
+            return Err("KDV oranı %1 ile %100 arasında olmalıdır.".to_string());
+        }
+        if tev_num > 10 {
+            return Err("Tevkifat oranı 0/10 ile 10/10 arasında olmalıdır.".to_string());
+        }
+        let num_out_cols = if tev_num > 0 { 4usize } else { 2usize };
+        if src_col >= tgt_start && src_col < tgt_start + num_out_cols {
+            return Err("Hedef sütun aralığı kaynak tutar sütunuyla çakışamaz.".to_string());
+        }
+
+        let max_row_needed = if add_total { end_r + 2 } else { end_r + 1 };
+        let max_col_needed = src_col.max(tgt_start + num_out_cols - 1) + 1;
+        if self.wb.sheets[s_idx].protected {
+            let check_r0 = start_r.saturating_sub(1);
+            let check_r1 = if add_total { end_r + 1 } else { end_r };
+            for r in check_r0..=check_r1 {
+                for dc in 0..num_out_cols {
+                    if self.wb.is_cell_locked(s_idx, r, tgt_start + dc) {
+                        return Err(
+                            "Sayfa korumalı! Hedef KDV/Tevkifat sütunlarında kilitli hücre var; önce Gözden Geçir → Korumayı Kaldır kullanın."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.wb.sheets[s_idx].ensure_dimensions(max_row_needed, max_col_needed);
+
+        let src_let = col_index_to_letters(src_col);
+        let c0 = tgt_start;
+        let c1 = tgt_start + 1;
+        let c2 = tgt_start + 2;
+        let c3 = tgt_start + 3;
+        let l0 = col_index_to_letters(c0);
+        let l1 = col_index_to_letters(c1);
+        let l2 = col_index_to_letters(c2);
+        let l3 = col_index_to_letters(c3);
+
+        let fmt_hundredths = |hundredths: u32| -> String {
+            let whole = hundredths / 100;
+            let frac = hundredths % 100;
+            if frac == 0 {
+                format!("{whole}")
+            } else if frac % 10 == 0 {
+                format!("{whole}.{}", frac / 10)
+            } else {
+                format!("{whole}.{frac:02}")
+            }
+        };
+        let rate_str = fmt_hundredths(rate_pct);
+        let div_str = fmt_hundredths(100 + rate_pct);
+
+        let cur_try_style = |wb: &mut Workbook, base_sid: anvilgrid_core::StyleId, bold: bool| {
+            let mut st = wb.style_table.get(base_sid).clone();
+            st.num_fmt = anvilgrid_core::NumberFormat::CurrencyTry;
+            if bold {
+                st.bold = true;
+            }
+            wb.style_table.intern(st)
+        };
+
+        let mut changes: Vec<(
+            usize,
+            usize,
+            CellValue,
+            CellValue,
+            anvilgrid_core::StyleId,
+            anvilgrid_core::StyleId,
+            Option<String>,
+            Option<String>,
+        )> = Vec::new();
+
+        // Başlıklar
+        let headers: Vec<String> = match (mode, tev_num > 0) {
+            (VatCalcMode::ExcludeToInclude, false) => vec![
+                format!("KDV (%{})", rate_pct),
+                "KDV Dahil".to_string(),
+            ],
+            (VatCalcMode::IncludeToExclude, false) => vec![
+                "KDV Hariç".to_string(),
+                format!("KDV (%{})", rate_pct),
+            ],
+            (VatCalcMode::ExcludeToInclude, true) => vec![
+                format!("KDV (%{})", rate_pct),
+                format!("Tevkifat ({}/10)", tev_num),
+                "Ödenecek KDV".to_string(),
+                "Ödenecek Toplam".to_string(),
+            ],
+            (VatCalcMode::IncludeToExclude, true) => vec![
+                "KDV Hariç".to_string(),
+                format!("KDV (%{})", rate_pct),
+                format!("Tevkifat ({}/10)", tev_num),
+                "Ödenecek Toplam".to_string(),
+            ],
+        };
+
+        if start_r > 0 {
+            let hdr_r = start_r - 1;
+            for (dc, h_txt) in headers.iter().enumerate() {
+                let col = tgt_start + dc;
+                let ov = self.wb.sheets[s_idx].get_cell(hdr_r, col, &self.wb.string_pool);
+                let os = self.wb.sheets[s_idx].get_style_id(hdr_r, col);
+                let of = self.wb.sheets[s_idx].formulas.remove(&(hdr_r as u32, col as u32));
+                let mut hst = self.wb.style_table.get(os).clone();
+                hst.bold = true;
+                let ns = self.wb.style_table.intern(hst);
+                let nv = CellValue::Text(h_txt.clone());
+                self.wb.sheets[s_idx].set_cell_raw(hdr_r, col, nv.clone(), &mut self.wb.string_pool);
+                self.wb.sheets[s_idx].set_style_id(hdr_r, col, ns);
+                changes.push((hdr_r, col, ov, nv, os, ns, of, None));
+            }
+        }
+
+        let mut rows_done = 0usize;
+        for r in start_r..=end_r {
+            let r1 = r + 1;
+            // Kaynak tutar sütununa ₺ biçimi uygula (kilitli değilse)
+            if !self.wb.is_cell_locked(s_idx, r, src_col) {
+                let os = self.wb.sheets[s_idx].get_style_id(r, src_col);
+                let ns = cur_try_style(&mut self.wb, os, false);
+                if os != ns {
+                    let v = self.wb.sheets[s_idx].get_cell(r, src_col, &self.wb.string_pool);
+                    let f = self.wb.sheets[s_idx].formulas.get(&(r as u32, src_col as u32)).cloned();
+                    self.wb.sheets[s_idx].set_style_id(r, src_col, ns);
+                    changes.push((r, src_col, v.clone(), v, os, ns, f.clone(), f));
+                }
+            }
+
+            let row_formulas: Vec<(usize, String)> = match (mode, tev_num > 0) {
+                (VatCalcMode::ExcludeToInclude, false) => vec![
+                    (c0, format!("=ROUND({src_let}{r1}*{rate_str},2)")),
+                    (c1, format!("={src_let}{r1}+{l0}{r1}")),
+                ],
+                (VatCalcMode::IncludeToExclude, false) => vec![
+                    (c0, format!("=ROUND({src_let}{r1}/{div_str},2)")),
+                    (c1, format!("={src_let}{r1}-{l0}{r1}")),
+                ],
+                (VatCalcMode::ExcludeToInclude, true) => vec![
+                    (c0, format!("=ROUND({src_let}{r1}*{rate_str},2)")),
+                    (c1, format!("=ROUND({l0}{r1}*{tev_num}/10,2)")),
+                    (c2, format!("={l0}{r1}-{l1}{r1}")),
+                    (c3, format!("={src_let}{r1}+{l2}{r1}")),
+                ],
+                (VatCalcMode::IncludeToExclude, true) => vec![
+                    (c0, format!("=ROUND({src_let}{r1}/{div_str},2)")),
+                    (c1, format!("={src_let}{r1}-{l0}{r1}")),
+                    (c2, format!("=ROUND({l1}{r1}*{tev_num}/10,2)")),
+                    (c3, format!("={l0}{r1}+{l1}{r1}-{l2}{r1}")),
+                ],
+            };
+
+            for (col, f_str) in row_formulas {
+                let ov = self.wb.sheets[s_idx].get_cell(r, col, &self.wb.string_pool);
+                let os = self.wb.sheets[s_idx].get_style_id(r, col);
+                let of = self.wb.sheets[s_idx].formulas.get(&(r as u32, col as u32)).cloned();
+                let ns = cur_try_style(&mut self.wb, os, false);
+                self.wb.sheets[s_idx]
+                    .formulas
+                    .insert((r as u32, col as u32), f_str.clone());
+                self.wb.sheets[s_idx].set_style_id(r, col, ns);
+                changes.push((r, col, ov, CellValue::Empty, os, ns, of, Some(f_str)));
+            }
+            rows_done += 1;
+        }
+
+        if add_total {
+            let tot_r = end_r + 1;
+            let sr1 = start_r + 1;
+            let er1 = end_r + 1;
+            let lbl_col = if src_col > 0 { Some(src_col - 1) } else { None };
+            if let Some(lc) = lbl_col {
+                if (lc < tgt_start || lc >= tgt_start + num_out_cols)
+                    && !self.wb.is_cell_locked(s_idx, tot_r, lc)
+                {
+                    let ov = self.wb.sheets[s_idx].get_cell(tot_r, lc, &self.wb.string_pool);
+                    let os = self.wb.sheets[s_idx].get_style_id(tot_r, lc);
+                    let of = self.wb.sheets[s_idx].formulas.remove(&(tot_r as u32, lc as u32));
+                    let mut st = self.wb.style_table.get(os).clone();
+                    st.bold = true;
+                    let ns = self.wb.style_table.intern(st);
+                    let nv = CellValue::Text("Genel Toplam".to_string());
+                    self.wb.sheets[s_idx].set_cell_raw(tot_r, lc, nv.clone(), &mut self.wb.string_pool);
+                    self.wb.sheets[s_idx].set_style_id(tot_r, lc, ns);
+                    changes.push((tot_r, lc, ov, nv, os, ns, of, None));
+                }
+            }
+            let mut sum_cols = Vec::with_capacity(num_out_cols + 1);
+            if !self.wb.is_cell_locked(s_idx, tot_r, src_col) {
+                sum_cols.push((src_col, src_let.clone()));
+            }
+            sum_cols.push((c0, l0));
+            sum_cols.push((c1, l1));
+            if tev_num > 0 {
+                sum_cols.push((c2, l2));
+                sum_cols.push((c3, l3));
+            }
+            for (col, col_let) in sum_cols {
+                let f_str = format!("=SUM({col_let}{sr1}:{col_let}{er1})");
+                let ov = self.wb.sheets[s_idx].get_cell(tot_r, col, &self.wb.string_pool);
+                let os = self.wb.sheets[s_idx].get_style_id(tot_r, col);
+                let of = self.wb.sheets[s_idx].formulas.get(&(tot_r as u32, col as u32)).cloned();
+                let ns = cur_try_style(&mut self.wb, os, true);
+                self.wb.sheets[s_idx]
+                    .formulas
+                    .insert((tot_r as u32, col as u32), f_str.clone());
+                self.wb.sheets[s_idx].set_style_id(tot_r, col, ns);
+                changes.push((tot_r, col, ov, CellValue::Empty, os, ns, of, Some(f_str)));
+            }
+        }
+
+        self.wb.sheets[s_idx].finalize_dimensions();
+        self.wb.bump_formula_version();
+        let _ = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        for ch in &mut changes {
+            if ch.7.is_some() {
+                ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+            }
+        }
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            self.wb.undo_stack.set_last_label("KDV & Tevkifat Hesapla");
+            self.wb.dirty = true;
+        }
+        self.wb.sheets[s_idx].auto_fit_col(src_col, &self.wb.string_pool, &self.wb.style_table);
+        for dc in 0..num_out_cols {
+            self.wb.sheets[s_idx].auto_fit_col(
+                tgt_start + dc,
+                &self.wb.string_pool,
+                &self.wb.style_table,
+            );
+        }
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = if tev_num > 0 {
+            format!(
+                "KDV (%{}) & Tevkifat ({}/10) uygulandı ({} satır, ₺ #,##0.00)",
+                rate_pct, tev_num, rows_done
+            )
+        } else {
+            format!(
+                "KDV (%{}) hesaplandı ({} satır, ₺ #,##0.00)",
+                rate_pct, rows_done
+            )
+        };
+        Ok(rows_done)
+    }
+
+    /// 2. Etkileşimli Formül Hata İzleyici: Belirtilen formül hücresini tek tıkla `=IFERROR(<expr>, <fallback>)`
+    /// (`EĞERHATA(..., 0)`) ile sarar (sayfa koruması + tek Ctrl+Z Undo destekli!).
+    pub fn wrap_cell_formula_with_iferror(
+        &mut self,
+        sheet_idx: usize,
+        phys_row: usize,
+        col: usize,
+        fallback: &str,
+    ) -> Result<(), String> {
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err("Geçersiz sayfa indeksi.".to_string());
+        }
+        if self.wb.is_cell_locked(sheet_idx, phys_row, col) {
+            return Err(
+                "Bu hücre korumalı! Formülü sarmak için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string(),
+            );
+        }
+        let Some(old_f) = self.wb.sheets[sheet_idx]
+            .formulas
+            .get(&(phys_row as u32, col as u32))
+            .cloned()
+        else {
+            return Err("Bu hücrede sarılacak bir formül bulunmuyor.".to_string());
+        };
+        if is_already_iferror_wrapped(&old_f) {
+            return Err("Bu formül zaten EĞERHATA / IFERROR ile sarılı.".to_string());
+        }
+        let body = old_f.trim().trim_start_matches('=').trim();
+        let fb = if fallback.trim().is_empty() { "0" } else { fallback.trim() };
+        let wrapped = format!("=IFERROR({},{})", body, fb);
+        let old_val = self.wb.sheets[sheet_idx].get_cell(phys_row, col, &self.wb.string_pool);
+        let sid = self.wb.sheets[sheet_idx].get_style_id(phys_row, col);
+
+        self.wb.sheets[sheet_idx]
+            .formulas
+            .insert((phys_row as u32, col as u32), wrapped.clone());
+        self.wb.bump_formula_version();
+        let _ = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        let new_val = self.wb.sheets[sheet_idx].get_cell(phys_row, col, &self.wb.string_pool);
+
+        self.wb
+            .undo_stack
+            .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                sheet_idx,
+                changes: vec![(
+                    phys_row,
+                    col,
+                    old_val,
+                    new_val,
+                    sid,
+                    sid,
+                    Some(old_f),
+                    Some(wrapped),
+                )],
+            });
+        self.wb.undo_stack.set_last_label("EĞERHATA ile Sar");
+        self.wb.dirty = true;
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        if self.error_audit_dialog.open {
+            self.open_error_audit();
+        }
+        self.status_message = format!(
+            "{}!{}{} hücresi EĞERHATA(..., {}) ile sarıldı",
+            self.wb.sheets[sheet_idx].name,
+            col_index_to_letters(col),
+            phys_row + 1,
+            fb
+        );
+        Ok(())
+    }
+
+    /// Denetim listesinde tespit edilen tüm kilitsiz kök neden hatalarını tek adımda `IFERROR(..., fallback)` ile sarar.
+    pub fn wrap_all_audit_root_errors_with_iferror(&mut self, fallback: &str) -> Result<usize, String> {
+        let targets: Vec<(usize, usize, usize)> = self
+            .error_audit_dialog
+            .root_groups
+            .iter()
+            .map(|g| (g.root_sheet_idx, g.root_row, g.root_col))
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let fb = if fallback.trim().is_empty() { "0" } else { fallback.trim() };
+        let mut by_sheet: std::collections::BTreeMap<
+            usize,
+            Vec<(
+                usize,
+                usize,
+                CellValue,
+                CellValue,
+                anvilgrid_core::StyleId,
+                anvilgrid_core::StyleId,
+                Option<String>,
+                Option<String>,
+            )>,
+        > = std::collections::BTreeMap::new();
+        let mut wrapped_count = 0usize;
+
+        for (s_idx, r, c) in targets {
+            if s_idx >= self.wb.sheets.len() || self.wb.is_cell_locked(s_idx, r, c) {
+                continue;
+            }
+            let Some(old_f) = self.wb.sheets[s_idx].formulas.get(&(r as u32, c as u32)).cloned()
+            else {
+                continue;
+            };
+            if is_already_iferror_wrapped(&old_f) {
+                continue;
+            }
+            let body = old_f.trim().trim_start_matches('=').trim();
+            let wrapped = format!("=IFERROR({},{})", body, fb);
+            let old_val = self.wb.sheets[s_idx].get_cell(r, c, &self.wb.string_pool);
+            let sid = self.wb.sheets[s_idx].get_style_id(r, c);
+            self.wb.sheets[s_idx]
+                .formulas
+                .insert((r as u32, c as u32), wrapped.clone());
+            by_sheet.entry(s_idx).or_default().push((
+                r,
+                c,
+                old_val,
+                CellValue::Empty,
+                sid,
+                sid,
+                Some(old_f),
+                Some(wrapped),
+            ));
+            wrapped_count += 1;
+        }
+
+        if wrapped_count == 0 {
+            return Err("Sarılabilir (kilitsiz ve henüz EĞERHATA içermeyen) kök formül hatası bulunmadı.".to_string());
+        }
+        self.wb.bump_formula_version();
+        let _ = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        for (s_idx, mut changes) in by_sheet {
+            for ch in &mut changes {
+                ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+            }
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            self.wb.undo_stack.set_last_label("Toplu EĞERHATA ile Sar");
+        }
+        self.wb.dirty = true;
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        if self.error_audit_dialog.open {
+            self.open_error_audit();
+        }
+        self.status_message = format!("{} kök hatalı formül EĞERHATA(..., {}) ile sarıldı", wrapped_count, fb);
+        Ok(wrapped_count)
+    }
+
+    /// 3. Senkronize İki Sayfa Yan Yana Görünümü açar/kapatır.
+    pub fn toggle_side_by_side_view(&mut self) -> bool {
+        if self.side_by_side_enabled {
+            self.side_by_side_enabled = false;
+            self.side_by_side_active_pane = false;
+            self.status_message = "Yan Yana Görünüm kapatıldı".to_string();
+            return false;
+        }
+        let visible_others: Vec<usize> = (0..self.wb.sheets.len())
+            .filter(|&i| i != self.wb.active_sheet && !self.wb.sheets[i].hidden)
+            .collect();
+        if visible_others.is_empty() {
+            self.status_message =
+                "Yan Yana Görünüm için en az 2 görünür sayfa gerekir (+ ile yeni sayfa ekleyin)"
+                    .to_string();
+            return false;
+        }
+        self.commit_edit();
+        self.split_view_enabled = false;
+        self.side_by_side_sheet_idx = visible_others[0];
+        self.side_by_side_scroll_x = 0.0;
+        self.side_by_side_scroll_y = self.scroll_y;
+        self.side_by_side_selection = Selection::default();
+        self.side_by_side_active_pane = false;
+        self.side_by_side_enabled = true;
+        self.status_message = format!(
+            "Yan Yana Görünüm açıldı: {} ↔ {}",
+            self.wb.sheets[self.wb.active_sheet].name,
+            self.wb.sheets[self.side_by_side_sheet_idx].name
+        );
+        true
+    }
+
+    /// Yan Yana Görünümde sağ bölmede görüntülenecek ikinci sayfayı değiştirir.
+    pub fn set_side_by_side_sheet(&mut self, sheet_idx: usize) {
+        if sheet_idx < self.wb.sheets.len() && !self.wb.sheets[sheet_idx].hidden {
+            self.side_by_side_sheet_idx = sheet_idx;
+            self.side_by_side_scroll_x = 0.0;
+            if self.side_by_side_sync_scroll {
+                self.side_by_side_scroll_y = self.scroll_y;
+            }
+            self.side_by_side_selection = Selection::default();
+        }
+    }
+
+    /// 4. Sütun Özeti verilerinden yeni bir biçimlendirilmiş `"Sütun <X> Özeti"` çalışma sayfası oluşturur!
+    pub fn create_column_summary_sheet(&mut self) -> Result<usize, String> {
+        let src_sheet_idx = self.wb.active_sheet;
+        let col = self.col_summary_dialog.col;
+        let col_let = col_index_to_letters(col);
+        let src_name = self.wb.sheets[src_sheet_idx].name.clone();
+        let sum = self.col_summary_dialog.summary.clone();
+
+        let base_name = format!("Sütun {} Özeti", col_let);
+        let mut sheet_name = base_name.clone();
+        let mut suf = 2usize;
+        while self.wb.sheets.iter().any(|s| s.name == sheet_name) {
+            sheet_name = format!("{} {}", base_name, suf);
+            suf += 1;
+        }
+
+        let total_rows = 16 + sum.top_values.len();
+        let mut sh = anvilgrid_core::Sheet::new(sheet_name.clone());
+        sh.ensure_dimensions(total_rows.max(20), 4);
+
+        let hdr_sid = self.wb.style_table.intern(CellStyle {
+            bold: true,
+            bg_color: Some(ColorRgb::new(4, 120, 87)),
+            font_color: Some(ColorRgb::new(255, 255, 255)),
+            ..Default::default()
+        });
+        let bold_sid = self.wb.style_table.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let dec_sid = self.wb.style_table.intern(CellStyle {
+            num_fmt: anvilgrid_core::NumberFormat::Decimal2,
+            ..Default::default()
+        });
+        let pct_sid = self.wb.style_table.intern(CellStyle {
+            num_fmt: anvilgrid_core::NumberFormat::Percent,
+            ..Default::default()
+        });
+
+        sh.set_cell_raw(
+            0,
+            0,
+            CellValue::Text(format!("{} — Sütun {} İstatistik Özeti", src_name, col_let)),
+            &mut self.wb.string_pool,
+        );
+        sh.set_style_id(0, 0, hdr_sid);
+        sh.set_style_id(0, 1, hdr_sid);
+        sh.set_style_id(0, 2, hdr_sid);
+        sh.merged_ranges.push((0, 0, 0, 2));
+
+        let mut r = 2usize;
+        let put_metric = |sh: &mut anvilgrid_core::Sheet,
+                          pool: &mut anvilgrid_core::StringPool,
+                          row: usize,
+                          lbl: &str,
+                          val: CellValue,
+                          val_sid: anvilgrid_core::StyleId| {
+            sh.set_cell_raw(row, 0, CellValue::Text(lbl.to_string()), pool);
+            sh.set_style_id(row, 0, bold_sid);
+            sh.set_cell_raw(row, 1, val, pool);
+            if val_sid != 0 {
+                sh.set_style_id(row, 1, val_sid);
+            }
+        };
+
+        put_metric(&mut sh, &mut self.wb.string_pool, r, "Toplam Veri Satırı", CellValue::Int(sum.total_rows as i64), 0);
+        r += 1;
+        put_metric(&mut sh, &mut self.wb.string_pool, r, "Dolu Hücre", CellValue::Int(sum.non_empty as i64), 0);
+        r += 1;
+        put_metric(&mut sh, &mut self.wb.string_pool, r, "Boş Hücre", CellValue::Int(sum.blanks as i64), 0);
+        r += 1;
+        put_metric(&mut sh, &mut self.wb.string_pool, r, "Benzersiz Değer", CellValue::Int(sum.unique_count as i64), 0);
+        r += 1;
+        if sum.numeric_count > 0 {
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "Sayısal Hücre", CellValue::Int(sum.numeric_count as i64), 0);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "Toplam", CellValue::Float(sum.sum), dec_sid);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "Ortalama", CellValue::Float(sum.avg), dec_sid);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "Medyan", CellValue::Float(sum.median), dec_sid);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "Standart Sapma", CellValue::Float(sum.std_dev), dec_sid);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "En Küçük (Min)", CellValue::Float(sum.min), dec_sid);
+            r += 1;
+            put_metric(&mut sh, &mut self.wb.string_pool, r, "En Büyük (Maks)", CellValue::Float(sum.max), dec_sid);
+            r += 1;
+        }
+
+        if !sum.top_values.is_empty() {
+            r += 1;
+            for (c, h) in ["En Sık Değer", "Adet", "Pay (%)"].iter().enumerate() {
+                sh.set_cell_raw(r, c, CellValue::Text((*h).to_string()), &mut self.wb.string_pool);
+                sh.set_style_id(r, c, hdr_sid);
+            }
+            r += 1;
+            let denom = sum.non_empty.max(1) as f64;
+            for (val, cnt) in &sum.top_values {
+                sh.set_cell_raw(r, 0, CellValue::Text(val.clone()), &mut self.wb.string_pool);
+                sh.set_cell_raw(r, 1, CellValue::Int(*cnt as i64), &mut self.wb.string_pool);
+                sh.set_cell_raw(r, 2, CellValue::Float(*cnt as f64 / denom), &mut self.wb.string_pool);
+                sh.set_style_id(r, 2, pct_sid);
+                r += 1;
+            }
+        }
+
+        sh.finalize_dimensions();
+        for c in 0..3 {
+            sh.auto_fit_col(c, &self.wb.string_pool, &self.wb.style_table);
+        }
+        let new_idx = self.wb.sheets.len();
+        self.wb.sheets.push(sh);
+        self.wb.active_sheet = new_idx;
+        self.wb.dirty = true;
+        self.selection.set_single(0, 0);
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!("'{}' özet sayfası oluşturuldu", sheet_name);
+        Ok(new_idx)
+    }
+
+    /// 5. Aktif hücrenin tam stilini (`NumberFormat`, dolgu, yazı tipi, kenarlık) `settings.json`'a
+    /// kalıcı "Kayıtlı Hücre Stili" olarak kaydeder.
+    pub fn save_active_cell_as_style_preset(&mut self, raw_name: &str) -> Result<usize, String> {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err("Stil adı boş olamaz.".to_string());
+        }
+        let clean_name: String = name.chars().take(32).collect();
+        let style = self.active_cell_style();
+        let low = anvilgrid_core::lower_tr_str(&clean_name);
+        if let Some(pos) = self
+            .settings
+            .saved_cell_styles
+            .iter()
+            .position(|p| anvilgrid_core::lower_tr_str(&p.name) == low)
+        {
+            self.settings.saved_cell_styles[pos].name = clean_name.clone();
+            self.settings.saved_cell_styles[pos].style = style;
+            if !cfg!(test) {
+                crate::persistence::save_settings(&self.settings);
+            }
+            self.status_message = format!("Kayıtlı stil güncellendi: {}", clean_name);
+            return Ok(pos);
+        }
+        if self.settings.saved_cell_styles.len() >= 24 {
+            return Err("En fazla 24 adet özel hücre stili kaydedebilirsiniz.".to_string());
+        }
+        self.settings
+            .saved_cell_styles
+            .push(crate::persistence::SavedCellStylePreset {
+                name: clean_name.clone(),
+                style,
+            });
+        let idx = self.settings.saved_cell_styles.len() - 1;
+        if !cfg!(test) {
+            crate::persistence::save_settings(&self.settings);
+        }
+        self.status_message = format!("Özel hücre stili kaydedildi: {}", clean_name);
+        Ok(idx)
+    }
+
+    /// `settings.json`'da kayıtlı bir kullanıcı stilini seçili aralığa tek tıkla uygular (Undo + koruma destekli).
+    pub fn apply_saved_cell_style(&mut self, idx: usize) -> bool {
+        let Some(preset) = self.settings.saved_cell_styles.get(idx).cloned() else {
+            return false;
+        };
+        let s_idx = self.wb.active_sheet;
+        let (r0, _, c0, _) = self.selection.normalized();
+        let pr0 = self.wb.sheets[s_idx].visual_to_physical_row(r0);
+        if self.wb.is_cell_locked(s_idx, pr0, c0) {
+            self.status_message =
+                "Bu hücre korumalı! Stil uygulamak için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return false;
+        }
+        let target_style = preset.style;
+        self.apply_style_to_selection(|st| {
+            *st = target_style.clone();
+        });
+        self.wb
+            .undo_stack
+            .set_last_label(format!("Kayıtlı Stil: {}", preset.name));
+        self.status_message = format!("Kayıtlı stil uygulandı: {}", preset.name);
+        true
+    }
+
+    /// `settings.json`'dan kayıtlı bir özel hücre stilini siler.
+    pub fn delete_saved_cell_style(&mut self, idx: usize) -> bool {
+        if idx >= self.settings.saved_cell_styles.len() {
+            return false;
+        }
+        let removed = self.settings.saved_cell_styles.remove(idx);
+        if !cfg!(test) {
+            crate::persistence::save_settings(&self.settings);
+        }
+        self.status_message = format!("Kayıtlı stil silindi: {}", removed.name);
+        true
+    }
+}
+
+/// Bir formülün hâlihazırda `IFERROR(` veya Türkçe `EĞERHATA(` (`eğerhata(` dahil) ile
+/// sarılı olup olmadığını Türkçe harf duyarlı olarak denetler.
+pub fn is_already_iferror_wrapped(formula: &str) -> bool {
+    let body = formula.trim().trim_start_matches('=').trim();
+    body.to_ascii_uppercase().starts_with("IFERROR(")
+        || anvilgrid_core::lower_tr_str(body).starts_with("eğerhata(")
 }
 
 /// Metin olarak saklanmış Türkçe/uluslararası sayı dizesini (`"1.250,50"`, `"₺ 500,00"`, `"%12,5"`,
@@ -9658,9 +10561,12 @@ pub fn parse_text_stored_number(raw: &str) -> Option<f64> {
     } else if let Some(rest) = s.strip_prefix('+') {
         s = rest.trim().to_string();
     }
-    // Para birimi işaretten sonra da olabilir (ör. "-₺ 500,00")
-    for sym in ["₺", "TL", "tl", "$", "€", "£"] {
+    // Para birimi işaretten veya parantez açılışından sonra da olabilir (ör. "-₺ 500,00", "(1.200,00 ₺)")
+    for sym in ["₺", "TL", "tl", "TRY", "USD", "EUR", "$", "€", "£"] {
         if let Some(rest) = s.strip_prefix(sym) {
+            s = rest.trim().to_string();
+        }
+        if let Some(rest) = s.strip_suffix(sym) {
             s = rest.trim().to_string();
         }
     }
@@ -9674,6 +10580,14 @@ pub fn parse_text_stored_number(raw: &str) -> Option<f64> {
         return None;
     }
     if !compact.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // Başında sıfır olan kimlik/kodları (telefon "0532...", posta kodu "06100", stok kodu "00123") bozma!
+    if compact.len() > 1
+        && compact.starts_with('0')
+        && !compact.starts_with("0.")
+        && !compact.starts_with("0,")
+    {
         return None;
     }
 

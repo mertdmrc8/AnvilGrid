@@ -77,6 +77,13 @@ impl DefaultSaveFormat {
     }
 }
 
+/// Kullanıcının `settings.json`'a kalıcı kaydettiği özel hücre stili / sayı biçimi şablonu.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedCellStylePreset {
+    pub name: String,
+    pub style: anvilgrid_core::CellStyle,
+}
+
 /// Kalıcı kullanıcı ayarları (`%LOCALAPPDATA%\AnvilGrid\settings.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +115,9 @@ pub struct AppSettings {
     pub highlight_active_crosshair: bool,
     pub formula_overwrite_guard: bool,
     pub pinned_qat_actions: Vec<String>,
+    // v9.5.0: Kayıtlı Özel Hücre Stilleri & Muhasebe Sayı Biçimi Kütüphanesi
+    #[serde(default)]
+    pub saved_cell_styles: Vec<SavedCellStylePreset>,
     // Güncellemeler
     pub auto_check_updates: bool,
 }
@@ -137,6 +147,7 @@ impl Default for AppSettings {
             highlight_active_crosshair: true,
             formula_overwrite_guard: false,
             pinned_qat_actions: Vec::new(),
+            saved_cell_styles: Vec::new(),
             auto_check_updates: true,
         }
     }

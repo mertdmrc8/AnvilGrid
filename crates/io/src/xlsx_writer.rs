@@ -653,13 +653,15 @@ fn write_styles_xml<W: Write>(
         let has_align = st.h_align != HAlign::General
             || st.v_align != anvilgrid_core::VAlign::Center
             || st.wrap_text;
+        let has_prot = !st.locked || st.hidden_formula;
         write!(
             w,
-            "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyNumberFormat=\"{}\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\">",
+            "\n    <xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyNumberFormat=\"{}\" applyFont=\"1\" applyFill=\"{}\" applyBorder=\"{}\" applyAlignment=\"{}\"{}>",
             if nf > 0 { 1 } else { 0 },
             if fill_id > 0 { 1 } else { 0 },
             if border_id > 0 { 1 } else { 0 },
-            if has_align { 1 } else { 0 }
+            if has_align { 1 } else { 0 },
+            if has_prot { " applyProtection=\"1\"" } else { "" }
         )?;
         if has_align {
             let h = match st.h_align {
@@ -677,6 +679,14 @@ fn write_styles_xml<W: Write>(
                 w,
                 "<alignment horizontal=\"{h}\" vertical=\"{v}\" wrapText=\"{}\"/>",
                 if st.wrap_text { 1 } else { 0 }
+            )?;
+        }
+        if has_prot {
+            write!(
+                w,
+                "<protection locked=\"{}\" hidden=\"{}\"/>",
+                if st.locked { 1 } else { 0 },
+                if st.hidden_formula { 1 } else { 0 }
             )?;
         }
         write!(w, "</xf>")?;

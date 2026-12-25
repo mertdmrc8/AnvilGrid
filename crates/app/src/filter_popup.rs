@@ -248,14 +248,15 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                         );
                     }
 
-                    let query_low = popup.search_query.to_lowercase();
+                    let query_low = anvilgrid_core::lower_tr_str(&popup.search_query);
                     let filtered_indices: Vec<usize> = popup
                         .unique
                         .items
                         .iter()
                         .enumerate()
                         .filter(|(_, (val, _))| {
-                            query_low.is_empty() || val.to_lowercase().contains(&query_low)
+                            query_low.is_empty()
+                                || anvilgrid_core::lower_tr_str(val).contains(&query_low)
                         })
                         .map(|(i, _)| i)
                         .collect();
@@ -367,15 +368,18 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
     if let Some(asc) = sort_req {
         let t0 = std::time::Instant::now();
         state.sort_active_sheet(&[(col, asc)], None);
-        state.status_message = format!(
-            "Sütun {} sıralandı ({} ms)",
-            col_letter,
-            t0.elapsed().as_millis()
-        );
+        if state.bg_progress.is_none() {
+            state.status_message = format!(
+                "Sütun {} sıralandı ({} ms)",
+                col_letter,
+                t0.elapsed().as_millis()
+            );
+        }
     } else if clear_col_filter {
         state.wb.set_column_filter(s_idx, col, None);
         anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
         state.scroll_y = 0.0;
+        state.stats_dirty = true;
         state.sync_formula_bar_from_selection();
         state.status_message = format!("Sütun {} filtresi temizlendi", col_letter);
     } else if apply_now {
@@ -390,7 +394,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         let allowed_values = if all_vals_checked && popup.search_query.is_empty() {
             None
         } else if !popup.search_query.is_empty() {
-            let q = popup.search_query.to_lowercase();
+            let q = anvilgrid_core::lower_tr_str(&popup.search_query);
             let mut set: AHashSet<String> = if popup.add_to_existing {
                 state.wb.sheets[s_idx]
                     .filter
@@ -402,7 +406,8 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
                 AHashSet::new()
             };
             for (v, _) in &popup.unique.items {
-                if v.to_lowercase().contains(&q) && popup.selected_values.contains(v) {
+                if anvilgrid_core::lower_tr_str(v).contains(&q) && popup.selected_values.contains(v)
+                {
                     set.insert(v.clone());
                 }
             }
@@ -427,6 +432,7 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
         anvilgrid_formula::FormulaEngine::recalculate_subtotals(&mut state.wb, s_idx);
         state.scroll_y = 0.0;
         state.selection.set_single(0, col);
+        state.stats_dirty = true;
         state.sync_formula_bar_from_selection();
 
         let sheet = state.wb.active_sheet();
@@ -495,11 +501,13 @@ fn cond_label(k: ConditionKind) -> &'static str {
 
 fn build_condition(kind: ConditionKind, v1: &str, v2: &str) -> Option<FilterCondition> {
     let parse_num = |s: &str| -> Option<f64> {
-        s.trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .filter(|x| x.is_finite())
+        crate::state::parse_text_stored_number(s).or_else(|| {
+            s.trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+        })
     };
     match kind {
         ConditionKind::None => None,

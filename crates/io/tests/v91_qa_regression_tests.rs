@@ -455,3 +455,58 @@ fn test_round6_csv_strict_turkish_numbers_and_pdf_html_fixes() {
     );
     let _ = std::fs::remove_file(&tmp_pdf);
 }
+
+#[test]
+fn test_v943_audit_xlsx_cell_protection_locked_and_hidden_formula_roundtrip() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("KorumaRT");
+    wb.sheets[0].ensure_dimensions(4, 3);
+    wb.sheets[0].protected = true;
+
+    let unlocked_sid = wb.style_table.intern(anvilgrid_core::CellStyle {
+        locked: false,
+        hidden_formula: false,
+        ..Default::default()
+    });
+    let hidden_sid = wb.style_table.intern(anvilgrid_core::CellStyle {
+        locked: true,
+        hidden_formula: true,
+        ..Default::default()
+    });
+    let both_sid = wb.style_table.intern(anvilgrid_core::CellStyle {
+        locked: false,
+        hidden_formula: true,
+        wrap_text: true,
+        ..Default::default()
+    });
+
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(100), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(0, 0, unlocked_sid);
+    wb.sheets[0].formulas.insert((1, 0), "=A1*2".into());
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(200), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(1, 0, hidden_sid);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("Açık+Gizli".into()), &mut wb.string_pool);
+    wb.sheets[0].set_style_id(2, 0, both_sid);
+
+    let tmp = std::env::temp_dir().join("anvilgrid_v943_cell_protection_rt.xlsx");
+    anvilgrid_io::save_workbook(&wb, &tmp).expect("XLSX yazılabilmeli");
+    let loaded = anvilgrid_io::open_workbook(&tmp).expect("XLSX okunabilmeli");
+    let _ = std::fs::remove_file(&tmp);
+
+    assert!(loaded.sheets[0].protected);
+    let st0 = loaded.style_table.get(loaded.sheets[0].get_style_id(0, 0));
+    assert!(!st0.locked, "A1 unlocked flag must survive XLSX roundtrip!");
+    assert!(!st0.hidden_formula);
+
+    let st1 = loaded.style_table.get(loaded.sheets[0].get_style_id(1, 0));
+    assert!(st1.locked);
+    assert!(st1.hidden_formula, "A2 hidden_formula flag must survive XLSX roundtrip!");
+
+    let st2 = loaded.style_table.get(loaded.sheets[0].get_style_id(2, 0));
+    assert!(!st2.locked, "A3 unlocked flag must survive XLSX roundtrip!");
+    assert!(st2.hidden_formula, "A3 hidden_formula flag must survive XLSX roundtrip!");
+    assert!(st2.wrap_text);
+
+    assert!(!loaded.is_cell_locked(0, 0, 0));
+    assert!(loaded.is_cell_locked(0, 1, 0));
+}

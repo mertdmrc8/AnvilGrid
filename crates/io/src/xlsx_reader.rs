@@ -281,6 +281,8 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     let mut cur_xf_align = HAlign::General;
     let mut cur_xf_valign = anvilgrid_core::VAlign::Center;
     let mut cur_xf_wrap = false;
+    let mut cur_xf_locked = true;
+    let mut cur_xf_hidden_formula = false;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -347,6 +349,8 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                     cur_xf_align = HAlign::General;
                     cur_xf_valign = anvilgrid_core::VAlign::Center;
                     cur_xf_wrap = false;
+                    cur_xf_locked = true;
+                    cur_xf_hidden_formula = false;
                 }
                 _ => {}
             },
@@ -436,8 +440,19 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                             _ => anvilgrid_core::VAlign::Center,
                         };
                     }
-                    if attr_str(e, b"wrapText").as_deref() == Some("1") {
+                    if matches!(
+                        attr_str(e, b"wrapText").as_deref(),
+                        Some("1" | "true" | "TRUE")
+                    ) {
                         cur_xf_wrap = true;
+                    }
+                }
+                b"protection" if in_xf => {
+                    if let Some(lk) = attr_str(e, b"locked") {
+                        cur_xf_locked = !matches!(lk.as_str(), "0" | "false" | "FALSE");
+                    }
+                    if let Some(hd) = attr_str(e, b"hidden") {
+                        cur_xf_hidden_formula = matches!(hd.as_str(), "1" | "true" | "TRUE");
                     }
                 }
                 b"xf" if in_cell_xfs => {
@@ -453,6 +468,8 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         &custom_num_fmts,
                         HAlign::General,
                         anvilgrid_core::VAlign::Center,
+                        false,
+                        true,
                         false,
                     );
                     xf_to_style.push(wb.style_table.intern(st));
@@ -504,6 +521,8 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
                         cur_xf_align,
                         cur_xf_valign,
                         cur_xf_wrap,
+                        cur_xf_locked,
+                        cur_xf_hidden_formula,
                     );
                     xf_to_style.push(wb.style_table.intern(st));
                     xf_is_date.push(is_date);
@@ -524,6 +543,7 @@ fn parse_styles<R: Read>(reader: BufReader<R>, wb: &mut Workbook) -> Result<Pars
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cell_style(
     font: Option<&FontDef>,
     bg_color: Option<ColorRgb>,
@@ -533,6 +553,8 @@ fn build_cell_style(
     h_align: HAlign,
     v_align: anvilgrid_core::VAlign,
     wrap_text: bool,
+    locked: bool,
+    hidden_formula: bool,
 ) -> (CellStyle, bool) {
     let mut style = CellStyle {
         bg_color,
@@ -540,6 +562,8 @@ fn build_cell_style(
         h_align,
         v_align,
         wrap_text,
+        locked,
+        hidden_formula,
         ..Default::default()
     };
     if let Some(f) = font {

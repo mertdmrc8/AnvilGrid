@@ -658,6 +658,8 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     // Geniş ekranda kaydırma çubuğu SIFIR görünür; dar pencerede taşan gruplar "Daha Fazla »" menüsünde toplanır!
                     egui::ScrollArea::horizontal()
                         .id_salt(("excel_ribbon_scroll", state.active_tab))
+                        .min_scrolled_height(0.0)
+                        .max_height(RIBBON_CARD_HEIGHT - 8.0)
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
@@ -697,12 +699,14 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     }),
             )
             .show(ctx, |ui| {
+                ui.set_max_height(fb_panel_h - 4.0);
                 Frame::new()
                     .fill(pal.formula_bar_bg)
                     .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
+                ui.set_max_height(fb_panel_h - 10.0);
                 let row_layout = if state.formula_bar_expanded {
                     egui::Layout::left_to_right(egui::Align::Min)
                 } else {
@@ -880,33 +884,60 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         );
                         ui.fonts(|f| f.layout_job(job))
                     };
-                    let fb_resp = if state.formula_bar_expanded {
-                        let mut out_resp = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("excel_formula_bar_multiline_scroll")
-                            .max_height(70.0)
-                            .show(ui, |ui| {
-                                let r = ui.add_sized(
-                                    Vec2::new(avail_w, 68.0),
-                                    egui::TextEdit::multiline(&mut state.edit_buffer)
-                                        .id(fb_id)
-                                        .desired_width(avail_w)
-                                        .desired_rows(3)
-                                        .font(regular_font(12.0))
-                                        .layouter(&mut fb_layouter),
-                                );
-                                out_resp = Some(r);
-                            });
-                        out_resp.unwrap()
-                    } else {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.edit_buffer)
-                                .id(fb_id)
-                                .desired_width(avail_w)
-                                .font(regular_font(12.0))
-                                .layouter(&mut fb_layouter),
-                        )
-                    };
+                    // Çok satırlı (`Alt+Enter`) hücrelerde `TextEdit` asla `TopBottomPanel::exact_height`
+                    // dışına taşıp ızgarayı aşağı iterek siyah boşluk üretmemelidir — her iki mod da
+                    // kesin yükseklik sınırlı `ScrollArea` içine hapsedilir ve `\n` içeriği %100 korunur!
+                    let fb_box_h = if state.formula_bar_expanded { 66.0 } else { 22.0 };
+                    let mut fb_resp_opt: Option<Response> = None;
+                    let fb_box_resp = ui.allocate_ui_with_layout(
+                        Vec2::new(avail_w, fb_box_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_size(Vec2::new(avail_w, fb_box_h));
+                            if state.formula_bar_expanded {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("excel_formula_bar_multiline_scroll")
+                                    .min_scrolled_height(0.0)
+                                    .max_width(avail_w)
+                                    .max_height(fb_box_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let r = ui.add_sized(
+                                            Vec2::new((avail_w - 8.0).max(80.0), fb_box_h - 2.0),
+                                            egui::TextEdit::multiline(&mut state.edit_buffer)
+                                                .id(fb_id)
+                                                .desired_width((avail_w - 8.0).max(80.0))
+                                                .desired_rows(3)
+                                                .font(regular_font(12.0))
+                                                .layouter(&mut fb_layouter),
+                                        );
+                                        fb_resp_opt = Some(r);
+                                    });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("excel_formula_bar_collapsed_scroll")
+                                    .min_scrolled_height(0.0)
+                                    .max_width(avail_w)
+                                    .max_height(fb_box_h)
+                                    .auto_shrink([false, true])
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .show(ui, |ui| {
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(&mut state.edit_buffer)
+                                                .id(fb_id)
+                                                .desired_width(avail_w)
+                                                .font(regular_font(12.0))
+                                                .layouter(&mut fb_layouter),
+                                        );
+                                        fb_resp_opt = Some(r);
+                                    });
+                            }
+                        },
+                    );
+                    let fb_box_rect = fb_box_resp.response.rect;
+                    let fb_resp = fb_resp_opt.unwrap();
 
                     // Sağ uçta kompakt ▾ / ▴ çok satırlı formül çubuğu aç/kapa düğmesi
                     ui.add_space(2.0);
@@ -939,7 +970,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     }
                     if fb_resp.has_focus() || (state.formula_bar_focused && !state.editing) {
                         ui.painter().rect_stroke(
-                            fb_resp.rect.expand(1.0),
+                            fb_box_rect.expand(1.0),
                             CornerRadius::same(6),
                             Stroke::new(1.8_f32, pal.excel_green_bright),
                             egui::StrokeKind::Outside,
@@ -972,7 +1003,7 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         && !state.editing
                         && state.edit_buffer.trim_start().starts_with('=')
                     {
-                        let ac_pos = Pos2::new(fb_resp.rect.min.x, fb_resp.rect.max.y + 3.0);
+                        let ac_pos = Pos2::new(fb_box_rect.min.x, fb_box_rect.max.y + 3.0);
                         if crate::formula_ui::draw_formula_assist_popup(
                             ctx,
                             state,
@@ -1864,6 +1895,182 @@ fn draw_cell_styles_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
         });
         ui.add_space(4.0);
     }
+
+    // v9.5.0: Kayıtlı Özel Hücre Stilleri & Muhasebe Sayı Biçimi Kütüphanesi (settings.json)
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Kayıtlı Stillerim (Kalıcı)")
+                .font(bold_font(11.5))
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!("{} / 24", state.settings.saved_cell_styles.len()))
+                    .font(regular_font(10.0))
+                    .color(pal.text_muted),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    let saved_clone = state.settings.saved_cell_styles.clone();
+    let mut apply_saved_idx: Option<usize> = None;
+    let mut del_saved_idx: Option<usize> = None;
+    if saved_clone.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "Henüz kayıtlı stil yok — aktif hücreyi aşağıdan kaydedip tüm kitaplarda kullanın.",
+            )
+            .font(regular_font(10.5))
+            .color(pal.text_muted),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("saved_cell_styles_scroll")
+            .min_scrolled_height(0.0)
+            .max_height(132.0)
+            .show(ui, |ui| {
+                for (idx, preset) in saved_clone.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let row_w = (ui.available_width() - 26.0).max(160.0);
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let bg = preset
+                            .style
+                            .bg_color
+                            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                            .unwrap_or(pal.input_bg);
+                        let fg = preset
+                            .style
+                            .font_color
+                            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                            .unwrap_or(pal.text_primary);
+                        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+                        p.rect_filled(r, CornerRadius::same(4), bg);
+                        p.rect_stroke(
+                            r,
+                            CornerRadius::same(4),
+                            Stroke::new(
+                                if resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                                if resp.hovered() {
+                                    pal.excel_green_bright
+                                } else {
+                                    pal.ribbon_border
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        let name_clip = Rect::from_min_max(
+                            Pos2::new(r.min.x + 6.0, r.min.y),
+                            Pos2::new((r.max.x - 68.0).max(r.min.x + 20.0), r.max.y),
+                        );
+                        ui.painter()
+                            .with_clip_rect(name_clip.intersect(ui.clip_rect()))
+                            .text(
+                                Pos2::new(r.min.x + 8.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                &preset.name,
+                                if preset.style.bold {
+                                    bold_font(11.0)
+                                } else {
+                                    regular_font(11.0)
+                                },
+                                fg,
+                            );
+                        let fmt_lbl = match &preset.style.num_fmt {
+                            NumberFormat::General => "Genel",
+                            NumberFormat::Integer => "Tam Sayı",
+                            NumberFormat::Decimal2 => "0,00",
+                            NumberFormat::Percent => "Yüzde %",
+                            NumberFormat::CurrencyTry => "Para ₺",
+                            NumberFormat::CurrencyUsd => "Para $",
+                            NumberFormat::DateTr => "Tarih TR",
+                            NumberFormat::DateIso => "Tarih ISO",
+                            NumberFormat::Custom(_) => "Özel Biçim",
+                        };
+                        let fmt_clip = Rect::from_min_max(
+                            Pos2::new((r.max.x - 66.0).max(r.min.x), r.min.y),
+                            r.max,
+                        );
+                        ui.painter()
+                            .with_clip_rect(fmt_clip.intersect(ui.clip_rect()))
+                            .text(
+                                Pos2::new(r.max.x - 6.0, r.center().y),
+                                Align2::RIGHT_CENTER,
+                                fmt_lbl,
+                                regular_font(9.5),
+                                pal.text_muted,
+                            );
+                        if resp.clicked() {
+                            apply_saved_idx = Some(idx);
+                        }
+                        let (dr, dresp) =
+                            ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::click());
+                        if dresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter()
+                                .with_clip_rect(dr.intersect(ui.clip_rect()))
+                                .rect_filled(dr, CornerRadius::same(4), pal.btn_hover_bg);
+                        }
+                        ui.painter()
+                            .with_clip_rect(dr.intersect(ui.clip_rect()))
+                            .text(
+                                dr.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                bold_font(12.0),
+                                pal.danger_red,
+                            );
+                        if dresp.on_hover_text("Kayıtlı stili sil").clicked() {
+                            del_saved_idx = Some(idx);
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+            });
+    }
+    if let Some(idx) = apply_saved_idx {
+        state.apply_saved_cell_style(idx);
+        picked = true;
+    } else if let Some(idx) = del_saved_idx {
+        state.delete_saved_cell_style(idx);
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let te = ui.add(
+            egui::TextEdit::singleline(&mut state.saved_style_name_input)
+                .hint_text("Aktif hücre stili adı (ör. KDV Tutarı)")
+                .desired_width(238.0),
+        );
+        let save_btn = ui.add(
+            egui::Button::new(
+                egui::RichText::new("Kaydet")
+                    .font(bold_font(11.0))
+                    .color(Color32::WHITE),
+            )
+            .fill(pal.solid_accent_bg())
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(72.0, 24.0)),
+        );
+        if save_btn.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let enter_save = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if save_btn.clicked() || enter_save {
+            let nm = state.saved_style_name_input.clone();
+            if state.save_active_cell_as_style_preset(&nm).is_ok() {
+                state.saved_style_name_input.clear();
+            }
+        }
+    });
+
     picked
 }
 
@@ -1877,6 +2084,7 @@ fn qat_action_icon_and_tip(id: &str) -> (Icon, &'static str) {
         "autofilter" => (Icon::Filter, "Otomatik Filtre (Ctrl+Shift+L)"),
         "formula_guard" => (Icon::DataValidation, "Formül Koruması (Aç/Kapat)"),
         "compare_sheets" => (Icon::TableSheet, "Tablo Karşılaştır"),
+        "vat_tevkifat" => (Icon::Percent, "KDV & Tevkifat Hesaplayıcı"),
         "export_pdf" => (Icon::Export, "PDF Dışa Aktar"),
         "recalc_now" => (Icon::UpdateSync, "Şimdi Hesapla (F9)"),
         _ => (Icon::SettingsGear, "Hızlı Erişim"),
@@ -1974,10 +2182,15 @@ fn draw_undo_redo_history_body(
     } else {
         format!("Toplam {} yinelenebilir işlem", state.wb.undo_stack.redo_len())
     };
+    let footer_accent = if pal.dark {
+        pal.excel_green_bright
+    } else {
+        pal.solid_accent_bg()
+    };
     ui.label(
         egui::RichText::new(footer)
             .font(bold_font(10.5))
-            .color(if new_hover > 0 { pal.excel_green_bright } else { pal.text_muted }),
+            .color(if new_hover > 0 { footer_accent } else { pal.text_muted }),
     );
 
     if clicked_steps > 0 {
@@ -5275,6 +5488,22 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         if big_btn(
             ui,
             pal,
+            Icon::Percent,
+            "KDV /",
+            "Tevkifat",
+            state.vat_tevkifat_dialog.open,
+            false,
+            true,
+            "Tek tıkla KDV Hariç/Dahil (%1, %10, %20) ve Tevkifat (2/10–9/10) formül sütunları oluştur",
+        )
+        .clicked()
+        {
+            state.open_vat_tevkifat_dialog();
+        }
+
+        if big_btn(
+            ui,
+            pal,
             Icon::TableSheet,
             "Tablo",
             "Karşılaştır",
@@ -5945,6 +6174,7 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         {
             state.split_view_enabled = !state.split_view_enabled;
             if state.split_view_enabled {
+                state.side_by_side_enabled = false;
                 state.split_scroll_y = state.scroll_y;
                 state.status_message =
                     "Bölünmüş Görünüm (Split View) açıldı — üst ve alt bölmeyi bağımsız kaydırabilirsiniz"
@@ -5952,6 +6182,28 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             } else {
                 state.status_message = "Bölünmüş Görünüm kapatıldı".to_string();
             }
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Yan Yana",
+            "İki Sayfa",
+            state.side_by_side_enabled,
+            false,
+            true,
+            "İki farklı çalışma sayfasını aynı pencerede yan yana açıp eşzamanlı kaydırarak karşılaştır",
+        )
+        .clicked()
+        {
+            state.toggle_side_by_side_view();
+        }
+        if state.side_by_side_enabled {
+            ui.vertical(|ui| {
+                ui.add_space(16.0);
+                ui.checkbox(&mut state.side_by_side_sync_scroll, "Eşzamanlı Kaydır")
+                    .on_hover_text("Her iki sayfanın dikey kaydırmasını senkronize et");
+            });
         }
     });
 }

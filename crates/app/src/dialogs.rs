@@ -106,6 +106,10 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
             state.debit_credit_dialog.open = false;
             closed_any = true;
         }
+        if state.vat_tevkifat_dialog.open {
+            state.vat_tevkifat_dialog.open = false;
+            closed_any = true;
+        }
         if state.compare_sheets_dialog.open {
             state.compare_sheets_dialog.open = false;
             closed_any = true;
@@ -175,6 +179,7 @@ pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
     draw_update_dialog(ctx, state);
     draw_large_copy_warning_dialog(ctx, state);
     draw_debit_credit_dialog(ctx, state);
+    draw_vat_tevkifat_dialog(ctx, state);
     draw_compare_sheets_dialog(ctx, state);
     draw_formula_overwrite_guard_dialog(ctx, state);
     draw_text_numbers_dialog(ctx, state);
@@ -1802,7 +1807,11 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
     let pal = state.palette();
     let mut open = true;
+    let mut close_btn = false;
     let mut jump_to: Option<(usize, usize, usize)> = None;
+    let mut wrap_one: Option<(usize, usize, usize)> = None;
+    let mut wrap_all = false;
+    let mut rescan = false;
     let mut toggle_expand: Option<usize> = None;
 
     let total_affected: usize = state
@@ -1813,15 +1822,20 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
         .sum();
     let root_count = state.error_audit_dialog.root_groups.len();
     let warn_count = state.error_audit_dialog.omitted_sum_warnings.len();
+    let ok_green_fg = if pal.dark {
+        pal.excel_green_bright
+    } else {
+        pal.solid_accent_bg()
+    };
 
     egui::Window::new("Formül Hata Denetimi")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(500.0)
+        .default_width(560.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(470.0);
+            ui.set_min_width(520.0);
 
             // Taranan hata türlerini açıkça göster
             egui::Frame::new()
@@ -1851,7 +1865,7 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                         "Harika! Çalışma kitabında hiçbir formül hatası veya toplam dışı bitişik sayısal satır bulunmadı.",
                     )
                     .font(bold_font(12.0))
-                    .color(pal.excel_green_bright),
+                    .color(ok_green_fg),
                 );
             } else {
                 egui::ScrollArea::vertical()
@@ -1861,7 +1875,7 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                         if root_count > 0 {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} kök neden ({} toplam hatalı hücre) — tıklayınca hücreye gider:",
+                                    "{} kök neden ({} toplam hatalı hücre) — kök hücreye atlayın veya tek tıkla EĞERHATA(..., 0) ile sarın:",
                                     root_count, total_affected
                                 ))
                                 .font(bold_font(11.5))
@@ -1886,6 +1900,17 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     "{} • {} ({})",
                                     root_ref, grp.error_code, grp.error_desc_tr
                                 );
+                                let root_formula_opt = state
+                                    .wb
+                                    .sheets
+                                    .get(grp.root_sheet_idx)
+                                    .and_then(|sh| {
+                                        sh.formulas.get(&(grp.root_row as u32, grp.root_col as u32))
+                                    })
+                                    .cloned();
+                                let can_wrap_root = root_formula_opt
+                                    .as_ref()
+                                    .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
 
                                 egui::Frame::new()
                                     .fill(pal.grid_bg)
@@ -1927,17 +1952,45 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                     egui::CursorIcon::PointingHand,
                                                 );
                                             }
-                                            if rb.clicked() {
+                                            if rb.on_hover_text("Kök neden hücresine atla").clicked() {
                                                 jump_to = Some((
                                                     grp.root_sheet_idx,
                                                     grp.root_row,
                                                     grp.root_col,
                                                 ));
                                             }
-                                            if !grp.affected_cells.is_empty() {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if can_wrap_root {
+                                                        let wb_wrap = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("EĞERHATA(..., 0)")
+                                                                        .font(bold_font(10.0))
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .fill(pal.solid_accent_bg())
+                                                                .corner_radius(egui::CornerRadius::same(4))
+                                                                .min_size(egui::vec2(0.0, 20.0)),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Bu formülü tek tıkla =EĞERHATA(<formül>; 0) ile sar (Ctrl+Z ile geri alınabilir)",
+                                                            );
+                                                        if wb_wrap.hovered() {
+                                                            ui.ctx().set_cursor_icon(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        }
+                                                        if wb_wrap.clicked() {
+                                                            wrap_one = Some((
+                                                                grp.root_sheet_idx,
+                                                                grp.root_row,
+                                                                grp.root_col,
+                                                            ));
+                                                        }
+                                                    }
+                                                    if !grp.affected_cells.is_empty() {
                                                         ui.label(
                                                             RichText::new(format!(
                                                                 "+{} etkilenen",
@@ -1946,14 +1999,20 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                             .font(crate::theme::regular_font(10.5))
                                                             .color(pal.text_muted),
                                                         );
-                                                    },
-                                                );
-                                            }
+                                                    }
+                                                },
+                                            );
                                         });
 
                                         if expanded && !grp.affected_cells.is_empty() {
                                             ui.add_space(3.0);
                                             for (s_i, s_name, r, c, ec) in &grp.affected_cells {
+                                                let dep_can_wrap = state
+                                                    .wb
+                                                    .sheets
+                                                    .get(*s_i)
+                                                    .and_then(|sh| sh.formulas.get(&(*r as u32, *c as u32)))
+                                                    .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(18.0);
                                                     let dep_lbl = format!(
@@ -1971,6 +2030,24 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                     }
                                                     if db.clicked() {
                                                         jump_to = Some((*s_i, *r, *c));
+                                                    }
+                                                    if dep_can_wrap {
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                let sb = ui
+                                                                    .small_button("EĞERHATA(..., 0)")
+                                                                    .on_hover_text("Bağımlı formülü EĞERHATA(..., 0) ile sar");
+                                                                if sb.hovered() {
+                                                                    ui.ctx().set_cursor_icon(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    );
+                                                                }
+                                                                if sb.clicked() {
+                                                                    wrap_one = Some((*s_i, *r, *c));
+                                                                }
+                                                            },
+                                                        );
                                                     }
                                                 });
                                             }
@@ -2071,12 +2148,43 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                         }
                     });
             }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if root_count > 0
+                    && fluent_primary_btn(ui, &pal, "Tüm Kök Hataları EĞERHATA(..., 0) ile Sar")
+                        .clicked()
+                {
+                    wrap_all = true;
+                }
+                if fluent_secondary_btn(ui, &pal, "Yeniden Tara").clicked() {
+                    rescan = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
+                        close_btn = true;
+                    }
+                });
+            });
         });
 
     if let Some(g_idx) = toggle_expand {
         if let Some(flag) = state.error_audit_dialog.expanded_groups.get_mut(g_idx) {
             *flag = !*flag;
         }
+    }
+    if let Some((s_idx, r, c)) = wrap_one {
+        if let Err(e) = state.wrap_cell_formula_with_iferror(s_idx, r, c, "0") {
+            state.status_message = e;
+        }
+    } else if wrap_all {
+        if let Err(e) = state.wrap_all_audit_root_errors_with_iferror("0") {
+            state.status_message = e;
+        }
+    } else if rescan {
+        state.open_error_audit();
     }
     if let Some((s_idx, r, c)) = jump_to {
         if s_idx < state.wb.sheets.len() {
@@ -2088,7 +2196,7 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
             state.sync_formula_bar_from_selection();
             state.error_audit_dialog.open = false;
         }
-    } else if !open {
+    } else if !open || close_btn {
         state.error_audit_dialog.open = false;
     }
 }
@@ -3646,45 +3754,228 @@ fn draw_col_summary_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
     let pal = state.palette();
     let mut open = true;
+    let mut close_btn = false;
+    let mut create_sheet = false;
     let col_letter = col_index_to_letters(state.col_summary_dialog.col);
-    let sum = &state.col_summary_dialog.summary;
+    let sum = state.col_summary_dialog.summary.clone();
+    let accent_fg = if pal.dark {
+        pal.excel_green_bright
+    } else {
+        pal.solid_accent_bg()
+    };
 
-    egui::Window::new(format!("Sütun {} Özeti", col_letter))
+    egui::Window::new(format!("Sütun {} Özeti & Dağılım Analizi", col_letter))
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .default_width(430.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.label(format!("Toplam Veri Satırı: {}", sum.total_rows));
-            ui.label(format!("Dolu Hücre: {}  |  Boş Hücre: {}", sum.non_empty, sum.blanks));
-            ui.label(format!("Benzersiz Değer Sayısı: {}", sum.unique_count));
+            ui.set_min_width(400.0);
+
+            // Genel sayım KPI bandı
+            egui::Frame::new()
+                .fill(pal.grid_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Satır: {}", sum.total_rows))
+                                .font(bold_font(11.0)),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Dolu: {}", sum.non_empty))
+                                .font(regular_font(11.0))
+                                .color(accent_fg),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Boş: {}", sum.blanks))
+                                .font(regular_font(11.0))
+                                .color(pal.text_muted),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Benzersiz: {}", sum.unique_count))
+                                .font(bold_font(11.0)),
+                        );
+                    });
+                });
+
             if sum.numeric_count > 0 {
-                ui.separator();
-                ui.label(format!("Sayısal Hücre: {}", sum.numeric_count));
-                ui.label(format!("Toplam: {:.2}  |  Ortalama: {:.2}", sum.sum, sum.avg));
-                ui.label(format!("En Küçük: {:.2}  |  En Büyük: {:.2}", sum.min, sum.max));
-            }
-            if !sum.top_values.is_empty() {
-                ui.separator();
-                ui.label(
-                    RichText::new("En Sık Geçen Değerler:")
-                        .font(bold_font(12.0))
-                        .color(pal.excel_green_bright),
-                );
-                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                    for (val, cnt) in &sum.top_values {
-                        ui.horizontal(|ui| {
-                            ui.label(val);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} adet", cnt)).color(pal.text_muted));
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pal.grid_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("col_sum_num_grid")
+                            .num_columns(4)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Toplam:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.sum)).font(bold_font(11.5)).color(accent_fg));
+                                ui.label(RichText::new("Ortalama:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.avg)).font(bold_font(11.5)));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Medyan:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.median)).font(bold_font(11.5)));
+                                ui.label(RichText::new("Std. Sapma:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.std_dev)).font(bold_font(11.5)));
+                                ui.end_row();
+
+                                ui.label(RichText::new("En Küçük:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.min)).font(regular_font(11.0)));
+                                ui.label(RichText::new("En Büyük:").color(pal.text_muted));
+                                ui.label(RichText::new(format!("{:.2}", sum.max)).font(regular_font(11.0)));
+                                ui.end_row();
                             });
-                        });
+
+                        // Sayısal Dağılım Mini Grafiği (10-dilimli Sparkline Histogram)
+                        if !sum.histogram_bins.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sayısal Dağılım Mini Grafiği ({} sayısal değer)",
+                                    sum.numeric_count
+                                ))
+                                .font(bold_font(10.5))
+                                .color(pal.text_muted),
+                            );
+                            ui.add_space(3.0);
+                            let (hist_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width().max(200.0), 42.0),
+                                egui::Sense::hover(),
+                            );
+                            let p = ui.painter().with_clip_rect(hist_rect.intersect(ui.clip_rect()));
+                            p.rect_filled(hist_rect, 4.0, pal.input_bg);
+                            let max_bin = sum.histogram_bins.iter().copied().max().unwrap_or(1).max(1);
+                            let n_bins = sum.histogram_bins.len();
+                            let gap = 3.0_f32;
+                            let pad = 4.0_f32;
+                            let bar_w = ((hist_rect.width() - pad * 2.0 - gap * (n_bins.saturating_sub(1) as f32))
+                                / n_bins as f32)
+                                .max(4.0);
+                            let max_bar_h = (hist_rect.height() - pad * 2.0).max(6.0);
+                            let bar_col = pal.solid_accent_bg();
+                            for (i, &cnt) in sum.histogram_bins.iter().enumerate() {
+                                let frac = cnt as f32 / max_bin as f32;
+                                let bh = if cnt > 0 { (max_bar_h * frac).max(3.0) } else { 1.5 };
+                                let x0 = hist_rect.min.x + pad + i as f32 * (bar_w + gap);
+                                let y0 = hist_rect.max.y - pad - bh;
+                                let r = egui::Rect::from_min_size(
+                                    egui::Pos2::new(x0, y0),
+                                    egui::vec2(bar_w, bh),
+                                );
+                                p.rect_filled(
+                                    r,
+                                    2.0,
+                                    if cnt > 0 {
+                                        bar_col
+                                    } else {
+                                        pal.ribbon_border
+                                    },
+                                );
+                            }
+                        }
+                    });
+            }
+
+            if !sum.top_values.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("En Sık Geçen Değerler (Dağılım Çubukları):")
+                        .font(bold_font(11.5))
+                        .color(accent_fg),
+                );
+                ui.add_space(3.0);
+                let max_cnt = sum.top_values.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1);
+                let denom = sum.non_empty.max(1) as f64;
+                egui::ScrollArea::vertical()
+                    .id_salt("col_summary_top_values_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (val, cnt) in &sum.top_values {
+                            let row_w = ui.available_width().max(260.0);
+                            let (row_r, _) =
+                                ui.allocate_exact_size(egui::vec2(row_w, 22.0), egui::Sense::hover());
+                            let pct = (*cnt as f64 / denom) * 100.0;
+                            let lbl_w = (row_w * 0.42).clamp(90.0, 170.0);
+                            let stat_w = 88.0_f32;
+                            let bar_area_w = (row_w - lbl_w - stat_w - 14.0).max(36.0);
+
+                            let lbl_clip = egui::Rect::from_min_size(
+                                row_r.min,
+                                egui::vec2(lbl_w, row_r.height()),
+                            );
+                            ui.painter()
+                                .with_clip_rect(lbl_clip.intersect(ui.clip_rect()))
+                                .text(
+                                    egui::Pos2::new(row_r.min.x + 2.0, row_r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    val,
+                                    regular_font(11.0),
+                                    pal.text_primary,
+                                );
+
+                            let bar_bg = egui::Rect::from_min_size(
+                                egui::Pos2::new(row_r.min.x + lbl_w + 6.0, row_r.center().y - 5.0),
+                                egui::vec2(bar_area_w, 10.0),
+                            );
+                            let clipped_p = ui.painter().with_clip_rect(row_r.intersect(ui.clip_rect()));
+                            clipped_p.rect_filled(bar_bg, 3.0, pal.input_bg);
+                            let fill_w = (bar_area_w * (*cnt as f32 / max_cnt as f32)).max(3.0);
+                            let bar_fg = egui::Rect::from_min_size(
+                                bar_bg.min,
+                                egui::vec2(fill_w, bar_bg.height()),
+                            );
+                            clipped_p.rect_filled(bar_fg, 3.0, pal.solid_accent_bg());
+
+                            let stat_clip = egui::Rect::from_min_max(
+                                egui::Pos2::new(bar_bg.max.x + 4.0, row_r.min.y),
+                                row_r.max,
+                            );
+                            ui.painter()
+                                .with_clip_rect(stat_clip.intersect(ui.clip_rect()))
+                                .text(
+                                    egui::Pos2::new(row_r.max.x - 2.0, row_r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format!("{} (%{:.0})", cnt, pct),
+                                    regular_font(10.5),
+                                    pal.text_muted,
+                                );
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if fluent_primary_btn(ui, &pal, "Özet Sayfası Oluştur").clicked() {
+                    create_sheet = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
+                        close_btn = true;
                     }
                 });
-            }
+            });
         });
-    if !open {
+
+    if create_sheet {
+        if let Err(e) = state.create_column_summary_sheet() {
+            state.status_message = e;
+        }
+        state.col_summary_dialog.open = false;
+    } else if !open || close_btn {
         state.col_summary_dialog.open = false;
     }
 }
@@ -7617,32 +7908,49 @@ fn draw_sheet_picker_popup(ctx: &egui::Context, state: &mut AppState) {
                         } else {
                             name.clone()
                         };
-                        ui.painter().text(
-                            egui::Pos2::new(r.min.x + 24.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label_txt,
-                            if is_active {
-                                bold_font(12.0)
-                            } else {
-                                crate::theme::regular_font(12.0)
-                            },
-                            if is_active {
-                                pal.excel_green_bright
-                            } else if *is_hidden {
-                                pal.text_muted
-                            } else {
-                                pal.text_primary
-                            },
+                        let active_accent_fg = if pal.dark {
+                            pal.excel_green_bright
+                        } else {
+                            pal.solid_accent_bg()
+                        };
+                        let name_clip = egui::Rect::from_min_max(
+                            egui::Pos2::new(r.min.x + 22.0, r.min.y),
+                            egui::Pos2::new((r.max.x - 66.0).max(r.min.x + 24.0), r.max.y),
                         );
+                        ui.painter()
+                            .with_clip_rect(name_clip.intersect(ui.clip_rect()))
+                            .text(
+                                egui::Pos2::new(r.min.x + 24.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label_txt,
+                                if is_active {
+                                    bold_font(12.0)
+                                } else {
+                                    crate::theme::regular_font(12.0)
+                                },
+                                if is_active {
+                                    active_accent_fg
+                                } else if *is_hidden {
+                                    pal.text_muted
+                                } else {
+                                    pal.text_primary
+                                },
+                            );
 
                         let row_txt = format!("{} satır", rows);
-                        ui.painter().text(
-                            egui::Pos2::new(r.max.x - 8.0, r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            row_txt,
-                            crate::theme::regular_font(10.5),
-                            pal.text_muted,
+                        let row_clip = egui::Rect::from_min_max(
+                            egui::Pos2::new((r.max.x - 66.0).max(r.min.x), r.min.y),
+                            r.max,
                         );
+                        ui.painter()
+                            .with_clip_rect(row_clip.intersect(ui.clip_rect()))
+                            .text(
+                                egui::Pos2::new(r.max.x - 8.0, r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                row_txt,
+                                crate::theme::regular_font(10.5),
+                                pal.text_muted,
+                            );
 
                         if resp.clicked() {
                             pick_idx = Some(*idx);
@@ -7960,6 +8268,238 @@ fn draw_debit_credit_dialog(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+/// Tek Tıkla KDV & Tevkifat Hesaplayıcı (Muhasebe Paketi) penceresi.
+fn draw_vat_tevkifat_dialog(ctx: &egui::Context, state: &mut AppState) {
+    if !state.vat_tevkifat_dialog.open {
+        return;
+    }
+    let pal = state.palette();
+    let s_idx = state.wb.active_sheet;
+    let col_count = state.wb.sheets[s_idx].col_count().max(12).min(64);
+    let mut col_labels: Vec<String> = Vec::with_capacity(col_count);
+    let mut buf = String::new();
+    for c in 0..col_count {
+        buf.clear();
+        if c < state.wb.sheets[s_idx].col_count() {
+            state.wb.sheets[s_idx].format_cell_into(
+                0,
+                c,
+                &state.wb.string_pool,
+                &state.wb.style_table,
+                &mut buf,
+            );
+        }
+        let let_s = col_index_to_letters(c);
+        if buf.trim().is_empty() {
+            col_labels.push(format!("Sütun {}", let_s));
+        } else {
+            col_labels.push(format!("{} ({})", let_s, buf.trim()));
+        }
+    }
+
+    let mut open = true;
+    let mut apply = false;
+
+    egui::Window::new("KDV & Tevkifat Hesaplayıcı (Muhasebe)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new(
+                    "Tutar sütunundan canlı KDV Hariç/Dahil ve Tevkifat formül sütunları (₺ #,##0.00) üretir.",
+                )
+                .font(regular_font(11.2))
+                .color(pal.text_muted),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Hesap Yönü:").font(bold_font(11.0)).color(pal.text_muted));
+                if fluent_segmented_tab(
+                    ui,
+                    &pal,
+                    "KDV Hariç → Dahil",
+                    state.vat_tevkifat_dialog.mode == crate::state::VatCalcMode::ExcludeToInclude,
+                )
+                .clicked()
+                {
+                    state.vat_tevkifat_dialog.mode = crate::state::VatCalcMode::ExcludeToInclude;
+                }
+                if fluent_segmented_tab(
+                    ui,
+                    &pal,
+                    "KDV Dahil → Hariç",
+                    state.vat_tevkifat_dialog.mode == crate::state::VatCalcMode::IncludeToExclude,
+                )
+                .clicked()
+                {
+                    state.vat_tevkifat_dialog.mode = crate::state::VatCalcMode::IncludeToExclude;
+                }
+            });
+            ui.add_space(8.0);
+
+            egui::Grid::new("anvilgrid_vat_tevkifat_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Kaynak Tutar Sütunu:");
+                    egui::ComboBox::from_id_salt("vat_src_col")
+                        .selected_text(
+                            col_labels
+                                .get(state.vat_tevkifat_dialog.source_col)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    col_index_to_letters(state.vat_tevkifat_dialog.source_col)
+                                }),
+                        )
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for (i, lbl) in col_labels.iter().enumerate() {
+                                ui.selectable_value(&mut state.vat_tevkifat_dialog.source_col, i, lbl);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Hedef Başlangıç Sütunu:");
+                    egui::ComboBox::from_id_salt("vat_tgt_col")
+                        .selected_text(
+                            col_labels
+                                .get(state.vat_tevkifat_dialog.target_start_col)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    col_index_to_letters(state.vat_tevkifat_dialog.target_start_col)
+                                }),
+                        )
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for (i, lbl) in col_labels.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut state.vat_tevkifat_dialog.target_start_col,
+                                    i,
+                                    lbl,
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("KDV Oranı (%):");
+                    ui.horizontal(|ui| {
+                        for &rate in &[1u32, 10, 20] {
+                            let active = state.vat_tevkifat_dialog.vat_rate_pct == rate;
+                            let b = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("%{}", rate))
+                                        .font(bold_font(11.0))
+                                        .color(if active { Color32::WHITE } else { pal.text_primary }),
+                                )
+                                .fill(if active {
+                                    pal.solid_accent_bg()
+                                } else {
+                                    pal.input_bg
+                                })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .min_size(egui::vec2(40.0, 22.0)),
+                            );
+                            if b.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if b.clicked() {
+                                state.vat_tevkifat_dialog.vat_rate_pct = rate;
+                            }
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut state.vat_tevkifat_dialog.vat_rate_pct)
+                                .range(1..=100)
+                                .prefix("%"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Tevkifat Oranı:");
+                    let tev_label = |n: u32| -> &'static str {
+                        match n {
+                            0 => "Yok (Tevkifatsız)",
+                            2 => "2/10 Tevkifat",
+                            3 => "3/10 Tevkifat",
+                            4 => "4/10 Tevkifat",
+                            5 => "5/10 Tevkifat",
+                            7 => "7/10 Tevkifat",
+                            9 => "9/10 Tevkifat",
+                            _ => "Özel Tevkifat",
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("vat_tevkifat_ratio")
+                        .selected_text(tev_label(state.vat_tevkifat_dialog.tevkifat_num))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for &n in &[0u32, 2, 3, 4, 5, 7, 9] {
+                                ui.selectable_value(
+                                    &mut state.vat_tevkifat_dialog.tevkifat_num,
+                                    n,
+                                    tev_label(n),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Başlangıç Satırı (1-tabanlı):");
+                    let mut sr1 = state.vat_tevkifat_dialog.start_row + 1;
+                    if ui.add(egui::DragValue::new(&mut sr1).range(1..=1_000_000)).changed() {
+                        state.vat_tevkifat_dialog.start_row = sr1.saturating_sub(1);
+                    }
+                    ui.end_row();
+
+                    ui.label("Bitiş Satırı (1-tabanlı):");
+                    let mut er1 = state.vat_tevkifat_dialog.end_row + 1;
+                    if ui.add(egui::DragValue::new(&mut er1).range(1..=1_000_000)).changed() {
+                        state.vat_tevkifat_dialog.end_row = er1.saturating_sub(1);
+                    }
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut state.vat_tevkifat_dialog.add_grand_total,
+                "En alta kalın 'Genel Toplam' satırı ekle",
+            );
+            if !state.vat_tevkifat_dialog.error_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&state.vat_tevkifat_dialog.error_msg).color(pal.danger_red),
+                );
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fluent_secondary_btn(ui, &pal, "İptal").clicked() {
+                        state.vat_tevkifat_dialog.open = false;
+                    }
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(ui, &pal, "KDV Formüllerini Uygula").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.vat_tevkifat_dialog.open = false;
+    }
+    if apply {
+        match state.apply_vat_tevkifat() {
+            Ok(_) => {
+                state.vat_tevkifat_dialog.open = false;
+            }
+            Err(e) => {
+                state.vat_tevkifat_dialog.error_msg = e;
+            }
+        }
+    }
+}
+
 /// İki Tablo / Sayfa Karşılaştırma penceresi.
 fn draw_compare_sheets_dialog(ctx: &egui::Context, state: &mut AppState) {
     if !state.compare_sheets_dialog.open {
@@ -8175,19 +8715,29 @@ fn draw_compare_sheets_dialog(ctx: &egui::Context, state: &mut AppState) {
                                         .numeric_delta
                                         .map(|d| format!("{:+.2}", d))
                                         .unwrap_or_else(|| "—".to_string());
+                                    let accent_fg = if pal.dark {
+                                        pal.excel_green_bright
+                                    } else {
+                                        pal.solid_accent_bg()
+                                    };
                                     ui.label(
                                         RichText::new(delta_s)
                                             .font(bold_font(10.5))
-                                            .color(pal.excel_green_bright),
+                                            .color(accent_fg),
                                     );
                                 });
                             }
                         });
                 } else {
+                    let accent_fg = if pal.dark {
+                        pal.excel_green_bright
+                    } else {
+                        pal.solid_accent_bg()
+                    };
                     ui.label(
                         RichText::new(&state.compare_sheets_dialog.status)
                             .font(bold_font(11.5))
-                            .color(pal.excel_green_bright),
+                            .color(accent_fg),
                     );
                 }
 
@@ -8356,13 +8906,18 @@ fn draw_text_numbers_dialog(ctx: &egui::Context, state: &mut AppState) {
                         .color(pal.text_muted),
                 );
             } else {
+                let accent_fg = if pal.dark {
+                    pal.excel_green_bright
+                } else {
+                    pal.solid_accent_bg()
+                };
                 ui.label(
                     RichText::new(format!(
                         "{} adet metin olarak saklanmış sayı tespit edildi (tek Ctrl+Z ile geri alınabilir):",
                         cnt
                     ))
                     .font(bold_font(12.0))
-                    .color(pal.excel_green_bright),
+                    .color(accent_fg),
                 );
                 ui.add_space(6.0);
                 ui.separator();
@@ -8382,11 +8937,11 @@ fn draw_text_numbers_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     egui::Label::new(RichText::new(format!("\"{}\"", raw)).font(regular_font(11.0)))
                                         .truncate(),
                                 );
-                                ui.label(RichText::new("→").color(pal.excel_green_bright));
+                                ui.label(RichText::new("→").color(accent_fg));
                                 ui.label(
                                     RichText::new(format!("{}", parsed))
                                         .font(bold_font(11.0))
-                                        .color(pal.excel_green_bright),
+                                        .color(accent_fg),
                                 );
                             });
                         }
@@ -8460,10 +9015,15 @@ fn draw_bg_progress_card(ctx: &egui::Context, state: &mut AppState) {
                                 .color(pal.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let pct_fg = if pal.dark {
+                                pal.excel_green_bright
+                            } else {
+                                pal.solid_accent_bg()
+                            };
                             ui.label(
                                 RichText::new(format!("%{}", pct_int))
                                     .font(bold_font(13.0))
-                                    .color(pal.excel_green_bright),
+                                    .color(pct_fg),
                             );
                         });
                     });

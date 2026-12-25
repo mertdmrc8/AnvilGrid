@@ -4295,9 +4295,17 @@ fn handle_grid_keyboard(
         let s_idx = state.wb.active_sheet;
         let anchor = state.selection.anchor;
         let pr = state.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
-        state.wb.set_cell_with_undo(s_idx, pr, anchor.col, CellValue::Text(text.clone()));
-        state.sync_formula_bar_from_selection();
-        state.status_message = format!("Eklendi: {}", text);
+        if state.wb.is_cell_locked(s_idx, pr, anchor.col) {
+            state.status_message =
+                "Bu hücre korumalı! Tarih/saat eklemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+            return;
+        }
+        state.edit_buffer = text.clone();
+        state.editing = true;
+        if state.commit_edit() {
+            state.status_message = format!("Eklendi: {}", text);
+        }
         return;
     }
     // Ctrl++ / Ctrl+Shift+= : Hücre veya Satır Ekle
@@ -4500,6 +4508,9 @@ fn handle_grid_keyboard(
     if ctrl_only && ui.input(|i| i.key_pressed(egui::Key::Minus)) {
         if state.is_full_row_selection {
             state.delete_selected_rows();
+        } else if state.is_full_col_selection {
+            let (_, _, c0, c1) = state.selection.normalized();
+            state.delete_cols_range(c0, c1);
         } else {
             state.delete_cells_dialog.open = true;
         }
@@ -4530,6 +4541,10 @@ fn handle_grid_keyboard(
         } else {
             state.editing = true;
             state.edit_started_by_typing = false;
+            state.formula_cursor_to_end = true;
+            ui.ctx().memory_mut(|m| {
+                m.request_focus(egui::Id::new("inline_cell_editor_input"));
+            });
         }
         return;
     }
@@ -4538,8 +4553,15 @@ fn handle_grid_keyboard(
         return;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-        if let Some(obj) = state.selected_floating_obj.take() {
+        if let Some(obj) = state.selected_floating_obj {
             let s_idx = state.wb.active_sheet;
+            if state.wb.sheets[s_idx].protected {
+                state.status_message =
+                    "Sayfa korumalı! Nesne silmek için Gözden Geçir → Korumayı Kaldır kullanın."
+                        .to_string();
+                return;
+            }
+            state.selected_floating_obj = None;
             match obj {
                 FloatingObjId::Image(i) => {
                     if i < state.wb.sheets[s_idx].images.len() {

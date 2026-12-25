@@ -872,6 +872,13 @@ fn build_eval_plan(
                 }
             }
         }
+        if g.range_edges_overflowed {
+            g.for_each_range_dependent(u, |v| {
+                if targets.contains(&v) && volatile_phase.insert(v) {
+                    vqueue.push_back(v);
+                }
+            });
+        }
     }
 
     if volatile_phase.is_empty() {
@@ -897,9 +904,10 @@ fn execute_eval_plan_progress(
     cycle_nodes: &[CellAddr],
     progress_tenths: Option<&AtomicU32>,
     cancel: Option<&AtomicBool>,
-) -> Result<(RecalcReport, Vec<CellAddr>), &'static str> {
+) -> Result<(RecalcReport, Vec<CellAddr>, Vec<CellAddr>), &'static str> {
     let mut report = RecalcReport::default();
     let mut spilled_touched: Vec<CellAddr> = Vec::new();
+    let mut spilled_anchors: Vec<CellAddr> = Vec::new();
     let total_order = order.len().max(1) as u64;
 
     for (idx, (addr, expr_res)) in order.iter().enumerate() {
@@ -1062,6 +1070,7 @@ fn execute_eval_plan_progress(
                 wb.sheets[s_idx]
                     .spill_ranges
                     .insert(anchor, ((ar + rows - 1) as u32, (ac + cols - 1) as u32));
+                spilled_anchors.push(*addr);
             }
         }
         report.evaluated_cells += 1;
@@ -1081,7 +1090,7 @@ fn execute_eval_plan_progress(
         report.cycles_detected += 1;
     }
 
-    Ok((report, spilled_touched))
+    Ok((report, spilled_touched, spilled_anchors))
 }
 
 fn execute_eval_plan_with_spill_followups(
@@ -1100,10 +1109,12 @@ fn execute_eval_plan_with_spill_followups_progress(
     progress_tenths: Option<&AtomicU32>,
     cancel: Option<&AtomicBool>,
 ) -> Result<RecalcReport, &'static str> {
-    let (mut total, mut touched) =
+    let (mut total, mut touched, initial_anchors) =
         execute_eval_plan_progress(wb, order, cycle_nodes, progress_tenths, cancel)?;
-    let mut evaluated_set: AHashSet<CellAddr> = order.iter().map(|(a, _)| *a).collect();
-    // Taşan hücrelere bağımlı downstream formülleri (ör. =SUM(E1:E5)) en fazla 2 geçişte güncelle
+    // Yalnızca taşma üreten anchor'ları hariç tut — 1. geçişte taşma hücresinden ÖNCE hesaplanan
+    // downstream formüller (ör. A1=`=B2*10`, B1=`=SEQUENCE(3,1)`) takip geçişinde taze değeri almalıdır!
+    let mut spill_anchors_done: AHashSet<CellAddr> = initial_anchors.into_iter().collect();
+    // Taşan hücrelere bağımlı downstream formülleri (ör. =SUM(E1:E5), =B2*10) en fazla 2 geçişte güncelle
     for _ in 0..2 {
         if touched.is_empty() {
             break;
@@ -1120,11 +1131,11 @@ fn execute_eval_plan_with_spill_followups_progress(
             for &t in &touched {
                 g.collect_direct_dependents(t, &mut affected, &mut queue);
             }
-            // Zaten değerlendirilmiş anchor'ları tekrar döngüye sokma
-            affected.retain(|a| !evaluated_set.contains(a));
+            // Zaten taşma üretmiş anchor'ları tekrar döngüye sokma
+            affected.retain(|a| !spill_anchors_done.contains(a));
             queue.retain(|a| affected.contains(a));
             g.expand_transitive_dependents(&mut affected, &mut queue);
-            affected.retain(|a| !evaluated_set.contains(a));
+            affected.retain(|a| !spill_anchors_done.contains(a));
             if affected.is_empty() {
                 None
             } else {
@@ -1133,11 +1144,11 @@ fn execute_eval_plan_with_spill_followups_progress(
         });
         match follow {
             Some(Some((f_order, f_cycles))) if !f_order.is_empty() || !f_cycles.is_empty() => {
-                for (a, _) in &f_order {
-                    evaluated_set.insert(*a);
-                }
-                let (rep2, next_touched) =
+                let (rep2, next_touched, next_anchors) =
                     execute_eval_plan_progress(wb, &f_order, &f_cycles, None, cancel)?;
+                for a in next_anchors {
+                    spill_anchors_done.insert(a);
+                }
                 total.evaluated_cells += rep2.evaluated_cells;
                 total.cycles_detected += rep2.cycles_detected;
                 touched = next_touched;

@@ -344,4 +344,76 @@ mod tests {
         );
         assert!(stack.undo_len() >= 1 && stack.undo_len() <= 6);
     }
+
+    #[test]
+    fn test_v943_audit_sort_cancel_rollback_protection_and_find_hidden() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        // 1. Sort remap cancel (<=20k formulas) must restore formulas intact AND preserve formulas past row_count
+        let mut sh = Sheet::new("SortCancel");
+        sh.ensure_dimensions(5, 2);
+        for r in 0..5 {
+            sh.formulas.insert((r as u32, 1), format!("=A{}", r + 1));
+        }
+        sh.formulas.insert((10, 1), "=A11".to_string()); // past row_count=5
+        let perm = vec![0u32, 4, 3, 2, 1];
+        let prog = AtomicU32::new(0);
+        let cancel_yes = AtomicBool::new(true);
+        assert!(sh
+            .remap_row_metadata_on_sort_with_progress(&perm, Some(&prog), Some(&cancel_yes))
+            .is_err());
+        assert_eq!(sh.formulas.len(), 6, "Cancelled remap must preserve all formulas!");
+        assert_eq!(sh.formulas.get(&(1, 1)).map(String::as_str), Some("=A2"));
+        assert_eq!(sh.formulas.get(&(10, 1)).map(String::as_str), Some("=A11"));
+
+        let cancel_no = AtomicBool::new(false);
+        assert!(sh
+            .remap_row_metadata_on_sort_with_progress(&perm, Some(&prog), Some(&cancel_no))
+            .is_ok());
+        assert_eq!(
+            sh.formulas.get(&(10, 1)).map(String::as_str),
+            Some("=A11"),
+            "Formula beyond row_count must not be silently dropped on sort!"
+        );
+
+        // 2. replace_all respects per-cell CellStyle.locked = false on protected sheet
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Koruma");
+        wb.sheets[0].ensure_dimensions(4, 2);
+        wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("ESKI".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("ESKI".into()), &mut wb.string_pool);
+        let unlocked = wb.style_table.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        let hidden_f = wb.style_table.intern(CellStyle {
+            locked: true,
+            hidden_formula: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set_style_id(0, 0, unlocked);
+        wb.sheets[0].set_style_id(2, 0, hidden_f);
+        wb.sheets[0].formulas.insert((2, 0), "=GIZLI_FORMUL(1)".to_string());
+        wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(42), &mut wb.string_pool);
+        wb.sheets[0].protected = true;
+        wb.sheets[0].protect_formulas_only = false;
+
+        let replaced = wb.replace_all(0, "ESKI", "YENI", false);
+        assert_eq!(replaced, 1, "Only unlocked cell A1 should be replaced!");
+        assert_eq!(wb.sheets[0].get_cell(0, 0, &wb.string_pool), CellValue::Text("YENI".into()));
+        assert_eq!(wb.sheets[0].get_cell(1, 0, &wb.string_pool), CellValue::Text("ESKI".into()));
+
+        // 3. find_all_detailed must NOT leak hidden_formula on protected sheet
+        let (hits_secret, total_secret) = wb.find_all_detailed(0, "GIZLI_FORMUL", false, 50);
+        assert_eq!(total_secret, 0);
+        assert!(hits_secret.is_empty());
+
+        // 4. find_all_in_workbook skips hidden sheets
+        wb.add_sheet(Some("GizliSayfa".into()));
+        wb.sheets[1].set_cell_raw(0, 0, CellValue::Text("SAKLIVERI".into()), &mut wb.string_pool);
+        wb.sheets[1].hidden = true;
+        let (wb_hits, wb_total) = wb.find_all_in_workbook("SAKLIVERI", false, 50);
+        assert_eq!(wb_total, 0);
+        assert!(wb_hits.is_empty());
+    }
 }

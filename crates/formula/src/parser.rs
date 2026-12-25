@@ -462,11 +462,20 @@ impl Parser {
                     });
                 }
 
-                // Aralık başvurusu mu? (`A1:B10`, `A:A`, `Sayfa2!A1:B20`, `Sayfa1:Sayfa3!B2`, `Sayfa1:Sayfa3!C2:C5`)
+                // Aralık başvurusu mu? (`A1:B10`, `A:A`, `$1:$3`, `Sayfa2!1:3`, `Sayfa2!A1:B20`, `Sayfa1:Sayfa3!B2`, `Sayfa1:Sayfa3!C2:C5`)
                 if self.peek() == &Token::Colon {
                     self.advance();
                     let rhs_tok = self.advance();
-                    if let Token::Ident(rhs_ident) = rhs_tok {
+                    let rhs_ident_opt = match rhs_tok {
+                        Token::Ident(s) => Some(s),
+                        Token::Number(m)
+                            if m.fract() == 0.0 && m >= 1.0 && m <= 1_048_576.0 =>
+                        {
+                            Some((m as usize).to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(rhs_ident) = rhs_ident_opt {
                         // 3B sayfa aralığı: `Sayfa1` `:` `Sayfa3!B2` veya `Ocak` `:` `'Mart 2026'!C2` (+ isteğe bağlı `:C5`)
                         if !ident.contains('!') && rhs_ident.contains('!') {
                             let sheet_start = unquote_sheet_name(&ident);
@@ -477,7 +486,16 @@ impl Parser {
                             if self.peek() == &Token::Colon {
                                 self.advance();
                                 let end_tok = self.advance();
-                                if let Token::Ident(coord_b) = end_tok {
+                                let coord_b_opt = match end_tok {
+                                    Token::Ident(s) => Some(s),
+                                    Token::Number(m)
+                                        if m.fract() == 0.0 && m >= 1.0 && m <= 1_048_576.0 =>
+                                    {
+                                        Some((m as usize).to_string())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(coord_b) = coord_b_opt {
                                     if let Some(mut range) = parse_coord_range(coord_a, &coord_b) {
                                         range.sheet = Some(sheet_start);
                                         range.sheet_end = Some(sheet_end);
@@ -626,6 +644,28 @@ fn parse_coord_range(a: &str, b: &str) -> Option<RangeRef> {
             r1: usize::MAX, // değerlendirici sayfanın gerçek row_count'ına kırpar!
             c1: c0.max(c1),
         });
+    }
+
+    // Tam satır aralığı: $1:$3, Sayfa2!1:3, 'Sayfa 2'!$2:$5
+    if !clean_a.is_empty()
+        && !clean_b.is_empty()
+        && clean_a.bytes().all(|b| b.is_ascii_digit())
+        && clean_b.bytes().all(|b| b.is_ascii_digit())
+    {
+        if let (Ok(ra1), Ok(rb1)) = (clean_a.parse::<usize>(), clean_b.parse::<usize>()) {
+            if (1..=1_048_576).contains(&ra1) && (1..=1_048_576).contains(&rb1) {
+                let r0 = ra1 - 1;
+                let r1 = rb1 - 1;
+                return Some(RangeRef {
+                    sheet: None,
+                    sheet_end: None,
+                    r0: r0.min(r1),
+                    c0: 0,
+                    r1: r0.max(r1),
+                    c1: usize::MAX,
+                });
+            }
+        }
     }
 
     let (r0, c0) = parse_a1_ref(&clean_a)?;

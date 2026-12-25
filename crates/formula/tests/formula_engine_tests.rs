@@ -901,3 +901,55 @@ fn test_round6_subtotal_spec_lookup_dates_and_indirect_cycle() {
     assert_eq!(wb2.sheets[0].get_cell(7, 0, &wb2.string_pool), CellValue::Error("#CYCLE!".into()));
     assert!(rep.cycles_detected >= 3);
 }
+
+#[test]
+fn test_v943_audit_spill_ordering_followup_and_full_row_ranges() {
+    // 1. Downstream formula at A1 (`=B2*10`) sorts BEFORE spill anchor at B1 (`=SEQUENCE(3,1)`)
+    //    in `recalculate_all` — spill followup MUST update A1 from stale 0 to 20!
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Spill");
+    wb.sheets[0].ensure_dimensions(6, 4);
+    wb.sheets[0].formulas.insert((0, 0), "=B2*10".into());
+    wb.sheets[0].formulas.insert((0, 1), "=SEQUENCE(3, 1)".into());
+    wb.sheets[0].formulas.insert((0, 2), "=A1+B3".into());
+    FormulaEngine::recalculate_all(&mut wb);
+    assert_eq!(num_val(&wb, 0, 0, 1), 1.0);
+    assert_eq!(num_val(&wb, 0, 1, 1), 2.0);
+    assert_eq!(num_val(&wb, 0, 2, 1), 3.0);
+    assert_eq!(
+        num_val(&wb, 0, 0, 0),
+        20.0,
+        "A1 (`=B2*10`) evaluated before B1 spill must be updated in followup pass!"
+    );
+    assert_eq!(
+        num_val(&wb, 0, 0, 2),
+        23.0,
+        "Transitive dependent C1 (`=A1+B3`) must also receive updated value!"
+    );
+
+    // 2. Full-row ranges with `$` and cross-sheet prefix: `$1:$2`, `Veri!1:2`, `'Sayfa 2'!$1:$2`
+    let mut wb2 = Workbook::new_empty();
+    wb2.sheets[0] = Sheet::new("Ozet");
+    wb2.sheets[0].ensure_dimensions(5, 4);
+    wb2.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(0, 1, CellValue::Int(20), &mut wb2.string_pool);
+    wb2.sheets[0].set_cell_raw(1, 0, CellValue::Int(30), &mut wb2.string_pool);
+
+    wb2.add_sheet(Some("Veri".into()));
+    wb2.sheets[1].ensure_dimensions(4, 3);
+    wb2.sheets[1].set_cell_raw(0, 0, CellValue::Int(5), &mut wb2.string_pool);
+    wb2.sheets[1].set_cell_raw(1, 2, CellValue::Int(15), &mut wb2.string_pool);
+
+    wb2.add_sheet(Some("Sayfa 2".into()));
+    wb2.sheets[2].ensure_dimensions(4, 3);
+    wb2.sheets[2].set_cell_raw(0, 1, CellValue::Int(7), &mut wb2.string_pool);
+    wb2.sheets[2].set_cell_raw(1, 0, CellValue::Int(8), &mut wb2.string_pool);
+
+    wb2.sheets[0].formulas.insert((3, 0), "=SUM($1:$2)".into());
+    wb2.sheets[0].formulas.insert((3, 1), "=SUM(Veri!1:2)".into());
+    wb2.sheets[0].formulas.insert((3, 2), "=SUM('Sayfa 2'!$1:$2)".into());
+    FormulaEngine::recalculate_all(&mut wb2);
+    assert_eq!(num_val(&wb2, 0, 3, 0), 60.0);
+    assert_eq!(num_val(&wb2, 0, 3, 1), 20.0);
+    assert_eq!(num_val(&wb2, 0, 3, 2), 15.0);
+}

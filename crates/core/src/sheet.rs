@@ -57,6 +57,9 @@ pub struct ColumnSummary {
     pub avg: f64,
     pub min: f64,
     pub max: f64,
+    pub median: f64,
+    pub std_dev: f64,
+    pub histogram_bins: Vec<usize>,
     pub top_values: Vec<(String, usize)>,
 }
 
@@ -1013,6 +1016,8 @@ impl Sheet {
                                             f.clone()
                                         };
                                         out.push(((nr, *c), shifted));
+                                    } else {
+                                        out.push(((*r, *c), f.clone()));
                                     }
                                 }
                                 (out, ov)
@@ -1037,29 +1042,35 @@ impl Sheet {
                     overflow_prev.extend(ov_part);
                 }
             } else {
-                let old_formulas = std::mem::take(&mut self.formulas);
-                for (idx, ((r, c), f)) in old_formulas.into_iter().enumerate() {
+                let entries: Vec<((u32, u32), String)> = self.formulas.drain().collect();
+                let mut new_formulas: AHashMap<(u32, u32), String> =
+                    AHashMap::with_capacity(entries.len());
+                for (idx, ((r, c), f)) in entries.iter().enumerate() {
                     if (idx & 1023) == 0
                         && cancel
                             .map(|fl| fl.load(AtomicOrdering::Relaxed))
                             .unwrap_or(false)
                     {
+                        self.formulas = entries.into_iter().collect();
                         return Err("Sıralama kullanıcı tarafından iptal edildi");
                     }
-                    if let Some(&nr) = inv.get(r as usize) {
-                        let delta = nr as isize - r as isize;
+                    if let Some(&nr) = inv.get(*r as usize) {
+                        let delta = nr as isize - *r as isize;
                         let shifted = if delta != 0 {
-                            let s_f = shift_formula_relative_rows(&f, delta);
+                            let s_f = shift_formula_relative_rows(f, delta);
                             if s_f.contains("#REF!") && !f.contains("#REF!") {
-                                overflow_prev.push(((r, c), f));
+                                overflow_prev.push(((*r, *c), f.clone()));
                             }
                             s_f
                         } else {
-                            f
+                            f.clone()
                         };
-                        self.formulas.insert((nr, c), shifted);
+                        new_formulas.insert((nr, *c), shifted);
+                    } else {
+                        new_formulas.insert((*r, *c), f.clone());
                     }
                 }
+                self.formulas = new_formulas;
             }
         }
         if !self.row_heights.is_empty() {
@@ -1313,11 +1324,29 @@ impl Sheet {
         }
         progress_tenths.store(700, AtomicOrdering::Relaxed);
 
-        let overflow_prev = self.remap_row_metadata_on_sort_with_progress(
+        let overflow_prev = match self.remap_row_metadata_on_sort_with_progress(
             &perm,
             Some(progress_tenths),
             Some(cancel),
-        )?;
+        ) {
+            Ok(ov) => ov,
+            Err(e) => {
+                // İptal edildiyse sütun ve stil permütasyonunu tersine çevirerek sayfayı %100 koru!
+                let mut inv = vec![0u32; perm.len()];
+                for (new_r, &old_r) in perm.iter().enumerate() {
+                    if (old_r as usize) < inv.len() {
+                        inv[old_r as usize] = new_r as u32;
+                    }
+                }
+                for c in &mut self.columns {
+                    c.reorder(&inv);
+                }
+                for s in &mut self.styles {
+                    s.reorder(&inv);
+                }
+                return Err(e);
+            }
+        };
         self.filter.sort_state = Some(keys[0]);
         progress_tenths.store(1000, AtomicOrdering::Relaxed);
         Ok(Some((perm, overflow_prev)))
@@ -3143,6 +3172,7 @@ impl Workbook {
         let start = if has_header && sheet.row_count > 1 { 1 } else { 0 };
         let col_data = &sheet.columns[col];
         let mut freq: AHashMap<String, usize> = AHashMap::new();
+        let mut numeric_samples: Vec<f64> = Vec::new();
         let mut buf = String::with_capacity(64);
 
         for r in start..sheet.row_count {
@@ -3153,13 +3183,18 @@ impl Workbook {
             }
             out.non_empty += 1;
             if let Some(num) = col_data.get_numeric(r) {
-                out.numeric_count += 1;
-                out.sum += num;
-                if num < out.min {
-                    out.min = num;
-                }
-                if num > out.max {
-                    out.max = num;
+                if num.is_finite() {
+                    out.numeric_count += 1;
+                    out.sum += num;
+                    if num < out.min {
+                        out.min = num;
+                    }
+                    if num > out.max {
+                        out.max = num;
+                    }
+                    if numeric_samples.len() < 500_000 {
+                        numeric_samples.push(num);
+                    }
                 }
             }
             sheet.format_cell_into(r, col, &self.string_pool, &self.style_table, &mut buf);
@@ -3173,6 +3208,45 @@ impl Workbook {
         out.unique_count = freq.len();
         if out.numeric_count > 0 {
             out.avg = out.sum / out.numeric_count as f64;
+            if !numeric_samples.is_empty() {
+                numeric_samples.sort_by(|a, b| a.total_cmp(b));
+                let n = numeric_samples.len();
+                out.median = if n % 2 == 1 {
+                    numeric_samples[n / 2]
+                } else {
+                    (numeric_samples[n / 2 - 1] + numeric_samples[n / 2]) * 0.5
+                };
+                if n > 1 {
+                    let mean = numeric_samples.iter().sum::<f64>() / n as f64;
+                    let var = numeric_samples
+                        .iter()
+                        .map(|x| {
+                            let d = x - mean;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / (n - 1) as f64;
+                    out.std_dev = if var.is_finite() && var >= 0.0 {
+                        var.sqrt()
+                    } else {
+                        0.0
+                    };
+                }
+                // 10 dilimli dağılım histogramı (sparkline mini grafiği için)
+                let bins = 10usize;
+                let mut hist = vec![0usize; bins];
+                let span = out.max - out.min;
+                if span > 1e-12 && span.is_finite() {
+                    for &v in &numeric_samples {
+                        let frac = ((v - out.min) / span).clamp(0.0, 1.0);
+                        let idx = ((frac * bins as f64).floor() as usize).min(bins - 1);
+                        hist[idx] += 1;
+                    }
+                } else {
+                    hist[bins / 2] = numeric_samples.len();
+                }
+                out.histogram_bins = hist;
+            }
         } else {
             out.min = 0.0;
             out.max = 0.0;
@@ -3928,7 +4002,16 @@ impl Workbook {
                 continue;
             };
             for c in 0..sheet.col_count() {
-                let formula_opt = sheet.formulas.get(&(pr as u32, c as u32));
+                let hide_formula = sheet.protected
+                    && self
+                        .style_table
+                        .get(sheet.get_style_id(pr, c))
+                        .hidden_formula;
+                let formula_opt = if hide_formula {
+                    None
+                } else {
+                    sheet.formulas.get(&(pr as u32, c as u32))
+                };
                 let is_empty_val = sheet.columns[c].is_cell_empty(pr);
                 if is_empty_val && formula_opt.is_none() {
                     continue;
@@ -3985,6 +4068,9 @@ impl Workbook {
         let mut results = Vec::new();
         let mut total = 0usize;
         for s_idx in 0..self.sheets.len() {
+            if self.sheets[s_idx].hidden {
+                continue;
+            }
             let remaining = max_displayed.saturating_sub(results.len());
             let (mut part, part_total) =
                 self.find_all_detailed(s_idx, query, case_sensitive, remaining);
@@ -4016,7 +4102,9 @@ impl Workbook {
                     continue;
                 };
                 for c in 0..sheet.col_count() {
-                    if sheet.columns[c].is_cell_empty(pr) || sheet.is_cell_locked(pr, c) {
+                    if sheet.columns[c].is_cell_empty(pr)
+                        || sheet.is_cell_locked_with_styles(pr, c, &self.style_table)
+                    {
                         continue;
                     }
                     sheet.format_cell_into(pr, c, &self.string_pool, &self.style_table, &mut buf);
