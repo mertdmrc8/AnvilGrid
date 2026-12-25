@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::NamedTempFile;
 
 use crate::column::{CellValue, ColumnData, CompactValue};
-use crate::features::{CondFormatRule, DataValidation, SparklineSpec};
+use crate::features::{ChartSpec, CondFormatRule, DataValidation, SlicerSpec, SparklineSpec};
 use crate::filter::ColumnFilterRule;
 use crate::sheet::{Sheet, TableSpec};
 use crate::style::{RleStyleColumn, StyleId};
@@ -25,6 +25,21 @@ pub struct RowMetadataSnapshot {
     pub tables: Vec<TableSpec>,
     pub sparklines: Vec<SparklineSpec>,
     pub row_groups: Vec<(usize, usize, bool)>,
+    pub charts: Vec<ChartSpec>,
+    pub filter_header_row: usize,
+}
+
+/// Sütun bazlı yapısal işlemler (Sütun Sil / Geri Al) için ek meta veri anlık görüntüsü.
+#[derive(Clone, Debug, Default)]
+pub struct ColMetadataSnapshot {
+    pub tables: Vec<TableSpec>,
+    pub sparklines: Vec<SparklineSpec>,
+    pub print_area: Option<(u32, u32, u32, u32)>,
+    pub page_setup_print_area: Option<(usize, usize, usize, usize)>,
+    pub manual_col_breaks: Vec<u32>,
+    pub charts: Vec<ChartSpec>,
+    pub slicers: Vec<SlicerSpec>,
+    pub sort_state: Option<(usize, bool)>,
 }
 
 /// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
@@ -56,6 +71,13 @@ fn all_formulas_heap_bytes(v: &[(usize, Vec<((u32, u32), String)>)]) -> usize {
             .sum::<usize>()
 }
 
+fn all_cond_formats_heap_bytes(v: &[(usize, Vec<CondFormatRule>)]) -> usize {
+    v.len() * std::mem::size_of::<(usize, Vec<CondFormatRule>)>()
+        + v.iter()
+            .map(|(_, inner)| inner.capacity() * std::mem::size_of::<CondFormatRule>())
+            .sum::<usize>()
+}
+
 fn defined_names_heap_bytes(m: &BTreeMap<String, String>) -> usize {
     m.iter()
         .map(|(k, v)| 64 + k.capacity() + v.capacity())
@@ -76,6 +98,7 @@ fn row_meta_heap_bytes(m: &RowMetadataSnapshot) -> usize {
         + m.tables.capacity() * std::mem::size_of::<TableSpec>()
         + m.sparklines.capacity() * std::mem::size_of::<SparklineSpec>()
         + m.row_groups.capacity() * std::mem::size_of::<(usize, usize, bool)>()
+        + m.charts.capacity() * std::mem::size_of::<ChartSpec>()
 }
 
 /// Sıfır `String` klonlamalı kompakt hücre anlık görüntüsü.
@@ -268,6 +291,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        prev_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        after_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
         /// Satır silmeden önceki tüm satır meta verileri (birleştirme, yorum, köprü, yükseklik, gizli satır, kural, baskı alanı, sayfa sonu).
         prev_row_meta: RowMetadataSnapshot,
     },
@@ -281,6 +306,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        prev_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        after_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
         /// Satır eklemeden önceki tüm satır meta verileri.
         prev_row_meta: RowMetadataSnapshot,
     },
@@ -293,6 +320,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        prev_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        after_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
     },
     /// G09: Yapısal Sütun Silme için tam geri alma kaydı (sütun verisi, stilleri, genişliği, meta verileri ve tüm formüller).
     DeleteCol {
@@ -312,6 +341,8 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        prev_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        after_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
     },
     /// G04: Sayfa yeniden adlandırma + tüm sayfalardaki yeniden yazılan formüllerin 1 adımda geri alınması.
     RenameSheet {
@@ -322,6 +353,10 @@ pub enum UndoAction {
         after_all_formulas: Vec<(usize, Vec<((u32, u32), String)>)>,
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
+        prev_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        after_all_cond_formats: Vec<(usize, Vec<CondFormatRule>)>,
+        prev_all_hyperlinks: Vec<(usize, Vec<((u32, u32), String)>)>,
+        after_all_hyperlinks: Vec<(usize, Vec<((u32, u32), String)>)>,
     },
     /// G10: Kes & Yapıştır sonrası kaynak/hedef hücreler + yönlendirilen tüm formüllerin 1 adımda geri alınması.
     MoveCellsWithFormulas {
@@ -395,7 +430,7 @@ impl UndoAction {
         }
     }
     fn remap_inner_on_sheet_deleted(&mut self, deleted_idx: usize) {
-        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+        fn remap_indexed<T>(vec: &mut Vec<(usize, T)>, deleted_idx: usize) {
             vec.retain_mut(|(si, _)| {
                 if *si == deleted_idx {
                     false
@@ -406,40 +441,64 @@ impl UndoAction {
                     true
                 }
             });
-        };
+        }
         match self {
             Self::DeleteRows {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertRow {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::DeleteCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, deleted_idx);
+                remap_indexed(after_all_formulas, deleted_idx);
+                remap_indexed(prev_all_cond_formats, deleted_idx);
+                remap_indexed(after_all_cond_formats, deleted_idx);
             }
-            | Self::RenameSheet {
+            Self::RenameSheet {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, deleted_idx);
+                remap_indexed(after_all_formulas, deleted_idx);
+                remap_indexed(prev_all_cond_formats, deleted_idx);
+                remap_indexed(after_all_cond_formats, deleted_idx);
+                remap_indexed(prev_all_hyperlinks, deleted_idx);
+                remap_indexed(after_all_hyperlinks, deleted_idx);
             }
-            | Self::ReplaceSheetSnapshot {
+            Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
             } => {
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, deleted_idx);
+                remap_indexed(after_all_formulas, deleted_idx);
             }
             Self::MoveCellsWithFormulas {
                 cell_changes,
@@ -457,54 +516,78 @@ impl UndoAction {
                         true
                     }
                 });
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, deleted_idx);
+                remap_indexed(after_all_formulas, deleted_idx);
             }
             _ => {}
         }
     }
 
     fn remap_inner_on_sheet_inserted(&mut self, inserted_idx: usize) {
-        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+        fn remap_indexed<T>(vec: &mut Vec<(usize, T)>, inserted_idx: usize) {
             for (si, _) in vec.iter_mut() {
                 if *si >= inserted_idx {
                     *si += 1;
                 }
             }
-        };
+        }
         match self {
             Self::DeleteRows {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertRow {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::DeleteCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, inserted_idx);
+                remap_indexed(after_all_formulas, inserted_idx);
+                remap_indexed(prev_all_cond_formats, inserted_idx);
+                remap_indexed(after_all_cond_formats, inserted_idx);
             }
-            | Self::RenameSheet {
+            Self::RenameSheet {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, inserted_idx);
+                remap_indexed(after_all_formulas, inserted_idx);
+                remap_indexed(prev_all_cond_formats, inserted_idx);
+                remap_indexed(after_all_cond_formats, inserted_idx);
+                remap_indexed(prev_all_hyperlinks, inserted_idx);
+                remap_indexed(after_all_hyperlinks, inserted_idx);
             }
-            | Self::ReplaceSheetSnapshot {
+            Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
             } => {
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, inserted_idx);
+                remap_indexed(after_all_formulas, inserted_idx);
             }
             Self::MoveCellsWithFormulas {
                 cell_changes,
@@ -517,15 +600,15 @@ impl UndoAction {
                         c.0 += 1;
                     }
                 }
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, inserted_idx);
+                remap_indexed(after_all_formulas, inserted_idx);
             }
             _ => {}
         }
     }
 
     fn remap_inner_on_sheet_moved(&mut self, from: usize, to: usize) {
-        let map_idx = |si: usize| -> usize {
+        fn map_idx(si: usize, from: usize, to: usize) -> usize {
             if si == from {
                 to
             } else if from < to && si > from && si <= to {
@@ -535,45 +618,69 @@ impl UndoAction {
             } else {
                 si
             }
-        };
-        let remap_all = |vec: &mut Vec<(usize, Vec<((u32, u32), String)>)>| {
+        }
+        fn remap_indexed<T>(vec: &mut Vec<(usize, T)>, from: usize, to: usize) {
             for (si, _) in vec.iter_mut() {
-                *si = map_idx(*si);
+                *si = map_idx(*si, from, to);
             }
-        };
+        }
         match self {
             Self::DeleteRows {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertRow {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::InsertCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             }
             | Self::DeleteCol {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, from, to);
+                remap_indexed(after_all_formulas, from, to);
+                remap_indexed(prev_all_cond_formats, from, to);
+                remap_indexed(after_all_cond_formats, from, to);
             }
-            | Self::RenameSheet {
+            Self::RenameSheet {
                 prev_all_formulas,
                 after_all_formulas,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
+            } => {
+                remap_indexed(prev_all_formulas, from, to);
+                remap_indexed(after_all_formulas, from, to);
+                remap_indexed(prev_all_cond_formats, from, to);
+                remap_indexed(after_all_cond_formats, from, to);
+                remap_indexed(prev_all_hyperlinks, from, to);
+                remap_indexed(after_all_hyperlinks, from, to);
             }
-            | Self::ReplaceSheetSnapshot {
+            Self::ReplaceSheetSnapshot {
                 prev_all_formulas,
                 after_all_formulas,
                 ..
             } => {
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, from, to);
+                remap_indexed(after_all_formulas, from, to);
             }
             Self::MoveCellsWithFormulas {
                 cell_changes,
@@ -582,10 +689,10 @@ impl UndoAction {
                 ..
             } => {
                 for c in cell_changes.iter_mut() {
-                    c.0 = map_idx(c.0);
+                    c.0 = map_idx(c.0, from, to);
                 }
-                remap_all(prev_all_formulas);
-                remap_all(after_all_formulas);
+                remap_indexed(prev_all_formulas, from, to);
+                remap_indexed(after_all_formulas, from, to);
             }
             _ => {}
         }
@@ -648,6 +755,8 @@ impl UndoAction {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 prev_row_meta,
                 ..
             } => {
@@ -659,6 +768,8 @@ impl UndoAction {
                     + all_formulas_heap_bytes(after_all_formulas)
                     + defined_names_heap_bytes(prev_defined_names)
                     + defined_names_heap_bytes(after_defined_names)
+                    + all_cond_formats_heap_bytes(prev_all_cond_formats)
+                    + all_cond_formats_heap_bytes(after_all_cond_formats)
                     + row_meta_heap_bytes(prev_row_meta)
             }
             Self::InsertRow {
@@ -668,6 +779,8 @@ impl UndoAction {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 prev_row_meta,
                 ..
             } => {
@@ -677,6 +790,8 @@ impl UndoAction {
                     + all_formulas_heap_bytes(after_all_formulas)
                     + defined_names_heap_bytes(prev_defined_names)
                     + defined_names_heap_bytes(after_defined_names)
+                    + all_cond_formats_heap_bytes(prev_all_cond_formats)
+                    + all_cond_formats_heap_bytes(after_all_cond_formats)
                     + row_meta_heap_bytes(prev_row_meta)
             }
             Self::InsertCol {
@@ -684,12 +799,16 @@ impl UndoAction {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 all_formulas_heap_bytes(prev_all_formulas)
                     + all_formulas_heap_bytes(after_all_formulas)
                     + defined_names_heap_bytes(prev_defined_names)
                     + defined_names_heap_bytes(after_defined_names)
+                    + all_cond_formats_heap_bytes(prev_all_cond_formats)
+                    + all_cond_formats_heap_bytes(after_all_cond_formats)
             }
             Self::DeleteCol {
                 col_data,
@@ -704,6 +823,8 @@ impl UndoAction {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 col_data.heap_bytes()
@@ -720,6 +841,8 @@ impl UndoAction {
                     + all_formulas_heap_bytes(after_all_formulas)
                     + defined_names_heap_bytes(prev_defined_names)
                     + defined_names_heap_bytes(after_defined_names)
+                    + all_cond_formats_heap_bytes(prev_all_cond_formats)
+                    + all_cond_formats_heap_bytes(after_all_cond_formats)
             }
             Self::RenameSheet {
                 old_name,
@@ -728,6 +851,10 @@ impl UndoAction {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
             } => {
                 old_name.capacity()
@@ -736,6 +863,10 @@ impl UndoAction {
                     + all_formulas_heap_bytes(after_all_formulas)
                     + defined_names_heap_bytes(prev_defined_names)
                     + defined_names_heap_bytes(after_defined_names)
+                    + all_cond_formats_heap_bytes(prev_all_cond_formats)
+                    + all_cond_formats_heap_bytes(after_all_cond_formats)
+                    + all_formulas_heap_bytes(prev_all_hyperlinks)
+                    + all_formulas_heap_bytes(after_all_hyperlinks)
             }
             Self::MoveCellsWithFormulas {
                 cell_changes,
@@ -1057,6 +1188,24 @@ impl UndoStack {
                 }
                 _ => {}
             }
+        }
+        self.enforce_memory_budget();
+    }
+
+    /// En son `DeleteRows` kaydının çapraz sayfa koşullu biçimlendirme anlık görüntülerini günceller.
+    pub fn patch_last_row_delete_cond_formats(
+        &mut self,
+        prev: Vec<(usize, Vec<CondFormatRule>)>,
+        after: Vec<(usize, Vec<CondFormatRule>)>,
+    ) {
+        if let Some(UndoAction::DeleteRows {
+            prev_all_cond_formats,
+            after_all_cond_formats,
+            ..
+        }) = self.undo.last_mut()
+        {
+            *prev_all_cond_formats = prev;
+            *after_all_cond_formats = after;
         }
         self.enforce_memory_budget();
     }

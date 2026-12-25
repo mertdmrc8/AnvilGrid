@@ -1255,9 +1255,13 @@ fn format_grouped_number_padded(
     }
 }
 
-/// Özel sayı biçim kodlarını (`"$"#,##0.00`, `#,##0.00 "₺"`, `0.0%`, `dd.mm.yyyy`, `yyyy-mm-dd`, `#,##0;(#,##0);"-"`)
+/// Özel sayı biçim kodlarını (`"$"#,##0.00`, `#,##0.00 "₺"`, `0.0%`, `dd.mm.yyyy`, `yyyy-mm-dd`,
+/// `h:mm`, `mm:ss`, `dd.mm.yyyy hh:mm`, `[h]:mm:ss`, `#,##0;(#,##0);"-"`)
 /// gerçekçi biçimde biçimlendirir; hem hücre çizimi hem `TEXT()`/`METNEÇEVİR()` formülü tarafından kullanılır.
 pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
+    if !val.is_finite() {
+        return format!("{}", val);
+    }
     let sections: Vec<&str> = pattern.split(';').map(|s| s.trim()).collect();
     let (section, eff_val, wrap_parens) = if val == 0.0 && sections.len() >= 3 {
         let z = sections[2];
@@ -1283,34 +1287,12 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
         return if wrap_parens { format!("({})", base) } else { base };
     }
 
-    let lower = section.to_lowercase();
-    // Tarih/saat deseni mi?
-    let has_date_tokens = (lower.contains("yy") || lower.contains("dd") || lower.contains("mm"))
-        && !lower.contains('#')
-        && !lower.contains('0');
-    if has_date_tokens {
-        let days = val.floor() as i64;
-        if days >= 1 {
-            let adjusted = if days >= 60 { days - 1 } else { days };
-            if let Some(base) = chrono::NaiveDate::from_ymd_opt(1899, 12, 31) {
-                if let Some(date) = base.checked_add_signed(chrono::Duration::days(adjusted)) {
-                    let frac_secs = ((val - val.floor()).max(0.0) * 86_400.0).round() as u32;
-                    let hh = (frac_secs / 3600) % 24;
-                    let mm = (frac_secs % 3600) / 60;
-                    let ss = frac_secs % 60;
-                    if lower.contains("yyyy-mm-dd") {
-                        return date.format("%Y-%m-%d").to_string();
-                    } else if lower.contains("mm/dd/yyyy") {
-                        return date.format("%m/%d/%Y").to_string();
-                    } else if lower.contains("dd/mm/yyyy") {
-                        return date.format("%d/%m/%Y").to_string();
-                    } else if lower.contains("hh:mm") {
-                        return format!("{} {:02}:{:02}:{:02}", date.format("%d.%m.%Y"), hh, mm, ss);
-                    }
-                    return date.format("%d.%m.%Y").to_string();
-                }
-            }
+    // Tarih / saat / tarih-saat / geçen süre deseni mi?
+    if is_excel_datetime_pattern(section) {
+        if let Some(formatted) = format_excel_datetime_pattern(val, section) {
+            return formatted;
         }
+        return format!("{}", val);
     }
 
     // Yüzde deseni
@@ -1392,17 +1374,442 @@ pub fn format_with_excel_pattern(val: f64, pattern: &str) -> String {
     }
 }
 
-/// Converts Excel 1900 serial date (including Excel's 1900-02-29 bug) to `dd.MM.yyyy` or `yyyy-MM-dd`.
+/// Excel maksimum satır sınırı (`1_048_576`, satır `1..=1048576`).
+pub const EXCEL_MAX_ROWS: usize = 1_048_576;
+/// Excel maksimum sütun sınırı (`16_384`, sütun `A..=XFD`).
+pub const EXCEL_MAX_COLS: usize = 16_384;
+
+/// Verilen Excel sayı biçimi bölümünün tarih, saat veya tarih-saat deseni olup olmadığını belirler.
+fn is_excel_datetime_pattern(section: &str) -> bool {
+    let mut stripped = String::with_capacity(section.len());
+    let mut has_elapsed_br = false;
+    let chars: Vec<char> = section.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' || ch == '_' || ch == '*' {
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            let start = i + 1;
+            i += 1;
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            let br: String = chars[start..i.min(chars.len())]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if matches!(br.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                has_elapsed_br = true;
+            }
+            i += 1;
+            continue;
+        }
+        stripped.push(ch);
+        i += 1;
+    }
+    if stripped.contains('#') || stripped.contains('%') {
+        return false;
+    }
+    let low = stripped.to_ascii_lowercase();
+    // Sayısal sıfır yalnızca saniye kesri (`s.0`, `ss.00`) olarak kabul edilir.
+    if low.contains('0') {
+        let mut ok_zeros = true;
+        let bytes = low.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'0' {
+                // Geriye doğru `.` ve öncesinde `s` olmalı
+                let mut j = idx;
+                while j > 0 && bytes[j - 1] == b'0' {
+                    j -= 1;
+                }
+                if !(j >= 2 && bytes[j - 1] == b'.' && bytes[j - 2] == b's') {
+                    ok_zeros = false;
+                    break;
+                }
+            }
+        }
+        if !ok_zeros {
+            return false;
+        }
+    }
+    has_elapsed_br
+        || low.contains("yy")
+        || low.contains("dd")
+        || low.contains('h')
+        || low.contains("ss")
+        || low.contains(":m")
+        || low.contains("m:")
+        || low.contains(":s")
+        || (low.contains('d') && low.contains('m'))
+}
+
+#[derive(Clone, Debug)]
+enum DtTok {
+    Year4,
+    Year2,
+    MonthOrMin(usize), // 1 = m, 2 = mm
+    Day(usize),        // 1 = d, 2 = dd
+    Hour(usize),       // 1 = h, 2 = hh
+    Second(usize),     // 1 = s, 2 = ss
+    Subsec(usize),     // .0, .00, .000 -> basamak sayısı
+    ElapsedHour(usize),
+    ElapsedMin(usize),
+    ElapsedSec(usize),
+    AmPm(bool),        // true = AM/PM, false = A/P
+    Literal(String),
+}
+
+fn format_excel_datetime_pattern(val: f64, section: &str) -> Option<String> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let chars: Vec<char> = section.chars().collect();
+    let n = chars.len();
+    let mut tokens: Vec<DtTok> = Vec::new();
+    let mut i = 0usize;
+    let mut has_ampm = false;
+    let mut has_date_part = false;
+    let mut max_subsec_digits = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '"' {
+            i += 1;
+            let mut lit = String::new();
+            while i < n && chars[i] != '"' {
+                lit.push(chars[i]);
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            if !lit.is_empty() {
+                tokens.push(DtTok::Literal(lit));
+            }
+            continue;
+        }
+        if ch == '\\' {
+            if i + 1 < n {
+                tokens.push(DtTok::Literal(chars[i + 1].to_string()));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '_' || ch == '*' {
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            let start = i + 1;
+            i += 1;
+            while i < n && chars[i] != ']' {
+                i += 1;
+            }
+            let br: String = chars[start..i.min(n)]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if i < n {
+                i += 1;
+            }
+            match br.as_str() {
+                "h" => tokens.push(DtTok::ElapsedHour(1)),
+                "hh" => tokens.push(DtTok::ElapsedHour(2)),
+                "m" => tokens.push(DtTok::ElapsedMin(1)),
+                "mm" => tokens.push(DtTok::ElapsedMin(2)),
+                "s" => tokens.push(DtTok::ElapsedSec(1)),
+                "ss" => tokens.push(DtTok::ElapsedSec(2)),
+                _ => {} // [Red], [$-41F] vb. yoksay
+            }
+            continue;
+        }
+
+        // AM/PM veya A/P kontrolü
+        if i + 5 <= n {
+            let slice5: String = chars[i..i + 5].iter().collect();
+            if slice5.eq_ignore_ascii_case("AM/PM") {
+                has_ampm = true;
+                tokens.push(DtTok::AmPm(true));
+                i += 5;
+                continue;
+            }
+        }
+        if i + 3 <= n {
+            let slice3: String = chars[i..i + 3].iter().collect();
+            if slice3.eq_ignore_ascii_case("A/P") {
+                has_ampm = true;
+                tokens.push(DtTok::AmPm(false));
+                i += 3;
+                continue;
+            }
+        }
+
+        let lc = ch.to_ascii_lowercase();
+        if matches!(lc, 'y' | 'm' | 'd' | 'h' | 's') {
+            let mut cnt = 1usize;
+            while i + cnt < n && chars[i + cnt].to_ascii_lowercase() == lc {
+                cnt += 1;
+            }
+            i += cnt;
+            match lc {
+                'y' => {
+                    has_date_part = true;
+                    if cnt >= 4 {
+                        tokens.push(DtTok::Year4);
+                    } else {
+                        tokens.push(DtTok::Year2);
+                    }
+                }
+                'd' => {
+                    has_date_part = true;
+                    tokens.push(DtTok::Day(cnt.min(2)));
+                }
+                'm' => {
+                    tokens.push(DtTok::MonthOrMin(cnt.min(2)));
+                }
+                'h' => {
+                    tokens.push(DtTok::Hour(cnt.min(2)));
+                }
+                's' => {
+                    tokens.push(DtTok::Second(cnt.min(2)));
+                    // Hemen ardından `.0` / `.00` / `.000` varsa saniye kesri olarak işle
+                    if i + 1 < n && chars[i] == '.' && chars[i + 1] == '0' {
+                        let mut zc = 0usize;
+                        while i + 1 + zc < n && chars[i + 1 + zc] == '0' {
+                            zc += 1;
+                        }
+                        let digits = zc.min(3);
+                        max_subsec_digits = max_subsec_digits.max(digits);
+                        tokens.push(DtTok::Subsec(digits));
+                        i += 1 + zc;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        tokens.push(DtTok::Literal(ch.to_string()));
+        i += 1;
+    }
+
+    // `m`/`mm` tokenlerinin ay mı yoksa dakika mı olduğunu Excel kuralıyla çöz:
+    // Hemen önceki tarih/saat tokeni Hour/ElapsedHour ise veya hemen sonraki Second/ElapsedSec ise DAKİKA, yoksa AY!
+    let mut is_minute_tok = vec![false; tokens.len()];
+    for idx in 0..tokens.len() {
+        if matches!(tokens[idx], DtTok::MonthOrMin(_)) {
+            let prev_is_hour = tokens[..idx]
+                .iter()
+                .rev()
+                .find(|t| !matches!(t, DtTok::Literal(_)))
+                .map(|t| matches!(t, DtTok::Hour(_) | DtTok::ElapsedHour(_)))
+                .unwrap_or(false);
+            let next_is_sec = tokens[idx + 1..]
+                .iter()
+                .find(|t| !matches!(t, DtTok::Literal(_)))
+                .map(|t| matches!(t, DtTok::Second(_) | DtTok::ElapsedSec(_)))
+                .unwrap_or(false);
+            if prev_is_hour || next_is_sec {
+                is_minute_tok[idx] = true;
+            } else {
+                has_date_part = true;
+            }
+        }
+    }
+
+    // Yuvarlama + gece yarısı taşması (örn. 45365.999999 -> ertesi gün 00:00:00)
+    let scale: u64 = match max_subsec_digits {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        _ => 1000,
+    };
+    let ticks_per_day = 86_400u64 * scale;
+    let raw_ticks = val * (ticks_per_day as f64);
+    if !raw_ticks.is_finite() || raw_ticks < 0.0 || raw_ticks > (i64::MAX as f64) {
+        return None;
+    }
+    let total_ticks = raw_ticks.round() as u64;
+    let days_u64 = total_ticks / ticks_per_day;
+    let rem_ticks = total_ticks % ticks_per_day;
+    let rem_secs = (rem_ticks / scale) as u32;
+    let subsec_val = (rem_ticks % scale) as u32;
+    let hh = rem_secs / 3600;
+    let mm = (rem_secs % 3600) / 60;
+    let ss = rem_secs % 60;
+
+    let date_opt = if has_date_part {
+        let days = i64::try_from(days_u64).ok()?;
+        if days < 1 {
+            return None;
+        }
+        let adjusted = if days >= 60 { days - 1 } else { days };
+        let base = chrono::NaiveDate::from_ymd_opt(1899, 12, 31)?;
+        let dur = chrono::Duration::try_days(adjusted)?;
+        Some(base.checked_add_signed(dur)?)
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(24);
+    for (idx, tok) in tokens.iter().enumerate() {
+        match *tok {
+            DtTok::Year4 => {
+                if let Some(d) = date_opt {
+                    let _ = write!(out, "{:04}", d.format("%Y"));
+                }
+            }
+            DtTok::Year2 => {
+                if let Some(d) = date_opt {
+                    let _ = write!(out, "{}", d.format("%y"));
+                }
+            }
+            DtTok::Day(w) => {
+                if let Some(d) = date_opt {
+                    if w >= 2 {
+                        let _ = write!(out, "{}", d.format("%d"));
+                    } else {
+                        let _ = write!(out, "{}", d.format("%-d"));
+                    }
+                }
+            }
+            DtTok::MonthOrMin(w) => {
+                if is_minute_tok[idx] {
+                    if w >= 2 {
+                        let _ = write!(out, "{:02}", mm);
+                    } else {
+                        let _ = write!(out, "{}", mm);
+                    }
+                } else if let Some(d) = date_opt {
+                    if w >= 2 {
+                        let _ = write!(out, "{}", d.format("%m"));
+                    } else {
+                        let _ = write!(out, "{}", d.format("%-m"));
+                    }
+                }
+            }
+            DtTok::Hour(w) => {
+                let h_disp = if has_ampm {
+                    match hh % 12 {
+                        0 => 12,
+                        x => x,
+                    }
+                } else {
+                    hh
+                };
+                if w >= 2 {
+                    let _ = write!(out, "{:02}", h_disp);
+                } else {
+                    let _ = write!(out, "{}", h_disp);
+                }
+            }
+            DtTok::Second(w) => {
+                if w >= 2 {
+                    let _ = write!(out, "{:02}", ss);
+                } else {
+                    let _ = write!(out, "{}", ss);
+                }
+            }
+            DtTok::Subsec(d) => {
+                let div = match max_subsec_digits.saturating_sub(d) {
+                    0 => 1,
+                    1 => 10,
+                    2 => 100,
+                    _ => 1000,
+                };
+                let v = subsec_val / div;
+                let _ = write!(out, ".{:0width$}", v, width = d);
+            }
+            DtTok::ElapsedHour(w) => {
+                let eh = days_u64.saturating_mul(24).saturating_add(hh as u64);
+                if w >= 2 {
+                    let _ = write!(out, "{:02}", eh);
+                } else {
+                    let _ = write!(out, "{}", eh);
+                }
+            }
+            DtTok::ElapsedMin(w) => {
+                let em = days_u64
+                    .saturating_mul(1440)
+                    .saturating_add((hh as u64) * 60)
+                    .saturating_add(mm as u64);
+                if w >= 2 {
+                    let _ = write!(out, "{:02}", em);
+                } else {
+                    let _ = write!(out, "{}", em);
+                }
+            }
+            DtTok::ElapsedSec(w) => {
+                let es = days_u64
+                    .saturating_mul(86_400)
+                    .saturating_add(rem_secs as u64);
+                if w >= 2 {
+                    let _ = write!(out, "{:02}", es);
+                } else {
+                    let _ = write!(out, "{}", es);
+                }
+            }
+            DtTok::AmPm(full) => {
+                if full {
+                    out.push_str(if hh < 12 { "AM" } else { "PM" });
+                } else {
+                    out.push_str(if hh < 12 { "A" } else { "P" });
+                }
+            }
+            DtTok::Literal(ref s) => out.push_str(s),
+        }
+    }
+    Some(out)
+}
+
+/// Converts Excel 1900 serial date/time (including Excel's 1900-02-29 bug) to `dd.MM.yyyy`, `yyyy-MM-dd`,
+/// or a custom Excel date/time pattern (`h:mm`, `mm:ss`, `dd.mm.yyyy hh:mm`, etc.).
 pub fn format_excel_date(serial: f64, fmt: Option<&NumberFormat>, out: &mut String) {
-    let days = serial.floor() as i64;
-    if days < 1 {
+    if !serial.is_finite() {
         let _ = write!(out, "{}", serial);
         return;
     }
+    if let Some(NumberFormat::Custom(pat)) = fmt {
+        out.push_str(&format_with_excel_pattern(serial, pat));
+        return;
+    }
+    let floored = serial.floor();
+    if floored < 1.0 {
+        if serial >= 0.0 && serial < 1.0 {
+            // Saf saat serisi (özel biçim yoksa varsayılan hh:mm)
+            if let Some(t) = format_excel_datetime_pattern(serial, "hh:mm") {
+                out.push_str(&t);
+                return;
+            }
+        }
+        let _ = write!(out, "{}", serial);
+        return;
+    }
+    if floored > (i64::MAX as f64) {
+        let _ = write!(out, "{}", serial);
+        return;
+    }
+    let days = floored as i64;
     // Excel epoch: 1899-12-30 (accounts for 1900 leap-year bug for serial >= 61)
     let adjusted = if days >= 60 { days - 1 } else { days };
-    if let Some(base) = chrono::NaiveDate::from_ymd_opt(1899, 12, 31) {
-        if let Some(date) = base.checked_add_signed(chrono::Duration::days(adjusted)) {
+    if let (Some(base), Some(dur)) = (
+        chrono::NaiveDate::from_ymd_opt(1899, 12, 31),
+        chrono::Duration::try_days(adjusted),
+    ) {
+        if let Some(date) = base.checked_add_signed(dur) {
             match fmt {
                 Some(NumberFormat::DateIso) => {
                     let _ = write!(out, "{}", date.format("%Y-%m-%d"));
@@ -1449,13 +1856,14 @@ pub fn letters_to_col_index(s: &str) -> Option<usize> {
     }
 }
 
-/// Parses an Excel A1 reference (e.g. `"B12"`, `"AA1048576"`) into `(row_0based, col_0based)`.
+/// Parses an Excel A1 reference (e.g. `"B12"`, `"XFD1048576"`) into `(row_0based, col_0based)`.
+/// Enforces strict Excel bounds (`row < 1_048_576 && col < 16_384`).
 pub fn parse_a1_ref(s: &str) -> Option<(usize, usize)> {
     let s = s.trim();
     let split_idx = s.bytes().position(|b| b.is_ascii_digit())?;
     let col = letters_to_col_index(&s[..split_idx])?;
     let row_1based: usize = s[split_idx..].parse().ok()?;
-    if row_1based == 0 {
+    if row_1based == 0 || row_1based > EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
         return None;
     }
     Some((row_1based - 1, col))

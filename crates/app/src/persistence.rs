@@ -204,17 +204,21 @@ pub fn sanitize_settings(s: &mut AppSettings) {
     s.saved_cell_styles = clean_styles;
 }
 
-/// Ham `settings.json` metnini boyut sınırı ve alan doğrulamasıyla güvenli biçimde ayrıştırır.
+/// Ham `settings.json` metnini UTF-8 BOM temizliği, boyut sınırı ve alan doğrulamasıyla güvenli biçimde ayrıştırır.
 pub fn parse_settings_json(raw: &str) -> AppSettings {
     if raw.len() as u64 > MAX_SETTINGS_FILE_BYTES {
         return AppSettings::default();
     }
-    let mut settings: AppSettings = serde_json::from_str(raw).unwrap_or_default();
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut settings: AppSettings = serde_json::from_str(clean).unwrap_or_default();
     sanitize_settings(&mut settings);
     settings
 }
 
 pub fn load_settings() -> AppSettings {
+    if cfg!(test) {
+        return AppSettings::default();
+    }
     let p = settings_path();
     let Ok(meta) = std::fs::metadata(&p) else {
         return AppSettings::default();
@@ -229,6 +233,9 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings) {
+    if cfg!(test) {
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         let _ = anvilgrid_io::atomic_write_bytes(&settings_path(), json.as_bytes());
     }
@@ -255,15 +262,22 @@ fn recent_files_path() -> PathBuf {
 }
 
 pub fn load_recent_files() -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
     let p = recent_files_path();
     let Ok(raw) = std::fs::read_to_string(&p) else {
         return Vec::new();
     };
-    let list: Vec<PathBuf> = serde_json::from_str(&raw).unwrap_or_default();
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let list: Vec<PathBuf> = serde_json::from_str(clean).unwrap_or_default();
     list.into_iter().take(MAX_RECENT_FILES).collect()
 }
 
 pub fn save_recent_files(list: &[PathBuf]) {
+    if cfg!(test) {
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(list) {
         let _ = anvilgrid_io::atomic_write_bytes(&recent_files_path(), json.as_bytes());
     }

@@ -6,15 +6,28 @@ use std::path::Path;
 use encoding_rs::WINDOWS_1254;
 use memmap2::Mmap;
 
-use anvilgrid_core::{CellValue, Sheet, Workbook};
+use anvilgrid_core::{CellValue, ColumnData, Sheet, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS};
 
 use crate::IoError;
+
+/// CSV / TSV okuma için güvenli üst dosya boyutu sınırı (512 MiB).
+pub const MAX_CSV_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Ultra-fast memory-mapped CSV / TSV reader.
 /// Automatically detects UTF-8 / UTF-8 BOM / Turkish Windows-1254 encoding and delimiter (`,`, `;`, `\t`, `|`).
 pub fn read_csv(path: &Path) -> Result<Workbook, IoError> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
+    if meta.len() > MAX_CSV_FILE_BYTES {
+        return Err(IoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "CSV dosyası güvenli boyut sınırını ({} MiB) aşıyor ({} MiB)",
+                MAX_CSV_FILE_BYTES / (1024 * 1024),
+                meta.len() / (1024 * 1024)
+            ),
+        )));
+    }
 
     let mut wb = Workbook::new_empty();
     wb.sheets.clear();
@@ -64,8 +77,11 @@ pub fn read_csv(path: &Path) -> Result<Workbook, IoError> {
     let mut row_idx = 0usize;
 
     while rdr.read_record(&mut record)? {
+        if row_idx >= EXCEL_MAX_ROWS {
+            break;
+        }
         for (col_idx, field) in record.iter().enumerate() {
-            if field.is_empty() {
+            if col_idx >= EXCEL_MAX_COLS || field.is_empty() {
                 continue;
             }
             if row_idx == 0 {
@@ -73,7 +89,7 @@ pub fn read_csv(path: &Path) -> Result<Workbook, IoError> {
                 let id = wb.string_pool.intern(field);
                 sheet.set_text_id_raw(row_idx, col_idx, id);
             } else {
-                let val = parse_csv_field(field);
+                let val = parse_csv_field(field, delimiter);
                 match val {
                     CellValue::Text(s) => {
                         let id = wb.string_pool.intern(&s);
@@ -100,7 +116,7 @@ pub fn read_csv(path: &Path) -> Result<Workbook, IoError> {
     Ok(wb)
 }
 
-fn parse_csv_field(field: &str) -> CellValue {
+fn parse_csv_field(field: &str, delimiter: u8) -> CellValue {
     let t = field.trim();
     if t.is_empty() {
         return CellValue::Empty;
@@ -111,6 +127,36 @@ fn parse_csv_field(field: &str) -> CellValue {
     }
     if let Ok(iv) = t.parse::<i64>() {
         return CellValue::Int(iv);
+    }
+    // Türkçe `;` ayırıcılı CSV'de binlik noktalı tamsayılar (`1.234`, `1.234.567`, `-12.345`)
+    // `f64::from_str` öncesinde çözümlenir (0.123 gibi ondalıklar hariç tutulur).
+    if delimiter == b';' && t.contains('.') && !t.contains(',') {
+        let (sign, unsigned) = if let Some(rest) = t.strip_prefix('-') {
+            ("-", rest)
+        } else if let Some(rest) = t.strip_prefix('+') {
+            ("+", rest)
+        } else {
+            ("", t)
+        };
+        let groups: Vec<&str> = unsigned.split('.').collect();
+        if groups.len() >= 2
+            && !groups[0].is_empty()
+            && groups[0].len() <= 3
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && !groups[0].starts_with('0')
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let mut digits = String::with_capacity(t.len());
+            digits.push_str(sign);
+            for g in &groups {
+                digits.push_str(g);
+            }
+            if let Ok(iv) = digits.parse::<i64>() {
+                return CellValue::Int(iv);
+            }
+        }
     }
     if let Ok(fv) = t.parse::<f64>() {
         if fv.is_finite() {
@@ -213,12 +259,8 @@ pub fn write_csv(
         // Write UTF-8 BOM so Turkish chars open properly across spreadsheet tools
         bw.write_all(&[0xEF, 0xBB, 0xBF])?;
 
-        let mut wtr = csv::WriterBuilder::new()
-            .delimiter(delimiter)
-            .from_writer(bw);
-
         let col_count = sheet.col_count();
-        let vis_cols: Vec<usize> = if visible_only {
+        let all_vis_cols: Vec<usize> = if visible_only {
             (0..col_count)
                 .filter(|c| !sheet.hidden_cols.contains(c))
                 .collect()
@@ -226,48 +268,132 @@ pub fn write_csv(
             (0..col_count).collect()
         };
 
-        let mut row_fields: Vec<String> = (0..vis_cols.len())
-            .map(|_| String::with_capacity(32))
+        // Seyrek budama: yalnızca gerçekten veri barındırabilen sütunları tarayarak
+        // sondaki tamamen boş sütun ve satırları bul (XFD1048576'da GB'lık boş virgülleri önle!)
+        let candidate_active: Vec<(usize, usize)> = all_vis_cols
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| !matches!(sheet.columns[c], ColumnData::Empty { .. }))
+            .map(|(out_c, &c)| (out_c, c))
             .collect();
 
-        if visible_only {
-            if sheet.filter.has_active_rules() {
-                for &phys_u32 in &sheet.filter.visible_rows {
-                    if sheet.hidden_rows.contains(&phys_u32) {
-                        continue;
+        if candidate_active.is_empty() || sheet.row_count == 0 {
+            let mut wtr = csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .from_writer(bw);
+            wtr.flush()?;
+            let bw = wtr.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+            let file = bw.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+            file.sync_all()?;
+            return Ok(());
+        }
+
+        // Dışa aktarılacak satır kaynağında sondaki boş satır/sütun sınırlarını hesapla
+        let filtered_rows: Option<Vec<usize>> = if visible_only && sheet.filter.has_active_rules() {
+            Some(
+                sheet
+                    .filter
+                    .visible_rows
+                    .iter()
+                    .copied()
+                    .filter(|r| !sheet.hidden_rows.contains(r))
+                    .map(|r| r as usize)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut last_non_empty_out_col: Option<usize> = None;
+        let mut last_non_empty_row_idx: Option<usize> = None;
+
+        if let Some(ref frows) = filtered_rows {
+            for &(out_c, c) in candidate_active.iter().rev() {
+                if let Some(pos) = frows.iter().rposition(|&pr| !sheet.columns[c].is_cell_empty(pr))
+                {
+                    if last_non_empty_out_col.map_or(true, |cur| out_c > cur) {
+                        last_non_empty_out_col = Some(out_c);
                     }
-                    let phys = phys_u32 as usize;
-                    for (out_c, &c) in vis_cols.iter().enumerate() {
-                        sheet.format_cell_into(
-                            phys,
-                            c,
-                            &wb.string_pool,
-                            &wb.style_table,
-                            &mut row_fields[out_c],
-                        );
+                    if last_non_empty_row_idx.map_or(true, |cur| pos > cur) {
+                        last_non_empty_row_idx = Some(pos);
                     }
-                    wtr.write_record(&row_fields)?;
-                }
-            } else {
-                for phys in 0..sheet.row_count {
-                    if sheet.hidden_rows.contains(&(phys as u32)) {
-                        continue;
-                    }
-                    for (out_c, &c) in vis_cols.iter().enumerate() {
-                        sheet.format_cell_into(
-                            phys,
-                            c,
-                            &wb.string_pool,
-                            &wb.style_table,
-                            &mut row_fields[out_c],
-                        );
-                    }
-                    wtr.write_record(&row_fields)?;
                 }
             }
         } else {
-            for phys in 0..sheet.row_count {
-                for (out_c, &c) in vis_cols.iter().enumerate() {
+            let check_hidden = visible_only && !sheet.hidden_rows.is_empty();
+            for &(out_c, c) in candidate_active.iter().rev() {
+                let col = &sheet.columns[c];
+                let mut found_r: Option<usize> = None;
+                for pr in (0..sheet.row_count).rev() {
+                    if check_hidden && sheet.hidden_rows.contains(&(pr as u32)) {
+                        continue;
+                    }
+                    if !col.is_cell_empty(pr) {
+                        found_r = Some(pr);
+                        break;
+                    }
+                }
+                if let Some(r) = found_r {
+                    if last_non_empty_out_col.map_or(true, |cur| out_c > cur) {
+                        last_non_empty_out_col = Some(out_c);
+                    }
+                    if last_non_empty_row_idx.map_or(true, |cur| r > cur) {
+                        last_non_empty_row_idx = Some(r);
+                    }
+                }
+            }
+        }
+
+        let (Some(max_out_c), Some(max_row_idx)) = (last_non_empty_out_col, last_non_empty_row_idx)
+        else {
+            let mut wtr = csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .from_writer(bw);
+            wtr.flush()?;
+            let bw = wtr.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+            let file = bw.into_inner().map_err(|e| IoError::Io(e.into_error()))?;
+            file.sync_all()?;
+            return Ok(());
+        };
+
+        let vis_cols = &all_vis_cols[..=max_out_c];
+        let active_cols: Vec<(usize, usize)> = candidate_active
+            .into_iter()
+            .filter(|&(out_c, _)| out_c <= max_out_c)
+            .collect();
+        // Geniş seyrek sayfalarda (>256 sütun, örn. XFD1048576) her boş satıra 16K virgül
+        // basmak yerine satır sonundaki boş sütunları esnek biçimde buda (GB -> MB, ms!).
+        let sparse_row_trim = vis_cols.len() > 256;
+
+        let mut wtr = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .flexible(sparse_row_trim)
+            .from_writer(bw);
+
+        let mut row_fields: Vec<String> = (0..vis_cols.len())
+            .map(|_| String::new())
+            .collect();
+
+        let write_phys_row = |wtr: &mut csv::Writer<BufWriter<File>>,
+                              row_fields: &mut [String],
+                              phys: usize|
+         -> Result<(), IoError> {
+            if sparse_row_trim {
+                let mut row_last_out: Option<usize> = None;
+                for &(out_c, c) in active_cols.iter().rev() {
+                    if !sheet.columns[c].is_cell_empty(phys) {
+                        row_last_out = Some(out_c);
+                        break;
+                    }
+                }
+                let Some(last_oc) = row_last_out else {
+                    wtr.write_record([""])?;
+                    return Ok(());
+                };
+                for &(out_c, c) in &active_cols {
+                    if out_c > last_oc {
+                        break;
+                    }
                     sheet.format_cell_into(
                         phys,
                         c,
@@ -276,7 +402,46 @@ pub fn write_csv(
                         &mut row_fields[out_c],
                     );
                 }
-                wtr.write_record(&row_fields)?;
+                wtr.write_record(&row_fields[..=last_oc])?;
+                for &(out_c, _) in &active_cols {
+                    if out_c > last_oc {
+                        break;
+                    }
+                    row_fields[out_c].clear();
+                }
+            } else {
+                for f in row_fields.iter_mut() {
+                    f.clear();
+                }
+                for &(out_c, c) in &active_cols {
+                    sheet.format_cell_into(
+                        phys,
+                        c,
+                        &wb.string_pool,
+                        &wb.style_table,
+                        &mut row_fields[out_c],
+                    );
+                }
+                wtr.write_record(&*row_fields)?;
+            }
+            Ok(())
+        };
+
+        if let Some(ref frows) = filtered_rows {
+            for &phys in &frows[..=max_row_idx] {
+                write_phys_row(&mut wtr, &mut row_fields, phys)?;
+            }
+        } else if visible_only {
+            let check_hidden = !sheet.hidden_rows.is_empty();
+            for phys in 0..=max_row_idx {
+                if check_hidden && sheet.hidden_rows.contains(&(phys as u32)) {
+                    continue;
+                }
+                write_phys_row(&mut wtr, &mut row_fields, phys)?;
+            }
+        } else {
+            for phys in 0..=max_row_idx {
+                write_phys_row(&mut wtr, &mut row_fields, phys)?;
             }
         }
 

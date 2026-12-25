@@ -5,8 +5,13 @@
 use ahash::AHashSet;
 use anvilgrid_core::{CellValue, ColumnFilterRule, Sheet, Workbook};
 use anvilgrid_formula::{
-    autocomplete_functions, format_formula_for_display, normalize_to_canonical_en,
-    shift_formula_references, toggle_last_ref_absolute, FormulaEngine,
+    autocomplete_functions, display_func_name, format_formula_for_display,
+    normalize_to_canonical_en, resolve_canonical_func_name, rewrite_formula_on_cols_deleted,
+    rewrite_formula_on_cols_inserted, rewrite_formula_on_rows_deleted,
+    rewrite_formula_on_rows_inserted, rewrite_workbook_formulas_on_cols_deleted,
+    rewrite_workbook_formulas_on_cols_inserted, rewrite_workbook_formulas_on_rows_deleted,
+    rewrite_workbook_formulas_on_rows_inserted, shift_formula_references, toggle_last_ref_absolute,
+    FormulaEngine, PreparedCfFormula,
 };
 
 fn num_val(wb: &Workbook, s: usize, r: usize, c: usize) -> f64 {
@@ -952,4 +957,748 @@ fn test_v943_audit_spill_ordering_followup_and_full_row_ranges() {
     assert_eq!(num_val(&wb2, 0, 3, 0), 60.0);
     assert_eq!(num_val(&wb2, 0, 3, 1), 20.0);
     assert_eq!(num_val(&wb2, 0, 3, 2), 15.0);
+}
+
+#[test]
+fn test_r11_p0_50k_row_lookup_index_and_streaming_aggregates() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Tablo");
+    let n = 50_000usize;
+    wb.sheets[0].ensure_dimensions(n, 8);
+
+    // 50K lookup tablosu: A = kod, B = değer, C = kategori
+    for r in 0..n {
+        let code = if r == 100 {
+            "İstanbul".to_string()
+        } else if r == 49_900 {
+            "İSTANBUL".to_string()
+        } else {
+            format!("KOD-{:05}", r + 1)
+        };
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text(code), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Int((r + 1) as i64), &mut wb.string_pool);
+        let cat = if r % 2 == 0 { "Elma" } else { "Armut" };
+        wb.sheets[0].set_cell_raw(r, 2, CellValue::Text(cat.into()), &mut wb.string_pool);
+    }
+
+    // 2.000 adet VLOOKUP(..., FALSE), 2.000 adet MATCH(..., 0), 2.000 adet XLOOKUP(..., 0, 1)
+    let f_count = 2_000usize;
+    for i in 0..f_count {
+        let target_row = (i * 23 + 17) % n;
+        let key = if target_row == 100 || target_row == 49_900 {
+            "istanbul".to_string()
+        } else {
+            format!("KOD-{:05}", target_row + 1)
+        };
+        wb.sheets[0].set_cell_raw(i, 3, CellValue::Text(key), &mut wb.string_pool);
+        wb.sheets[0]
+            .formulas
+            .insert((i as u32, 4), format!("=VLOOKUP(D{}, $A$1:$B${}, 2, FALSE)", i + 1, n));
+        wb.sheets[0]
+            .formulas
+            .insert((i as u32, 5), format!("=MATCH(D{}, $A$1:$A${}, 0)", i + 1, n));
+        wb.sheets[0]
+            .formulas
+            .insert((i as u32, 6), format!("=XLOOKUP(D{}, $A$1:$A${}, $B$1:$B${}, -1, 0, 1)", i + 1, n, n));
+    }
+    // Türkçe ilk eşleşme vs son eşleşme (XLOOKUP search_mode = -1) + akışlı koşullu toplam/sayım
+    wb.sheets[0].formulas.insert((0, 7), format!("=VLOOKUP(\"istanbul\", $A$1:$B${}, 2, FALSE)", n));
+    wb.sheets[0].formulas.insert((1, 7), format!("=XLOOKUP(\"istanbul\", $A$1:$A${}, $B$1:$B${}, -1, 0, -1)", n, n));
+    wb.sheets[0].formulas.insert((2, 7), format!("=COUNTIF($C$1:$C${}, \"elma\")", n));
+    wb.sheets[0].formulas.insert((3, 7), format!("=SUMIF($C$1:$C${}, \"Elma\", $B$1:$B${})", n, n));
+    wb.sheets[0].formulas.insert((4, 7), format!("=SUMIFS($B$1:$B${}, $C$1:$C${}, \"Elma\", $B$1:$B${}, \"<=10\")", n, n, n));
+    wb.sheets[0].formulas.insert((5, 7), format!("=COUNTIFS($C$1:$C${}, \"Armut\", $B$1:$B${}, \"<=10\")", n, n));
+
+    let t0 = std::time::Instant::now();
+    let rep = FormulaEngine::recalculate_all(&mut wb);
+    let elapsed = t0.elapsed();
+
+    assert_eq!(rep.evaluated_cells, f_count * 3 + 6);
+    assert!(
+        elapsed.as_secs() < 5,
+        "6,000 exact lookups + conditional aggregates on 50K rows took too long: {:?}",
+        elapsed
+    );
+
+    // Doğruluk kontrolleri
+    for i in [0usize, 1, 17, 500, 1999] {
+        let target_row = (i * 23 + 17) % n;
+        let expected = if target_row == 49_900 { 101.0 } else { (target_row + 1) as f64 };
+        assert_eq!(num_val(&wb, 0, i, 4), expected, "VLOOKUP row {i}");
+        assert_eq!(num_val(&wb, 0, i, 5), expected, "MATCH row {i}");
+        assert_eq!(num_val(&wb, 0, i, 6), expected, "XLOOKUP row {i}");
+    }
+    // Türkçe ilk eşleşme (satır 101) vs son eşleşme (satır 49901)
+    assert_eq!(num_val(&wb, 0, 0, 7), 101.0);
+    assert_eq!(num_val(&wb, 0, 1, 7), 49_901.0);
+    // 25.000 adet "Elma" (indeks 0,2,4,... -> değerler 1,3,5,...,49999 -> toplam = 25000^2 = 625_000_000)
+    assert_eq!(num_val(&wb, 0, 2, 7), 25_000.0);
+    assert_eq!(num_val(&wb, 0, 3, 7), 625_000_000.0);
+    // <=10 olan Elmalar: 1 + 3 + 5 + 7 + 9 = 25
+    assert_eq!(num_val(&wb, 0, 4, 7), 25.0);
+    // <=10 olan Armutlar: 2, 4, 6, 8, 10 -> 5 adet
+    assert_eq!(num_val(&wb, 0, 5, 7), 5.0);
+
+    // Arama sütununda mutasyon sonrası önbellek geçersizleştirme doğrulaması
+    wb.sheets[0].set_cell_raw(100, 0, CellValue::Text("ANKARA".into()), &mut wb.string_pool);
+    FormulaEngine::recalculate_from(&mut wb, 0, 100, 0);
+    assert_eq!(num_val(&wb, 0, 0, 7), 49_901.0);
+}
+
+#[test]
+fn test_r11_p0_full_column_1m_row_streaming_no_num_error() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Milyon");
+    // AZ1048576'ya değer yaz -> row_count = 1_048_576, col_count = 52; A..AY boş sütunlar!
+    wb.sheets[0].ensure_dimensions(1_048_576, 52);
+    wb.sheets[0].set_cell_raw(1_048_575, 51, CellValue::Text("end".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(30), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("x".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 2, CellValue::Text("Merhaba".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 2, CellValue::Text("Dünya".into()), &mut wb.string_pool);
+
+    wb.sheets[0].formulas.insert((0, 4), "=COUNTA(AA:AY)".into());
+    wb.sheets[0].formulas.insert((1, 4), "=COUNT(AA:AY)".into());
+    wb.sheets[0].formulas.insert((2, 4), "=COUNT(A:B)".into());
+    wb.sheets[0].formulas.insert((3, 4), "=COUNTA(A:C)".into());
+    wb.sheets[0].formulas.insert((4, 4), "=COUNTBLANK(AA:AB)".into());
+    wb.sheets[0].formulas.insert((5, 4), "=COUNTIF(A:B, \">0\")".into());
+    wb.sheets[0].formulas.insert((6, 4), "=COUNTIF(AA:AY, \">0\")".into());
+    wb.sheets[0].formulas.insert((7, 4), "=SUMIF(C:C, \"x\", A:A)".into());
+    wb.sheets[0].formulas.insert((8, 4), "=SUMIFS(A:A, C:C, \"x\", B:B, \">15\")".into());
+    wb.sheets[0].formulas.insert((9, 4), "=COUNTIFS(C:C, \"x\", AA:AA, \"\")".into());
+    wb.sheets[0].formulas.insert((10, 4), "=SUBTOTAL(2, A:B)".into());
+    wb.sheets[0].formulas.insert((11, 4), "=SUBTOTAL(3, AA:AY)".into());
+    wb.sheets[0].formulas.insert((12, 4), "=TEXTJOIN(\"-\", TRUE, AA:AY)".into());
+    wb.sheets[0].formulas.insert((13, 4), "=TEXTJOIN(\"-\", TRUE, C:C)".into());
+    wb.sheets[0].formulas.insert((14, 4), "=XLOOKUP(\"x\", C:C, A:A)".into());
+
+    let t0 = std::time::Instant::now();
+    FormulaEngine::recalculate_all(&mut wb);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs() < 5,
+        "1M-row full-column streaming aggregates took too long: {:?}",
+        elapsed
+    );
+
+    assert_eq!(num_val(&wb, 0, 0, 4), 0.0);
+    assert_eq!(num_val(&wb, 0, 1, 4), 0.0);
+    assert_eq!(num_val(&wb, 0, 2, 4), 3.0);
+    assert_eq!(num_val(&wb, 0, 3, 4), 6.0);
+    assert_eq!(num_val(&wb, 0, 4, 4), (2 * 1_048_576) as f64);
+    assert_eq!(num_val(&wb, 0, 5, 4), 3.0);
+    assert_eq!(num_val(&wb, 0, 6, 4), 0.0);
+    assert_eq!(num_val(&wb, 0, 7, 4), 10.0);
+    assert_eq!(num_val(&wb, 0, 8, 4), 10.0);
+    assert_eq!(num_val(&wb, 0, 9, 4), 1.0);
+    assert_eq!(num_val(&wb, 0, 10, 4), 3.0);
+    assert_eq!(num_val(&wb, 0, 11, 4), 0.0);
+    assert_eq!(wb.sheets[0].get_cell(12, 4, &wb.string_pool), CellValue::Text("".into()));
+    assert_eq!(
+        wb.sheets[0].get_cell(13, 4, &wb.string_pool),
+        CellValue::Text("x-Merhaba-Dünya".into())
+    );
+    assert_eq!(num_val(&wb, 0, 14, 4), 10.0);
+}
+
+#[test]
+fn test_r11_p1_sumproduct_array_expressions() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Dizi");
+    wb.sheets[0].ensure_dimensions(10, 6);
+
+    let items = [("Elma", 10, 2), ("Armut", 25, 3), ("Elma", 15, 4), ("Muz", 5, 5), ("Elma", 20, 6)];
+    for (r, (name, qty, price)) in items.iter().enumerate() {
+        wb.sheets[0].set_cell_raw(r, 0, CellValue::Text((*name).into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Int(*qty), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(r, 2, CellValue::Int(*price), &mut wb.string_pool);
+    }
+
+    // (A1:A5="Elma")*(B1:B5) -> 10 + 15 + 20 = 45
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 0, 4, "=SUMPRODUCT((A1:A5=\"Elma\")*(B1:B5))"),
+        CellValue::Int(45)
+    );
+    // Türkçe TOPLA.ÇARPIM + çift eksi `--`: (B1:B5>10) -> rows 1(25*3=75), 2(15*4=60), 4(20*6=120) => 255
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 1, 4, "=TOPLA.ÇARPIM(--(B1:B5>10); B1:B5; C1:C5)"),
+        CellValue::Int(255)
+    );
+    // 1x1 skaler yayılım: SUMPRODUCT(B1:B5, 2) -> (10+25+15+5+20)*2 = 150
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 2, 4, "=SUMPRODUCT(B1:B5, 2)"),
+        CellValue::Int(150)
+    );
+    // Boyut uyuşmazlığı -> #VALUE!
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 3, 4, "=SUMPRODUCT(B1:B5, C1:C3)"),
+        CellValue::Error("#VALUE!".into())
+    );
+    // Hata yayılımı: D1..D3 içinde #DIV/0!
+    wb.sheets[0].set_cell_raw(0, 3, CellValue::Int(1), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 3, CellValue::Error("#DIV/0!".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 3, CellValue::Int(3), &mut wb.string_pool);
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 4, 4, "=SUMPRODUCT(B1:B3, D1:D3)"),
+        CellValue::Error("#DIV/0!".into())
+    );
+}
+
+#[test]
+fn test_r11_p1_error_propagation_across_functions() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Hata");
+    wb.sheets[0].ensure_dimensions(10, 6);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(20), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Int(30), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 3, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 3, CellValue::Error("#DIV/0!".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 3, CellValue::Int(30), &mut wb.string_pool);
+
+    let cases: &[(&str, &str)] = &[
+        ("=INDEX(A1:C5, 1, 1/0)", "#DIV/0!"),
+        ("=INDEX(A1:C5, #N/A, 1)", "#N/A"),
+        ("=LEFT(\"abc\", #N/A)", "#N/A"),
+        ("=RIGHT(\"abc\", 1/0)", "#DIV/0!"),
+        ("=MID(\"abc\", 1, #REF!)", "#REF!"),
+        ("=REPT(\"a\", #N/A)", "#N/A"),
+        ("=SUBSTITUTE(\"abc\", \"a\", \"b\", 1/0)", "#DIV/0!"),
+        ("=FIND(\"a\", \"abc\", #REF!)", "#REF!"),
+        ("=SEARCH(\"a\", \"abc\", #N/A)", "#N/A"),
+        ("=PMT(0.05, 12, 1000, #REF!)", "#REF!"),
+        ("=FV(0.05, 12, -100, #N/A)", "#N/A"),
+        ("=PV(0.05, 12, -100, 1/0)", "#DIV/0!"),
+        ("=NPER(0.05, -100, 1000, #REF!)", "#REF!"),
+        ("=NPV(#N/A, 100, 200)", "#N/A"),
+        ("=SLN(1000, #REF!, 5)", "#REF!"),
+        ("=LOG(100, 1/0)", "#DIV/0!"),
+        ("=MOD(1/0, 2)", "#DIV/0!"),
+        ("=POWER(2, #N/A)", "#N/A"),
+        ("=DATE(2026, #REF!, 1)", "#REF!"),
+        ("=YEAR(1/0)", "#DIV/0!"),
+        ("=MONTH(#N/A)", "#N/A"),
+        ("=DAY(#REF!)", "#REF!"),
+        ("=WEEKDAY(45000, 1/0)", "#DIV/0!"),
+        ("=LARGE(A1:A3, #N/A)", "#N/A"),
+        ("=SMALL(A1:A3, 1/0)", "#DIV/0!"),
+        ("=RANK(10, A1:A3, #REF!)", "#REF!"),
+        ("=PERCENTILE(A1:A3, 1/0)", "#DIV/0!"),
+        ("=STDEV(D1:D3)", "#DIV/0!"),
+        ("=VAR(D1:D3)", "#DIV/0!"),
+        ("=SWITCH(1, 1/0, \"a\", 1, \"b\")", "#DIV/0!"),
+        ("=CHOOSE(#N/A, \"a\", \"b\")", "#N/A"),
+        ("=MATCH(10, A1:A3, #REF!)", "#REF!"),
+        ("=XLOOKUP(10, A1:A3, A1:A3, \"no\", 1/0)", "#DIV/0!"),
+        ("=SORT(A1:A3, #N/A)", "#N/A"),
+        ("=UNIQUE(A1:A3, #REF!)", "#REF!"),
+        ("=TEXT(10, #N/A)", "#N/A"),
+        ("=TEXTJOIN(#REF!, TRUE, A1:A3)", "#REF!"),
+    ];
+
+    for (idx, &(formula, expected_err)) in cases.iter().enumerate() {
+        let res = FormulaEngine::set_formula_cell(&mut wb, 0, idx, 5, formula);
+        assert_eq!(
+            res,
+            CellValue::Error(expected_err.to_string()),
+            "Formula `{formula}` should propagate `{expected_err}`, got `{res:?}`"
+        );
+    }
+}
+
+#[test]
+fn test_r11_p1_xlfn_xlws_prefix_stripping() {
+    assert_eq!(resolve_canonical_func_name("_xlfn.XLOOKUP"), "XLOOKUP");
+    assert_eq!(resolve_canonical_func_name("_xlfn._xlws.FILTER"), "FILTER");
+    assert_eq!(resolve_canonical_func_name("_XLFN._XLWS.sort"), "SORT");
+    assert_eq!(display_func_name("_xlfn.XLOOKUP", true), "ÇAPRAZARA");
+    assert_eq!(display_func_name("_xlfn._xlws.FILTER", false), "FILTER");
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Excel365");
+    wb.sheets[0].ensure_dimensions(10, 8);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("A".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("B".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("C".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Int(10), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Int(30), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 1, CellValue::Int(20), &mut wb.string_pool);
+
+    // XLSX yüklemesini simüle ederek doğrudan ham `_xlfn.`/`_xlws.` formülleri ekle
+    wb.sheets[0]
+        .formulas
+        .insert((0, 3), "=_xlfn.XLOOKUP(\"B\", A1:A3, B1:B3)".into());
+    wb.sheets[0]
+        .formulas
+        .insert((1, 3), "=_xlfn.IFS(B1>20, \"yuksek\", B2>20, \"tamam\")".into());
+    wb.sheets[0]
+        .formulas
+        .insert((2, 3), "=_xlfn.TEXTJOIN(\",\", TRUE, A1:A3)".into());
+    wb.sheets[0]
+        .formulas
+        .insert((3, 3), "=_xlfn.MAXIFS(B1:B3, B1:B3, \"<30\")".into());
+    wb.sheets[0]
+        .formulas
+        .insert((0, 5), "=_xlfn._xlws.FILTER(A1:A3, B1:B3>=20)".into());
+    wb.sheets[0]
+        .formulas
+        .insert((0, 6), "=_XLFN.SEQUENCE(3, 1, 5, 5)".into());
+
+    FormulaEngine::recalculate_all(&mut wb);
+
+    assert_eq!(num_val(&wb, 0, 0, 3), 30.0);
+    assert_eq!(wb.sheets[0].get_cell(1, 3, &wb.string_pool), CellValue::Text("tamam".into()));
+    assert_eq!(wb.sheets[0].get_cell(2, 3, &wb.string_pool), CellValue::Text("A,B,C".into()));
+    assert_eq!(num_val(&wb, 0, 3, 3), 20.0);
+    assert_eq!(wb.sheets[0].get_cell(0, 5, &wb.string_pool), CellValue::Text("B".into()));
+    assert_eq!(wb.sheets[0].get_cell(1, 5, &wb.string_pool), CellValue::Text("C".into()));
+    assert_eq!(num_val(&wb, 0, 0, 6), 5.0);
+    assert_eq!(num_val(&wb, 0, 1, 6), 10.0);
+    assert_eq!(num_val(&wb, 0, 2, 6), 15.0);
+}
+
+#[test]
+fn test_r11_p1_shift_whole_col_row_cf_formula_and_bounds() {
+    use anvilgrid_core::{ColorRgb, CondFormatKind, CondFormatRule};
+
+    // 1. Tam sütun / tam satır başvuruları + CF Formula + sınır taşması
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Sayfa1");
+    wb.add_sheet(Some("Sayfa2".into()));
+    wb.sheets[0].ensure_dimensions(10, 10);
+    wb.sheets[1].ensure_dimensions(10, 10);
+
+    wb.sheets[0]
+        .formulas
+        .insert((0, 0), "=VLOOKUP(E1,Sayfa2!A:C,2,0)".into());
+    wb.sheets[0].formulas.insert((1, 0), "=SUM(C:C)".into());
+    wb.sheets[0].formulas.insert((2, 0), "=SUM($B:$D)".into());
+    wb.sheets[0].formulas.insert((3, 0), "=SUM(2:5)".into());
+    wb.sheets[0].formulas.insert((4, 0), "=SUM(Sayfa2!$2:$4)".into());
+    wb.sheets[0].formulas.insert((5, 0), "=SUM(A2:A1048576)".into());
+    wb.sheets[0].formulas.insert((6, 0), "=$A$1048576".into());
+    wb.sheets[0].formulas.insert((7, 0), "=$XFD1".into());
+    wb.sheets[0].formulas.insert((8, 0), "=SUM(B1:XFD1)".into());
+    wb.sheets[0].formulas.insert((9, 0), "=SUM(XFD:XFD)".into());
+
+    wb.sheets[0].cond_formats.push(CondFormatRule {
+        r0: 1,
+        c0: 0,
+        r1: 99,
+        c1: 0,
+        kind: CondFormatKind::Formula("=$C2>$F$1".into()),
+        fill_color: Some(ColorRgb { r: 255, g: 200, b: 200 }),
+        text_color: Some(ColorRgb { r: 120, g: 0, b: 0 }),
+    });
+
+    // Sayfa2'de A sütunu önüne 1 sütun ekle -> Sayfa2!A:C => Sayfa2!B:D
+    rewrite_workbook_formulas_on_cols_inserted(&mut wb, 1, 0, 1);
+    assert_eq!(
+        wb.sheets[0].formulas.get(&(0, 0)).map(|s| s.as_str()),
+        Some("=VLOOKUP(E1,Sayfa2!B:D,2,0)")
+    );
+
+    // Sayfa1'de 1. satıra (index 0) 1 satır ekle:
+    // - 2:5 -> 3:6
+    // - A2:A1048576 -> A3:A1048576 (kırpılmış, A1048577 değil!)
+    // - $A$1048576 -> #REF!
+    // - CF Formula =$C2>$F$1 -> =$C3>$F$2
+    rewrite_workbook_formulas_on_rows_inserted(&mut wb, 0, 0, 1);
+    assert_eq!(wb.sheets[0].formulas.get(&(3, 0)).map(|s| s.as_str()), Some("=SUM(3:6)"));
+    assert_eq!(
+        wb.sheets[0].formulas.get(&(5, 0)).map(|s| s.as_str()),
+        Some("=SUM(A3:A1048576)")
+    );
+    assert_eq!(wb.sheets[0].formulas.get(&(6, 0)).map(|s| s.as_str()), Some("=#REF!"));
+    assert_eq!(
+        wb.sheets[0].cond_formats[0].kind,
+        CondFormatKind::Formula("=$C3>$F$2".into())
+    );
+
+    // Sayfa1'de A sütunu önüne 1 sütun ekle:
+    // - $XFD2 -> #REF! (XFE2 değil!)
+    // - B2:XFD2 -> C2:XFD2 (kırpılmış!)
+    // - XFD:XFD -> #REF!
+    // - CF Formula =$C3>$F$2 -> =$D3>$G$2
+    rewrite_workbook_formulas_on_cols_inserted(&mut wb, 0, 0, 1);
+    assert_eq!(wb.sheets[0].formulas.get(&(7, 0)).map(|s| s.as_str()), Some("=#REF!"));
+    assert_eq!(
+        wb.sheets[0].formulas.get(&(8, 0)).map(|s| s.as_str()),
+        Some("=SUM(C2:XFD2)")
+    );
+    assert_eq!(wb.sheets[0].formulas.get(&(9, 0)).map(|s| s.as_str()), Some("=SUM(#REF!)"));
+    assert_eq!(
+        wb.sheets[0].cond_formats[0].kind,
+        CondFormatKind::Formula("=$D3>$G$2".into())
+    );
+
+    // Sayfa1'de D sütununu (eski C, index 3) sil -> `D:D` (eski C:C) => #REF!, `$C:$E` => `$C:$D`, CF `=$D3>$G$2` => `=#REF!>$F$2`
+    rewrite_workbook_formulas_on_cols_deleted(&mut wb, 0, 3, 1);
+    assert_eq!(wb.sheets[0].formulas.get(&(1, 0)).map(|s| s.as_str()), Some("=SUM(#REF!)"));
+    assert_eq!(wb.sheets[0].formulas.get(&(2, 0)).map(|s| s.as_str()), Some("=SUM($C:$D)"));
+    assert_eq!(
+        wb.sheets[0].cond_formats[0].kind,
+        CondFormatKind::Formula("=#REF!>$F$2".into())
+    );
+
+    // Sayfa2'de 2..4. satırların (index 1, 2, 3) tamamını sil -> Sayfa2!$2:$4 => #REF!
+    rewrite_workbook_formulas_on_rows_deleted(&mut wb, 1, &[1, 2, 3]);
+    assert_eq!(wb.sheets[0].formulas.get(&(4, 0)).map(|s| s.as_str()), Some("=SUM(#REF!)"));
+
+    // Tek formül yardımcı fonksiyonu sınır + tam satır/sütun testi
+    assert_eq!(
+        rewrite_formula_on_rows_inserted("=SUM(A2:A1048576)+$A$1048576", 0, 1),
+        "=SUM(A3:A1048576)+#REF!"
+    );
+    assert_eq!(
+        rewrite_formula_on_cols_inserted("=SUM(B:XFD)+$XFD1", 0, 1),
+        "=SUM(C:XFD)+#REF!"
+    );
+    assert_eq!(rewrite_formula_on_cols_deleted("=SUM(C:C)", 2, 1), "=SUM(#REF!)");
+    assert_eq!(rewrite_formula_on_rows_deleted("=SUM(2:5)", &[1, 2]), "=SUM(2:3)");
+
+    // PreparedCfFormula hızlı değerlendirme doğrulaması (hem göreli hem mutlak kural)
+    let mut wb_cf = Workbook::new_empty();
+    wb_cf.sheets[0].ensure_dimensions(5, 4);
+    wb_cf.sheets[0].set_cell_raw(0, 2, CellValue::Int(50), &mut wb_cf.string_pool);
+    wb_cf.sheets[0].set_cell_raw(1, 2, CellValue::Int(150), &mut wb_cf.string_pool);
+    wb_cf.sheets[0].set_cell_raw(0, 3, CellValue::Int(100), &mut wb_cf.string_pool);
+
+    let prep_rel = PreparedCfFormula::new("=$C1>$D$1", 0, 0);
+    assert!(!prep_rel.eval_at(&wb_cf, 0, 0, 0));
+    assert!(prep_rel.eval_at(&wb_cf, 0, 1, 0));
+    let prep_abs = PreparedCfFormula::new("=$D$1=100", 0, 0);
+    assert!(prep_abs.eval_at(&wb_cf, 0, 0, 0));
+    assert!(prep_abs.eval_at(&wb_cf, 0, 3, 2));
+}
+
+#[test]
+fn test_w2_p0_safe_chrono_duration_date_and_text_overflow_guards() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("TarihGuvenlik");
+    wb.sheets[0].ensure_dimensions(15, 5);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Float(f64::NAN), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Float(f64::INFINITY), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(2, 0, CellValue::Float(f64::NEG_INFINITY), &mut wb.string_pool);
+
+    // P0 #196 #1: Aşırı tarih serileri ve i64::MIN taşmaları asla paniklememeli, #NUM! dönmelidir.
+    let overflow_cases = [
+        "=YEAR(1e12)",
+        "=MONTH(1e12)",
+        "=DAY(1e12)",
+        "=WEEKDAY(1e12)",
+        "=YEAR(-1e12)",
+        "=YEAR(A1)",
+        "=YEAR(A2)",
+        "=YEAR(A3)",
+        "=DATE(2024, 1, 1e12)",
+        "=DATE(2024, 1, -1e12)",
+        "=DATE(2024, -9223372036854775808, 1)",
+        "=DATE(2024, 1, -9223372036854775808)",
+        "=DATE(1e30, 1, 1)",
+        "=DATE(2024, A1, 1)",
+        "=DATE(2024, 1, A2)",
+        "=TEXT(1e12, \"dd.mm.yyyy\")",
+        "=TEXT(1e12, \"yyyy-mm-dd hh:mm\")",
+        "=TEXT(A1, \"dd.mm.yyyy\")",
+        "=TEXT(A2, \"#,##0\")",
+    ];
+    for (i, formula) in overflow_cases.iter().enumerate() {
+        let res = FormulaEngine::set_formula_cell(&mut wb, 0, i, 2, formula);
+        assert_eq!(
+            res,
+            CellValue::Error("#NUM!".to_string()),
+            "Formula `{formula}` should return #NUM!, got `{res:?}`"
+        );
+    }
+
+    // Geçerli tarih ve sayı biçimlendirmesi bozulmamış olmalı
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 0, 3, "=YEAR(DATE(2024, 13, 1))"),
+        CellValue::Int(2025)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 1, 3, "=TEXT(DATE(2024, 3, 15), \"dd.mm.yyyy\")"),
+        CellValue::Text("15.03.2024".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 2, 3, "=TEXT(1e12, \"#,##0\")"),
+        CellValue::Text("1,000,000,000,000".to_string())
+    );
+}
+
+#[test]
+fn test_w2_p1_cross_sheet_finite_ranges_xlookup_ifs_and_blank_counts() {
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Sheet1");
+    let s2 = wb.add_sheet(Some("Sheet2".to_string()));
+    assert_eq!(s2, 1);
+    wb.sheets[s2] = Sheet::new("Sheet2");
+
+    // Sheet1: 50 satır (A1:A50 anahtarlar, B1:B50 sayılar)
+    for r in 0..50 {
+        wb.sheets[0].set_cell_raw(
+            r,
+            0,
+            CellValue::Text(if r == 19 {
+                "key_at_row_20".to_string()
+            } else if r == 4 {
+                "key_at_row_5".to_string()
+            } else if r < 3 {
+                "x".to_string()
+            } else {
+                format!("k{r}")
+            }),
+            &mut wb.string_pool,
+        );
+        wb.sheets[0].set_cell_raw(r, 1, CellValue::Int((r as i64) + 1), &mut wb.string_pool);
+    }
+    wb.sheets[0].finalize_dimensions();
+    assert_eq!(wb.sheets[0].row_count, 50);
+
+    // Sheet2: yalnızca 10 satır (A1:A10 ölçüt, B1:B10 değer)
+    for r in 0..10 {
+        wb.sheets[1].set_cell_raw(
+            r,
+            0,
+            CellValue::Text(if r < 3 { "x" } else { "z" }.to_string()),
+            &mut wb.string_pool,
+        );
+        wb.sheets[1].set_cell_raw(
+            r,
+            1,
+            CellValue::Text(if r < 2 { "y" } else if r == 4 { "FOUND_ROW_5" } else { "other" }.to_string()),
+            &mut wb.string_pool,
+        );
+    }
+    wb.sheets[1].finalize_dimensions();
+    assert_eq!(wb.sheets[1].row_count, 10);
+
+    // 1. XLOOKUP: Sheet1 50 satır, Sheet2 10 satır -> satır 20 eşleşmesi #REF! değil Empty/0 dönmeli
+    let xl_empty = FormulaEngine::set_formula_cell(
+        &mut wb,
+        0,
+        0,
+        4,
+        "=XLOOKUP(\"key_at_row_20\", Sheet1!A1:A50, Sheet2!B1:B50)",
+    );
+    assert_eq!(xl_empty, CellValue::Int(0));
+
+    // XLOOKUP tam sütun (A:A -> B:B) satır 20 eşleşmesi de #REF! değil 0 dönmeli
+    let xl_whole = FormulaEngine::set_formula_cell(
+        &mut wb,
+        0,
+        1,
+        4,
+        "=XLOOKUP(\"key_at_row_20\", Sheet1!A:A, Sheet2!B:B)",
+    );
+    assert_eq!(xl_whole, CellValue::Int(0));
+
+    // XLOOKUP satır 5 eşleşmesi Sheet2!B5 değerini dönmeli
+    let xl_hit = FormulaEngine::set_formula_cell(
+        &mut wb,
+        0,
+        2,
+        4,
+        "=XLOOKUP(\"key_at_row_5\", Sheet1!A1:A50, Sheet2!B1:B50)",
+    );
+    assert_eq!(xl_hit, CellValue::Text("FOUND_ROW_5".to_string()));
+
+    // XLOOKUP çok sütunlu dönüş (Sheet2!B1:C50, C sütunu Sheet2 col_count dışında) -> Empty spill, #REF! değil
+    FormulaEngine::set_formula_cell(
+        &mut wb,
+        0,
+        3,
+        4,
+        "=XLOOKUP(\"key_at_row_20\", Sheet1!A1:A50, Sheet2!B1:C50)",
+    );
+    assert_eq!(wb.sheets[0].get_cell(3, 4, &wb.string_pool), CellValue::Empty);
+    assert_eq!(wb.sheets[0].get_cell(3, 5, &wb.string_pool), CellValue::Empty);
+
+    // XLOOKUP açıkça daha kısa dönüş aralığı (B1:B10) -> #REF!
+    let xl_short = FormulaEngine::set_formula_cell(
+        &mut wb,
+        0,
+        4,
+        4,
+        "=XLOOKUP(\"key_at_row_20\", Sheet1!A1:A50, Sheet2!B1:B10)",
+    );
+    assert_eq!(xl_short, CellValue::Error("#REF!".to_string()));
+
+    // 2. SUMIFS / COUNTIFS / AVERAGEIFS / MAXIFS / MINIFS sayfalar arası farklı row_count ile #VALUE! vermemeli
+    // Sheet2!A1:A3 = "x", Sheet1!B1:B3 = 1, 2, 3 -> toplam 6, ort 2, max 3, min 1
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 5, 4, "=SUMIFS(Sheet1!B1:B50, Sheet2!A1:A50, \"x\")"),
+        CellValue::Int(6)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 6, 4, "=AVERAGEIFS(Sheet1!B1:B50, Sheet2!A1:A50, \"x\")"),
+        CellValue::Int(2)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 7, 4, "=MAXIFS(Sheet1!B1:B50, Sheet2!A1:A50, \"x\")"),
+        CellValue::Int(3)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 8, 4, "=MINIFS(Sheet1!B1:B50, Sheet2!A1:A50, \"x\")"),
+        CellValue::Int(1)
+    );
+    // Sheet2!A11:A50 sayfa dışında (boş) -> "" ölçütüyle Sheet1!B11:B50 toplamı = (11..=50).sum() = 1220
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 9, 4, "=SUMIFS(Sheet1!B1:B50, Sheet2!A1:A50, \"\")"),
+        CellValue::Int(1220)
+    );
+    // Tam sütun sayfalar arası COUNTIFS: Sheet1!A1:A3="x" ve Sheet2!B1:B2="y" -> 2 satır eşleşir
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 10, 4, "=COUNTIFS(Sheet1!A:A, \"x\", Sheet2!B:B, \"y\")"),
+        CellValue::Int(2)
+    );
+    // Gerçek boyut uyuşmazlığı (50 vs 40) hâlâ #VALUE! döndürmeli
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 11, 4, "=SUMIFS(Sheet1!B1:B50, Sheet2!A1:A40, \"x\")"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+
+    // 3. COUNTIF(A1:A500, "") ve COUNTBLANK(A1:A500) 100 satırlık ve 1 dolu hücreli sayfada 499 döndürmeli
+    let s3 = wb.add_sheet(Some("BlankTest".to_string()));
+    wb.sheets[s3] = Sheet::new("BlankTest");
+    wb.sheets[s3].ensure_dimensions(100, 3);
+    wb.sheets[s3].set_cell_raw(0, 0, CellValue::Text("dolu".to_string()), &mut wb.string_pool);
+    assert_eq!(wb.sheets[s3].row_count, 100);
+    assert_eq!(wb.sheets[s3].col_count(), 3);
+
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 0, 1, "=COUNTIF(A1:A500, \"\")"),
+        CellValue::Int(499)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 1, 1, "=COUNTBLANK(A1:A500)"),
+        CellValue::Int(499)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 2, 1, "=COUNTIFS(A1:A500, \"\")"),
+        CellValue::Int(499)
+    );
+    // Tamamen sayfa row_count / col_count dışındaki sonlu aralıklar da eksiksiz sayılmalı
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 3, 1, "=COUNTIF(A200:A500, \"\")"),
+        CellValue::Int(301)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 4, 1, "=COUNTBLANK(A200:A500)"),
+        CellValue::Int(301)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 5, 1, "=COUNTIF(Z1:Z500, \"\")"),
+        CellValue::Int(500)
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, s3, 6, 1, "=COUNTBLANK(Z1:Z500)"),
+        CellValue::Int(500)
+    );
+}
+
+#[test]
+fn test_w2_p1_flat_binary_chain_depth_and_offset_mid_overflow_guards() {
+    use anvilgrid_formula::parse_formula;
+
+    // 1. Düz ikili işleç zincirleri (2000+ `+`, 3000+ `+`, `*`, `&`, `^`, `%`) yığın taşması yapmadan hata dönmeli
+    let chain_2000 = format!("=1{}", "+1".repeat(2000));
+    assert!(parse_formula(&chain_2000).is_err(), "2000-op + chain must be rejected");
+
+    let chain_3000 = format!("=1{}", "+1".repeat(3000));
+    assert!(parse_formula(&chain_3000).is_err(), "3000-op + chain must hit token cap");
+
+    let mul_200 = format!("=1{}", "*1".repeat(200));
+    assert!(parse_formula(&mul_200).is_err(), "200-op * chain must hit depth cap");
+
+    let concat_200 = format!("=\"a\"{}", "&\"a\"".repeat(200));
+    assert!(parse_formula(&concat_200).is_err(), "200-op & chain must hit depth cap");
+
+    let pct_200 = format!("=1{}", "%".repeat(200));
+    assert!(parse_formula(&pct_200).is_err(), "200 postfix % chain must hit depth cap");
+
+    // Normal derinlikteki formüller ve çok argümanlı SUM çalışmaya devam etmeli
+    let ok_chain = format!("=1{}", "+1".repeat(50));
+    assert!(parse_formula(&ok_chain).is_ok());
+
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Guvenlik");
+    wb.sheets[0].ensure_dimensions(10, 6);
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(42), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 0, CellValue::Int(99), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(0, 1, CellValue::Float(f64::NAN), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(f64::INFINITY), &mut wb.string_pool);
+
+    // FormulaEngine üzerinden de 2000-op zincir güvenle hata hücresi üretmeli (panik / stack overflow yok)
+    let res_chain = FormulaEngine::set_formula_cell(&mut wb, 0, 0, 3, &chain_2000);
+    assert!(matches!(res_chain, CellValue::Error(_)), "got {res_chain:?}");
+
+    let res_ok = FormulaEngine::set_formula_cell(&mut wb, 0, 1, 3, &ok_chain);
+    assert_eq!(res_ok, CellValue::Int(51));
+
+    // 2. OFFSET taşma, sınır dışı ve NaN korumaları (hem eval hem DAG bağımlılık çıkarımı)
+    let offset_ref_cases = [
+        "=OFFSET(A2, 1e30, 0)",
+        "=OFFSET(A2, -1e30, 0)",
+        "=OFFSET(A2, 0, 1e30)",
+        "=OFFSET(A2, 0, 20000)",
+        "=OFFSET(A2, 1048575, 0)",
+        "=OFFSET(A1, 0, 0, 1e30, 1)",
+        "=OFFSET(A1, 0, 0, 1, 16385)",
+    ];
+    for (i, formula) in offset_ref_cases.iter().enumerate() {
+        let res = FormulaEngine::set_formula_cell(&mut wb, 0, i, 4, formula);
+        assert_eq!(
+            res,
+            CellValue::Error("#REF!".to_string()),
+            "OFFSET `{formula}` should return #REF!, got `{res:?}`"
+        );
+    }
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 7, 4, "=OFFSET(A2, B1, 0)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 8, 4, "=OFFSET(A2, B2, 0)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    // Geçerli OFFSET hâlâ çalışmalı
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 9, 4, "=OFFSET(A1, 1, 0)"),
+        CellValue::Int(99)
+    );
+
+    // 3. MID / LEFT / RIGHT NaN ve Inf korumaları (0usize - 1 underflow panik olmamalı!)
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 0, 5, "=MID(\"a\", B1, 1)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 1, 5, "=MID(\"a\", 1, B1)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 2, 5, "=MID(\"a\", B2, 1)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 3, 5, "=MID(\"a\", 1, B2)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 4, 5, "=MID(\"abc\", 1e30, 1)"),
+        CellValue::Text(String::new())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 5, 5, "=LEFT(\"abc\", B1)"),
+        CellValue::Error("#VALUE!".to_string())
+    );
+    assert_eq!(
+        FormulaEngine::set_formula_cell(&mut wb, 0, 6, 5, "=MID(\"Merhaba\", 4, 4)"),
+        CellValue::Text("haba".to_string())
+    );
 }

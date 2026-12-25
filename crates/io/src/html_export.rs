@@ -14,6 +14,11 @@ use anvilgrid_core::{BorderLine, ColumnData, CondFormatCache, HAlign, Sheet, Wor
 
 use crate::IoError;
 
+/// Büyük çalışma kitaplarında UI donmasını ve bellek taşmasını önlemek için baskı/HTML/PDF sayfa üst sınırı.
+pub const MAX_PRINT_PAGES: usize = 500;
+/// Baskı/HTML/PDF dışa aktarımında işlenecek maksimum satır sayısı.
+pub const MAX_EXPORT_ROWS: usize = 50_000;
+
 /// Excel Yazdırma kapsamı (`Etkin Sayfa` / `Tüm Çalışma Kitabı` / `Seçim` / `Seçili Çalışma Sayfaları`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExcelPrintScope {
@@ -225,22 +230,9 @@ pub fn compute_sheet_used_bounds(sheet: &Sheet) -> Option<(usize, usize, usize, 
             }
         }
         if let Some(st_col) = sheet.styles.get(c) {
-            if !st_col.is_empty() {
-                let mut first_styled = None;
-                for r in 0..sheet.row_count {
-                    if st_col.get(r) != 0 {
-                        first_styled = Some(r);
-                        break;
-                    }
-                }
-                if let Some(sr0) = first_styled {
-                    let mut sr1 = sr0;
-                    for r in (sr0..sheet.row_count).rev() {
-                        if st_col.get(r) != 0 {
-                            sr1 = r;
-                            break;
-                        }
-                    }
+            if let Some((sr0, sr1)) = st_col.row_bounds() {
+                if sr0 < sheet.row_count {
+                    let sr1 = sr1.min(sheet.row_count.saturating_sub(1));
                     found = true;
                     min_r = min_r.min(sr0);
                     max_r = max_r.max(sr1);
@@ -333,11 +325,22 @@ pub fn compute_sheet_page_capacity(
 
 /// Çalışma kitabı ve yazdırma ayarlarına göre tüm baskı sayfalarını kesin olarak planlar.
 /// Hem `draw_excel_live_print_preview` hem de `export_excel_print_html` bu planı kullanır.
+/// 1M satırlık sayfalarda UI donmasını önlemek için `MAX_EXPORT_ROWS` ve `MAX_PRINT_PAGES` üst sınırlarını uygular.
 pub fn build_excel_print_pages(
     wb: &Workbook,
     active_sheet_idx: usize,
     opts: &ExcelPrintOptions,
 ) -> Vec<ExcelPrintPagePlan> {
+    build_excel_print_pages_with_limit(wb, active_sheet_idx, opts).0
+}
+
+/// Baskı sayfalarını güvenli üst sınırlarla (`MAX_PRINT_PAGES`, `MAX_EXPORT_ROWS`) planlar ve
+/// kırpılma olup olmadığını (`truncated: bool`) döndürür.
+pub fn build_excel_print_pages_with_limit(
+    wb: &Workbook,
+    active_sheet_idx: usize,
+    opts: &ExcelPrintOptions,
+) -> (Vec<ExcelPrintPagePlan>, bool) {
     let target_sheets: Vec<usize> = match &opts.scope {
         ExcelPrintScope::EntireWorkbook => (0..wb.sheets.len()).collect(),
         ExcelPrintScope::SelectedSheets(list) => {
@@ -362,8 +365,14 @@ pub fn build_excel_print_pages(
     let multi_sheet = target_sheets.len() > 1;
     let mut all_pages: Vec<ExcelPrintPagePlan> = Vec::new();
     let mut global_page = 1usize;
+    let mut total_planned_rows = 0usize;
+    let mut truncated = false;
 
     for &s_idx in &target_sheets {
+        if all_pages.len() >= MAX_PRINT_PAGES || total_planned_rows >= MAX_EXPORT_ROWS {
+            truncated = true;
+            break;
+        }
         let sheet = &wb.sheets[s_idx];
         let ps = &sheet.page_setup;
         let col_count = sheet.col_count().max(1);
@@ -421,10 +430,15 @@ pub fn build_excel_print_pages(
             continue;
         }
 
+        let remaining_row_budget = MAX_EXPORT_ROWS.saturating_sub(total_planned_rows);
         let mut sheet_phys_rows: Vec<usize> = Vec::new();
         if let Some(exp) = explicit_rows {
             for pr in exp {
                 if pr < sheet.row_count && (!opts.visible_only || !sheet.is_row_hidden(pr)) {
+                    if sheet_phys_rows.len() >= remaining_row_budget {
+                        truncated = true;
+                        break;
+                    }
                     sheet_phys_rows.push(pr);
                 }
             }
@@ -443,12 +457,26 @@ pub fn build_excel_print_pages(
                 } else {
                     vr
                 };
-                if pr < pa_r0 || pr > pa_r1 || (opts.visible_only && sheet.is_row_hidden(pr)) {
+                if pr < pa_r0 {
                     continue;
+                }
+                if pr > pa_r1 {
+                    if !opts.visible_only || !sheet.filter.has_active_rules() {
+                        break;
+                    }
+                    continue;
+                }
+                if opts.visible_only && sheet.is_row_hidden(pr) {
+                    continue;
+                }
+                if sheet_phys_rows.len() >= remaining_row_budget {
+                    truncated = true;
+                    break;
                 }
                 sheet_phys_rows.push(pr);
             }
         }
+        total_planned_rows += sheet_phys_rows.len();
 
         if sheet_phys_rows.is_empty() {
             all_pages.push(ExcelPrintPagePlan {
@@ -558,23 +586,31 @@ pub fn build_excel_print_pages(
             }
         };
 
-        let total_in_sheet = (chunks.len() * col_chunks.len()).max(1);
+        let sheet_start_idx = all_pages.len();
         let mut sheet_page_i = 0usize;
-        for col_slice in &col_chunks {
+        'sheet_pages: for col_slice in &col_chunks {
             for (rows, rep_hdr) in &chunks {
+                if all_pages.len() >= MAX_PRINT_PAGES {
+                    truncated = true;
+                    break 'sheet_pages;
+                }
                 sheet_page_i += 1;
                 all_pages.push(ExcelPrintPagePlan {
                     global_page_num: global_page,
                     sheet_idx: s_idx,
                     sheet_name: sheet.name.clone(),
                     page_in_sheet: sheet_page_i,
-                    total_in_sheet,
+                    total_in_sheet: 0,
                     vis_cols: col_slice.clone(),
                     phys_rows: rows.clone(),
                     has_repeated_header: *rep_hdr,
                 });
                 global_page += 1;
             }
+        }
+        let actual_in_sheet = sheet_page_i.max(1);
+        for pg in &mut all_pages[sheet_start_idx..] {
+            pg.total_in_sheet = actual_in_sheet;
         }
     }
 
@@ -591,7 +627,7 @@ pub fn build_excel_print_pages(
             has_repeated_header: false,
         });
     }
-    all_pages
+    (all_pages, truncated)
 }
 
 pub fn export_sheet_html(
@@ -645,7 +681,7 @@ fn export_excel_print_html_to_file(
     path: &Path,
     opts: &ExcelPrintOptions,
 ) -> Result<usize, IoError> {
-    let all_pages = build_excel_print_pages(wb, sheet_idx, opts);
+    let (all_pages, truncated) = build_excel_print_pages_with_limit(wb, sheet_idx, opts);
     let total_plan_pages = all_pages.len();
     let selected_set: Option<BTreeSet<usize>> = opts
         .selected_pages
@@ -839,6 +875,13 @@ fn export_excel_print_html_to_file(
   <button class="btn" onclick="window.print()">Yazdır / PDF Olarak Kaydet</button>
 </div>"#
     )?;
+    if truncated {
+        writeln!(
+            w,
+            "<div class=\"truncation-note\" style=\"margin-bottom:10px;padding:8px 12px;background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;font-size:12px;color:#92400e;\">Not: Büyük çalışma kitabı güvenlik sınırı nedeniyle en fazla {} sayfa / {} satır ile sınırlandırıldı.</div>",
+            MAX_PRINT_PAGES, MAX_EXPORT_ROWS
+        )?;
+    }
 
     let mut total_rows_written = 0usize;
     let mut cell_buf = String::with_capacity(64);

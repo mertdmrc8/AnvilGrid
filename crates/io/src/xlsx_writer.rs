@@ -308,9 +308,16 @@ fn write_xlsx_internal(
         let mut used_ids: Vec<u32> = Vec::new();
         for &s_idx in &sheet_indices {
             let sh = &wb.sheets[s_idx];
-            let vis_cols: Vec<usize> = (0..sh.col_count())
-                .filter(|c| !sh.hidden_cols.contains(c))
+            // Yalnızca metin barındırabilecek görünür ve boş olmayan sütunları tara (XFD1048576'da 17B döngüyü önle!)
+            let active_text_cols: Vec<usize> = (0..sh.col_count())
+                .filter(|&c| {
+                    !sh.hidden_cols.contains(&c)
+                        && !matches!(sh.columns[c], ColumnData::Empty { .. })
+                })
                 .collect();
+            if active_text_cols.is_empty() {
+                continue;
+            }
             let row_iter_len = if sh.filter.has_active_rules() {
                 sh.filter.visible_rows.len()
             } else {
@@ -325,7 +332,7 @@ fn write_xlsx_internal(
                 if sh.hidden_rows.contains(&(phys_row as u32)) {
                     continue;
                 }
-                for &c in &vis_cols {
+                for &c in &active_text_cols {
                     if let Some(tid) = sh.columns[c].get_text_id(phys_row) {
                         if !remap.contains_key(&tid) {
                             let new_id = used_ids.len() as u32;
@@ -365,6 +372,8 @@ fn write_xlsx_internal(
     }
 
     // 7. xl/worksheets/sheet{i}.xml (+ _rels, grafikler, görseller ve Excel tabloları)
+    let mut emitted_table_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for (pos, &s_idx) in sheet_indices.iter().enumerate() {
         let plan = &plans[pos];
         let sh = &wb.sheets[s_idx];
@@ -432,7 +441,15 @@ fn write_xlsx_internal(
             let tbl = &sh.tables[ti];
             let tbl_path = format!("xl/tables/table{t_id}.xml");
             zip.start_file(&tbl_path, opts)?;
-            write_table_xml(&mut zip, t_id, tbl, sh, &wb.string_pool, &wb.style_table)?;
+            write_table_xml(
+                &mut zip,
+                t_id,
+                tbl,
+                sh,
+                &wb.string_pool,
+                &wb.style_table,
+                &mut emitted_table_names,
+            )?;
         }
 
         // Gerçek Excel Grafikleri & Gömülü Görseller (xl/drawings/drawing{d}.xml + xl/charts/ + xl/media/)
@@ -876,6 +893,27 @@ fn write_sheet_xml<W: Write>(
         .iter()
         .map(|&c| sheet.styles.get(c).map(|s| !s.is_empty()).unwrap_or(false))
         .collect();
+    let mut col_has_formulas: Vec<bool> = vec![false; col_count];
+    if has_formulas {
+        for &(_r, c) in sheet.formulas.keys() {
+            let cu = c as usize;
+            if cu < col_count {
+                col_has_formulas[cu] = true;
+            }
+        }
+    }
+    // Seyrek optimizasyon: yalnızca veri, stil veya formül içeren sütunları tara!
+    // XFD1048576 gibi uzak tek hücrede 17 milyar yerine ~1M kontrol (<5 ms).
+    let active_cols: Vec<(usize, usize)> = vis_cols
+        .iter()
+        .enumerate()
+        .filter(|&(out_ci, &c)| {
+            !matches!(sheet.columns[c], ColumnData::Empty { .. })
+                || col_has_styles[out_ci]
+                || col_has_formulas[c]
+        })
+        .map(|(out_ci, &c)| (out_ci, c))
+        .collect();
     let col_bytes: Vec<&[u8]> = col_letters.iter().map(|s| s.as_bytes()).collect();
 
     #[inline]
@@ -926,9 +964,9 @@ fn write_sheet_xml<W: Write>(
         };
         let out_row_1based = out_idx + 1;
 
-        // Tamamen boş satırları hızlıca atla
+        // Tamamen boş satırları hızlıca atla (yalnızca `active_cols` taranır!)
         let mut has_any = false;
-        for (out_ci, &c) in vis_cols.iter().enumerate() {
+        for &(out_ci, c) in &active_cols {
             if !sheet.columns[c].is_cell_empty(phys_row)
                 || (col_has_styles[out_ci] && sheet.get_style_id(phys_row, c) != 0)
                 || (has_formulas && sheet.formulas.contains_key(&(phys_row as u32, c as u32)))
@@ -974,7 +1012,7 @@ fn write_sheet_xml<W: Write>(
         }
         xml_buf.push(b'>');
 
-        for (out_ci, &c) in vis_cols.iter().enumerate() {
+        for &(out_ci, c) in &active_cols {
             let col = &sheet.columns[c];
             let sid = if col_has_styles[out_ci] {
                 sheet.get_style_id(phys_row, c)
@@ -1478,6 +1516,7 @@ fn write_table_xml<W: Write>(
     sheet: &Sheet,
     pool: &anvilgrid_core::StringPool,
     style_table: &anvilgrid_core::StyleTable,
+    emitted_table_names: &mut std::collections::HashSet<String>,
 ) -> Result<(), IoError> {
     let ref_str = format!(
         "{}{}:{}{}",
@@ -1491,11 +1530,17 @@ fn write_table_xml<W: Write>(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
-    let final_name = if safe_name.is_empty() || safe_name.chars().next().unwrap().is_ascii_digit() {
+    let base_name = if safe_name.is_empty() || safe_name.chars().next().unwrap().is_ascii_digit() {
         format!("Table{table_id}")
     } else {
         safe_name
     };
+    let mut final_name = base_name.clone();
+    let mut dup_idx = 2usize;
+    while !emitted_table_names.insert(final_name.to_ascii_lowercase()) {
+        final_name = format!("{base_name}_{dup_idx}");
+        dup_idx += 1;
+    }
     let col_cnt = tbl.c1.saturating_sub(tbl.c0) + 1;
     write!(
         w,

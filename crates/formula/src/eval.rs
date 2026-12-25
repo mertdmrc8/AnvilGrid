@@ -3,7 +3,10 @@
 //! sayfalar arası başvurular, filtre uyumlu `SUBTOTAL` (101-111) ve Excel hata yayılımı.
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
-use anvilgrid_core::{CellValue, Workbook};
+use anvilgrid_core::column::CompactValue;
+use anvilgrid_core::{
+    CellValue, ColumnData, StringPool, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
+};
 
 use crate::parser::{BinaryOp, CellRef, Expr, RangeRef, UnaryOp};
 
@@ -278,6 +281,495 @@ fn is_row_visible(wb: &Workbook, s_idx: usize, phys_row: usize, skip_manual_hidd
 std::thread_local! {
     static ACTIVE_DEFINED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static ACTIVE_REF_EVAL_CELLS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOOKUP_INDEX_CACHE: std::cell::RefCell<LookupIndexCache> = std::cell::RefCell::new(LookupIndexCache::default());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LookupIndexKey {
+    wb_id: u64,
+    sheet_idx: usize,
+    col: usize,
+    r0: usize,
+    r1: usize,
+}
+
+struct ColLookupIndex {
+    data_revision: u64,
+    /// Tam sayı anahtarları (`!has_non_int_floats` durumunda O(1) arama).
+    ints: ahash::AHashMap<i64, (usize, usize)>,
+    /// Ondalıklı sayı varsa `|x - y| < 1e-12` toleranslı O(log N) ilk/son eşleşme araması için sıralı liste.
+    sorted_nums: Vec<(f64, usize)>,
+    /// Türkçe küçük harfe indirgenmiş metin anahtarları -> `(ilk_satır, son_satır)`.
+    texts: ahash::AHashMap<String, (usize, usize)>,
+    bool_true: Option<(usize, usize)>,
+    bool_false: Option<(usize, usize)>,
+}
+
+impl ColLookupIndex {
+    fn build(
+        col_data: &ColumnData,
+        pool: &StringPool,
+        r0: usize,
+        r1: usize,
+        data_revision: u64,
+    ) -> Self {
+        let mut idx = Self {
+            data_revision,
+            ints: ahash::AHashMap::new(),
+            sorted_nums: Vec::new(),
+            texts: ahash::AHashMap::new(),
+            bool_true: None,
+            bool_false: None,
+        };
+        if r0 > r1 {
+            return idx;
+        }
+        let end = r1.min(col_data.len().saturating_sub(1));
+        if r0 > end {
+            return idx;
+        }
+        match col_data {
+            ColumnData::Empty { .. } => {}
+            ColumnData::Int { values, valid } => {
+                for r in r0..=end {
+                    if valid.get(r) {
+                        idx.ints
+                            .entry(values[r])
+                            .and_modify(|e| e.1 = r)
+                            .or_insert((r, r));
+                    }
+                }
+            }
+            ColumnData::Bool { values, valid } => {
+                for r in r0..=end {
+                    if valid.get(r) {
+                        let slot = if values.get(r) {
+                            &mut idx.bool_true
+                        } else {
+                            &mut idx.bool_false
+                        };
+                        match slot {
+                            Some((_, last)) => *last = r,
+                            None => *slot = Some((r, r)),
+                        }
+                    }
+                }
+            }
+            ColumnData::Text { ids, valid } => {
+                let mut id_spans: ahash::AHashMap<u32, (usize, usize)> = ahash::AHashMap::new();
+                for r in r0..=end {
+                    if valid.get(r) {
+                        id_spans
+                            .entry(ids[r])
+                            .and_modify(|e| e.1 = r)
+                            .or_insert((r, r));
+                    }
+                }
+                idx.texts.reserve(id_spans.len());
+                for (id, (first_r, last_r)) in id_spans {
+                    let low = lower_tr_str(pool.get(id));
+                    idx.texts
+                        .entry(low)
+                        .and_modify(|e| {
+                            if first_r < e.0 {
+                                e.0 = first_r;
+                            }
+                            if last_r > e.1 {
+                                e.1 = last_r;
+                            }
+                        })
+                        .or_insert((first_r, last_r));
+                }
+            }
+            ColumnData::Float { values, valid } | ColumnData::Date { values, valid } => {
+                let mut has_non_int = false;
+                for r in r0..=end {
+                    if valid.get(r) {
+                        let v = values[r];
+                        if !v.is_finite() || v.fract() != 0.0 || v.abs() >= 1e15 {
+                            has_non_int = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_non_int {
+                    for r in r0..=end {
+                        if valid.get(r) {
+                            let iv = values[r] as i64;
+                            idx.ints
+                                .entry(iv)
+                                .and_modify(|e| e.1 = r)
+                                .or_insert((r, r));
+                        }
+                    }
+                } else {
+                    for r in r0..=end {
+                        if valid.get(r) {
+                            let v = values[r];
+                            if v.is_finite() {
+                                idx.sorted_nums.push((if v == 0.0 { 0.0 } else { v }, r));
+                            }
+                        }
+                    }
+                    idx.sorted_nums
+                        .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            }
+            ColumnData::Mixed { values } => {
+                let mut has_non_int = false;
+                let mut id_spans: ahash::AHashMap<u32, (usize, usize)> = ahash::AHashMap::new();
+                for r in r0..=end {
+                    match values[r] {
+                        CompactValue::Float(v) | CompactValue::Date(v) => {
+                            if !v.is_finite() || v.fract() != 0.0 || v.abs() >= 1e15 {
+                                has_non_int = true;
+                            }
+                        }
+                        CompactValue::Text(id) => {
+                            id_spans
+                                .entry(id)
+                                .and_modify(|e| e.1 = r)
+                                .or_insert((r, r));
+                        }
+                        CompactValue::Bool(b) => {
+                            let slot = if b {
+                                &mut idx.bool_true
+                            } else {
+                                &mut idx.bool_false
+                            };
+                            match slot {
+                                Some((_, last)) => *last = r,
+                                None => *slot = Some((r, r)),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !id_spans.is_empty() {
+                    idx.texts.reserve(id_spans.len());
+                    for (id, (first_r, last_r)) in id_spans {
+                        let low = lower_tr_str(pool.get(id));
+                        idx.texts
+                            .entry(low)
+                            .and_modify(|e| {
+                                if first_r < e.0 {
+                                    e.0 = first_r;
+                                }
+                                if last_r > e.1 {
+                                    e.1 = last_r;
+                                }
+                            })
+                            .or_insert((first_r, last_r));
+                    }
+                }
+                if !has_non_int {
+                    for r in r0..=end {
+                        let iv_opt = match values[r] {
+                            CompactValue::Int(i) => Some(i),
+                            CompactValue::Float(v) | CompactValue::Date(v) => Some(v as i64),
+                            _ => None,
+                        };
+                        if let Some(iv) = iv_opt {
+                            idx.ints
+                                .entry(iv)
+                                .and_modify(|e| e.1 = r)
+                                .or_insert((r, r));
+                        }
+                    }
+                } else {
+                    for r in r0..=end {
+                        let v_opt = match values[r] {
+                            CompactValue::Int(i) => Some(i as f64),
+                            CompactValue::Float(v) | CompactValue::Date(v) if v.is_finite() => {
+                                Some(if v == 0.0 { 0.0 } else { v })
+                            }
+                            _ => None,
+                        };
+                        if let Some(v) = v_opt {
+                            idx.sorted_nums.push((v, r));
+                        }
+                    }
+                    idx.sorted_nums
+                        .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            }
+        }
+        idx
+    }
+
+    fn lookup(&self, needle: &Val, last_match: bool) -> Option<usize> {
+        match needle.scalar_top_left() {
+            Val::Num(n) => {
+                if !n.is_finite() {
+                    return None;
+                }
+                let n = if *n == 0.0 { 0.0 } else { *n };
+                if !self.sorted_nums.is_empty() {
+                    let lo = n - 1e-12;
+                    let hi = n + 1e-12;
+                    let start = self.sorted_nums.partition_point(|&(v, _)| v < lo);
+                    let mut best: Option<usize> = None;
+                    for &(v, row) in &self.sorted_nums[start..] {
+                        if v >= hi {
+                            break;
+                        }
+                        if (v - n).abs() < 1e-12 {
+                            best = Some(match best {
+                                None => row,
+                                Some(cur) => {
+                                    if last_match {
+                                        cur.max(row)
+                                    } else {
+                                        cur.min(row)
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    best
+                } else if !self.ints.is_empty() {
+                    let rounded = n.round();
+                    if (n - rounded).abs() < 1e-12 && rounded.abs() < 1e15 {
+                        self.ints
+                            .get(&(rounded as i64))
+                            .map(|&(first, last)| if last_match { last } else { first })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Val::Text(s) => {
+                if self.texts.is_empty() {
+                    return None;
+                }
+                let low = lower_tr_str(s);
+                self.texts
+                    .get(&low)
+                    .map(|&(first, last)| if last_match { last } else { first })
+            }
+            Val::Bool(b) => {
+                let slot = if *b { self.bool_true } else { self.bool_false };
+                slot.map(|(first, last)| if last_match { last } else { first })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LookupIndexCache {
+    session_depth: usize,
+    entries: ahash::AHashMap<LookupIndexKey, ColLookupIndex>,
+    seen_ranges: ahash::AHashSet<LookupIndexKey>,
+}
+
+pub(crate) struct LookupSessionGuard;
+
+impl Drop for LookupSessionGuard {
+    fn drop(&mut self) {
+        LOOKUP_INDEX_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.session_depth = cache.session_depth.saturating_sub(1);
+            if cache.session_depth == 0 {
+                cache.entries.clear();
+                cache.seen_ranges.clear();
+            }
+        });
+    }
+}
+
+/// Yeniden hesaplama oturumu için tembel sütun arama hash önbelleğini başlatır;
+/// oturum bittiğinde (Drop) tüm geçici indeks RAM'ini serbest bırakır.
+pub(crate) fn begin_lookup_session() -> LookupSessionGuard {
+    LOOKUP_INDEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.session_depth == 0 {
+            cache.entries.clear();
+            cache.seen_ranges.clear();
+        }
+        cache.session_depth += 1;
+    });
+    LookupSessionGuard
+}
+
+/// Hesaplama oturumu içinde bir hücreye yazıldığında yalnızca o sütunun indeksini geçersiz kılar.
+#[inline]
+pub(crate) fn invalidate_lookup_column(wb_id: u64, sheet_idx: usize, col: usize) {
+    LOOKUP_INDEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.entries.is_empty() && cache.seen_ranges.is_empty() {
+            return;
+        }
+        cache
+            .entries
+            .retain(|k, _| !(k.wb_id == wb_id && k.sheet_idx == sheet_idx && k.col == col));
+        cache
+            .seen_ranges
+            .retain(|k| !(k.wb_id == wb_id && k.sheet_idx == sheet_idx && k.col == col));
+    });
+}
+
+/// Tüm arama indeks önbelleğini temizler.
+pub(crate) fn clear_lookup_cache() {
+    LOOKUP_INDEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.entries.clear();
+        cache.seen_ranges.clear();
+    });
+}
+
+#[inline]
+fn lower_tr_char_iter(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(|c| match c {
+        'İ' => 'i'.to_lowercase(),
+        'I' => 'ı'.to_lowercase(),
+        other => other.to_lowercase(),
+    })
+}
+
+#[inline]
+fn eq_lower_tr_against_lowered(raw: &str, already_lowered: &str) -> bool {
+    lower_tr_char_iter(raw).eq(already_lowered.chars())
+}
+
+#[inline]
+fn cmp_lower_tr_against_lowered(raw: &str, already_lowered: &str) -> std::cmp::Ordering {
+    lower_tr_char_iter(raw).cmp(already_lowered.chars())
+}
+
+#[inline]
+fn compact_equals_needle(
+    cv: CompactValue,
+    needle: &Val,
+    needle_text_lower: Option<&str>,
+    pool: &StringPool,
+) -> bool {
+    match (cv, needle) {
+        (CompactValue::Int(i), Val::Num(n)) => ((i as f64) - n).abs() < 1e-12,
+        (CompactValue::Float(f) | CompactValue::Date(f), Val::Num(n)) => (f - n).abs() < 1e-12,
+        (CompactValue::Bool(b), Val::Bool(nb)) => b == *nb,
+        (CompactValue::Text(id), Val::Text(_)) => {
+            if let Some(low) = needle_text_lower {
+                eq_lower_tr_against_lowered(pool.get(id), low)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn linear_exact_lookup_in_column(
+    col_data: &ColumnData,
+    pool: &StringPool,
+    r0: usize,
+    r1: usize,
+    needle: &Val,
+    last_match: bool,
+) -> Option<usize> {
+    let end = r1.min(col_data.len().saturating_sub(1));
+    if r0 > end {
+        return None;
+    }
+    match (col_data, needle) {
+        (ColumnData::Empty { .. }, _) => return None,
+        (ColumnData::Int { .. } | ColumnData::Float { .. } | ColumnData::Date { .. }, Val::Text(_) | Val::Bool(_)) => return None,
+        (ColumnData::Text { .. }, Val::Num(_) | Val::Bool(_)) => return None,
+        (ColumnData::Bool { .. }, Val::Num(_) | Val::Text(_)) => return None,
+        _ => {}
+    }
+    let needle_low = match needle {
+        Val::Text(s) => Some(lower_tr_str(s)),
+        _ => None,
+    };
+    let nl = needle_low.as_deref();
+    if last_match {
+        for r in (r0..=end).rev() {
+            if compact_equals_needle(col_data.get_compact(r), needle, nl, pool) {
+                return Some(r);
+            }
+        }
+    } else {
+        for r in r0..=end {
+            if compact_equals_needle(col_data.get_compact(r), needle, nl, pool) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+/// Tek bir sütundaki `[r0..=r1]` aralığında tam eşleşmeli (`VLOOKUP(..., FALSE)`, `MATCH(..., 0)`,
+/// `XLOOKUP(..., match_mode=0)`) aramayı tembel hash indeksiyle O(1) sürede gerçekleştirir.
+fn lookup_exact_in_column(
+    wb: &Workbook,
+    sheet_idx: usize,
+    col: usize,
+    r0: usize,
+    r1: usize,
+    needle: &Val,
+    last_match: bool,
+) -> Option<usize> {
+    let sheet = wb.sheets.get(sheet_idx)?;
+    let col_data = sheet.columns.get(col)?;
+    if matches!(col_data, ColumnData::Empty { .. }) || col_data.len() == 0 || r0 > r1 {
+        return None;
+    }
+    let needle = needle.scalar_top_left();
+    if matches!(needle, Val::Empty | Val::Error(_)) {
+        return None;
+    }
+    let end = r1.min(col_data.len().saturating_sub(1));
+    if r0 > end {
+        return None;
+    }
+    let span = end - r0 + 1;
+    if span < 16 {
+        return linear_exact_lookup_in_column(col_data, &wb.string_pool, r0, end, needle, last_match);
+    }
+
+    let key = LookupIndexKey {
+        wb_id: wb.id,
+        sheet_idx,
+        col,
+        r0,
+        r1: end,
+    };
+
+    LOOKUP_INDEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let in_session = cache.session_depth > 0;
+        let hit_valid = cache
+            .entries
+            .get(&key)
+            .map(|e| in_session || e.data_revision == sheet.data_revision)
+            .unwrap_or(false);
+        if hit_valid {
+            return cache.entries.get(&key).and_then(|e| e.lookup(needle, last_match));
+        }
+        if cache.entries.contains_key(&key) {
+            cache.entries.remove(&key);
+        }
+
+        if cache.seen_ranges.contains(&key) {
+            if cache.entries.len() >= 64 {
+                cache.entries.clear();
+            }
+            let built = ColLookupIndex::build(col_data, &wb.string_pool, r0, end, sheet.data_revision);
+            let res = built.lookup(needle, last_match);
+            cache.entries.insert(key, built);
+            return res;
+        }
+
+        if cache.seen_ranges.len() >= 256 {
+            cache.seen_ranges.clear();
+        }
+        cache.seen_ranges.insert(key);
+        drop(cache);
+        linear_exact_lookup_in_column(col_data, &wb.string_pool, r0, end, needle, last_match)
+    })
 }
 
 fn lower_tr_str(s: &str) -> String {
@@ -738,6 +1230,326 @@ fn stream_numbers_ex(
     Ok(())
 }
 
+/// Sıfır bellek tahsisli (streaming) sayım: `COUNT` (mode=0), `COUNTA` (mode=1), `COUNTBLANK` (mode=2)
+/// ve `SUBTOTAL(2|3|102|103)` için `ColumnData::Empty` sütunlarını O(1) sürede atlayarak çalışır.
+fn stream_count_ex(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    mode: u8,
+    skip_filtered: bool,
+    skip_manual_hidden: bool,
+    skip_subtotals: bool,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    let pool = &ctx.wb.string_pool;
+    for arg in args {
+        match arg {
+            Expr::Range(rr) => {
+                let sheets = resolve_sheet_indices(rr, ctx)?;
+                for s_idx in sheets {
+                    let sheet = &ctx.wb.sheets[s_idx];
+                    if mode == 2 {
+                        // COUNTBLANK: sonlu aralıkları (`A1:A500`) sayfanın `row_count`/`col_count()`
+                        // değerine kırpma; sayfa dışı hücreler boştur ve sayılmalıdır!
+                        // Yalnızca tam sütun (`r1 == usize::MAX`) / tam satır (`c1 == usize::MAX`)
+                        // başvurularını sayfa boyutuna kırp.
+                        let r0 = rr.r0;
+                        let r1 = if rr.r1 == usize::MAX {
+                            if sheet.row_count == 0 {
+                                continue;
+                            }
+                            sheet.row_count - 1
+                        } else {
+                            rr.r1
+                        };
+                        let c0 = rr.c0;
+                        let c1 = if rr.c1 == usize::MAX {
+                            if sheet.col_count() == 0 {
+                                continue;
+                            }
+                            sheet.col_count() - 1
+                        } else {
+                            rr.c1
+                        };
+                        if r0 > r1 || c0 > c1 {
+                            continue;
+                        }
+                        let span_rows = r1 - r0 + 1;
+                        for c in c0..=c1 {
+                            if c >= sheet.columns.len() {
+                                total = total.saturating_add(span_rows);
+                                continue;
+                            }
+                            let col_data = &sheet.columns[c];
+                            match col_data {
+                                ColumnData::Empty { .. } => {
+                                    total = total.saturating_add(span_rows);
+                                }
+                                ColumnData::Int { valid, .. }
+                                | ColumnData::Float { valid, .. }
+                                | ColumnData::Date { valid, .. }
+                                | ColumnData::Bool { valid, .. } => {
+                                    let mut non_empty = 0usize;
+                                    if r0 < valid.len() {
+                                        let end = r1.min(valid.len() - 1);
+                                        for r in r0..=end {
+                                            if valid.get(r) {
+                                                non_empty += 1;
+                                            }
+                                        }
+                                    }
+                                    total = total.saturating_add(span_rows - non_empty);
+                                }
+                                ColumnData::Text { ids, valid } => {
+                                    let mut non_blank = 0usize;
+                                    if r0 < valid.len() {
+                                        let end = r1.min(valid.len() - 1);
+                                        for r in r0..=end {
+                                            if valid.get(r) && !pool.get(ids[r]).is_empty() {
+                                                non_blank += 1;
+                                            }
+                                        }
+                                    }
+                                    total = total.saturating_add(span_rows - non_blank);
+                                }
+                                ColumnData::Mixed { values } => {
+                                    let mut non_blank = 0usize;
+                                    if r0 < values.len() {
+                                        let end = r1.min(values.len() - 1);
+                                        for r in r0..=end {
+                                            match values[r] {
+                                                CompactValue::Empty => {}
+                                                CompactValue::Text(id)
+                                                    if pool.get(id).is_empty() => {}
+                                                _ => non_blank += 1,
+                                            }
+                                        }
+                                    }
+                                    total = total.saturating_add(span_rows - non_blank);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if sheet.row_count == 0 || sheet.col_count() == 0 {
+                        continue;
+                    }
+                    let (r0, r1_raw, c0, c1_raw) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let r1 = r1_raw.min(sheet.row_count.saturating_sub(1));
+                    let c1 = c1_raw.min(sheet.col_count().saturating_sub(1));
+                    if r0 > r1 || c0 > c1 {
+                        continue;
+                    }
+                    let check_vis = skip_filtered || skip_manual_hidden;
+                    let has_subtotals = skip_subtotals && !sheet.formulas.is_empty();
+                    for c in c0..=c1 {
+                        let col_data = &sheet.columns[c];
+                        match mode {
+                            // COUNT: yalnızca sayısal hücreler (Int / Float / Date)
+                            0 => match col_data {
+                                ColumnData::Empty { .. }
+                                | ColumnData::Text { .. }
+                                | ColumnData::Bool { .. } => continue,
+                                ColumnData::Int { valid, .. }
+                                | ColumnData::Float { valid, .. }
+                                | ColumnData::Date { valid, .. } => {
+                                    let end = r1.min(valid.len().saturating_sub(1));
+                                    if !check_vis && !has_subtotals {
+                                        for r in r0..=end {
+                                            if valid.get(r) {
+                                                total += 1;
+                                            }
+                                        }
+                                    } else {
+                                        for r in r0..=end {
+                                            if valid.get(r)
+                                                && (!check_vis
+                                                    || is_row_visible(
+                                                        ctx.wb,
+                                                        s_idx,
+                                                        r,
+                                                        skip_manual_hidden,
+                                                    ))
+                                                && (!has_subtotals
+                                                    || !is_subtotal_formula_cell(sheet, r, c))
+                                            {
+                                                total += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                ColumnData::Mixed { values } => {
+                                    let end = r1.min(values.len().saturating_sub(1));
+                                    for r in r0..=end {
+                                        if matches!(
+                                            values[r],
+                                            CompactValue::Int(_)
+                                                | CompactValue::Float(_)
+                                                | CompactValue::Date(_)
+                                        ) && (!check_vis
+                                            || is_row_visible(
+                                                ctx.wb,
+                                                s_idx,
+                                                r,
+                                                skip_manual_hidden,
+                                            ))
+                                            && (!has_subtotals
+                                                || !is_subtotal_formula_cell(sheet, r, c))
+                                        {
+                                            total += 1;
+                                        }
+                                    }
+                                }
+                            },
+                            // COUNTA: boş olmayan tüm hücreler
+                            _ => match col_data {
+                                ColumnData::Empty { .. } => continue,
+                                ColumnData::Int { valid, .. }
+                                | ColumnData::Float { valid, .. }
+                                | ColumnData::Date { valid, .. }
+                                | ColumnData::Bool { valid, .. }
+                                | ColumnData::Text { valid, .. } => {
+                                    let end = r1.min(valid.len().saturating_sub(1));
+                                    if !check_vis && !has_subtotals {
+                                        for r in r0..=end {
+                                            if valid.get(r) {
+                                                total += 1;
+                                            }
+                                        }
+                                    } else {
+                                        for r in r0..=end {
+                                            if valid.get(r)
+                                                && (!check_vis
+                                                    || is_row_visible(
+                                                        ctx.wb,
+                                                        s_idx,
+                                                        r,
+                                                        skip_manual_hidden,
+                                                    ))
+                                                && (!has_subtotals
+                                                    || !is_subtotal_formula_cell(sheet, r, c))
+                                            {
+                                                total += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                ColumnData::Mixed { values } => {
+                                    let end = r1.min(values.len().saturating_sub(1));
+                                    for r in r0..=end {
+                                        if !matches!(values[r], CompactValue::Empty)
+                                            && (!check_vis
+                                                || is_row_visible(
+                                                    ctx.wb,
+                                                    s_idx,
+                                                    r,
+                                                    skip_manual_hidden,
+                                                ))
+                                            && (!has_subtotals
+                                                || !is_subtotal_formula_cell(sheet, r, c))
+                                        {
+                                            total += 1;
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            Expr::Name(name) => {
+                let key = name.trim().to_uppercase();
+                let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                    let b = stk.borrow();
+                    b.len() >= 16 || b.iter().any(|x| x == &key)
+                });
+                if is_cycle {
+                    // Orijinal davranışla uyumlu: COUNT/COUNTA/COUNTBLANK hata değerini sayım kuralına göre işler
+                    if mode == 1 {
+                        total += 1;
+                    }
+                } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
+                    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+                    let sub = stream_count_ex(
+                        &[resolved],
+                        ctx,
+                        mode,
+                        skip_filtered,
+                        skip_manual_hidden,
+                        skip_subtotals,
+                    );
+                    ACTIVE_DEFINED_NAMES.with(|stk| {
+                        stk.borrow_mut().pop();
+                    });
+                    total += sub?;
+                } else if mode == 1 {
+                    total += 1;
+                }
+            }
+            other => {
+                let v = eval_expr(other, ctx);
+                let mut flat = Vec::new();
+                flatten_val_into(v, &mut flat);
+                for x in flat {
+                    match mode {
+                        0 => {
+                            if matches!(x, Val::Num(_)) {
+                                total += 1;
+                            }
+                        }
+                        1 => {
+                            if !matches!(x, Val::Empty) {
+                                total += 1;
+                            }
+                        }
+                        _ => {
+                            if matches!(x, Val::Empty) || matches!(x, Val::Text(ref s) if s.is_empty())
+                            {
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[inline]
+fn eval_num_arg(expr: &Expr, ctx: &EvalCtx<'_>) -> Result<f64, String> {
+    eval_expr(expr, ctx).as_num()
+}
+
+#[inline]
+fn eval_text_arg(expr: &Expr, ctx: &EvalCtx<'_>) -> Result<String, String> {
+    eval_expr(expr, ctx).as_text()
+}
+
+#[inline]
+fn eval_bool_arg(expr: &Expr, ctx: &EvalCtx<'_>) -> Result<bool, String> {
+    eval_expr(expr, ctx).as_bool()
+}
+
+fn eval_opt_bool_arg(
+    args: &[Expr],
+    idx: usize,
+    ctx: &EvalCtx<'_>,
+    default: bool,
+) -> Result<bool, String> {
+    match args.get(idx) {
+        None => Ok(default),
+        Some(e) => {
+            let v = eval_expr(e, ctx);
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
+                Ok(default)
+            } else {
+                v.as_bool()
+            }
+        }
+    }
+}
+
 fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     match name {
         // =================== MATEMATİK & İSTATİSTİK ===================
@@ -768,30 +1580,20 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
                 Err(e) => Val::Error(e),
             }
         }
-        "COUNT" => {
-            // Aralıktaki hata/metin/boş hücreleri yok sayarak yalnızca geçerli sayıları sayar!
-            match collect_arg_values(args, ctx, false) {
-                Ok(vals) => {
-                    let cnt = vals.iter().filter(|v| matches!(v, Val::Num(_))).count();
-                    Val::Num(cnt as f64)
-                }
-                Err(e) => Val::Error(e),
-            }
-        }
-        "COUNTA" => match collect_arg_values(args, ctx, false) {
-            Ok(vals) => Val::Num(vals.iter().filter(|v| !matches!(v, Val::Empty)).count() as f64),
+        "COUNT" => match stream_count_ex(args, ctx, 0, false, false, false) {
+            Ok(cnt) => Val::Num(cnt as f64),
+            Err(e) => Val::Error(e),
+        },
+        "COUNTA" => match stream_count_ex(args, ctx, 1, false, false, false) {
+            Ok(cnt) => Val::Num(cnt as f64),
             Err(e) => Val::Error(e),
         },
         "COUNTBLANK" => {
             if args.is_empty() {
                 return Val::Error("#VALUE!".to_string());
             }
-            match collect_arg_values(args, ctx, false) {
-                Ok(vals) => Val::Num(
-                    vals.iter()
-                        .filter(|v| matches!(v, Val::Empty) || matches!(v, Val::Text(s) if s.is_empty()))
-                        .count() as f64,
-                ),
+            match stream_count_ex(args, ctx, 2, false, false, false) {
+                Ok(cnt) => Val::Num(cnt as f64),
                 Err(e) => Val::Error(e),
             }
         }
@@ -968,6 +1770,9 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             let mut i = 1;
             while i + 1 < args.len() {
                 let cand = eval_expr(&args[i], ctx);
+                if cand.is_error() {
+                    return cand;
+                }
                 if compare_vals(&target, &cand) == std::cmp::Ordering::Equal {
                     return eval_expr(&args[i + 1], ctx);
                 }
@@ -1065,11 +1870,13 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             if args.len() < 2 {
                 return Val::Error("#VALUE!".to_string());
             }
-            let Ok(s) = eval_expr(&args[0], ctx).as_text() else {
-                return Val::Error("#VALUE!".to_string());
+            let s = match eval_text_arg(&args[0], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
             };
-            let Ok(n) = eval_expr(&args[1], ctx).as_num() else {
-                return Val::Error("#VALUE!".to_string());
+            let n = match eval_num_arg(&args[1], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
             };
             if n < 0.0 || !n.is_finite() {
                 return Val::Error("#VALUE!".to_string());
@@ -1096,22 +1903,56 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             if args.len() < 3 {
                 return Val::Error("#VALUE!".to_string());
             }
-            let (Ok(y), Ok(m), Ok(d)) = (
-                eval_expr(&args[0], ctx).as_num(),
-                eval_expr(&args[1], ctx).as_num(),
-                eval_expr(&args[2], ctx).as_num(),
-            ) else {
-                return Val::Error("#VALUE!".to_string());
+            let y = match eval_num_arg(&args[0], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
             };
-            let y_i = y.trunc() as i64;
-            let m_i = m.trunc() as i64;
-            let d_i = d.trunc() as i64;
+            let m = match eval_num_arg(&args[1], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
+            };
+            let d = match eval_num_arg(&args[2], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
+            };
+            if !y.is_finite() || !m.is_finite() || !d.is_finite() {
+                return Val::Error("#NUM!".to_string());
+            }
+            let y_t = y.trunc();
+            let m_t = m.trunc();
+            let d_t = d.trunc();
+            if y_t < (i64::MIN as f64)
+                || y_t >= (i64::MAX as f64)
+                || m_t < (i64::MIN as f64)
+                || m_t >= (i64::MAX as f64)
+                || d_t < (i64::MIN as f64)
+                || d_t >= (i64::MAX as f64)
+            {
+                return Val::Error("#NUM!".to_string());
+            }
+            let y_i = y_t as i64;
+            let m_i = m_t as i64;
+            let d_i = d_t as i64;
             let base_y = if (0..1900).contains(&y_i) { 1900 + y_i } else { y_i };
-            let total_months = base_y.saturating_mul(12).saturating_add(m_i - 1);
+            let Some(m_off) = m_i.checked_sub(1) else {
+                return Val::Error("#NUM!".to_string());
+            };
+            let Some(d_off) = d_i.checked_sub(1) else {
+                return Val::Error("#NUM!".to_string());
+            };
+            let Some(total_months) = base_y.checked_mul(12).and_then(|v| v.checked_add(m_off)) else {
+                return Val::Error("#NUM!".to_string());
+            };
             let adj_y = total_months.div_euclid(12);
+            let Ok(adj_y_i32) = i32::try_from(adj_y) else {
+                return Val::Error("#NUM!".to_string());
+            };
             let adj_m = (total_months.rem_euclid(12) + 1) as u32;
-            match NaiveDate::from_ymd_opt(adj_y as i32, adj_m, 1)
-                .and_then(|first| first.checked_add_signed(chrono::Duration::days(d_i - 1)))
+            let Some(day_delta) = chrono::Duration::try_days(d_off) else {
+                return Val::Error("#NUM!".to_string());
+            };
+            match NaiveDate::from_ymd_opt(adj_y_i32, adj_m, 1)
+                .and_then(|first| first.checked_add_signed(day_delta))
             {
                 Some(dt) => Val::Num(naive_date_to_excel(dt)),
                 None => Val::Error("#NUM!".to_string()),
@@ -1215,13 +2056,14 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             let Some(a0) = args.first() else {
                 return Val::Error("#VALUE!".to_string());
             };
-            let Ok(n) = eval_expr(a0, ctx).as_num() else {
-                return Val::Error("#VALUE!".to_string());
+            let n = match eval_num_arg(a0, ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
             };
-            let base = args
-                .get(1)
-                .and_then(|e| eval_expr(e, ctx).as_num().ok())
-                .unwrap_or(10.0);
+            let base = match eval_opt_num_arg(args, 1, ctx, 10.0) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
+            };
             if n <= 0.0 || base <= 0.0 || (base - 1.0).abs() < 1e-12 {
                 Val::Error("#NUM!".to_string())
             } else {
@@ -1303,8 +2145,9 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             if args.len() < 2 {
                 return Val::Error("#VALUE!".to_string());
             }
-            let Ok(idx_f) = eval_expr(&args[0], ctx).as_num() else {
-                return Val::Error("#VALUE!".to_string());
+            let idx_f = match eval_num_arg(&args[0], ctx) {
+                Ok(v) => v,
+                Err(e) => return Val::Error(e),
             };
             let idx = idx_f.floor() as isize;
             if idx < 1 || (idx as usize) >= args.len() {
@@ -1349,15 +2192,12 @@ fn eval_subtotal(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
             Ok(n) => Val::Num(n.iter().sum::<f64>() / n.len() as f64),
             Err(e) => Val::Error(e),
         },
-        2 => match collect_arg_values_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
-            Ok(vals) => {
-                let cnt = vals.iter().filter(|v| matches!(v, Val::Num(_))).count();
-                Val::Num(cnt as f64)
-            }
+        2 => match stream_count_ex(rest, ctx, 0, skip_filtered, skip_manual_hidden, true) {
+            Ok(cnt) => Val::Num(cnt as f64),
             Err(e) => Val::Error(e),
         },
-        3 => match collect_arg_values_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
-            Ok(v) => Val::Num(v.iter().filter(|x| !matches!(x, Val::Empty)).count() as f64),
+        3 => match stream_count_ex(rest, ctx, 1, skip_filtered, skip_manual_hidden, true) {
+            Ok(cnt) => Val::Num(cnt as f64),
             Err(e) => Val::Error(e),
         },
         4 => match collect_numbers_ex(rest, ctx, skip_filtered, skip_manual_hidden, true) {
@@ -1423,37 +2263,51 @@ fn eval_sumproduct(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.is_empty() {
         return Val::Error("#VALUE!".to_string());
     }
-    let mut arrays: Vec<Vec<f64>> = Vec::with_capacity(args.len());
+    let mut matrices: Vec<Vec<Vec<Val>>> = Vec::with_capacity(args.len());
+    let mut target_r = 1usize;
+    let mut target_c = 1usize;
     for a in args {
-        match collect_arg_values(std::slice::from_ref(a), ctx, false) {
-            Ok(vals) => {
-                let mut arr = Vec::with_capacity(vals.len());
-                for v in vals {
-                    match v {
-                        Val::Num(n) => arr.push(n),
-                        Val::Bool(b) => arr.push(if b { 1.0 } else { 0.0 }),
-                        Val::Error(e) => return Val::Error(e),
-                        _ => arr.push(0.0),
-                    }
-                }
-                arrays.push(arr);
-            }
+        let mat = match eval_matrix(a, ctx) {
+            Ok(m) => m,
             Err(e) => return Val::Error(e),
+        };
+        let r = mat.len();
+        let c = mat.first().map(|row| row.len()).unwrap_or(0);
+        if r == 0 || c == 0 {
+            return Val::Error("#VALUE!".to_string());
         }
+        if !(r == 1 && c == 1) {
+            if target_r == 1 && target_c == 1 {
+                target_r = r;
+                target_c = c;
+            } else if r != target_r || c != target_c {
+                return Val::Error("#VALUE!".to_string());
+            }
+        }
+        matrices.push(mat);
     }
-    let len = arrays[0].len();
-    if arrays.iter().any(|a| a.len() != len) {
-        return Val::Error("#VALUE!".to_string());
-    }
+
     let mut sum = 0.0;
-    for i in 0..len {
-        let mut prod = 1.0;
-        for a in &arrays {
-            prod *= a[i];
+    for r in 0..target_r {
+        for c in 0..target_c {
+            let mut prod = 1.0;
+            for m in &matrices {
+                let v = if m.len() == 1 && m[0].len() == 1 {
+                    m[0][0].scalar_top_left()
+                } else {
+                    m[r][c].scalar_top_left()
+                };
+                match v {
+                    Val::Error(e) => return Val::Error(e.clone()),
+                    Val::Num(n) => prod *= *n,
+                    Val::Bool(b) => prod *= if *b { 1.0 } else { 0.0 },
+                    _ => prod *= 0.0,
+                }
+            }
+            sum += prod;
         }
-        sum += prod;
     }
-    Val::Num(sum)
+    Val::Num(if sum == 0.0 { 0.0 } else { sum })
 }
 
 fn eval_round(args: &[Expr], ctx: &EvalCtx<'_>, dir: i8) -> Val {
@@ -1501,11 +2355,13 @@ fn eval_two_nums(
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(a), Ok(b)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let a = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let b = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     match f(a, b) {
         Ok(v) => Val::Num(v),
@@ -1552,102 +2408,290 @@ fn eval_logic_fold(args: &[Expr], ctx: &EvalCtx<'_>, is_and: bool) -> Val {
     }
 }
 
-/// Excel ölçüt eşleştirici (`">100"`, `"<=50"`, `"<>Ankara"`, `"İstanbul*"`, `"2025"`).
-fn matches_criteria(val: &Val, criteria: &Val) -> bool {
-    match criteria {
-        Val::Num(cn) => match val {
-            Val::Num(vn) => (vn - cn).abs() < 1e-12,
+#[derive(Clone, Copy)]
+enum CritCmpOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+/// Önceden derlenmiş Excel ölçütü: `COUNTIF`/`SUMIF`/`COUNTIFS`/`SUMIFS` içinde
+/// her satırda metin ayrıştırması veya `String` tahsisi yapmadan `CompactValue` üzerinde çalışır.
+enum CompiledCriteria {
+    EqNum(f64),
+    EqBool(bool),
+    EqEmpty,
+    EqError(String),
+    EqEmptyOrBlankText,
+    NotEmpty,
+    CmpNum(CritCmpOp, f64),
+    CmpText(CritCmpOp, String),
+    EqNumOrText(f64, String),
+    EqBoolOrText(bool, String),
+    EqTextExact(String),
+    EqTextWildcard(Vec<char>),
+    NotTextInner(Box<CompiledCriteria>),
+}
+
+impl CompiledCriteria {
+    fn compile(criteria: &Val) -> Self {
+        match criteria.scalar_top_left() {
+            Val::Num(cn) => Self::EqNum(*cn),
+            Val::Bool(cb) => Self::EqBool(*cb),
+            Val::Empty => Self::EqEmpty,
+            Val::Error(ce) => Self::EqError(ce.clone()),
+            Val::Array(_) => Self::EqEmpty,
+            Val::Text(s) => Self::compile_text_str(s.trim()),
+        }
+    }
+
+    fn compile_text_str(t: &str) -> Self {
+        if let Some(rest) = t.strip_prefix(">=") {
+            let r = rest.trim();
+            if let Ok(cn) = r.replace(',', ".").parse::<f64>() {
+                return Self::CmpNum(CritCmpOp::Ge, cn);
+            }
+            return Self::CmpText(CritCmpOp::Ge, lower_tr_str(r));
+        }
+        if let Some(rest) = t.strip_prefix("<=") {
+            let r = rest.trim();
+            if let Ok(cn) = r.replace(',', ".").parse::<f64>() {
+                return Self::CmpNum(CritCmpOp::Le, cn);
+            }
+            return Self::CmpText(CritCmpOp::Le, lower_tr_str(r));
+        }
+        if let Some(rest) = t.strip_prefix("<>") {
+            if rest.is_empty() {
+                return Self::NotEmpty;
+            }
+            return Self::NotTextInner(Box::new(Self::compile_text_str(rest.trim())));
+        }
+        if let Some(rest) = t.strip_prefix('>') {
+            let r = rest.trim();
+            if let Ok(cn) = r.replace(',', ".").parse::<f64>() {
+                return Self::CmpNum(CritCmpOp::Gt, cn);
+            }
+            return Self::CmpText(CritCmpOp::Gt, lower_tr_str(r));
+        }
+        if let Some(rest) = t.strip_prefix('<') {
+            let r = rest.trim();
+            if let Ok(cn) = r.replace(',', ".").parse::<f64>() {
+                return Self::CmpNum(CritCmpOp::Lt, cn);
+            }
+            return Self::CmpText(CritCmpOp::Lt, lower_tr_str(r));
+        }
+        if let Some(rest) = t.strip_prefix('=') {
+            if rest.is_empty() {
+                return Self::EqEmpty;
+            }
+            return Self::compile_text_str(rest.trim());
+        }
+        if t.is_empty() {
+            return Self::EqEmptyOrBlankText;
+        }
+        if let Ok(cn) = t.replace(',', ".").parse::<f64>() {
+            return Self::EqNumOrText(cn, lower_tr_str(t));
+        }
+        let low = lower_tr_str(t);
+        if t.eq_ignore_ascii_case("TRUE") || low == "doğru" {
+            return Self::EqBoolOrText(true, low);
+        }
+        if t.eq_ignore_ascii_case("FALSE") || low == "yanlış" {
+            return Self::EqBoolOrText(false, low);
+        }
+        if t.contains('*') || t.contains('?') {
+            return Self::EqTextWildcard(low.chars().collect());
+        }
+        Self::EqTextExact(low)
+    }
+
+    #[inline]
+    fn matches_empty(&self) -> bool {
+        match self {
+            Self::EqEmpty | Self::EqEmptyOrBlankText => true,
+            Self::NotTextInner(inner) => !inner.matches_empty(),
             _ => false,
-        },
-        Val::Bool(cb) => matches!(val, Val::Bool(vb) if vb == cb),
-        Val::Empty => matches!(val, Val::Empty),
-        Val::Error(ce) => matches!(val, Val::Error(ve) if ve == ce),
-        Val::Array(_) => matches_criteria(val, criteria.scalar_top_left()),
-        Val::Text(s) => {
-            if matches!(val, Val::Error(_)) {
-                return false;
+        }
+    }
+
+    #[inline]
+    fn can_match_column(&self, col_data: &ColumnData) -> bool {
+        match col_data {
+            ColumnData::Empty { .. } => self.matches_empty(),
+            ColumnData::Int { .. } | ColumnData::Float { .. } | ColumnData::Date { .. } => {
+                self.matches_empty()
+                    || matches!(
+                        self,
+                        Self::EqNum(_)
+                            | Self::NotEmpty
+                            | Self::CmpNum(_, _)
+                            | Self::EqNumOrText(_, _)
+                            | Self::NotTextInner(_)
+                    )
             }
-            let t = s.trim();
-            if let Some(rest) = t.strip_prefix(">=") {
-                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
-                    return matches!(val, Val::Num(vn) if *vn >= cn);
-                }
-                if let Val::Text(vt) = val {
-                    return lower_tr_str(vt) >= lower_tr_str(rest.trim());
-                }
-                return false;
-            } else if let Some(rest) = t.strip_prefix("<=") {
-                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
-                    return matches!(val, Val::Num(vn) if *vn <= cn);
-                }
-                if let Val::Text(vt) = val {
-                    return lower_tr_str(vt) <= lower_tr_str(rest.trim());
-                }
-                return false;
-            } else if let Some(rest) = t.strip_prefix("<>") {
-                if rest.is_empty() {
-                    return !matches!(val, Val::Empty);
-                }
-                return !matches_criteria(val, &Val::Text(rest.to_string()));
-            } else if let Some(rest) = t.strip_prefix('>') {
-                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
-                    return matches!(val, Val::Num(vn) if *vn > cn);
-                }
-                if let Val::Text(vt) = val {
-                    return lower_tr_str(vt) > lower_tr_str(rest.trim());
-                }
-                return false;
-            } else if let Some(rest) = t.strip_prefix('<') {
-                if let Ok(cn) = rest.trim().replace(',', ".").parse::<f64>() {
-                    return matches!(val, Val::Num(vn) if *vn < cn);
-                }
-                if let Val::Text(vt) = val {
-                    return lower_tr_str(vt) < lower_tr_str(rest.trim());
-                }
-                return false;
-            } else if let Some(rest) = t.strip_prefix('=') {
-                if rest.is_empty() {
-                    return matches!(val, Val::Empty);
-                }
-                return matches_criteria(val, &Val::Text(rest.to_string()));
+            ColumnData::Bool { .. } => {
+                self.matches_empty()
+                    || matches!(
+                        self,
+                        Self::EqBool(_)
+                            | Self::NotEmpty
+                            | Self::EqBoolOrText(_, _)
+                            | Self::NotTextInner(_)
+                    )
             }
-            if t.is_empty() {
-                return matches!(val, Val::Empty) || matches!(val, Val::Text(vt) if vt.is_empty());
+            ColumnData::Text { .. } => {
+                self.matches_empty()
+                    || matches!(
+                        self,
+                        Self::NotEmpty
+                            | Self::CmpText(_, _)
+                            | Self::EqNumOrText(_, _)
+                            | Self::EqBoolOrText(_, _)
+                            | Self::EqTextExact(_)
+                            | Self::EqTextWildcard(_)
+                            | Self::NotTextInner(_)
+                    )
             }
-            if let Ok(cn) = t.replace(',', ".").parse::<f64>() {
-                if let Val::Num(vn) = val {
-                    return (vn - cn).abs() < 1e-12;
-                }
-            }
-            if t.eq_ignore_ascii_case("TRUE") || lower_tr_str(t) == "doğru" {
-                if let Val::Bool(b) = val {
-                    return *b;
-                }
-            } else if t.eq_ignore_ascii_case("FALSE") || lower_tr_str(t) == "yanlış" {
-                if let Val::Bool(b) = val {
-                    return !*b;
-                }
-            }
-            if t.contains('*') || t.contains('?') {
-                return match val {
-                    Val::Text(vt) => wildcard_match(&lower_tr_str(t), &lower_tr_str(vt)),
-                    _ => false,
-                };
-            }
-            match val {
-                Val::Text(vt) => lower_tr_str(vt) == lower_tr_str(t),
+            ColumnData::Mixed { .. } => true,
+        }
+    }
+
+    #[inline]
+    fn matches_compact(&self, cv: CompactValue, pool: &StringPool) -> bool {
+        match self {
+            Self::EqNum(cn) => match cv {
+                CompactValue::Int(i) => ((i as f64) - cn).abs() < 1e-12,
+                CompactValue::Float(f) | CompactValue::Date(f) => (f - cn).abs() < 1e-12,
                 _ => false,
+            },
+            Self::EqBool(cb) => matches!(cv, CompactValue::Bool(vb) if vb == *cb),
+            Self::EqEmpty => matches!(cv, CompactValue::Empty),
+            Self::EqError(ce) => {
+                matches!(cv, CompactValue::Error(id) if pool.get(id) == ce.as_str())
+            }
+            Self::EqEmptyOrBlankText => match cv {
+                CompactValue::Empty => true,
+                CompactValue::Text(id) => pool.get(id).is_empty(),
+                _ => false,
+            },
+            Self::NotEmpty => !matches!(cv, CompactValue::Empty | CompactValue::Error(_)),
+            Self::CmpNum(op, cn) => {
+                let vn = match cv {
+                    CompactValue::Int(i) => i as f64,
+                    CompactValue::Float(f) | CompactValue::Date(f) => f,
+                    _ => return false,
+                };
+                match op {
+                    CritCmpOp::Gt => vn > *cn,
+                    CritCmpOp::Ge => vn >= *cn,
+                    CritCmpOp::Lt => vn < *cn,
+                    CritCmpOp::Le => vn <= *cn,
+                }
+            }
+            Self::CmpText(op, target_low) => match cv {
+                CompactValue::Text(id) => {
+                    let ord = cmp_lower_tr_against_lowered(pool.get(id), target_low);
+                    match op {
+                        CritCmpOp::Gt => ord == std::cmp::Ordering::Greater,
+                        CritCmpOp::Ge => ord != std::cmp::Ordering::Less,
+                        CritCmpOp::Lt => ord == std::cmp::Ordering::Less,
+                        CritCmpOp::Le => ord != std::cmp::Ordering::Greater,
+                    }
+                }
+                _ => false,
+            },
+            Self::EqNumOrText(cn, target_low) => match cv {
+                CompactValue::Int(i) => ((i as f64) - cn).abs() < 1e-12,
+                CompactValue::Float(f) | CompactValue::Date(f) => (f - cn).abs() < 1e-12,
+                CompactValue::Text(id) => eq_lower_tr_against_lowered(pool.get(id), target_low),
+                _ => false,
+            },
+            Self::EqBoolOrText(cb, target_low) => match cv {
+                CompactValue::Bool(vb) => vb == *cb,
+                CompactValue::Text(id) => eq_lower_tr_against_lowered(pool.get(id), target_low),
+                _ => false,
+            },
+            Self::EqTextExact(target_low) => match cv {
+                CompactValue::Text(id) => eq_lower_tr_against_lowered(pool.get(id), target_low),
+                _ => false,
+            },
+            Self::EqTextWildcard(pat) => match cv {
+                CompactValue::Text(id) => wildcard_match_chars_iter(pat, lower_tr_char_iter(pool.get(id))),
+                _ => false,
+            },
+            Self::NotTextInner(inner) => {
+                if matches!(cv, CompactValue::Error(_)) {
+                    false
+                } else {
+                    !inner.matches_compact(cv, pool)
+                }
+            }
+        }
+    }
+
+    fn matches_val(&self, v: &Val) -> bool {
+        match self {
+            Self::EqNum(cn) => matches!(v, Val::Num(vn) if (vn - cn).abs() < 1e-12),
+            Self::EqBool(cb) => matches!(v, Val::Bool(vb) if vb == cb),
+            Self::EqEmpty => matches!(v, Val::Empty),
+            Self::EqError(ce) => matches!(v, Val::Error(ve) if ve == ce),
+            Self::EqEmptyOrBlankText => {
+                matches!(v, Val::Empty) || matches!(v, Val::Text(s) if s.is_empty())
+            }
+            Self::NotEmpty => !matches!(v, Val::Empty | Val::Error(_)),
+            Self::CmpNum(op, cn) => match v {
+                Val::Num(vn) => match op {
+                    CritCmpOp::Gt => *vn > *cn,
+                    CritCmpOp::Ge => *vn >= *cn,
+                    CritCmpOp::Lt => *vn < *cn,
+                    CritCmpOp::Le => *vn <= *cn,
+                },
+                _ => false,
+            },
+            Self::CmpText(op, target_low) => match v {
+                Val::Text(vt) => {
+                    let ord = cmp_lower_tr_against_lowered(vt, target_low);
+                    match op {
+                        CritCmpOp::Gt => ord == std::cmp::Ordering::Greater,
+                        CritCmpOp::Ge => ord != std::cmp::Ordering::Less,
+                        CritCmpOp::Lt => ord == std::cmp::Ordering::Less,
+                        CritCmpOp::Le => ord != std::cmp::Ordering::Greater,
+                    }
+                }
+                _ => false,
+            },
+            Self::EqNumOrText(cn, target_low) => match v {
+                Val::Num(vn) => (vn - cn).abs() < 1e-12,
+                Val::Text(vt) => eq_lower_tr_against_lowered(vt, target_low),
+                _ => false,
+            },
+            Self::EqBoolOrText(cb, target_low) => match v {
+                Val::Bool(vb) => vb == cb,
+                Val::Text(vt) => eq_lower_tr_against_lowered(vt, target_low),
+                _ => false,
+            },
+            Self::EqTextExact(target_low) => match v {
+                Val::Text(vt) => eq_lower_tr_against_lowered(vt, target_low),
+                _ => false,
+            },
+            Self::EqTextWildcard(pat) => match v {
+                Val::Text(vt) => wildcard_match_chars_iter(pat, lower_tr_char_iter(vt)),
+                _ => false,
+            },
+            Self::NotTextInner(inner) => {
+                if matches!(v, Val::Error(_)) {
+                    false
+                } else {
+                    !inner.matches_val(v)
+                }
             }
         }
     }
 }
 
-fn wildcard_match(pat: &str, text: &str) -> bool {
-    if !pat.contains('*') && !pat.contains('?') {
-        return pat == text;
-    }
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match_chars_iter(p: &[char], text_iter: impl Iterator<Item = char>) -> bool {
+    let t: Vec<char> = text_iter.collect();
     let (mut pi, mut ti) = (0, 0);
     let (mut star_p, mut star_t) = (None, 0);
     while ti < t.len() {
@@ -1672,13 +2716,228 @@ fn wildcard_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    if !pat.contains('*') && !pat.contains('?') {
+        return pat == text;
+    }
+    let p: Vec<char> = pat.chars().collect();
+    wildcard_match_chars_iter(&p, text.chars())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedRange {
+    sheet_idx: usize,
+    r0: usize,
+    /// `usize::MAX` ise tam sütun başvurusu (`A:A`).
+    r1: usize,
+    c0: usize,
+    /// `usize::MAX` ise tam satır başvurusu (`1:1`).
+    c1: usize,
+}
+
+impl ResolvedRange {
+    #[inline]
+    fn logical_dims(self) -> (usize, usize) {
+        let r1 = if self.r1 == usize::MAX {
+            EXCEL_MAX_ROWS - 1
+        } else {
+            self.r1
+        };
+        let c1 = if self.c1 == usize::MAX {
+            EXCEL_MAX_COLS - 1
+        } else {
+            self.c1
+        };
+        range_dims(self.r0, r1, self.c0, c1)
+    }
+}
+
+/// Tek sayfalık bir aralık başvurusunu (`Expr::Range` veya ona çözümlenen `Expr::Name`)
+/// sonlu sınırları (`r1`/`c1`) sayfa boyutuna kırpmadan `ResolvedRange` olarak çözümler.
+fn resolve_single_sheet_range_raw(
+    expr: &Expr,
+    ctx: &EvalCtx<'_>,
+) -> Result<Option<ResolvedRange>, String> {
+    match expr {
+        Expr::Range(rr) if rr.sheet_end.is_none() => {
+            let Some(s_idx) = resolve_sheet_idx(rr.sheet.as_deref(), ctx) else {
+                return Err("#REF!".to_string());
+            };
+            Ok(Some(ResolvedRange {
+                sheet_idx: s_idx,
+                r0: rr.r0,
+                r1: rr.r1,
+                c0: rr.c0,
+                c1: rr.c1,
+            }))
+        }
+        Expr::Name(nm) => {
+            let key = nm.trim().to_uppercase();
+            let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                let b = stk.borrow();
+                b.len() >= 16 || b.iter().any(|x| x == &key)
+            });
+            if is_cycle {
+                return Err("#REF!".to_string());
+            }
+            let Some(resolved) = resolve_defined_name_expr(&key, ctx) else {
+                return Ok(None);
+            };
+            ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+            let res = resolve_single_sheet_range_raw(&resolved, ctx);
+            ACTIVE_DEFINED_NAMES.with(|stk| {
+                stk.borrow_mut().pop();
+            });
+            res
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Eşleştirilmiş tek-sayfalık aralıkların (`COUNTIFS`, `SUMIFS`, `AVERAGEIFS`, `MAXIFS`, `MINIFS`,
+/// `SUMIF`, `AVERAGEIF`) mantıksal Excel boyutlarını doğrular ve etkin `(satır, sütun)` sayısını döner.
+/// - Sonlu aralıklar (`A1:A50`) asla sayfanın `row_count`/`col_count()` değerine kırpılmaz.
+/// - Yalnızca tüm eşleştirilmiş aralıklar tam sütun (`r1 == usize::MAX`) / tam satır (`c1 == usize::MAX`)
+///   ise eşleştirilmiş sayfalar arasındaki azami dolu satır/sütuna kırpılır.
+fn resolve_paired_range_dims(ranges: &[ResolvedRange], wb: &Workbook) -> Option<(usize, usize)> {
+    let first = *ranges.first()?;
+    let (logical_rows, logical_cols) = first.logical_dims();
+    for &r in &ranges[1..] {
+        if r.logical_dims() != (logical_rows, logical_cols) {
+            return None;
+        }
+    }
+    let all_whole_col = ranges.iter().all(|r| r.r1 == usize::MAX);
+    let all_whole_row = ranges.iter().all(|r| r.c1 == usize::MAX);
+    let eff_rows = if all_whole_col {
+        ranges
+            .iter()
+            .map(|r| wb.sheets[r.sheet_idx].row_count.saturating_sub(r.r0))
+            .max()
+            .unwrap_or(0)
+            .min(logical_rows)
+    } else {
+        logical_rows
+    };
+    let eff_cols = if all_whole_row {
+        ranges
+            .iter()
+            .map(|r| wb.sheets[r.sheet_idx].col_count().saturating_sub(r.c0))
+            .max()
+            .unwrap_or(0)
+            .min(logical_cols)
+    } else {
+        logical_cols
+    };
+    Some((eff_rows, eff_cols))
+}
+
+#[inline]
+fn sheet_col_compact(sheet: &anvilgrid_core::Sheet, col: usize, row: usize) -> CompactValue {
+    if col < sheet.columns.len() {
+        sheet.columns[col].get_compact(row)
+    } else {
+        CompactValue::Empty
+    }
+}
+
+#[inline]
+fn can_match_sheet_col(
+    compiled: &CompiledCriteria,
+    sheet: &anvilgrid_core::Sheet,
+    col: usize,
+) -> bool {
+    if col < sheet.columns.len() {
+        compiled.can_match_column(&sheet.columns[col])
+    } else {
+        compiled.matches_empty()
+    }
+}
+
+#[inline]
+fn sheet_col_is_empty(sheet: &anvilgrid_core::Sheet, col: usize) -> bool {
+    col >= sheet.columns.len() || matches!(sheet.columns[col], ColumnData::Empty { .. })
+}
+
+#[inline]
+fn sheet_col_populated_rows_from(sheet: &anvilgrid_core::Sheet, col: usize, r0: usize) -> usize {
+    if col >= sheet.columns.len() {
+        return 0;
+    }
+    match &sheet.columns[col] {
+        ColumnData::Empty { .. } => 0,
+        cd => cd.len().saturating_sub(r0),
+    }
+}
+
+#[inline]
+fn range_dims(r0: usize, r1: usize, c0: usize, c1: usize) -> (usize, usize) {
+    if r0 > r1 || c0 > c1 {
+        (0, 0)
+    } else {
+        (r1 - r0 + 1, c1 - c0 + 1)
+    }
+}
+
 fn eval_countif(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let crit = eval_expr(&args[1], ctx);
-    match collect_arg_values(&args[0..1], ctx, false) {
-        Ok(vals) => Val::Num(vals.iter().filter(|v| matches_criteria(v, &crit)).count() as f64),
+    let crit_val = eval_expr(&args[1], ctx);
+    let compiled = CompiledCriteria::compile(&crit_val);
+    match resolve_single_sheet_range_raw(&args[0], ctx) {
+        Ok(Some(rb)) => {
+            let sheet = &ctx.wb.sheets[rb.sheet_idx];
+            let r1 = if rb.r1 == usize::MAX {
+                if sheet.row_count == 0 {
+                    return Val::Num(0.0);
+                }
+                sheet.row_count - 1
+            } else {
+                rb.r1
+            };
+            let c1 = if rb.c1 == usize::MAX {
+                if sheet.col_count() == 0 {
+                    return Val::Num(0.0);
+                }
+                sheet.col_count() - 1
+            } else {
+                rb.c1
+            };
+            let (rows, cols) = range_dims(rb.r0, r1, rb.c0, c1);
+            if rows == 0 || cols == 0 {
+                return Val::Num(0.0);
+            }
+            let pool = &ctx.wb.string_pool;
+            let mut count = 0usize;
+            for c in rb.c0..=c1 {
+                if sheet_col_is_empty(sheet, c) {
+                    if compiled.matches_empty() {
+                        count = count.saturating_add(rows);
+                    }
+                    continue;
+                }
+                let col_data = &sheet.columns[c];
+                if !compiled.can_match_column(col_data) {
+                    continue;
+                }
+                let pop_rows = col_data.len().saturating_sub(rb.r0).min(rows);
+                for dr in 0..pop_rows {
+                    if compiled.matches_compact(col_data.get_compact(rb.r0 + dr), pool) {
+                        count += 1;
+                    }
+                }
+                let tail = rows - pop_rows;
+                if tail > 0 && compiled.matches_empty() {
+                    count = count.saturating_add(tail);
+                }
+            }
+            Val::Num(count as f64)
+        }
+        Ok(None) => match collect_arg_values(&args[0..1], ctx, false) {
+            Ok(vals) => Val::Num(vals.iter().filter(|v| compiled.matches_val(v)).count() as f64),
+            Err(e) => Val::Error(e),
+        },
         Err(e) => Val::Error(e),
     }
 }
@@ -1687,21 +2946,83 @@ fn eval_countifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 || args.len() % 2 != 0 {
         return Val::Error("#VALUE!".to_string());
     }
-    let mut pairs = Vec::new();
+    let pair_count = args.len() / 2;
+    let mut compiled_crits = Vec::with_capacity(pair_count);
+    let mut range_boxes: Vec<Option<ResolvedRange>> = Vec::with_capacity(pair_count);
     for ch in args.chunks_exact(2) {
+        match resolve_single_sheet_range_raw(&ch[0], ctx) {
+            Ok(rb) => range_boxes.push(rb),
+            Err(e) => return Val::Error(e),
+        }
+        compiled_crits.push(CompiledCriteria::compile(&eval_expr(&ch[1], ctx)));
+    }
+
+    if range_boxes.iter().all(|b| b.is_some()) {
+        let boxes: Vec<ResolvedRange> = range_boxes.into_iter().map(|b| b.unwrap()).collect();
+        let Some((rows, cols)) = resolve_paired_range_dims(&boxes, ctx.wb) else {
+            return Val::Error("#VALUE!".to_string());
+        };
+        if rows == 0 || cols == 0 {
+            return Val::Num(0.0);
+        }
+        let pool = &ctx.wb.string_pool;
+        let all_match_empty = compiled_crits.iter().all(|c| c.matches_empty());
+        let mut count = 0usize;
+        for dc in 0..cols {
+            let mut impossible = false;
+            let mut col_pop_rows = 0usize;
+            for (p, rb) in boxes.iter().enumerate() {
+                let sh = &ctx.wb.sheets[rb.sheet_idx];
+                let col = rb.c0 + dc;
+                if !can_match_sheet_col(&compiled_crits[p], sh, col) {
+                    impossible = true;
+                    break;
+                }
+                let pr = sheet_col_populated_rows_from(sh, col, rb.r0).min(rows);
+                if pr > col_pop_rows {
+                    col_pop_rows = pr;
+                }
+            }
+            if impossible {
+                continue;
+            }
+            for dr in 0..col_pop_rows {
+                let mut ok = true;
+                for (p, rb) in boxes.iter().enumerate() {
+                    let cv =
+                        sheet_col_compact(&ctx.wb.sheets[rb.sheet_idx], rb.c0 + dc, rb.r0 + dr);
+                    if !compiled_crits[p].matches_compact(cv, pool) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    count += 1;
+                }
+            }
+            let tail = rows - col_pop_rows;
+            if tail > 0 && all_match_empty {
+                count = count.saturating_add(tail);
+            }
+        }
+        return Val::Num(count as f64);
+    }
+
+    // Dizi ifadesi / 3B aralık için genel yedek yol
+    let mut pairs = Vec::with_capacity(pair_count);
+    for (p, ch) in args.chunks_exact(2).enumerate() {
         let vals = match collect_arg_values(&ch[0..1], ctx, false) {
             Ok(v) => v,
             Err(e) => return Val::Error(e),
         };
-        let crit = eval_expr(&ch[1], ctx);
-        pairs.push((vals, crit));
+        pairs.push((vals, &compiled_crits[p]));
     }
     let n = pairs[0].0.len();
     if pairs.iter().any(|(v, _)| v.len() != n) {
         return Val::Error("#VALUE!".to_string());
     }
     let count = (0..n)
-        .filter(|&i| pairs.iter().all(|(v, c)| matches_criteria(&v[i], c)))
+        .filter(|&i| pairs.iter().all(|(v, c)| c.matches_val(&v[i])))
         .count();
     Val::Num(count as f64)
 }
@@ -1710,26 +3031,150 @@ fn eval_sum_or_avg_if(args: &[Expr], ctx: &EvalCtx<'_>, is_avg: bool) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
+    let crit_val = eval_expr(&args[1], ctx);
+    let compiled = CompiledCriteria::compile(&crit_val);
+
+    let chk_box = match resolve_single_sheet_range_raw(&args[0], ctx) {
+        Ok(b) => b,
+        Err(e) => return Val::Error(e),
+    };
+    let sum_box = if args.len() >= 3 {
+        match resolve_single_sheet_range_raw(&args[2], ctx) {
+            Ok(b) => b,
+            Err(e) => return Val::Error(e),
+        }
+    } else {
+        chk_box
+    };
+
+    if let (Some(chk), Some(sum_r)) = (chk_box, sum_box) {
+        if let Some((c_rows, c_cols)) = resolve_paired_range_dims(&[chk, sum_r], ctx.wb) {
+            let pool = &ctx.wb.string_pool;
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            let check_sheet = &ctx.wb.sheets[chk.sheet_idx];
+            let sum_sheet = &ctx.wb.sheets[sum_r.sheet_idx];
+            for dc in 0..c_cols {
+                let tc = sum_r.c0 + dc;
+                if tc >= sum_sheet.columns.len() {
+                    continue;
+                }
+                let sum_col = &sum_sheet.columns[tc];
+                if matches!(
+                    sum_col,
+                    ColumnData::Empty { .. } | ColumnData::Text { .. } | ColumnData::Bool { .. }
+                ) {
+                    continue;
+                }
+                let cc = chk.c0 + dc;
+                if !can_match_sheet_col(&compiled, check_sheet, cc) {
+                    continue;
+                }
+                // Sayısal homojen toplam sütununda yalnızca geçerli bitleri olan satırlara bak!
+                match sum_col {
+                    ColumnData::Int { values, valid } => {
+                        let max_dr = c_rows.min(valid.len().saturating_sub(sum_r.r0));
+                        for dr in 0..max_dr {
+                            let tr = sum_r.r0 + dr;
+                            if valid.get(tr)
+                                && compiled.matches_compact(
+                                    sheet_col_compact(check_sheet, cc, chk.r0 + dr),
+                                    pool,
+                                )
+                            {
+                                sum += values[tr] as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    ColumnData::Float { values, valid } | ColumnData::Date { values, valid } => {
+                        let max_dr = c_rows.min(valid.len().saturating_sub(sum_r.r0));
+                        for dr in 0..max_dr {
+                            let tr = sum_r.r0 + dr;
+                            if valid.get(tr)
+                                && compiled.matches_compact(
+                                    sheet_col_compact(check_sheet, cc, chk.r0 + dr),
+                                    pool,
+                                )
+                            {
+                                sum += values[tr];
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    ColumnData::Mixed { values } => {
+                        let max_dr = c_rows.min(values.len().saturating_sub(sum_r.r0));
+                        for dr in 0..max_dr {
+                            let sv = values[sum_r.r0 + dr];
+                            if matches!(
+                                sv,
+                                CompactValue::Int(_)
+                                    | CompactValue::Float(_)
+                                    | CompactValue::Date(_)
+                                    | CompactValue::Error(_)
+                            ) && compiled.matches_compact(
+                                sheet_col_compact(check_sheet, cc, chk.r0 + dr),
+                                pool,
+                            ) {
+                                match sv {
+                                    CompactValue::Error(id) => {
+                                        return Val::Error(pool.get(id).to_string());
+                                    }
+                                    CompactValue::Int(i) => {
+                                        sum += i as f64;
+                                        cnt += 1;
+                                    }
+                                    CompactValue::Float(f) | CompactValue::Date(f) => {
+                                        sum += f;
+                                        cnt += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return if is_avg {
+                if cnt == 0 {
+                    Val::Error("#DIV/0!".to_string())
+                } else {
+                    Val::Num(sum / cnt as f64)
+                }
+            } else {
+                Val::Num(sum)
+            };
+        }
+    }
+
+    // Genel yedek yol (farklı boyutlu aralıklar veya dinamik dizi ifadeleri)
     let check_vals = match collect_arg_values(&args[0..1], ctx, false) {
         Ok(v) => v,
         Err(e) => return Val::Error(e),
     };
-    let crit = eval_expr(&args[1], ctx);
     let target_vals = if args.len() >= 3 {
         match collect_arg_values(&args[2..3], ctx, false) {
-            Ok(v) => v,
+            Ok(v) => Some(v),
             Err(e) => return Val::Error(e),
         }
     } else {
-        check_vals.clone()
+        None
     };
 
-    let n = check_vals.len().min(target_vals.len());
+    let n = match &target_vals {
+        Some(tv) => check_vals.len().min(tv.len()),
+        None => check_vals.len(),
+    };
     let mut sum = 0.0;
     let mut cnt = 0usize;
     for i in 0..n {
-        if matches_criteria(&check_vals[i], &crit) {
-            match &target_vals[i] {
+        if compiled.matches_val(&check_vals[i]) {
+            let tv = match &target_vals {
+                Some(t) => &t[i],
+                None => &check_vals[i],
+            };
+            match tv {
                 Val::Error(e) => return Val::Error(e.clone()),
                 Val::Num(v) => {
                     sum += *v;
@@ -1754,18 +3199,107 @@ fn eval_sumifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 || (args.len() - 1) % 2 != 0 {
         return Val::Error("#VALUE!".to_string());
     }
+    let sum_box = match resolve_single_sheet_range_raw(&args[0], ctx) {
+        Ok(b) => b,
+        Err(e) => return Val::Error(e),
+    };
+    let pair_count = (args.len() - 1) / 2;
+    let mut compiled_crits = Vec::with_capacity(pair_count);
+    let mut crit_boxes: Vec<Option<ResolvedRange>> = Vec::with_capacity(pair_count);
+    for ch in args[1..].chunks_exact(2) {
+        match resolve_single_sheet_range_raw(&ch[0], ctx) {
+            Ok(b) => crit_boxes.push(b),
+            Err(e) => return Val::Error(e),
+        }
+        compiled_crits.push(CompiledCriteria::compile(&eval_expr(&ch[1], ctx)));
+    }
+
+    if let Some(sum_r) = sum_box {
+        if crit_boxes.iter().all(|b| b.is_some()) {
+            let cboxes: Vec<ResolvedRange> = crit_boxes.into_iter().map(|b| b.unwrap()).collect();
+            let mut all_boxes = Vec::with_capacity(1 + cboxes.len());
+            all_boxes.push(sum_r);
+            all_boxes.extend_from_slice(&cboxes);
+            let Some((rows, cols)) = resolve_paired_range_dims(&all_boxes, ctx.wb) else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            let pool = &ctx.wb.string_pool;
+            let sum_sheet = &ctx.wb.sheets[sum_r.sheet_idx];
+            let mut sum = 0.0;
+            for dc in 0..cols {
+                let tc = sum_r.c0 + dc;
+                if tc >= sum_sheet.columns.len() {
+                    continue;
+                }
+                let sum_col = &sum_sheet.columns[tc];
+                if matches!(
+                    sum_col,
+                    ColumnData::Empty { .. } | ColumnData::Text { .. } | ColumnData::Bool { .. }
+                ) {
+                    continue;
+                }
+                let mut impossible = false;
+                for (p, cb) in cboxes.iter().enumerate() {
+                    if !can_match_sheet_col(
+                        &compiled_crits[p],
+                        &ctx.wb.sheets[cb.sheet_idx],
+                        cb.c0 + dc,
+                    ) {
+                        impossible = true;
+                        break;
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+                let scan_rows = sum_col.len().saturating_sub(sum_r.r0).min(rows);
+                for dr in 0..scan_rows {
+                    let sv = sum_col.get_compact(sum_r.r0 + dr);
+                    if !matches!(
+                        sv,
+                        CompactValue::Int(_)
+                            | CompactValue::Float(_)
+                            | CompactValue::Date(_)
+                            | CompactValue::Error(_)
+                    ) {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (p, cb) in cboxes.iter().enumerate() {
+                        let cv =
+                            sheet_col_compact(&ctx.wb.sheets[cb.sheet_idx], cb.c0 + dc, cb.r0 + dr);
+                        if !compiled_crits[p].matches_compact(cv, pool) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        match sv {
+                            CompactValue::Error(id) => {
+                                return Val::Error(pool.get(id).to_string());
+                            }
+                            CompactValue::Int(i) => sum += i as f64,
+                            CompactValue::Float(f) | CompactValue::Date(f) => sum += f,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return Val::Num(sum);
+        }
+    }
+
     let sum_vals = match collect_arg_values(&args[0..1], ctx, false) {
         Ok(v) => v,
         Err(e) => return Val::Error(e),
     };
-    let mut pairs = Vec::new();
-    for ch in args[1..].chunks_exact(2) {
+    let mut pairs = Vec::with_capacity(pair_count);
+    for (p, ch) in args[1..].chunks_exact(2).enumerate() {
         let vals = match collect_arg_values(&ch[0..1], ctx, false) {
             Ok(v) => v,
             Err(e) => return Val::Error(e),
         };
-        let crit = eval_expr(&ch[1], ctx);
-        pairs.push((vals, crit));
+        pairs.push((vals, &compiled_crits[p]));
     }
     let n = sum_vals.len();
     if pairs.iter().any(|(v, _)| v.len() != n) {
@@ -1773,7 +3307,7 @@ fn eval_sumifs(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
     let mut sum = 0.0;
     for i in 0..n {
-        if pairs.iter().all(|(v, c)| matches_criteria(&v[i], c)) {
+        if pairs.iter().all(|(v, c)| c.matches_val(&v[i])) {
             match &sum_vals[i] {
                 Val::Error(e) => return Val::Error(e.clone()),
                 Val::Num(v) => sum += *v,
@@ -1844,6 +3378,13 @@ fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     }
     let sheet = &ctx.wb.sheets[s_idx];
 
+    if !approx {
+        return match lookup_exact_in_column(ctx.wb, s_idx, c0, r0, r1, &needle, false) {
+            Some(r) => Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool)),
+            None => Val::Error("#N/A".to_string()),
+        };
+    }
+
     let mut best_approx: Option<usize> = None;
     for r in r0..=r1 {
         let cand = Val::from_cell_value(sheet.get_cell(r, c0, &ctx.wb.string_pool));
@@ -1851,21 +3392,15 @@ fn eval_vlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         if matches!(cand, Val::Empty) {
             continue;
         }
-        if approx {
-            if !same_lookup_type(&cand, &needle) {
-                continue;
-            }
-            let ord = compare_vals(&cand, &needle);
-            if ord == std::cmp::Ordering::Equal {
-                return Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool));
-            }
-            if ord == std::cmp::Ordering::Less {
-                best_approx = Some(r);
-            }
-        } else if same_lookup_type(&cand, &needle)
-            && compare_vals(&cand, &needle) == std::cmp::Ordering::Equal
-        {
+        if !same_lookup_type(&cand, &needle) {
+            continue;
+        }
+        let ord = compare_vals(&cand, &needle);
+        if ord == std::cmp::Ordering::Equal {
             return Val::from_cell_value(sheet.get_cell(r, target_col, &ctx.wb.string_pool));
+        }
+        if ord == std::cmp::Ordering::Less {
+            best_approx = Some(r);
         }
     }
     if let Some(r) = best_approx {
@@ -1961,6 +3496,91 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if needle.is_error() {
         return needle;
     }
+
+    let match_mode = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(n) => n as i32,
+        Err(e) => return Val::Error(e),
+    };
+    let search_mode = match eval_opt_num_arg(args, 5, ctx, 1.0) {
+        Ok(n) => n as i32,
+        Err(e) => return Val::Error(e),
+    };
+
+    // Hızlı sütun-bazlı yol: arama ve dönüş aralıkları tek sayfalık aralık ise
+    // 50K–1M satırlık tabloları `eval_matrix` ayırmadan (O(1) hash indeksiyle) arar!
+    // Sonlu dönüş aralıkları (`Sheet2!B1:B50`) sayfa `row_count`'ına kırpılmaz; sayfa dışı
+    // satır/sütun okumaları `#REF!` yerine `CellValue::Empty` olarak döndürülür.
+    if let (Ok(Some(lbox)), Ok(Some(rbox))) = (
+        resolve_single_sheet_range_raw(&args[1], ctx),
+        resolve_single_sheet_range_raw(&args[2], ctx),
+    ) {
+        let (l_rows, _) = lbox.logical_dims();
+        let (r_rows, _) = rbox.logical_dims();
+        let rsheet = &ctx.wb.sheets[rbox.sheet_idx];
+        let rc1_opt = if rbox.c1 == usize::MAX {
+            if rsheet.col_count() == 0 {
+                None
+            } else {
+                Some(rsheet.col_count() - 1)
+            }
+        } else {
+            Some(rbox.c1)
+        };
+        if lbox.c0 == lbox.c1
+            && l_rows > 0
+            && r_rows > 0
+            && match_mode == 0
+            && search_mode != 0
+        {
+            if let Some(rc1) = rc1_opt {
+                if rbox.c0 <= rc1 {
+                    let matched_row = lookup_exact_in_column(
+                        ctx.wb,
+                        lbox.sheet_idx,
+                        lbox.c0,
+                        lbox.r0,
+                        lbox.r1,
+                        &needle,
+                        search_mode < 0,
+                    );
+                    if let Some(abs_r) = matched_row {
+                        let rel_idx = abs_r - lbox.r0;
+                        if rel_idx < r_rows {
+                            let ret_r = rbox.r0 + rel_idx;
+                            if rbox.c0 == rc1 {
+                                return Val::from_cell_value(rsheet.get_cell(
+                                    ret_r,
+                                    rbox.c0,
+                                    &ctx.wb.string_pool,
+                                ));
+                            }
+                            let row: Vec<Val> = (rbox.c0..=rc1)
+                                .map(|c| {
+                                    Val::from_cell_value(rsheet.get_cell(
+                                        ret_r,
+                                        c,
+                                        &ctx.wb.string_pool,
+                                    ))
+                                })
+                                .collect();
+                            return Val::Array(vec![row]);
+                        }
+                        return Val::Error("#REF!".to_string());
+                    }
+                    if let Some(not_found) = args.get(3) {
+                        let nf = eval_expr(not_found, ctx);
+                        return if matches!(&nf, Val::Text(s) if s.is_empty()) && args.len() > 4 {
+                            Val::Error("#N/A".to_string())
+                        } else {
+                            nf
+                        };
+                    }
+                    return Val::Error("#N/A".to_string());
+                }
+            }
+        }
+    }
+
     let lookup_mat = match eval_matrix(&args[1], ctx) {
         Ok(m) => m,
         Err(e) => return Val::Error(e),
@@ -1972,29 +3592,6 @@ fn eval_xlookup(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if lookup_mat.is_empty() || lookup_mat[0].is_empty() || return_mat.is_empty() || return_mat[0].is_empty() {
         return Val::Error("#VALUE!".to_string());
     }
-
-    let match_mode = args
-        .get(4)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_num().ok()
-            }
-        })
-        .unwrap_or(0.0) as i32;
-    let search_mode = args
-        .get(5)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_num().ok()
-            }
-        })
-        .unwrap_or(1.0) as i32;
 
     let is_vertical = lookup_mat.len() >= lookup_mat[0].len();
     let lookup_vec: Vec<Val> = if is_vertical {
@@ -2465,28 +4062,14 @@ fn eval_unique(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         Ok(m) => m,
         Err(e) => return Val::Error(e),
     };
-    let by_col = args
-        .get(1)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_bool().ok()
-            }
-        })
-        .unwrap_or(false);
-    let exactly_once = args
-        .get(2)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_bool().ok()
-            }
-        })
-        .unwrap_or(false);
+    let by_col = match eval_opt_bool_arg(args, 1, ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let exactly_once = match eval_opt_bool_arg(args, 2, ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
 
     if arr.is_empty() || arr[0].is_empty() {
         return Val::Error("#CALC!".to_string());
@@ -2555,41 +4138,18 @@ fn eval_sort(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if arr.is_empty() || arr[0].is_empty() {
         return Val::Error("#VALUE!".to_string());
     }
-    let sort_index = args
-        .get(1)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_num().ok()
-            }
-        })
-        .unwrap_or(1.0)
-        .trunc() as isize;
-    let sort_order = args
-        .get(2)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_num().ok()
-            }
-        })
-        .unwrap_or(1.0)
-        .trunc() as i32;
-    let by_col = args
-        .get(3)
-        .and_then(|e| {
-            let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                None
-            } else {
-                v.as_bool().ok()
-            }
-        })
-        .unwrap_or(false);
+    let sort_index = match eval_opt_num_arg(args, 1, ctx, 1.0) {
+        Ok(v) => v.trunc() as isize,
+        Err(e) => return Val::Error(e),
+    };
+    let sort_order = match eval_opt_num_arg(args, 2, ctx, 1.0) {
+        Ok(v) => v.trunc() as i32,
+        Err(e) => return Val::Error(e),
+    };
+    let by_col = match eval_opt_bool_arg(args, 3, ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
 
     if sort_order != 1 && sort_order != -1 {
         return Val::Error("#VALUE!".to_string());
@@ -2641,16 +4201,18 @@ fn eval_index(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let Expr::Range(rr) = &args[0] else {
         return Val::Error("#VALUE!".to_string());
     };
-    let Ok((s_idx, r0, r1, c0, c1)) = read_range_bounds(rr, ctx) else {
-        return Val::Error("#REF!".to_string());
+    let (s_idx, r0, r1, c0, c1) = match read_range_bounds(rr, ctx) {
+        Ok(b) => b,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(row_num) = eval_expr(&args[1], ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let row_num = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let col_num = args
-        .get(2)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(1.0);
+    let col_num = match eval_opt_num_arg(args, 2, ctx, 1.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     let ri = row_num.floor() as isize;
     let ci = col_num.floor() as isize;
     if ri < 1 || ci < 1 {
@@ -2672,13 +4234,62 @@ fn eval_match(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if needle.is_error() {
         return needle;
     }
-    let Ok(vals) = collect_arg_values(&args[1..2], ctx, false) else {
-        return Val::Error("#REF!".to_string());
+    let match_type = match eval_opt_num_arg(args, 2, ctx, 1.0) {
+        Ok(v) => v as i32,
+        Err(e) => return Val::Error(e),
     };
-    let match_type = args
-        .get(2)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(1.0) as i32;
+
+    // Tek sütunlu aralık hızlı yolu (`MATCH(x, A1:A50000, 0)` / `MATCH(x, A:A, 0)` -> O(1) hash indeksi)
+    if let Ok(Some(rb)) = resolve_single_sheet_range_raw(&args[1], ctx) {
+        if rb.c0 == rb.c1 {
+            let sheet = &ctx.wb.sheets[rb.sheet_idx];
+            if sheet.row_count == 0 || rb.c0 >= sheet.col_count() {
+                return Val::Error("#N/A".to_string());
+            }
+            let r1 = rb.r1.min(sheet.row_count - 1);
+            if rb.r0 > r1 {
+                return Val::Error("#N/A".to_string());
+            }
+            if match_type == 0 {
+                return match lookup_exact_in_column(
+                    ctx.wb,
+                    rb.sheet_idx,
+                    rb.c0,
+                    rb.r0,
+                    r1,
+                    &needle,
+                    false,
+                ) {
+                    Some(r) => Val::Num((r - rb.r0 + 1) as f64),
+                    None => Val::Error("#N/A".to_string()),
+                };
+            }
+            let mut best: Option<usize> = None;
+            for r in rb.r0..=r1 {
+                let v = Val::from_cell_value(sheet.get_cell(r, rb.c0, &ctx.wb.string_pool));
+                if matches!(v, Val::Empty) || !same_lookup_type(&v, &needle) {
+                    continue;
+                }
+                let ord = compare_vals(&v, &needle);
+                if ord == std::cmp::Ordering::Equal {
+                    return Val::Num((r - rb.r0 + 1) as f64);
+                }
+                if (match_type > 0 && ord == std::cmp::Ordering::Less)
+                    || (match_type < 0 && ord == std::cmp::Ordering::Greater)
+                {
+                    best = Some(r - rb.r0 + 1);
+                }
+            }
+            return best
+                .map(|p| Val::Num(p as f64))
+                .unwrap_or_else(|| Val::Error("#N/A".to_string()));
+        }
+    }
+
+    let vals = match collect_arg_values(&args[1..2], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
 
     if match_type == 0 {
         for (i, v) in vals.iter().enumerate() {
@@ -2712,45 +4323,186 @@ fn eval_match(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
         .unwrap_or_else(|| Val::Error("#N/A".to_string()))
 }
 
+fn push_textjoin_piece(out: &mut String, first: &mut bool, delim: &str, piece: &str) -> Result<(), String> {
+    const MAX_TEXTJOIN_BYTES: usize = 1_000_000;
+    let add_len = piece.len() + if *first { 0 } else { delim.len() };
+    if out.len().saturating_add(add_len) > MAX_TEXTJOIN_BYTES {
+        return Err("#VALUE!".to_string());
+    }
+    if !*first {
+        out.push_str(delim);
+    }
+    out.push_str(piece);
+    *first = false;
+    Ok(())
+}
+
+fn stream_textjoin_args(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    delim: &str,
+    ignore_empty: bool,
+    out: &mut String,
+    first: &mut bool,
+) -> Result<(), String> {
+    let pool = &ctx.wb.string_pool;
+    for arg in args {
+        match arg {
+            Expr::Range(rr) => {
+                let sheets = resolve_sheet_indices(rr, ctx)?;
+                for s_idx in sheets {
+                    let sheet = &ctx.wb.sheets[s_idx];
+                    if sheet.row_count == 0 || sheet.col_count() == 0 {
+                        continue;
+                    }
+                    let (r0, r1_raw, c0, c1_raw) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let r1 = r1_raw.min(sheet.row_count.saturating_sub(1));
+                    let c1 = c1_raw.min(sheet.col_count().saturating_sub(1));
+                    if r0 > r1 || c0 > c1 {
+                        continue;
+                    }
+                    if ignore_empty {
+                        let non_empty_cols: Vec<usize> = (c0..=c1)
+                            .filter(|&c| !matches!(sheet.columns[c], ColumnData::Empty { .. }))
+                            .collect();
+                        if non_empty_cols.is_empty() {
+                            continue;
+                        }
+                        for r in r0..=r1 {
+                            for &c in &non_empty_cols {
+                                match sheet.columns[c].get_compact(r) {
+                                    CompactValue::Empty => {}
+                                    CompactValue::Error(id) => return Err(pool.get(id).to_string()),
+                                    CompactValue::Text(id) => {
+                                        let s = pool.get(id);
+                                        if !s.is_empty() {
+                                            push_textjoin_piece(out, first, delim, s)?;
+                                        }
+                                    }
+                                    CompactValue::Int(i) => {
+                                        let s = i.to_string();
+                                        push_textjoin_piece(out, first, delim, &s)?;
+                                    }
+                                    CompactValue::Float(f) | CompactValue::Date(f) => {
+                                        let s = if f.fract() == 0.0 && f.abs() < 1e15 {
+                                            format!("{}", f as i64)
+                                        } else {
+                                            format!("{}", f)
+                                        };
+                                        push_textjoin_piece(out, first, delim, &s)?;
+                                    }
+                                    CompactValue::Bool(b) => {
+                                        let s = if b { "TRUE" } else { "FALSE" };
+                                        push_textjoin_piece(out, first, delim, s)?;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let span_cells = (r1 - r0 + 1).saturating_mul(c1 - c0 + 1);
+                        if span_cells > MAX_COLLECTED_ARG_VALS {
+                            return Err("#NUM!".to_string());
+                        }
+                        for r in r0..=r1 {
+                            for c in c0..=c1 {
+                                match sheet.columns[c].get_compact(r) {
+                                    CompactValue::Empty => {
+                                        push_textjoin_piece(out, first, delim, "")?;
+                                    }
+                                    CompactValue::Error(id) => return Err(pool.get(id).to_string()),
+                                    CompactValue::Text(id) => {
+                                        push_textjoin_piece(out, first, delim, pool.get(id))?;
+                                    }
+                                    CompactValue::Int(i) => {
+                                        let s = i.to_string();
+                                        push_textjoin_piece(out, first, delim, &s)?;
+                                    }
+                                    CompactValue::Float(f) | CompactValue::Date(f) => {
+                                        let s = if f.fract() == 0.0 && f.abs() < 1e15 {
+                                            format!("{}", f as i64)
+                                        } else {
+                                            format!("{}", f)
+                                        };
+                                        push_textjoin_piece(out, first, delim, &s)?;
+                                    }
+                                    CompactValue::Bool(b) => {
+                                        let s = if b { "TRUE" } else { "FALSE" };
+                                        push_textjoin_piece(out, first, delim, s)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Name(name) => {
+                let key = name.trim().to_uppercase();
+                let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                    let b = stk.borrow();
+                    b.len() >= 16 || b.iter().any(|x| x == &key)
+                });
+                if is_cycle {
+                    return Err("#REF!".to_string());
+                } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
+                    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+                    let sub = stream_textjoin_args(&[resolved], ctx, delim, ignore_empty, out, first);
+                    ACTIVE_DEFINED_NAMES.with(|stk| {
+                        stk.borrow_mut().pop();
+                    });
+                    sub?;
+                } else {
+                    return Err("#NAME?".to_string());
+                }
+            }
+            other => {
+                let v = eval_expr(other, ctx);
+                let mut flat = Vec::new();
+                flatten_val_into(v, &mut flat);
+                for x in flat {
+                    let t = x.as_text()?;
+                    if !ignore_empty || !t.is_empty() {
+                        push_textjoin_piece(out, first, delim, &t)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn eval_textjoin(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(delim) = eval_expr(&args[0], ctx).as_text() else {
-        return Val::Error("#VALUE!".to_string());
+    let delim = match eval_text_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(ignore_empty) = eval_expr(&args[1], ctx).as_bool() else {
-        return Val::Error("#VALUE!".to_string());
+    let ignore_empty = match eval_bool_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(vals) = collect_arg_values(&args[2..], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
-    };
-    let mut parts = Vec::new();
-    for v in vals {
-        match v.as_text() {
-            Ok(t) => {
-                if !ignore_empty || !t.is_empty() {
-                    parts.push(t);
-                }
-            }
-            Err(e) => return Val::Error(e),
-        }
+    let mut out = String::new();
+    let mut first = true;
+    match stream_textjoin_args(&args[2..], ctx, &delim, ignore_empty, &mut out, &mut first) {
+        Ok(()) => Val::Text(out),
+        Err(e) => Val::Error(e),
     }
-    Val::Text(parts.join(&delim))
 }
 
 fn eval_left_right(args: &[Expr], ctx: &EvalCtx<'_>, is_left: bool) -> Val {
     if args.is_empty() {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(s) = eval_expr(&args[0], ctx).as_text() else {
-        return Val::Error("#VALUE!".to_string());
+    let s = match eval_text_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let n = args
-        .get(1)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(1.0);
-    if n < 0.0 {
+    let n = match eval_opt_num_arg(args, 1, ctx, 1.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    if !n.is_finite() || n < 0.0 {
         return Val::Error("#VALUE!".to_string());
     }
     let count = n.floor() as usize;
@@ -2768,23 +4520,24 @@ fn eval_mid(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(s) = eval_expr(&args[0], ctx).as_text() else {
-        return Val::Error("#VALUE!".to_string());
+    let s = match eval_text_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let (Ok(start), Ok(len)) = (
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let start = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    if start < 1.0 || len < 0.0 {
+    let len = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    if !start.is_finite() || !len.is_finite() || start < 1.0 || len < 0.0 {
         return Val::Error("#VALUE!".to_string());
     }
-    let res: String = s
-        .chars()
-        .skip((start.floor() as usize) - 1)
-        .take(len.floor() as usize)
-        .collect();
+    let start_idx = (start.floor() as usize).saturating_sub(1);
+    let take_len = len.floor() as usize;
+    let res: String = s.chars().skip(start_idx).take(take_len).collect();
     Val::Text(res)
 }
 
@@ -2823,24 +4576,30 @@ fn eval_substitute(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(text), Ok(old), Ok(new)) = (
-        eval_expr(&args[0], ctx).as_text(),
-        eval_expr(&args[1], ctx).as_text(),
-        eval_expr(&args[2], ctx).as_text(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let text = match eval_text_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let old = match eval_text_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let new = match eval_text_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     if old.is_empty() {
         return Val::Text(text);
     }
     if let Some(inst_expr) = args.get(3) {
-        let Ok(inst_f) = eval_expr(inst_expr, ctx).as_num() else {
-            return Val::Error("#VALUE!".to_string());
+        let inst_f = match eval_num_arg(inst_expr, ctx) {
+            Ok(v) => v,
+            Err(e) => return Val::Error(e),
         };
-        let inst = inst_f.floor() as usize;
-        if inst == 0 {
+        if !inst_f.is_finite() || inst_f < 1.0 {
             return Val::Error("#VALUE!".to_string());
         }
+        let inst = inst_f.floor() as usize;
         let mut out = String::with_capacity(text.len());
         let mut count = 0usize;
         let mut last = 0usize;
@@ -2864,16 +4623,18 @@ fn eval_find_search(args: &[Expr], ctx: &EvalCtx<'_>, case_sensitive: bool) -> V
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(needle), Ok(hay)) = (
-        eval_expr(&args[0], ctx).as_text(),
-        eval_expr(&args[1], ctx).as_text(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let needle = match eval_text_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let start_1 = args
-        .get(2)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(1.0);
+    let hay = match eval_text_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let start_1 = match eval_opt_num_arg(args, 2, ctx, 1.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if !start_1.is_finite() || start_1 < 1.0 {
         return Val::Error("#VALUE!".to_string());
     }
@@ -2911,16 +4672,25 @@ fn naive_date_to_excel(dt: NaiveDate) -> f64 {
 }
 
 fn excel_to_naive_date(serial: f64) -> Option<NaiveDate> {
+    if !serial.is_finite() {
+        return None;
+    }
+    let floored = serial.floor();
+    if floored < (i64::MIN as f64) || floored >= (i64::MAX as f64) {
+        return None;
+    }
+    let delta = chrono::Duration::try_days(floored as i64)?;
     let epoch = NaiveDate::from_ymd_opt(1899, 12, 30)?;
-    epoch.checked_add_signed(chrono::Duration::days(serial.floor() as i64))
+    epoch.checked_add_signed(delta)
 }
 
 fn eval_date_part(args: &[Expr], ctx: &EvalCtx<'_>, part: u8) -> Val {
     let Some(a) = args.first() else {
         return Val::Error("#VALUE!".to_string());
     };
-    let Ok(serial) = eval_expr(a, ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let serial = match eval_num_arg(a, ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let Some(dt) = excel_to_naive_date(serial) else {
         return Val::Error("#NUM!".to_string());
@@ -2966,7 +4736,7 @@ fn eval_opt_num_arg(args: &[Expr], idx: usize, ctx: &EvalCtx<'_>, default: f64) 
         None => Ok(default),
         Some(e) => {
             let v = eval_expr(e, ctx);
-            if matches!(v, Val::Empty) {
+            if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
                 Ok(default)
             } else {
                 v.as_num()
@@ -3176,12 +4946,17 @@ fn eval_sln(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(cost), Ok(salvage), Ok(life)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let cost = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let salvage = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let life = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     if life == 0.0 {
         return Val::Error("#DIV/0!".to_string());
@@ -3383,36 +5158,70 @@ fn compute_offset_box(
         return Err("#VALUE!".to_string());
     }
     let (s_idx, r0, c0, base_h, base_w) = resolve_ref_box(&args[0], ctx, depth)?;
-    let rows_off = eval_expr(&args[1], ctx).as_num()?.trunc() as isize;
-    let cols_off = eval_expr(&args[2], ctx).as_num()?.trunc() as isize;
+    let parse_offset_i64 = |val: Val, oob_err: &str| -> Result<i64, String> {
+        let f = val.as_num()?;
+        if !f.is_finite() {
+            return Err("#VALUE!".to_string());
+        }
+        let t = f.trunc();
+        if t < -(EXCEL_MAX_ROWS as f64) || t > (EXCEL_MAX_ROWS as f64) {
+            return Err(oob_err.to_string());
+        }
+        Ok(t as i64)
+    };
+    let rows_off = parse_offset_i64(eval_expr(&args[1], ctx), "#REF!")?;
+    let cols_off = parse_offset_i64(eval_expr(&args[2], ctx), "#REF!")?;
     let h = match args.get(3) {
         Some(e) => {
             let v = eval_expr(e, ctx);
             if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                base_h as isize
+                base_h as i64
             } else {
-                v.as_num()?.trunc() as isize
+                parse_offset_i64(v, "#REF!")?
             }
         }
-        None => base_h as isize,
+        None => base_h as i64,
     };
     let w = match args.get(4) {
         Some(e) => {
             let v = eval_expr(e, ctx);
             if matches!(v, Val::Empty) || matches!(&v, Val::Text(s) if s.is_empty()) {
-                base_w as isize
+                base_w as i64
             } else {
-                v.as_num()?.trunc() as isize
+                parse_offset_i64(v, "#REF!")?
             }
         }
-        None => base_w as isize,
+        None => base_w as i64,
     };
-    let nr0 = r0 as isize + rows_off;
-    let nc0 = c0 as isize + cols_off;
-    if nr0 < 0 || nc0 < 0 || h <= 0 || w <= 0 {
+    let nr0_i = (r0 as i64)
+        .checked_add(rows_off)
+        .ok_or_else(|| "#REF!".to_string())?;
+    let nc0_i = (c0 as i64)
+        .checked_add(cols_off)
+        .ok_or_else(|| "#REF!".to_string())?;
+    if nr0_i < 0 || nc0_i < 0 || h <= 0 || w <= 0 {
         return Err("#REF!".to_string());
     }
-    Ok((s_idx, nr0 as usize, nc0 as usize, h as usize, w as usize))
+    let nr0 = nr0_i as usize;
+    let nc0 = nc0_i as usize;
+    let h_u = h as usize;
+    let w_u = w as usize;
+    let nr1 = nr0
+        .checked_add(h_u)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| "#REF!".to_string())?;
+    let nc1 = nc0
+        .checked_add(w_u)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| "#REF!".to_string())?;
+    if nr0 >= EXCEL_MAX_ROWS
+        || nc0 >= EXCEL_MAX_COLS
+        || nr1 >= EXCEL_MAX_ROWS
+        || nc1 >= EXCEL_MAX_COLS
+    {
+        return Err("#REF!".to_string());
+    }
+    Ok((s_idx, nr0, nc0, h_u, w_u))
 }
 
 fn eval_box_to_val(s_idx: usize, r0: usize, c0: usize, h: usize, w: usize, ctx: &EvalCtx<'_>) -> Val {
@@ -3738,15 +5547,26 @@ fn eval_pmt(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(nper), Ok(pv)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let nper = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pv = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 3, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if nper == 0.0 {
         return Val::Error("#NUM!".to_string());
     }
@@ -3765,15 +5585,26 @@ fn eval_fv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(nper), Ok(pmt)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let pv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let nper = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pmt = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pv = match eval_opt_num_arg(args, 3, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if rate.abs() < 1e-12 {
         return Val::Num(-(pv + pmt * nper));
     }
@@ -3786,15 +5617,26 @@ fn eval_pv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(nper), Ok(pmt)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let nper = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pmt = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 3, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if rate.abs() < 1e-12 {
         return Val::Num(-(fv + pmt * nper));
     }
@@ -3807,8 +5649,9 @@ fn eval_npv(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(rate) = eval_expr(&args[0], ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     if (1.0 + rate).abs() < 1e-12 {
         return Val::Error("#DIV/0!".to_string());
@@ -3829,15 +5672,26 @@ fn eval_nper(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 3 {
         return Val::Error("#VALUE!".to_string());
     }
-    let (Ok(rate), Ok(pmt), Ok(pv)) = (
-        eval_expr(&args[0], ctx).as_num(),
-        eval_expr(&args[1], ctx).as_num(),
-        eval_expr(&args[2], ctx).as_num(),
-    ) else {
-        return Val::Error("#VALUE!".to_string());
+    let rate = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let fv = args.get(3).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
-    let typ = args.get(4).and_then(|e| eval_expr(e, ctx).as_num().ok()).unwrap_or(0.0);
+    let pmt = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let pv = match eval_num_arg(&args[2], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let fv = match eval_opt_num_arg(args, 3, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
+    let typ = match eval_opt_num_arg(args, 4, ctx, 0.0) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
+    };
     if rate.abs() < 1e-12 {
         if pmt == 0.0 {
             return Val::Error("#DIV/0!".to_string());
@@ -3858,11 +5712,13 @@ fn eval_kth_extreme(args: &[Expr], ctx: &EvalCtx<'_>, largest: bool) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(mut nums) = collect_numbers(&args[0..1], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let mut nums = match collect_numbers(&args[0..1], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(kf) = eval_expr(&args[1], ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let kf = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let k = kf.floor() as isize;
     if k < 1 || (k as usize) > nums.len() {
@@ -3877,17 +5733,18 @@ fn eval_rank(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(target) = eval_expr(&args[0], ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let target = match eval_num_arg(&args[0], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(nums) = collect_numbers(&args[1..2], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let nums = match collect_numbers(&args[1..2], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let ascending = args
-        .get(2)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(0.0)
-        != 0.0;
+    let ascending = match eval_opt_num_arg(args, 2, ctx, 0.0) {
+        Ok(v) => v != 0.0,
+        Err(e) => return Val::Error(e),
+    };
     if !nums.iter().any(|&x| (x - target).abs() < 1e-12) {
         return Val::Error("#N/A".to_string());
     }
@@ -3899,8 +5756,9 @@ fn eval_rank(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
 }
 
 fn eval_variance_or_stdev(args: &[Expr], ctx: &EvalCtx<'_>, sample: bool, sqrt_out: bool) -> Val {
-    let Ok(nums) = collect_numbers(args, ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let nums = match collect_numbers(args, ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     let min_n = if sample { 2 } else { 1 };
     if nums.len() < min_n {
@@ -3916,11 +5774,13 @@ fn eval_percentile(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
-    let Ok(mut nums) = collect_numbers(&args[0..1], ctx, false) else {
-        return Val::Error("#VALUE!".to_string());
+    let mut nums = match collect_numbers(&args[0..1], ctx, false) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let Ok(k) = eval_expr(&args[1], ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let k = match eval_num_arg(&args[1], ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
     if nums.is_empty() || !(0.0..=1.0).contains(&k) {
         return Val::Error("#NUM!".to_string());
@@ -3938,13 +5798,122 @@ fn eval_multi_cond_agg(args: &[Expr], ctx: &EvalCtx<'_>, mode: u8) -> Val {
     if args.len() < 3 || (args.len() - 1) % 2 != 0 {
         return Val::Error("#VALUE!".to_string());
     }
+    let pair_count = (args.len() - 1) / 2;
+    let target_box = match resolve_single_sheet_range_raw(&args[0], ctx) {
+        Ok(b) => b,
+        Err(e) => return Val::Error(e),
+    };
+    let mut compiled_crits = Vec::with_capacity(pair_count);
+    let mut crit_boxes: Vec<Option<ResolvedRange>> = Vec::with_capacity(pair_count);
+    for p in 0..pair_count {
+        match resolve_single_sheet_range_raw(&args[1 + p * 2], ctx) {
+            Ok(b) => crit_boxes.push(b),
+            Err(e) => return Val::Error(e),
+        }
+        compiled_crits.push(CompiledCriteria::compile(&eval_expr(&args[2 + p * 2], ctx)));
+    }
+
+    if let Some(target_r) = target_box {
+        if crit_boxes.iter().all(|b| b.is_some()) {
+            let cboxes: Vec<ResolvedRange> = crit_boxes.into_iter().map(|b| b.unwrap()).collect();
+            let mut all_boxes = Vec::with_capacity(1 + cboxes.len());
+            all_boxes.push(target_r);
+            all_boxes.extend_from_slice(&cboxes);
+            let Some((rows, cols)) = resolve_paired_range_dims(&all_boxes, ctx.wb) else {
+                return Val::Error("#VALUE!".to_string());
+            };
+            let pool = &ctx.wb.string_pool;
+            let target_sheet = &ctx.wb.sheets[target_r.sheet_idx];
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut min_v = f64::INFINITY;
+            for dc in 0..cols {
+                let tc = target_r.c0 + dc;
+                if tc >= target_sheet.columns.len() {
+                    continue;
+                }
+                let target_col = &target_sheet.columns[tc];
+                if matches!(
+                    target_col,
+                    ColumnData::Empty { .. } | ColumnData::Text { .. } | ColumnData::Bool { .. }
+                ) {
+                    continue;
+                }
+                let mut impossible = false;
+                for (p, cb) in cboxes.iter().enumerate() {
+                    if !can_match_sheet_col(
+                        &compiled_crits[p],
+                        &ctx.wb.sheets[cb.sheet_idx],
+                        cb.c0 + dc,
+                    ) {
+                        impossible = true;
+                        break;
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+                let scan_rows = target_col.len().saturating_sub(target_r.r0).min(rows);
+                for dr in 0..scan_rows {
+                    let tv = target_col.get_compact(target_r.r0 + dr);
+                    if !matches!(
+                        tv,
+                        CompactValue::Int(_)
+                            | CompactValue::Float(_)
+                            | CompactValue::Date(_)
+                            | CompactValue::Error(_)
+                    ) {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (p, cb) in cboxes.iter().enumerate() {
+                        let cv =
+                            sheet_col_compact(&ctx.wb.sheets[cb.sheet_idx], cb.c0 + dc, cb.r0 + dr);
+                        if !compiled_crits[p].matches_compact(cv, pool) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let n = match tv {
+                            CompactValue::Error(id) => {
+                                return Val::Error(pool.get(id).to_string());
+                            }
+                            CompactValue::Int(i) => i as f64,
+                            CompactValue::Float(f) | CompactValue::Date(f) => f,
+                            _ => continue,
+                        };
+                        sum += n;
+                        cnt += 1;
+                        if n > max_v {
+                            max_v = n;
+                        }
+                        if n < min_v {
+                            min_v = n;
+                        }
+                    }
+                }
+            }
+            return match mode {
+                0 => {
+                    if cnt == 0 {
+                        Val::Error("#DIV/0!".to_string())
+                    } else {
+                        Val::Num(sum / cnt as f64)
+                    }
+                }
+                1 => Val::Num(if cnt == 0 { 0.0 } else { max_v }),
+                _ => Val::Num(if cnt == 0 { 0.0 } else { min_v }),
+            };
+        }
+    }
+
     let target_vals = match collect_arg_values(&args[0..1], ctx, false) {
         Ok(v) => v,
         Err(e) => return Val::Error(e),
     };
-    let pair_count = (args.len() - 1) / 2;
     let mut crit_ranges = Vec::with_capacity(pair_count);
-    let mut crits = Vec::with_capacity(pair_count);
     for p in 0..pair_count {
         let cr = match collect_arg_values(&args[1 + p * 2..2 + p * 2], ctx, false) {
             Ok(v) => v,
@@ -3954,12 +5923,11 @@ fn eval_multi_cond_agg(args: &[Expr], ctx: &EvalCtx<'_>, mode: u8) -> Val {
             return Val::Error("#VALUE!".to_string());
         }
         crit_ranges.push(cr);
-        crits.push(eval_expr(&args[2 + p * 2], ctx));
     }
 
     let mut matched = Vec::new();
     for (i, tv) in target_vals.iter().enumerate() {
-        let ok = (0..pair_count).all(|p| matches_criteria(&crit_ranges[p][i], &crits[p]));
+        let ok = (0..pair_count).all(|p| compiled_crits[p].matches_val(&crit_ranges[p][i]));
         if ok {
             match tv {
                 Val::Error(e) => return Val::Error(e.clone()),
@@ -4054,13 +6022,14 @@ fn eval_weekday(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     let Some(a0) = args.first() else {
         return Val::Error("#VALUE!".to_string());
     };
-    let Ok(serial) = eval_expr(a0, ctx).as_num() else {
-        return Val::Error("#VALUE!".to_string());
+    let serial = match eval_num_arg(a0, ctx) {
+        Ok(v) => v,
+        Err(e) => return Val::Error(e),
     };
-    let ret_type = args
-        .get(1)
-        .and_then(|e| eval_expr(e, ctx).as_num().ok())
-        .unwrap_or(1.0) as i32;
+    let ret_type = match eval_opt_num_arg(args, 1, ctx, 1.0) {
+        Ok(v) => v as i32,
+        Err(e) => return Val::Error(e),
+    };
     let Some(dt) = excel_to_naive_date(serial) else {
         return Val::Error("#NUM!".to_string());
     };
@@ -4135,26 +6104,115 @@ fn eval_networkdays(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     Val::Num(workdays as f64 * sign)
 }
 
+fn looks_like_excel_datetime_section(section: &str) -> bool {
+    let mut stripped = String::with_capacity(section.len());
+    let mut has_elapsed_br = false;
+    let chars: Vec<char> = section.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' || ch == '_' || ch == '*' {
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            let start = i + 1;
+            i += 1;
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            let br: String = chars[start..i.min(chars.len())]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if matches!(br.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                has_elapsed_br = true;
+            }
+            i += 1;
+            continue;
+        }
+        stripped.push(ch);
+        i += 1;
+    }
+    if stripped.contains('#') || stripped.contains('%') {
+        return false;
+    }
+    let low = stripped.to_ascii_lowercase();
+    if low.contains('0') {
+        let bytes = low.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'0' {
+                let mut j = idx;
+                while j > 0 && bytes[j - 1] == b'0' {
+                    j -= 1;
+                }
+                if !(j >= 2 && bytes[j - 1] == b'.' && bytes[j - 2] == b's') {
+                    return false;
+                }
+            }
+        }
+    }
+    has_elapsed_br
+        || low.contains("yy")
+        || low.contains("dd")
+        || low.contains('h')
+        || low.contains("ss")
+        || low.contains(":m")
+        || low.contains("m:")
+        || low.contains(":s")
+        || (low.contains('d') && low.contains('m'))
+}
+
+fn format_text_num_safe(n: f64, pat: &str) -> Val {
+    if !n.is_finite() {
+        return Val::Error("#NUM!".to_string());
+    }
+    let sections: Vec<&str> = pat.split(';').collect();
+    let active_sec = if n < 0.0 && sections.len() >= 2 {
+        sections[1]
+    } else if n == 0.0 && sections.len() >= 3 {
+        sections[2]
+    } else {
+        sections.first().copied().unwrap_or(pat)
+    };
+    if looks_like_excel_datetime_section(active_sec) && excel_to_naive_date(n).is_none() {
+        return Val::Error("#NUM!".to_string());
+    }
+    Val::Text(anvilgrid_core::format_with_excel_pattern(n, pat))
+}
+
 fn eval_text_format(args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     if args.len() < 2 {
         return Val::Error("#VALUE!".to_string());
     }
     let v = eval_expr(&args[0], ctx);
-    let Ok(pat) = eval_expr(&args[1], ctx).as_text() else {
-        return Val::Error("#VALUE!".to_string());
+    if v.is_error() {
+        return v;
+    }
+    let pat = match eval_text_arg(&args[1], ctx) {
+        Ok(p) => p,
+        Err(e) => return Val::Error(e),
     };
     match v {
-        Val::Num(n) => Val::Text(anvilgrid_core::format_with_excel_pattern(n, &pat)),
+        Val::Num(n) => format_text_num_safe(n, &pat),
         Val::Text(s) => Val::Text(s),
-        Val::Empty => Val::Text(anvilgrid_core::format_with_excel_pattern(0.0, &pat)),
+        Val::Empty => format_text_num_safe(0.0, &pat),
         Val::Error(e) => Val::Error(e),
         Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
         Val::Array(_) => {
             let s = v.scalar_top_left().clone();
             match s {
-                Val::Num(n) => Val::Text(anvilgrid_core::format_with_excel_pattern(n, &pat)),
+                Val::Num(n) => format_text_num_safe(n, &pat),
                 Val::Text(t) => Val::Text(t),
-                Val::Empty => Val::Text(anvilgrid_core::format_with_excel_pattern(0.0, &pat)),
+                Val::Empty => format_text_num_safe(0.0, &pat),
                 Val::Error(e) => Val::Error(e),
                 Val::Bool(b) => Val::Text(if b { "TRUE" } else { "FALSE" }.to_string()),
                 Val::Array(_) => Val::Error("#VALUE!".to_string()),

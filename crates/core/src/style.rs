@@ -379,6 +379,133 @@ impl RleStyleColumn {
         }
     }
 
+    /// `[r0..=r1]` satır aralığına tek hamlede `sid` stilini uygular — O(log K + etkilenen koşu).
+    /// Bitişik eş-stilli koşuları otomatik birleştirir (`coalesce`).
+    pub fn set_range(&mut self, r0: usize, r1: usize, sid: StyleId) {
+        if r0 > r1 {
+            return;
+        }
+        let start = r0 as u32;
+        let end_excl = (r1 as u32).saturating_add(1);
+        if end_excl <= start {
+            return;
+        }
+        let first_ov = self.runs.partition_point(|run| run.start_row + run.len <= start);
+        let last_ov = self.runs.partition_point(|run| run.start_row < end_excl);
+
+        if first_ov == last_ov && sid == 0 {
+            return;
+        }
+        if last_ov - first_ov == 1 {
+            let only = self.runs[first_ov];
+            if only.style_id == sid
+                && only.start_row <= start
+                && only.start_row + only.len >= end_excl
+            {
+                return;
+            }
+        }
+
+        let mut replacement: [Option<StyleRun>; 3] = [None, None, None];
+        let mut rep_len = 0usize;
+
+        if first_ov < last_ov {
+            let first_run = self.runs[first_ov];
+            if first_run.start_row < start {
+                replacement[rep_len] = Some(StyleRun {
+                    start_row: first_run.start_row,
+                    len: start - first_run.start_row,
+                    style_id: first_run.style_id,
+                });
+                rep_len += 1;
+            }
+        }
+        if sid != 0 {
+            replacement[rep_len] = Some(StyleRun {
+                start_row: start,
+                len: end_excl - start,
+                style_id: sid,
+            });
+            rep_len += 1;
+        }
+        if first_ov < last_ov {
+            let last_run = self.runs[last_ov - 1];
+            let last_end = last_run.start_row + last_run.len;
+            if last_end > end_excl {
+                replacement[rep_len] = Some(StyleRun {
+                    start_row: end_excl,
+                    len: last_end - end_excl,
+                    style_id: last_run.style_id,
+                });
+                rep_len += 1;
+            }
+        }
+
+        self.runs
+            .splice(first_ov..last_ov, replacement[..rep_len].iter().flatten().copied());
+
+        let start_c = first_ov.saturating_sub(1);
+        let mut i = start_c;
+        while i + 1 < self.runs.len() && i <= first_ov + rep_len + 1 {
+            let a = self.runs[i];
+            let b = self.runs[i + 1];
+            if a.style_id == b.style_id && a.start_row + a.len == b.start_row {
+                self.runs[i].len += b.len;
+                self.runs.remove(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// `[r0..=r1]` aralığını örten kesintisiz `(seg_r0, seg_r1, style_id)` dilimlerini `out` vektörüne yazar (`0` dahil).
+    pub fn collect_segments_in_range(
+        &self,
+        r0: usize,
+        r1: usize,
+        out: &mut Vec<(usize, usize, StyleId)>,
+    ) {
+        out.clear();
+        if r0 > r1 {
+            return;
+        }
+        let mut cur = r0 as u32;
+        let end_incl = r1 as u32;
+        let mut idx = self.runs.partition_point(|run| run.start_row + run.len <= cur);
+        while cur <= end_incl {
+            if let Some(&run) = self.runs.get(idx) {
+                if run.start_row > end_incl {
+                    out.push((cur as usize, end_incl as usize, 0));
+                    break;
+                }
+                if run.start_row > cur {
+                    out.push((cur as usize, (run.start_row - 1) as usize, 0));
+                    cur = run.start_row;
+                }
+                let run_end_incl = run.start_row + run.len - 1;
+                let seg_end = run_end_incl.min(end_incl);
+                out.push((cur as usize, seg_end as usize, run.style_id));
+                if seg_end == end_incl {
+                    break;
+                }
+                cur = seg_end + 1;
+                idx += 1;
+            } else {
+                out.push((cur as usize, end_incl as usize, 0));
+                break;
+            }
+        }
+    }
+
+    /// Bu sütunda stil atanmış ilk ve son satır indekslerini O(1)'de döndürür.
+    pub fn row_bounds(&self) -> Option<(usize, usize)> {
+        let first = self.runs.first()?;
+        let last = self.runs.last()?;
+        let min_r = first.start_row as usize;
+        let max_r = (last.start_row + last.len).saturating_sub(1) as usize;
+        Some((min_r, max_r))
+    }
+
     fn coalesce_around(&mut self, idx: usize) {
         let start = idx.saturating_sub(1);
         let mut i = start;

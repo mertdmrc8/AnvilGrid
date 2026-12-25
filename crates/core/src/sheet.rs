@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrde
 static NEXT_WORKBOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::bitmask::BitMask;
-use crate::column::{CellValue, ColumnData, CompactValue};
+use crate::column::{CellValue, ColumnData, CompactValue, EXCEL_MAX_COLS, EXCEL_MAX_ROWS};
 use crate::features::{ChartSpec, CondFormatRule, DataValidation, ScenarioSpec, SlicerSpec};
 use crate::filter::{
     extract_unique_values_cascading, ColumnFilterRule, SheetFilter, UniqueColumnValues,
@@ -14,7 +14,8 @@ use crate::filter::{
 use crate::string_pool::StringPool;
 use crate::style::{CellStyle, ColorRgb, RleStyleColumn, StyleId, StyleTable};
 use crate::undo::{
-    BulkStorage, CompactUndoCell, DeletedRowSnapshot, RowMetadataSnapshot, UndoAction, UndoStack,
+    BulkStorage, ColMetadataSnapshot, CompactUndoCell, DeletedRowSnapshot, RowMetadataSnapshot,
+    UndoAction, UndoStack,
 };
 
 pub const DEFAULT_COL_WIDTH: f32 = 96.0;
@@ -312,6 +313,8 @@ pub struct Sheet {
     pub filter_revision: u64,
     /// Monotonik yerleşim (genişlik/yükseklik/birleştirme/gizli satır-sütun) revizyon sayacı.
     pub layout_revision: u64,
+    /// `delete_col` öncesi sütun meta verilerini `UndoAction::DeleteCol` için geriye dönük uyumlu saklar.
+    deleted_col_meta_undo: Vec<(usize, ColMetadataSnapshot)>,
 }
 
 impl Sheet {
@@ -356,6 +359,7 @@ impl Sheet {
             data_revision: 0,
             filter_revision: 0,
             layout_revision: 0,
+            deleted_col_meta_undo: Vec::new(),
         }
     }
 
@@ -692,10 +696,12 @@ impl Sheet {
     }
 
     pub fn ensure_dimensions(&mut self, min_rows: usize, min_cols: usize) {
-        if min_rows > self.row_count {
-            self.row_count = min_rows;
+        let clamped_rows = min_rows.min(EXCEL_MAX_ROWS);
+        let clamped_cols = min_cols.min(EXCEL_MAX_COLS);
+        if clamped_rows > self.row_count {
+            self.row_count = clamped_rows;
         }
-        while self.columns.len() < min_cols {
+        while self.columns.len() < clamped_cols {
             self.columns.push(ColumnData::new_empty(self.row_count));
             self.styles.push(RleStyleColumn::new());
             if self.col_widths.len() < self.columns.len() {
@@ -754,6 +760,9 @@ impl Sheet {
     }
 
     pub fn set_style_id(&mut self, row: usize, col: usize, style_id: StyleId) {
+        if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
+            return;
+        }
         self.ensure_dimensions(row + 1, col + 1);
         self.styles[col].set(row, style_id);
     }
@@ -786,6 +795,9 @@ impl Sheet {
     }
 
     pub fn set_cell_raw(&mut self, row: usize, col: usize, val: CellValue, pool: &mut StringPool) {
+        if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
+            return;
+        }
         self.spill_sources.remove(&(row as u32, col as u32));
         self.ensure_dimensions(row + 1, col + 1);
         self.columns[col].set_cell(row, val, pool);
@@ -793,6 +805,9 @@ impl Sheet {
     }
 
     pub fn set_text_id_raw(&mut self, row: usize, col: usize, text_id: u32) {
+        if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {
+            return;
+        }
         self.ensure_dimensions(row + 1, col + 1);
         self.columns[col].set_text_id(row, text_id);
         self.bump_data_revision();
@@ -881,6 +896,8 @@ impl Sheet {
             tables: self.tables.clone(),
             sparklines: self.sparklines.clone(),
             row_groups: self.row_groups.clone(),
+            charts: self.charts.clone(),
+            filter_header_row: self.filter.header_row,
         }
     }
 
@@ -899,6 +916,34 @@ impl Sheet {
         self.tables = snap.tables.clone();
         self.sparklines = snap.sparklines.clone();
         self.row_groups = snap.row_groups.clone();
+        self.charts = snap.charts.clone();
+        self.filter.header_row = snap.filter_header_row;
+    }
+
+    /// Sütun bazlı ek meta verilerin anlık görüntüsünü alır (tablo, sparkline, baskı alanı, sayfa sonu, grafik).
+    pub fn snapshot_col_metadata(&self) -> ColMetadataSnapshot {
+        ColMetadataSnapshot {
+            tables: self.tables.clone(),
+            sparklines: self.sparklines.clone(),
+            print_area: self.print_area,
+            page_setup_print_area: self.page_setup.print_area,
+            manual_col_breaks: self.manual_col_breaks.clone(),
+            charts: self.charts.clone(),
+            slicers: self.slicers.clone(),
+            sort_state: self.filter.sort_state,
+        }
+    }
+
+    /// Kaydedilmiş sütun meta veri anlık görüntüsünü sayfaya geri yükler.
+    pub fn restore_col_metadata(&mut self, snap: &ColMetadataSnapshot) {
+        self.tables = snap.tables.clone();
+        self.sparklines = snap.sparklines.clone();
+        self.print_area = snap.print_area;
+        self.page_setup.print_area = snap.page_setup_print_area;
+        self.manual_col_breaks = snap.manual_col_breaks.clone();
+        self.charts = snap.charts.clone();
+        self.slicers = snap.slicers.clone();
+        self.filter.sort_state = snap.sort_state;
     }
 
     /// Sıralama sonrası (`perm[new_r] = old_r`) formüllerin göreceli satır başvurularını yeni
@@ -1389,7 +1434,8 @@ impl Sheet {
             || self.page_setup.print_area.is_some()
             || !self.tables.is_empty()
             || !self.sparklines.is_empty()
-            || !self.row_groups.is_empty();
+            || !self.row_groups.is_empty()
+            || !self.charts.is_empty();
 
         if has_any_row_meta {
             let mut old_to_new = vec![u32::MAX; old_count];
@@ -1572,6 +1618,32 @@ impl Sheet {
                     }
                 });
             }
+            if !self.charts.is_empty() {
+                self.charts.retain_mut(|ch| {
+                    if let Some((nr0, nr1)) = map_range(ch.r0, ch.r1) {
+                        ch.r0 = nr0;
+                        ch.r1 = nr1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+
+        if self.filter.header_row > 0 {
+            let limit = self.filter.header_row.min(old_count);
+            let mut deleted_above = 0usize;
+            for r in 0..limit {
+                if !keep.get(r) {
+                    deleted_above += 1;
+                }
+            }
+            self.filter.header_row = self
+                .filter
+                .header_row
+                .saturating_sub(deleted_above)
+                .min(new_count.saturating_sub(1));
         }
 
         self.row_count = new_count;
@@ -1602,6 +1674,10 @@ impl Sheet {
 
     /// `at_row` konumuna `count` adet boş satırı tek geçişli `resize + copy_within` ve tek HashMap kaydırmasıyla ekler.
     pub fn insert_empty_rows_bulk(&mut self, at_row: usize, count: usize) {
+        if count == 0 || self.row_count >= EXCEL_MAX_ROWS || at_row >= EXCEL_MAX_ROWS {
+            return;
+        }
+        let count = count.min(EXCEL_MAX_ROWS - self.row_count);
         if count == 0 {
             return;
         }
@@ -1721,6 +1797,17 @@ impl Sheet {
                 grp.1 += count;
             }
         }
+        for ch in &mut self.charts {
+            if ch.r0 >= pos {
+                ch.r0 = (ch.r0 + count).min(EXCEL_MAX_ROWS - 1);
+            }
+            if ch.r1 >= pos {
+                ch.r1 = (ch.r1 + count).min(EXCEL_MAX_ROWS - 1);
+            }
+        }
+        if (self.filter.enabled || self.filter.header_row > 0) && pos <= self.filter.header_row {
+            self.filter.header_row = (self.filter.header_row + count).min(EXCEL_MAX_ROWS - 1);
+        }
         self.row_count += count;
         self.bump_data_revision();
         self.bump_filter_revision();
@@ -1729,6 +1816,9 @@ impl Sheet {
 
     /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül/meta verileri sağa kaydırır).
     pub fn insert_empty_col(&mut self, at_col: usize) {
+        if self.columns.len() >= EXCEL_MAX_COLS || at_col >= EXCEL_MAX_COLS {
+            return;
+        }
         self.clear_all_spills();
         let pos = at_col.min(self.columns.len());
         self.columns.insert(pos, ColumnData::new_empty(self.row_count));
@@ -1831,6 +1921,24 @@ impl Sheet {
                 sp.src_c1 += 1;
             }
         }
+        for ch in &mut self.charts {
+            if ch.label_col >= pos {
+                ch.label_col += 1;
+            }
+            if ch.value_col >= pos {
+                ch.value_col += 1;
+            }
+        }
+        for sl in &mut self.slicers {
+            if sl.col_index >= pos {
+                sl.col_index += 1;
+            }
+        }
+        if let Some((ref mut sc, _)) = self.filter.sort_state {
+            if *sc >= pos {
+                *sc += 1;
+            }
+        }
         self.bump_data_revision();
         self.bump_filter_revision();
         self.bump_layout_revision();
@@ -1838,8 +1946,19 @@ impl Sheet {
 
     /// Belirtilen sütunu siler (en az 1 sütun bırakır; sağındaki formül ve meta verileri sola kaydırır).
     pub fn delete_col(&mut self, col: usize) -> bool {
+        self.delete_col_inner(col, true)
+    }
+
+    fn delete_col_inner(&mut self, col: usize, record_col_meta_undo: bool) -> bool {
         if self.columns.len() <= 1 || col >= self.columns.len() {
             return false;
+        }
+        if record_col_meta_undo {
+            let snap = self.snapshot_col_metadata();
+            if self.deleted_col_meta_undo.len() >= 64 {
+                self.deleted_col_meta_undo.remove(0);
+            }
+            self.deleted_col_meta_undo.push((col, snap));
         }
         self.clear_all_spills();
         self.columns.remove(col);
@@ -1857,6 +1976,13 @@ impl Sheet {
                 } else if c > col {
                     self.filter.rules.insert(c - 1, rule);
                 }
+            }
+        }
+        if let Some((sc, asc)) = self.filter.sort_state {
+            if sc == col {
+                self.filter.sort_state = None;
+            } else if sc > col {
+                self.filter.sort_state = Some((sc - 1, asc));
             }
         }
         if !self.formulas.is_empty() {
@@ -1939,10 +2065,179 @@ impl Sheet {
             }
             mr.1 <= mr.3 && (mr.0 != mr.2 || mr.1 != mr.3)
         });
+        if !self.manual_col_breaks.is_empty() {
+            let mut next = Vec::with_capacity(self.manual_col_breaks.len());
+            for &cb in &self.manual_col_breaks {
+                let cu = cb as usize;
+                if cu < col {
+                    next.push(cb);
+                } else if cu > col {
+                    next.push(cb - 1);
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            self.manual_col_breaks = next;
+        }
+        if let Some((r0, c0, r1, c1)) = self.print_area {
+            if c0 == col_u32 && c1 == col_u32 {
+                self.print_area = None;
+            } else {
+                let nc0 = if c0 > col_u32 { c0 - 1 } else { c0 };
+                let nc1 = if c1 >= col_u32 {
+                    c1.saturating_sub(1)
+                } else {
+                    c1
+                };
+                self.print_area = if nc0 <= nc1 {
+                    Some((r0, nc0, r1, nc1))
+                } else {
+                    None
+                };
+            }
+        }
+        if let Some((r0, c0, r1, c1)) = self.page_setup.print_area {
+            if c0 == col && c1 == col {
+                self.page_setup.print_area = None;
+            } else {
+                let nc0 = if c0 > col { c0 - 1 } else { c0 };
+                let nc1 = if c1 >= col {
+                    c1.saturating_sub(1)
+                } else {
+                    c1
+                };
+                self.page_setup.print_area = if nc0 <= nc1 {
+                    Some((r0, nc0, r1, nc1))
+                } else {
+                    None
+                };
+            }
+        }
+        self.tables.retain_mut(|tbl| {
+            if tbl.c0 == col && tbl.c1 == col {
+                return false;
+            }
+            if tbl.c0 > col {
+                tbl.c0 -= 1;
+            }
+            if tbl.c1 >= col {
+                tbl.c1 = tbl.c1.saturating_sub(1);
+            }
+            tbl.c0 <= tbl.c1
+        });
+        self.sparklines.retain_mut(|sp| {
+            if sp.target_col == col {
+                return false;
+            }
+            if sp.target_col > col {
+                sp.target_col -= 1;
+            }
+            if sp.src_c0 == col && sp.src_c1 == col {
+                return false;
+            }
+            if sp.src_c0 > col {
+                sp.src_c0 -= 1;
+            }
+            if sp.src_c1 >= col {
+                sp.src_c1 = sp.src_c1.saturating_sub(1);
+            }
+            sp.src_c0 <= sp.src_c1
+        });
+        self.charts.retain_mut(|ch| {
+            if ch.label_col == col || ch.value_col == col {
+                return false;
+            }
+            if ch.label_col > col {
+                ch.label_col -= 1;
+            }
+            if ch.value_col > col {
+                ch.value_col -= 1;
+            }
+            true
+        });
+        self.slicers.retain_mut(|sl| {
+            if sl.col_index == col {
+                return false;
+            }
+            if sl.col_index > col {
+                sl.col_index -= 1;
+            }
+            true
+        });
         self.bump_data_revision();
         self.bump_filter_revision();
         self.bump_layout_revision();
         true
+    }
+
+    /// `UndoAction::DeleteCol` sırasında sütun meta verilerini tam geri yükler (anlık görüntü yoksa +1 kaydırır).
+    fn restore_or_shift_col_meta_on_undo_delete(&mut self, pos: usize) {
+        if let Some((snap_col, _)) = self.deleted_col_meta_undo.last() {
+            if *snap_col == pos {
+                if let Some((_, snap)) = self.deleted_col_meta_undo.pop() {
+                    self.restore_col_metadata(&snap);
+                    return;
+                }
+            }
+        }
+        for cb in &mut self.manual_col_breaks {
+            if *cb as usize >= pos {
+                *cb += 1;
+            }
+        }
+        if let Some((_, ref mut c0, _, ref mut c1)) = self.print_area {
+            if *c0 as usize >= pos {
+                *c0 += 1;
+            }
+            if *c1 as usize >= pos {
+                *c1 += 1;
+            }
+        }
+        if let Some((_, ref mut c0, _, ref mut c1)) = self.page_setup.print_area {
+            if *c0 >= pos {
+                *c0 += 1;
+            }
+            if *c1 >= pos {
+                *c1 += 1;
+            }
+        }
+        for tbl in &mut self.tables {
+            if tbl.c0 >= pos {
+                tbl.c0 += 1;
+            }
+            if tbl.c1 >= pos {
+                tbl.c1 += 1;
+            }
+        }
+        for sp in &mut self.sparklines {
+            if sp.target_col >= pos {
+                sp.target_col += 1;
+            }
+            if sp.src_c0 >= pos {
+                sp.src_c0 += 1;
+            }
+            if sp.src_c1 >= pos {
+                sp.src_c1 += 1;
+            }
+        }
+        for ch in &mut self.charts {
+            if ch.label_col >= pos {
+                ch.label_col += 1;
+            }
+            if ch.value_col >= pos {
+                ch.value_col += 1;
+            }
+        }
+        for sl in &mut self.slicers {
+            if sl.col_index >= pos {
+                sl.col_index += 1;
+            }
+        }
+        if let Some((ref mut sc, _)) = self.filter.sort_state {
+            if *sc >= pos {
+                *sc += 1;
+            }
+        }
     }
 
     /// Seçili hücreleri siler ve sağındaki hücreleri sola kaydırır (MS Excel `Hücreleri sola sürükle`).
@@ -1955,10 +2250,10 @@ impl Sheet {
         pool: &mut StringPool,
     ) {
         let col_count = self.col_count();
-        if col_count == 0 || r0 > r1 || c0 > c1 || c0 >= col_count {
+        if self.row_count == 0 || col_count == 0 || r0 > r1 || c0 > c1 || c0 >= col_count {
             return;
         }
-        let end_r = r1.min(self.row_count.saturating_sub(1));
+        let end_r = r1.min(self.row_count - 1);
         let end_c = c1.min(col_count - 1);
         let shift = end_c - c0 + 1;
 
@@ -2445,12 +2740,49 @@ impl Workbook {
         copy.hidden = false;
         let base = copy.name.clone();
         let mut n = 2usize;
-        let mut cand = format!("{} ({})", base, n);
-        while self.sheets.iter().any(|s| s.name == cand) {
+        let cand = loop {
+            let suffix = format!(" ({})", n);
+            let max_base_chars = 31usize.saturating_sub(suffix.chars().count());
+            let trunc_base: String = base.chars().take(max_base_chars).collect();
+            let trimmed = trunc_base.trim_end();
+            let c = if trimmed.is_empty() {
+                format!("Sayfa{}", suffix).chars().take(31).collect::<String>()
+            } else {
+                format!("{}{}", trimmed, suffix)
+            };
+            let c_low = lower_tr_str(&c);
+            if !self.sheets.iter().any(|s| lower_tr_str(&s.name) == c_low) {
+                break c;
+            }
             n += 1;
-            cand = format!("{} ({})", base, n);
-        }
+        };
         copy.name = cand;
+
+        // Kopyalanan sayfadaki OOXML Excel tablolarına çalışma kitabı genelinde benzersiz adlar ata
+        if !copy.tables.is_empty() {
+            let mut used_tables: AHashSet<String> = self
+                .sheets
+                .iter()
+                .flat_map(|s| s.tables.iter().map(|t| lower_tr_str(&t.name)))
+                .collect();
+            for tbl in &mut copy.tables {
+                let raw_base = if tbl.name.trim().is_empty() {
+                    "Tablo".to_string()
+                } else {
+                    tbl.name.clone()
+                };
+                let mut t_suffix = 2usize;
+                let unique_name = loop {
+                    let cand_name = format!("{}_{}", raw_base, t_suffix);
+                    if used_tables.insert(lower_tr_str(&cand_name)) {
+                        break cand_name;
+                    }
+                    t_suffix += 1;
+                };
+                tbl.name = unique_name;
+            }
+        }
+
         let new_idx = idx + 1;
         self.sheets.insert(new_idx, copy);
         self.undo_stack.remap_on_sheet_inserted(new_idx);
@@ -2568,6 +2900,7 @@ impl Workbook {
     }
 
     /// Belirtilen aralığa stil uygular ve isteğe bağlı olarak değişen `(satır, sütun, eski_stil, yeni_stil)` kayıtlarını toplar.
+    /// RLE koşu tabanlı `set_range` + çağrı içi `AHashMap<StyleId, StyleId>` önbelleğiyle 100K+ satırda O(K) çalışır.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_style_to_range_collecting(
         &mut self,
@@ -2581,19 +2914,48 @@ impl Workbook {
         record_changes: bool,
     ) {
         let sheet = &mut self.sheets[sheet_idx];
+        if sheet.row_count == 0 || r0 > r1 || c0 > c1 {
+            return;
+        }
         let max_r = r1.min(sheet.row_count.saturating_sub(1));
+        if r0 > max_r {
+            return;
+        }
+        let max_c = c1.min(EXCEL_MAX_COLS - 1);
+        if c0 > max_c {
+            return;
+        }
+        let mut sid_map: AHashMap<StyleId, StyleId> = AHashMap::new();
+        let mut segments: Vec<(usize, usize, StyleId)> = Vec::new();
         let mut any_changed = false;
-        for c in c0..=c1 {
-            for r in r0..=max_r {
-                let sid = sheet.get_style_id(r, c);
-                let mut st = self.style_table.get(sid).clone();
-                mutate(&mut st);
-                let new_sid = self.style_table.intern(st);
-                if new_sid != sid {
+
+        for c in c0..=max_c {
+            segments.clear();
+            if let Some(st_col) = sheet.styles.get(c) {
+                st_col.collect_segments_in_range(r0, max_r, &mut segments);
+            } else {
+                segments.push((r0, max_r, 0));
+            }
+            let mut ensured_col = false;
+            for &(sr0, sr1, old_sid) in &segments {
+                let new_sid = *sid_map.entry(old_sid).or_insert_with(|| {
+                    let mut st = self.style_table.get(old_sid).clone();
+                    mutate(&mut st);
+                    self.style_table.intern(st)
+                });
+                if new_sid != old_sid {
+                    if !ensured_col {
+                        sheet.ensure_dimensions(max_r + 1, c + 1);
+                        ensured_col = true;
+                    }
                     any_changed = true;
-                    sheet.set_style_id(r, c, new_sid);
+                    sheet.styles[c].set_range(sr0, sr1, new_sid);
                     if record_changes && changes_out.len() < 200_000 {
-                        changes_out.push((r, c, sid, new_sid));
+                        let rem = 200_000 - changes_out.len();
+                        let take = (sr1 - sr0 + 1).min(rem);
+                        for r in sr0..(sr0 + take) {
+                            changes_out.push((r, c, old_sid, new_sid));
+                        }
                     }
                 }
             }
@@ -2694,6 +3056,64 @@ impl Workbook {
         for (si, entries) in snap {
             if let Some(sh) = self.sheets.get_mut(*si) {
                 sh.formulas = entries.iter().cloned().collect();
+            }
+        }
+    }
+
+    /// Tüm sayfalardaki koşullu biçimlendirme kurallarının anlık görüntüsünü alır (çapraz sayfa Undo/Redo için).
+    pub fn snapshot_all_cond_formats(&self) -> Vec<(usize, Vec<CondFormatRule>)> {
+        self.sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(si, sh)| {
+                if sh.cond_formats.is_empty() {
+                    None
+                } else {
+                    Some((si, sh.cond_formats.clone()))
+                }
+            })
+            .collect()
+    }
+
+    /// `snapshot_all_cond_formats` ile alınan kuralları tüm sayfalara geri yükler.
+    pub fn restore_all_cond_formats(&mut self, snap: &[(usize, Vec<CondFormatRule>)]) {
+        for sh in &mut self.sheets {
+            if !sh.cond_formats.is_empty() {
+                sh.cond_formats.clear();
+                sh.bump_data_revision();
+            }
+        }
+        for (si, rules) in snap {
+            if let Some(sh) = self.sheets.get_mut(*si) {
+                sh.cond_formats = rules.clone();
+                sh.bump_data_revision();
+            }
+        }
+    }
+
+    /// Tüm sayfalardaki köprülerin anlık görüntüsünü alır (`RenameSheet` Undo/Redo için).
+    pub fn snapshot_all_hyperlinks(&self) -> Vec<(usize, Vec<((u32, u32), String)>)> {
+        self.sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(si, sh)| {
+                if sh.hyperlinks.is_empty() {
+                    None
+                } else {
+                    Some((si, sh.hyperlinks.iter().map(|(&k, v)| (k, v.clone())).collect()))
+                }
+            })
+            .collect()
+    }
+
+    /// `snapshot_all_hyperlinks` ile alınan köprüleri tüm sayfalara geri yükler.
+    pub fn restore_all_hyperlinks(&mut self, snap: &[(usize, Vec<((u32, u32), String)>)]) {
+        for sh in &mut self.sheets {
+            sh.hyperlinks.clear();
+        }
+        for (si, entries) in snap {
+            if let Some(sh) = self.sheets.get_mut(*si) {
+                sh.hyperlinks = entries.iter().cloned().collect();
             }
         }
     }
@@ -2839,6 +3259,11 @@ impl Workbook {
         } else {
             std::collections::BTreeMap::new()
         };
+        let prev_all_cond_formats = if record_undo {
+            self.snapshot_all_cond_formats()
+        } else {
+            Vec::new()
+        };
         let prev_row_meta = if record_undo {
             self.sheets[sheet_idx].snapshot_row_metadata()
         } else {
@@ -2885,6 +3310,7 @@ impl Workbook {
             };
             let after_all_formulas = self.snapshot_all_formulas();
             let after_defined_names = self.defined_names.clone();
+            let after_all_cond_formats = self.snapshot_all_cond_formats();
             self.undo_stack.push(UndoAction::DeleteRows {
                 sheet_idx,
                 deleted_indices: deleted_sorted,
@@ -2895,6 +3321,8 @@ impl Workbook {
                 after_all_formulas,
                 prev_defined_names,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 prev_row_meta,
             });
         }
@@ -3416,6 +3844,8 @@ impl Workbook {
                 prev_formulas,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 prev_row_meta,
                 ..
             } => {
@@ -3430,6 +3860,12 @@ impl Workbook {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
                 }
                 self.defined_names = prev_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(prev_all_cond_formats);
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
             }
             UndoAction::InsertRow {
                 sheet_idx,
@@ -3438,6 +3874,8 @@ impl Workbook {
                 prev_formulas,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 prev_row_meta,
                 ..
             } => {
@@ -3453,6 +3891,12 @@ impl Workbook {
                     self.sheets[s].formulas = prev_formulas.iter().cloned().collect();
                 }
                 self.defined_names = prev_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(prev_all_cond_formats);
+                }
+                if self.sheets[s].filter.has_active_rules() {
+                    self.recompute_filter(s);
+                }
             }
             UndoAction::InsertCol {
                 sheet_idx,
@@ -3460,16 +3904,21 @@ impl Workbook {
                 count,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
                 for _ in 0..(*count).max(1) {
-                    self.sheets[s].delete_col(*at_col);
+                    self.sheets[s].delete_col_inner(*at_col, false);
                 }
                 if !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(prev_all_formulas);
                 }
                 self.defined_names = prev_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(prev_all_cond_formats);
+                }
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
                 }
@@ -3489,6 +3938,8 @@ impl Workbook {
                 prev_filter_rules,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3512,8 +3963,12 @@ impl Workbook {
                 self.sheets[s].cond_formats = prev_cond_formats.clone();
                 self.sheets[s].merged_ranges = prev_merged_ranges.clone();
                 self.sheets[s].filter.rules = prev_filter_rules.iter().cloned().collect();
+                self.sheets[s].restore_or_shift_col_meta_on_undo_delete(pos);
                 self.restore_all_formulas(prev_all_formulas);
                 self.defined_names = prev_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(prev_all_cond_formats);
+                }
                 self.sheets[s].finalize_dimensions();
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
@@ -3524,6 +3979,10 @@ impl Workbook {
                 old_name,
                 prev_all_formulas,
                 prev_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3532,6 +3991,12 @@ impl Workbook {
                 }
                 self.restore_all_formulas(prev_all_formulas);
                 self.defined_names = prev_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(prev_all_cond_formats);
+                }
+                if !prev_all_hyperlinks.is_empty() || !after_all_hyperlinks.is_empty() {
+                    self.restore_all_hyperlinks(prev_all_hyperlinks);
+                }
             }
             UndoAction::MoveCellsWithFormulas {
                 cell_changes,
@@ -3692,6 +4157,8 @@ impl Workbook {
                 prev_all_formulas,
                 after_all_formulas,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3703,6 +4170,9 @@ impl Workbook {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
                 }
                 self.defined_names = after_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(after_all_cond_formats);
+                }
             }
             UndoAction::InsertRow {
                 sheet_idx,
@@ -3712,6 +4182,8 @@ impl Workbook {
                 prev_all_formulas,
                 after_all_formulas,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3722,6 +4194,9 @@ impl Workbook {
                     self.sheets[s].formulas = after_formulas.iter().cloned().collect();
                 }
                 self.defined_names = after_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(after_all_cond_formats);
+                }
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
                 }
@@ -3732,6 +4207,8 @@ impl Workbook {
                 count,
                 after_all_formulas,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3742,6 +4219,9 @@ impl Workbook {
                     self.restore_all_formulas(after_all_formulas);
                 }
                 self.defined_names = after_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(after_all_cond_formats);
+                }
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
                 }
@@ -3751,12 +4231,17 @@ impl Workbook {
                 at_col,
                 after_all_formulas,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
                 ..
             } => {
                 let s = *sheet_idx;
                 self.sheets[s].delete_col(*at_col);
                 self.restore_all_formulas(after_all_formulas);
                 self.defined_names = after_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(after_all_cond_formats);
+                }
                 if self.sheets[s].filter.has_active_rules() {
                     self.recompute_filter(s);
                 }
@@ -3766,6 +4251,10 @@ impl Workbook {
                 new_name,
                 after_all_formulas,
                 after_defined_names,
+                prev_all_cond_formats,
+                after_all_cond_formats,
+                prev_all_hyperlinks,
+                after_all_hyperlinks,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3774,6 +4263,12 @@ impl Workbook {
                 }
                 self.restore_all_formulas(after_all_formulas);
                 self.defined_names = after_defined_names.clone();
+                if !prev_all_cond_formats.is_empty() || !after_all_cond_formats.is_empty() {
+                    self.restore_all_cond_formats(after_all_cond_formats);
+                }
+                if !prev_all_hyperlinks.is_empty() || !after_all_hyperlinks.is_empty() {
+                    self.restore_all_hyperlinks(after_all_hyperlinks);
+                }
             }
             UndoAction::MoveCellsWithFormulas {
                 cell_changes,
@@ -3967,9 +4462,16 @@ impl Workbook {
             ..Default::default()
         };
         let max_vis = sheet.filter.visible_row_count(sheet.row_count);
-        let end_r = vis_r1.min(max_vis.saturating_sub(1));
-        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+        if max_vis == 0 || sheet.col_count() == 0 {
+            stats.min = 0.0;
+            stats.max = 0.0;
+            return stats;
+        }
+        let end_r = vis_r1.min(max_vis - 1);
+        let end_c = c1.min(sheet.col_count() - 1);
         if vis_r0 > end_r || c0 > end_c {
+            stats.min = 0.0;
+            stats.max = 0.0;
             return stats;
         }
         // Cap live UI scan to 200k cells so dragging Ctrl+Shift+Down on 1M rows stays 60 FPS

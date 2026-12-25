@@ -15,7 +15,8 @@ use std::path::Path;
 use anvilgrid_core::{col_index_to_letters, round_decimal_f64, HAlign, NumberFormat, PaperSize, Workbook};
 
 use crate::html_export::{
-    build_excel_print_pages, resolve_print_margins_mm, ExcelPrintOptions, ExcelPrintScaling,
+    build_excel_print_pages_with_limit, resolve_print_margins_mm, ExcelPrintOptions,
+    ExcelPrintScaling, MAX_EXPORT_ROWS, MAX_PRINT_PAGES,
 };
 use crate::IoError;
 
@@ -29,7 +30,8 @@ pub fn export_excel_print_pdf(
     path: &Path,
     opts: &ExcelPrintOptions,
 ) -> Result<usize, IoError> {
-    let mut pages_plan = build_excel_print_pages(wb, active_sheet_idx, opts);
+    let (mut pages_plan, mut truncated) =
+        build_excel_print_pages_with_limit(wb, active_sheet_idx, opts);
     if let Some(ref sel) = opts.selected_pages {
         let allowed: BTreeSet<usize> = sel.iter().copied().collect();
         pages_plan.retain(|p| allowed.contains(&p.global_page_num));
@@ -73,6 +75,10 @@ pub fn export_excel_print_pdf(
     let col_hdr_h = if opts.print_headers { 16.0_f32 } else { 0.0 };
 
     for plan in &pages_plan {
+        if expanded_pages.len() >= MAX_PRINT_PAGES {
+            truncated = true;
+            break;
+        }
         let sheet = &wb.sheets[plan.sheet_idx];
         let ps = &sheet.page_setup;
         let (raw_w_mm, raw_h_mm) = match ps.paper_size {
@@ -137,6 +143,11 @@ pub fn export_excel_print_pdf(
         for &pr in &plan.phys_rows {
             let rh = (sheet.row_height(pr) * 0.78).clamp(15.0, 56.0);
             if !cur_rows.is_empty() && cur_h + rh > body_avail_h {
+                if expanded_pages.len() >= MAX_PRINT_PAGES {
+                    truncated = true;
+                    cur_rows.clear();
+                    break;
+                }
                 expanded_pages.push(ExpandedPdfPage {
                     sheet_idx: plan.sheet_idx,
                     sheet_name: plan.sheet_name.clone(),
@@ -169,27 +180,31 @@ pub fn export_excel_print_pdf(
             cur_h += rh;
         }
         if !cur_rows.is_empty() {
-            expanded_pages.push(ExpandedPdfPage {
-                sheet_idx: plan.sheet_idx,
-                sheet_name: plan.sheet_name.clone(),
-                vis_cols: plan.vis_cols.clone(),
-                phys_rows: cur_rows,
-                has_repeated_header: if is_first_chunk {
-                    plan.has_repeated_header
-                } else {
-                    repeat_hdr
-                },
-                page_w,
-                page_h,
-                margin_top,
-                margin_bottom,
-                margin_left,
-                margin_right,
-                usable_w,
-                table_avail_h,
-                page_in_sheet: 0,
-                total_in_sheet: 0,
-            });
+            if expanded_pages.len() >= MAX_PRINT_PAGES {
+                truncated = true;
+            } else {
+                expanded_pages.push(ExpandedPdfPage {
+                    sheet_idx: plan.sheet_idx,
+                    sheet_name: plan.sheet_name.clone(),
+                    vis_cols: plan.vis_cols.clone(),
+                    phys_rows: cur_rows,
+                    has_repeated_header: if is_first_chunk {
+                        plan.has_repeated_header
+                    } else {
+                        repeat_hdr
+                    },
+                    page_w,
+                    page_h,
+                    margin_top,
+                    margin_bottom,
+                    margin_left,
+                    margin_right,
+                    usable_w,
+                    table_avail_h,
+                    page_in_sheet: 0,
+                    total_in_sheet: 0,
+                });
+            }
         }
     }
 
@@ -554,7 +569,21 @@ pub fn export_excel_print_pdf(
         let footer_y = margin_bottom + 6.0;
         let pg_lbl = format!("Sayfa {} / {}", page_i + 1, total_pages);
         let pg_w = pdf_display_char_len(&pg_lbl) as f32 * 4.3;
-        let footer_txt = opts.footer_text.trim();
+        let footer_txt_owned;
+        let footer_txt = if truncated && page_i + 1 == total_pages {
+            let note = format!(
+                "Not: En fazla {} sayfa / {} satir ile sinirlandirildi",
+                MAX_PRINT_PAGES, MAX_EXPORT_ROWS
+            );
+            if opts.footer_text.trim().is_empty() {
+                footer_txt_owned = note;
+            } else {
+                footer_txt_owned = format!("{} | {}", opts.footer_text.trim(), note);
+            }
+            footer_txt_owned.as_str()
+        } else {
+            opts.footer_text.trim()
+        };
         if !footer_txt.is_empty() {
             let footer_avail_w = (usable_w - pg_w - 14.0).max(24.0);
             let footer_max_chars = ((footer_avail_w / 4.4).floor() as usize).max(4);

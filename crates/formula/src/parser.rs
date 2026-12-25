@@ -1,7 +1,7 @@
 //! Excel formül sözdizimi çözümleyicisi (Recursive-Descent / Pratt Parser) ve AST.
 //! Excel'in tam işleç önceliğini (`:` > tekli +/- > `%` > `^` > `* /` > `+ -` > `&` > karşılaştırma) uygular.
 
-use anvilgrid_core::{letters_to_col_index, parse_a1_ref};
+use anvilgrid_core::{letters_to_col_index, parse_a1_ref, EXCEL_MAX_COLS, EXCEL_MAX_ROWS};
 
 use crate::lexer::{tokenize, Token};
 use crate::locale::resolve_canonical_func_name;
@@ -181,53 +181,98 @@ fn collect_deps_recursive(
             }
             // Statik sabit ofsetli OFFSET(ref, dr, dc[, h, w]) hedefini DAG kenarlarına ekle
             if name == "OFFSET" && args.len() >= 3 {
-                let lit_isize = |e: &Expr| -> Option<isize> {
-                    match e {
-                        Expr::Number(n) if n.is_finite() => Some(n.trunc() as isize),
+                let lit_i64 = |e: &Expr| -> Option<i64> {
+                    let v = match e {
+                        Expr::Number(n) => *n,
                         Expr::Unary(UnaryOp::Neg, inner) => match inner.as_ref() {
-                            Expr::Number(n) if n.is_finite() => Some(-(n.trunc() as isize)),
-                            _ => None,
+                            Expr::Number(n) => -*n,
+                            _ => return None,
                         },
                         Expr::Unary(UnaryOp::Pos, inner) => match inner.as_ref() {
-                            Expr::Number(n) if n.is_finite() => Some(n.trunc() as isize),
-                            _ => None,
+                            Expr::Number(n) => *n,
+                            _ => return None,
                         },
-                        _ => None,
+                        _ => return None,
+                    };
+                    if !v.is_finite() {
+                        return None;
                     }
+                    let t = v.trunc();
+                    if t < -(EXCEL_MAX_ROWS as f64) || t > (EXCEL_MAX_ROWS as f64) {
+                        return None;
+                    }
+                    Some(t as i64)
                 };
-                if let (Some(dr), Some(dc)) = (lit_isize(&args[1]), lit_isize(&args[2])) {
+                if let (Some(dr), Some(dc)) = (lit_i64(&args[1]), lit_i64(&args[2])) {
                     let base = match &args[0] {
                         Expr::Cell(c) => Some((c.sheet.clone(), c.row, c.col, 1usize, 1usize)),
-                        Expr::Range(r) if r.sheet_end.is_none() => Some((
-                            r.sheet.clone(),
-                            r.r0,
-                            r.c0,
-                            r.r1.saturating_sub(r.r0) + 1,
-                            r.c1.saturating_sub(r.c0) + 1,
-                        )),
+                        Expr::Range(r)
+                            if r.sheet_end.is_none()
+                                && r.r1 != usize::MAX
+                                && r.c1 != usize::MAX
+                                && r.r1 >= r.r0
+                                && r.c1 >= r.c0 =>
+                        {
+                            Some((
+                                r.sheet.clone(),
+                                r.r0,
+                                r.c0,
+                                r.r1 - r.r0 + 1,
+                                r.c1 - r.c0 + 1,
+                            ))
+                        }
                         _ => None,
                     };
                     if let Some((sh, r0, c0, bh, bw)) = base {
-                        let h = args.get(3).and_then(lit_isize).unwrap_or(bh as isize);
-                        let w = args.get(4).and_then(lit_isize).unwrap_or(bw as isize);
-                        let nr0 = r0 as isize + dr;
-                        let nc0 = c0 as isize + dc;
-                        if nr0 >= 0 && nc0 >= 0 && h > 0 && w > 0 {
-                            if h == 1 && w == 1 {
-                                out.cells.push(CellRef {
-                                    sheet: sh,
-                                    row: nr0 as usize,
-                                    col: nc0 as usize,
-                                });
-                            } else {
-                                out.ranges.push(RangeRef {
-                                    sheet: sh,
-                                    sheet_end: None,
-                                    r0: nr0 as usize,
-                                    c0: nc0 as usize,
-                                    r1: nr0 as usize + h as usize - 1,
-                                    c1: nc0 as usize + w as usize - 1,
-                                });
+                        let opt_dim = |arg: Option<&Expr>, default_v: usize| -> Option<i64> {
+                            match arg {
+                                None => Some(default_v as i64),
+                                Some(Expr::String(s)) if s.is_empty() => Some(default_v as i64),
+                                Some(e) => lit_i64(e),
+                            }
+                        };
+                        if let (Some(h_i), Some(w_i)) =
+                            (opt_dim(args.get(3), bh), opt_dim(args.get(4), bw))
+                        {
+                            if let (Some(nr0_i), Some(nc0_i)) = (
+                                (r0 as i64).checked_add(dr),
+                                (c0 as i64).checked_add(dc),
+                            ) {
+                                if nr0_i >= 0
+                                    && nc0_i >= 0
+                                    && h_i > 0
+                                    && w_i > 0
+                                    && (nr0_i as usize) < EXCEL_MAX_ROWS
+                                    && (nc0_i as usize) < EXCEL_MAX_COLS
+                                {
+                                    let nr0 = nr0_i as usize;
+                                    let nc0 = nc0_i as usize;
+                                    let h = h_i as usize;
+                                    let w = w_i as usize;
+                                    if let (Some(r1), Some(c1)) = (
+                                        nr0.checked_add(h).and_then(|v| v.checked_sub(1)),
+                                        nc0.checked_add(w).and_then(|v| v.checked_sub(1)),
+                                    ) {
+                                        if r1 < EXCEL_MAX_ROWS && c1 < EXCEL_MAX_COLS {
+                                            if h == 1 && w == 1 {
+                                                out.cells.push(CellRef {
+                                                    sheet: sh,
+                                                    row: nr0,
+                                                    col: nc0,
+                                                });
+                                            } else {
+                                                out.ranges.push(RangeRef {
+                                                    sheet: sh,
+                                                    sheet_end: None,
+                                                    r0: nr0,
+                                                    c0: nc0,
+                                                    r1,
+                                                    c1,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -265,10 +310,10 @@ struct Parser {
 
 impl Parser {
     fn enter_depth(&mut self) -> Result<(), String> {
-        self.depth += 1;
-        if self.depth > MAX_PARSE_DEPTH {
+        if self.depth >= MAX_PARSE_DEPTH {
             return Err("Formül iç içe derinlik sınırı aşıldı".to_string());
         }
+        self.depth += 1;
         Ok(())
     }
 
@@ -289,6 +334,7 @@ impl Parser {
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_concat()?;
+        let mut ops = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Eq => BinaryOp::Eq,
@@ -300,24 +346,50 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_concat()?;
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
+            let right = match self.parse_concat() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = self.depth.saturating_sub(ops);
+                    return Err(e);
+                }
+            };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(left)
     }
 
     fn parse_concat(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_add_sub()?;
+        let mut ops = 0usize;
         while self.peek() == &Token::Ampersand {
             self.advance();
-            let right = self.parse_add_sub()?;
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
+            let right = match self.parse_add_sub() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = self.depth.saturating_sub(ops);
+                    return Err(e);
+                }
+            };
             left = Expr::Binary(BinaryOp::Concat, Box::new(left), Box::new(right));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(left)
     }
 
     fn parse_add_sub(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_mul_div()?;
+        let mut ops = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Plus => BinaryOp::Add,
@@ -325,14 +397,27 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_mul_div()?;
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
+            let right = match self.parse_mul_div() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = self.depth.saturating_sub(ops);
+                    return Err(e);
+                }
+            };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(left)
     }
 
     fn parse_mul_div(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_power()?;
+        let mut ops = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Star => BinaryOp::Mul,
@@ -340,19 +425,44 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_power()?;
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
+            let right = match self.parse_power() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = self.depth.saturating_sub(ops);
+                    return Err(e);
+                }
+            };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(left)
     }
 
     fn parse_power(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_unary()?;
+        let mut ops = 0usize;
         while self.peek() == &Token::Caret {
             self.advance();
-            let right = self.parse_unary()?;
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
+            let right = match self.parse_unary() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = self.depth.saturating_sub(ops);
+                    return Err(e);
+                }
+            };
             left = Expr::Binary(BinaryOp::Pow, Box::new(left), Box::new(right));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(left)
     }
 
@@ -378,10 +488,17 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
+        let mut ops = 0usize;
         while self.peek() == &Token::Percent {
             self.advance();
+            if let Err(e) = self.enter_depth() {
+                self.depth = self.depth.saturating_sub(ops);
+                return Err(e);
+            }
+            ops += 1;
             expr = Expr::Unary(UnaryOp::Percent, Box::new(expr));
         }
+        self.depth = self.depth.saturating_sub(ops);
         Ok(expr)
     }
 

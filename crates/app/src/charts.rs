@@ -140,11 +140,15 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
         });
 
     if delete_active {
-        state.wb.sheets[s_idx].charts.remove(state.active_chart_idx);
+        let idx = state.active_chart_idx;
+        state.remove_floating_chart(s_idx, idx);
+        state.chart_series_cache.retain(|&(si, _), _| si != s_idx);
         if state.wb.sheets[s_idx].charts.is_empty() {
             state.charts_window_open = false;
+            state.active_chart_idx = 0;
+        } else {
+            state.active_chart_idx = idx.min(state.wb.sheets[s_idx].charts.len() - 1);
         }
-        state.wb.dirty = true;
     } else if !open {
         state.charts_window_open = false;
     }
@@ -214,7 +218,11 @@ pub(crate) fn extract_chart_series(state: &AppState, s_idx: usize, spec: &ChartS
         } else {
             lbl_buf.trim().to_string()
         };
-        *grouped.entry(lbl.clone()).or_insert(0.0) += val;
+        let entry = grouped.entry(lbl.clone()).or_insert(0.0);
+        let next_sum = *entry + val;
+        if next_sum.is_finite() {
+            *entry = next_sum;
+        }
         if ordered_raw.len() < 32 {
             ordered_raw.push((lbl, val));
         }
@@ -279,23 +287,35 @@ pub(crate) fn draw_chart_canvas(
 
     match spec.kind {
         ChartKind::Bar | ChartKind::Line => {
-            let max_v = points
+            let mut max_v = points
                 .iter()
                 .map(|(_, v)| *v)
-                .fold(0.0_f64, f64::max)
-                .max(1.0);
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, f64::max);
             let min_v = points
                 .iter()
                 .map(|(_, v)| *v)
+                .filter(|v| v.is_finite())
                 .fold(0.0_f64, f64::min)
                 .min(0.0);
-            let span = (max_v - min_v).max(1e-9);
+            if min_v == 0.0 && max_v == 0.0 {
+                max_v = 1.0;
+            }
+            // Çok büyük aralıklarda ([1e308, -1e308]) `max_v - min_v` taşmasını engelle
+            let half_span = max_v * 0.5 - min_v * 0.5;
+            let norm_frac = |v: f64| -> f32 {
+                if !v.is_finite() || !half_span.is_finite() || half_span <= 0.0 {
+                    0.0
+                } else {
+                    (((v * 0.5 - min_v * 0.5) / half_span) as f32).clamp(0.0, 1.0)
+                }
+            };
 
             // Yatay kılavuz çizgileri ve Y ekseni değerleri
             for step in 0..=4 {
                 let frac = step as f32 / 4.0;
                 let y = (plot.max.y - frac * plot.height()).round();
-                let val = min_v + span * frac as f64;
+                let val = min_v + (half_span * (frac as f64)) * 2.0;
                 painter.line_segment(
                     [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
                     Stroke::new(1.0_f32, pal.grid_line),
@@ -314,10 +334,10 @@ pub(crate) fn draw_chart_canvas(
 
             if spec.kind == ChartKind::Bar {
                 let bar_w = (slot_w * 0.66).clamp(6.0, 48.0);
-                let zero_y = plot.max.y - ((0.0 - min_v) / span) as f32 * plot.height();
+                let zero_y = plot.max.y - norm_frac(0.0) * plot.height();
                 for (i, (lbl, v)) in points.iter().enumerate() {
                     let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
-                    let vy = plot.max.y - ((*v - min_v) / span) as f32 * plot.height();
+                    let vy = plot.max.y - norm_frac(*v) * plot.height();
                     let bar_rect = Rect::from_min_max(
                         Pos2::new(cx - bar_w * 0.5, vy.min(zero_y)),
                         Pos2::new(cx + bar_w * 0.5, vy.max(zero_y)),
@@ -358,7 +378,7 @@ pub(crate) fn draw_chart_canvas(
                 let mut poly: Vec<Pos2> = Vec::with_capacity(n);
                 for (i, (_, v)) in points.iter().enumerate() {
                     let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
-                    let vy = plot.max.y - ((*v - min_v) / span) as f32 * plot.height();
+                    let vy = plot.max.y - norm_frac(*v) * plot.height();
                     poly.push(Pos2::new(cx, vy));
                 }
                 let line_col = SERIES_COLORS[0];

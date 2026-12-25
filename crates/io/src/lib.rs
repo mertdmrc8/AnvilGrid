@@ -22,31 +22,95 @@ use anvilgrid_core::Workbook;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Hedef dosyanın yanında benzersiz geçici dosya yolu üretir.
+/// Windows'ta 240+ karakterlik uzun yollar için `\\?\` (veya `\\?\UNC\`) öneki uygular.
+#[cfg(windows)]
+pub fn to_win32_long_path_if_needed(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let orig_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if orig_wide.len() >= 4
+        && orig_wide[0] == b'\\' as u16
+        && orig_wide[1] == b'\\' as u16
+        && (orig_wide[2] == b'?' as u16 || orig_wide[2] == b'.' as u16)
+        && orig_wide[3] == b'\\' as u16
+    {
+        return path.to_path_buf();
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if abs.as_os_str().encode_wide().count() < 240 {
+        return path.to_path_buf();
+    }
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    let mut wide: Vec<u16> = norm
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+        .collect();
+    if wide.len() >= 4
+        && wide[0] == b'\\' as u16
+        && wide[1] == b'\\' as u16
+        && (wide[2] == b'?' as u16 || wide[2] == b'.' as u16)
+        && wide[3] == b'\\' as u16
+    {
+        return PathBuf::from(OsString::from_wide(&wide));
+    }
+    let mut prefixed = Vec::with_capacity(wide.len() + 8);
+    if wide.len() >= 2 && wide[0] == b'\\' as u16 && wide[1] == b'\\' as u16 {
+        for b in b"\\\\?\\UNC\\" {
+            prefixed.push(*b as u16);
+        }
+        prefixed.extend_from_slice(&wide[2..]);
+    } else {
+        for b in b"\\\\?\\" {
+            prefixed.push(*b as u16);
+        }
+        prefixed.append(&mut wide);
+    }
+    PathBuf::from(OsString::from_wide(&prefixed))
+}
+
+#[cfg(not(windows))]
+pub fn to_win32_long_path_if_needed(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Hedef dosyanın yanında kısa ve benzersiz geçici dosya yolu üretir (240+ karakterlik yollarda `\\?\` önekli).
 pub fn make_sibling_temp_path(path: &Path) -> PathBuf {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("anvilgrid_out");
     let pid = std::process::id();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{fname}.anvilgrid.tmp.{pid}.{seq}.{ts}"))
+    let tmp = parent.join(format!(".ag{pid}_{seq}.tmp"));
+    to_win32_long_path_if_needed(&tmp)
 }
 
 /// Geçici dosyayı hedef dosyanın üzerine atomik olarak taşır (hedef dosyayı önceden ASLA silmez!).
+/// Windows'ta paylaşım ihlali / erişim engeli (AV/Indexer/Excel kilidi) durumunda 4 kez (25–75 ms) yeniden dener.
 #[cfg(windows)]
 pub fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(
@@ -55,28 +119,59 @@ pub fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> std::io::Resu
             dw_flags: u32,
         ) -> i32;
     }
-    let src: Vec<u16> = tmp_path
+    let src_path = to_win32_long_path_if_needed(tmp_path);
+    let dst_path = to_win32_long_path_if_needed(target_path);
+    let src: Vec<u16> = src_path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let dst: Vec<u16> = target_path
+    let dst: Vec<u16> = dst_path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+
+    let backoffs_ms = [25u64, 50, 75];
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..4 {
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let is_lock = matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_ACCESS_DENIED)
+        );
+        last_err = Some(err);
+        if !is_lock || attempt == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]));
     }
+
+    let err = last_err.unwrap_or_else(|| std::io::Error::other("Dosya değiştirilemedi"));
+    if matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_ACCESS_DENIED)
+    ) {
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "Hedef dosya başka bir program tarafından kilitli veya erişim engellendi ({}). Dosyayı kapatıp tekrar deneyin. [os error {}]",
+                target_path.display(),
+                err.raw_os_error().unwrap_or(0)
+            ),
+        ));
+    }
+    Err(err)
 }
 
 #[cfg(not(windows))]

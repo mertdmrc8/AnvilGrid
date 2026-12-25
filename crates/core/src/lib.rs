@@ -21,7 +21,7 @@ pub use bitmask::BitMask;
 pub use column::{
     col_index_to_letters, format_cell_value_with_fmt, format_excel_date, format_general_float,
     format_with_excel_pattern, letters_to_col_index, parse_a1_ref, round_decimal_f64, CellValue,
-    ColumnData,
+    ColumnData, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
 };
 pub use features::{
     apply_subtotals, apply_subtotals_tracked, create_pivot_sheet, flash_fill_column,
@@ -45,7 +45,9 @@ pub use style::{
     BorderLine, CellBorders, CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId,
     StyleTable, VAlign,
 };
-pub use undo::{RowMetadataSnapshot, UndoAction, UndoStack, MAX_UNDO_BYTES};
+pub use undo::{
+    ColMetadataSnapshot, RowMetadataSnapshot, UndoAction, UndoStack, MAX_UNDO_BYTES,
+};
 
 #[cfg(test)]
 mod tests {
@@ -415,5 +417,694 @@ mod tests {
         let (wb_hits, wb_total) = wb.find_all_in_workbook("SAKLIVERI", false, 50);
         assert_eq!(wb_total, 0);
         assert!(wb_hits.is_empty());
+    }
+
+    #[test]
+    fn test_round11_excel_bounds_parse_ensure_insert_guards() {
+        assert_eq!(parse_a1_ref("A1"), Some((0, 0)));
+        assert_eq!(parse_a1_ref("XFD1048576"), Some((EXCEL_MAX_ROWS - 1, EXCEL_MAX_COLS - 1)));
+        assert_eq!(parse_a1_ref("XFE1"), None);
+        assert_eq!(parse_a1_ref("A1048577"), None);
+        assert_eq!(parse_a1_ref("A3000000000"), None);
+        assert_eq!(parse_a1_ref("ZZZZZZZ1"), None);
+        assert_eq!(parse_a1_ref("A0"), None);
+
+        let mut sh = Sheet::new("Bounds");
+        sh.ensure_dimensions(5_000_000, 100_000);
+        assert_eq!(sh.row_count, EXCEL_MAX_ROWS);
+        assert_eq!(sh.col_count(), EXCEL_MAX_COLS);
+
+        // Sınırda ekleme taşmamalı
+        sh.insert_empty_rows_bulk(0, 10);
+        assert_eq!(sh.row_count, EXCEL_MAX_ROWS);
+        sh.insert_empty_col(0);
+        assert_eq!(sh.col_count(), EXCEL_MAX_COLS);
+
+        // Sınıra yakın satır ekleme kalan bütçeye kırpılmalı
+        let mut sh2 = Sheet::new("NearLimit");
+        sh2.ensure_dimensions(EXCEL_MAX_ROWS - 2, 2);
+        sh2.insert_empty_rows_bulk(0, 10);
+        assert_eq!(sh2.row_count, EXCEL_MAX_ROWS);
+    }
+
+    #[test]
+    fn test_round11_time_datetime_formatting() {
+        let t_0830 = 8.5 / 24.0; // 0.3541666666666667
+        let t_1430 = 14.5 / 24.0;
+        let t_0305 = 185.0 / 86_400.0;
+        let dt_2024 = 45_365.0 + t_0830; // 14.03.2024 08:30:00
+
+        assert_eq!(format_with_excel_pattern(t_0830, "h:mm"), "8:30");
+        assert_eq!(format_with_excel_pattern(t_0830, "hh:mm"), "08:30");
+        assert_eq!(format_with_excel_pattern(t_0830, "h:mm AM/PM"), "8:30 AM");
+        assert_eq!(format_with_excel_pattern(t_0830, "h:mm:ss"), "8:30:00");
+        assert_eq!(format_with_excel_pattern(t_1430, "h:mm AM/PM"), "2:30 PM");
+        assert_eq!(format_with_excel_pattern(t_1430, "hh:mm"), "14:30");
+        assert_eq!(format_with_excel_pattern(t_0305, "mm:ss"), "03:05");
+        assert_eq!(format_with_excel_pattern(t_0305, "mm:ss.0"), "03:05.0");
+        assert_eq!(format_with_excel_pattern(1.5, "[h]:mm:ss"), "36:00:00");
+        assert_eq!(
+            format_with_excel_pattern(dt_2024, "dd.mm.yyyy hh:mm"),
+            "14.03.2024 08:30"
+        );
+        assert_eq!(
+            format_with_excel_pattern(dt_2024, "yyyy-mm-dd hh:mm:ss"),
+            "2024-03-14 08:30:00"
+        );
+        assert_eq!(
+            format_cell_value_with_fmt(
+                &CellValue::Date(t_0830),
+                &NumberFormat::Custom("hh:mm".into())
+            ),
+            "08:30"
+        );
+        assert_eq!(
+            format_cell_value_with_fmt(
+                &CellValue::Date(dt_2024),
+                &NumberFormat::Custom("dd.mm.yyyy hh:mm".into())
+            ),
+            "14.03.2024 08:30"
+        );
+    }
+
+    #[test]
+    fn test_round11_delete_col_metadata_shift_header_row_and_undo() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Meta");
+        wb.sheets[0].ensure_dimensions(10, 6);
+        wb.sheets[0].tables.push(TableSpec {
+            name: "Tablo1".into(),
+            r0: 1,
+            c0: 1,
+            r1: 5,
+            c1: 3,
+            style_name: "TableStyleMedium2".into(),
+            has_filter: true,
+        });
+        wb.sheets[0].sparklines.push(SparklineSpec {
+            target_row: 1,
+            target_col: 4,
+            src_r0: 1,
+            src_c0: 1,
+            src_r1: 1,
+            src_c1: 3,
+            kind: SparklineKind::Line,
+            color: ColorRgb::new(16, 124, 65),
+        });
+        wb.sheets[0].print_area = Some((0, 1, 5, 3));
+        wb.sheets[0].page_setup.print_area = Some((0, 1, 5, 3));
+        wb.sheets[0].manual_col_breaks = vec![2, 4];
+        wb.sheets[0].charts.push(ChartSpec {
+            title: "Satis".into(),
+            kind: ChartKind::Bar,
+            label_col: 1,
+            value_col: 3,
+            r0: 1,
+            r1: 5,
+            linked_pivot: false,
+        });
+
+        // 1. InsertCol at 0 shifts B:D -> C:E, then Undo restores B:D!
+        wb.sheets[0].insert_empty_col(0);
+        assert_eq!((wb.sheets[0].tables[0].c0, wb.sheets[0].tables[0].c1), (2, 4));
+        assert_eq!(wb.sheets[0].sparklines[0].target_col, 5);
+        assert_eq!((wb.sheets[0].sparklines[0].src_c0, wb.sheets[0].sparklines[0].src_c1), (2, 4));
+        assert_eq!(wb.sheets[0].print_area, Some((0, 2, 5, 4)));
+        assert_eq!(wb.sheets[0].page_setup.print_area, Some((0, 2, 5, 4)));
+        assert_eq!(wb.sheets[0].manual_col_breaks, vec![3, 5]);
+        assert_eq!((wb.sheets[0].charts[0].label_col, wb.sheets[0].charts[0].value_col), (2, 4));
+
+        wb.undo_stack.push(UndoAction::InsertCol {
+            sheet_idx: 0,
+            at_col: 0,
+            count: 1,
+            prev_all_formulas: Vec::new(),
+            after_all_formulas: Vec::new(),
+            prev_defined_names: Default::default(),
+            after_defined_names: Default::default(),
+            prev_all_cond_formats: Vec::new(),
+            after_all_cond_formats: Vec::new(),
+        });
+        assert!(wb.undo());
+        assert_eq!((wb.sheets[0].tables[0].c0, wb.sheets[0].tables[0].c1), (1, 3));
+        assert_eq!(wb.sheets[0].sparklines[0].target_col, 4);
+        assert_eq!((wb.sheets[0].sparklines[0].src_c0, wb.sheets[0].sparklines[0].src_c1), (1, 3));
+        assert_eq!(wb.sheets[0].print_area, Some((0, 1, 5, 3)));
+        assert_eq!(wb.sheets[0].page_setup.print_area, Some((0, 1, 5, 3)));
+        assert_eq!(wb.sheets[0].manual_col_breaks, vec![2, 4]);
+        assert_eq!((wb.sheets[0].charts[0].label_col, wb.sheets[0].charts[0].value_col), (1, 3));
+
+        // 2. DeleteCol at 0 shifts B:D -> A:C, then Undo restores exact B:D!
+        let col_data = wb.sheets[0].columns[0].clone();
+        let col_styles = wb.sheets[0].styles[0].clone();
+        assert!(wb.sheets[0].delete_col(0));
+        assert_eq!((wb.sheets[0].tables[0].c0, wb.sheets[0].tables[0].c1), (0, 2));
+        assert_eq!(wb.sheets[0].sparklines[0].target_col, 3);
+        assert_eq!(wb.sheets[0].print_area, Some((0, 0, 5, 2)));
+        assert_eq!(wb.sheets[0].page_setup.print_area, Some((0, 0, 5, 2)));
+        assert_eq!(wb.sheets[0].manual_col_breaks, vec![1, 3]);
+        assert_eq!((wb.sheets[0].charts[0].label_col, wb.sheets[0].charts[0].value_col), (0, 2));
+
+        wb.undo_stack.push(UndoAction::DeleteCol {
+            sheet_idx: 0,
+            at_col: 0,
+            col_data,
+            col_styles,
+            col_width: DEFAULT_COL_WIDTH,
+            was_hidden: false,
+            prev_comments: Vec::new(),
+            prev_hyperlinks: Vec::new(),
+            prev_validations: Vec::new(),
+            prev_cond_formats: Vec::new(),
+            prev_merged_ranges: Vec::new(),
+            prev_filter_rules: Vec::new(),
+            prev_all_formulas: Vec::new(),
+            after_all_formulas: Vec::new(),
+            prev_defined_names: Default::default(),
+            after_defined_names: Default::default(),
+            prev_all_cond_formats: Vec::new(),
+            after_all_cond_formats: Vec::new(),
+        });
+        assert!(wb.undo());
+        assert_eq!((wb.sheets[0].tables[0].c0, wb.sheets[0].tables[0].c1), (1, 3));
+        assert_eq!(wb.sheets[0].sparklines[0].target_col, 4);
+        assert_eq!(wb.sheets[0].print_area, Some((0, 1, 5, 3)));
+        assert_eq!(wb.sheets[0].page_setup.print_area, Some((0, 1, 5, 3)));
+        assert_eq!(wb.sheets[0].manual_col_breaks, vec![2, 4]);
+        assert_eq!((wb.sheets[0].charts[0].label_col, wb.sheets[0].charts[0].value_col), (1, 3));
+
+        // 3. AutoFilter header_row shifting on row insert / delete + Undo
+        wb.sheets[0].filter.enabled = true;
+        wb.sheets[0].filter.header_row = 2;
+        wb.sheets[0].insert_empty_rows_bulk(0, 2);
+        assert_eq!(wb.sheets[0].filter.header_row, 4);
+        // Satır altına ekleme header_row'u değiştirmemeli
+        wb.sheets[0].insert_empty_rows_bulk(5, 3);
+        assert_eq!(wb.sheets[0].filter.header_row, 4);
+
+        let deleted = wb.delete_rows_by_indices(0, &[0, 1], true);
+        assert_eq!(deleted, 2);
+        assert_eq!(wb.sheets[0].filter.header_row, 2);
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].filter.header_row, 4);
+    }
+
+    #[test]
+    fn test_round11_rle_set_range_and_batch_style_100k() {
+        let mut rle = RleStyleColumn::new();
+        rle.set_range(10, 50, 1);
+        rle.set_range(20, 30, 2);
+        rle.set_range(25, 27, 0);
+        rle.set_range(51, 60, 1);
+        assert_eq!(rle.get(9), 0);
+        assert_eq!(rle.get(10), 1);
+        assert_eq!(rle.get(19), 1);
+        assert_eq!(rle.get(20), 2);
+        assert_eq!(rle.get(25), 0);
+        assert_eq!(rle.get(28), 2);
+        assert_eq!(rle.get(31), 1);
+        assert_eq!(rle.get(60), 1);
+        assert_eq!(rle.get(61), 0);
+        assert_eq!(rle.row_bounds(), Some((10, 60)));
+
+        // 100K satır toplu stil uygulama: O(K) hız + doğru changes_out kaydı
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("BigStyle");
+        wb.sheets[0].ensure_dimensions(100_000, 3);
+        let italic_sid = wb.style_table.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        wb.sheets[0].styles[0].set_range(10_000, 19_999, italic_sid);
+
+        let t0 = std::time::Instant::now();
+        let mut changes = Vec::new();
+        wb.apply_style_to_range_collecting(
+            0,
+            0,
+            99_999,
+            0,
+            1,
+            |st| st.bold = true,
+            &mut changes,
+            true,
+        );
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "100K satır toplu stil uygulaması <500ms olmalı (gerçekleşen {:?})",
+            t0.elapsed()
+        );
+        assert_eq!(changes.len(), 200_000);
+        assert!(wb.style_table.get(wb.sheets[0].get_style_id(0, 0)).bold);
+        assert!(!wb.style_table.get(wb.sheets[0].get_style_id(0, 0)).italic);
+        assert!(wb.style_table.get(wb.sheets[0].get_style_id(15_000, 0)).bold);
+        assert!(wb.style_table.get(wb.sheets[0].get_style_id(15_000, 0)).italic);
+        assert!(wb.style_table.get(wb.sheets[0].get_style_id(99_999, 1)).bold);
+    }
+
+    #[test]
+    fn test_round11_cond_format_cache_formula_results() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("CF");
+        wb.sheets[0].ensure_dimensions(5, 2);
+        wb.sheets[0].cond_formats.push(CondFormatRule {
+            r0: 0,
+            c0: 0,
+            r1: 4,
+            c1: 0,
+            kind: CondFormatKind::Formula("=$A1>10".into()),
+            fill_color: Some(ColorRgb::new(255, 200, 200)),
+            text_color: Some(ColorRgb::new(150, 0, 0)),
+        });
+
+        let mut cache = CondFormatCache::build(&wb.sheets[0], &wb.string_pool, &wb.style_table);
+        assert_eq!(cache.data_revision, wb.sheets[0].data_revision);
+        assert_eq!(cache.rule_count, 1);
+        assert!(cache.formula_results.is_empty());
+
+        cache.formula_results.insert((0, 2, 0), true);
+        let vis = cache.evaluate_cell(&wb.sheets[0], 2, 0, None, "");
+        assert_eq!(vis.matched_mask, 1);
+        assert_eq!(vis.bg_color, Some(ColorRgb::new(255, 200, 200)));
+
+        // Aynı revizyonda önbellek korunur
+        cache.ensure_valid(wb.sheets[0].data_revision, 1);
+        assert_eq!(cache.formula_results.len(), 1);
+
+        // data_revision veya rule_count değişince temizlenir
+        wb.sheets[0].bump_data_revision();
+        cache.ensure_valid(wb.sheets[0].data_revision, 1);
+        assert!(cache.formula_results.is_empty());
+
+        cache.formula_results.insert((0, 1, 0), true);
+        cache.ensure_valid(wb.sheets[0].data_revision, 2);
+        assert!(cache.formula_results.is_empty());
+
+        cache.formula_results.insert((0, 1, 0), true);
+        cache.invalidate();
+        assert!(cache.formula_results.is_empty());
+        assert_eq!(cache.data_revision, 0);
+        assert_eq!(cache.rule_count, 0);
+    }
+
+    #[test]
+    fn test_wave2_p0_safe_date_serials_no_panic() {
+        let extreme_serials = [
+            1e12,
+            1e300,
+            -1e12,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MAX,
+        ];
+        for s in extreme_serials {
+            let mut out = String::new();
+            format_excel_date(s, Some(&NumberFormat::DateTr), &mut out);
+            assert!(!out.is_empty());
+
+            out.clear();
+            format_excel_date(s, Some(&NumberFormat::DateIso), &mut out);
+            assert!(!out.is_empty());
+
+            out.clear();
+            format_excel_date(
+                s,
+                Some(&NumberFormat::Custom("dd.mm.yyyy hh:mm".into())),
+                &mut out,
+            );
+            assert!(!out.is_empty());
+
+            let pat = format_with_excel_pattern(s, "[h]:mm:ss");
+            assert!(!pat.is_empty());
+        }
+        let mut normal = String::new();
+        format_excel_date(45_365.0, Some(&NumberFormat::DateTr), &mut normal);
+        assert_eq!(normal, "14.03.2024");
+    }
+
+    #[test]
+    fn test_wave2_p1_undo_cond_formats_and_hyperlinks_all_variants() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Veri");
+        wb.sheets[0].ensure_dimensions(5, 3);
+        wb.add_sheet(Some("Ozet".into()));
+        wb.sheets[1].ensure_dimensions(5, 3);
+
+        let orig_cf = CondFormatRule {
+            r0: 0,
+            c0: 0,
+            r1: 2,
+            c1: 0,
+            kind: CondFormatKind::Formula("=Veri!A3>10".into()),
+            fill_color: Some(ColorRgb::new(255, 220, 220)),
+            text_color: None,
+        };
+        wb.sheets[1].cond_formats.push(orig_cf.clone());
+        wb.sheets[1]
+            .hyperlinks
+            .insert((0, 0), "#Veri!A1".to_string());
+
+        // 1. DeleteRows + patch_last_row_delete_cond_formats -> Undo & Redo
+        let prev_cf = wb.snapshot_all_cond_formats();
+        assert_eq!(wb.delete_rows_by_indices(0, &[0], true), 1);
+        wb.sheets[1].cond_formats[0].kind = CondFormatKind::Formula("=Veri!A2>10".into());
+        let after_cf = wb.snapshot_all_cond_formats();
+        wb.undo_stack
+            .patch_last_row_delete_cond_formats(prev_cf, after_cf);
+
+        assert!(wb.undo());
+        assert_eq!(
+            wb.sheets[1].cond_formats[0].kind,
+            CondFormatKind::Formula("=Veri!A3>10".into())
+        );
+        assert!(wb.redo());
+        assert_eq!(
+            wb.sheets[1].cond_formats[0].kind,
+            CondFormatKind::Formula("=Veri!A2>10".into())
+        );
+
+        // 2. RenameSheet restores both cross-sheet cond_formats and internal hyperlinks on Undo/Redo
+        let prev_cf2 = wb.snapshot_all_cond_formats();
+        let prev_hl2 = wb.snapshot_all_hyperlinks();
+        wb.sheets[0].name = "YeniVeri".into();
+        wb.sheets[1].cond_formats[0].kind = CondFormatKind::Formula("=YeniVeri!A2>10".into());
+        wb.sheets[1]
+            .hyperlinks
+            .insert((0, 0), "#YeniVeri!A1".to_string());
+        let after_cf2 = wb.snapshot_all_cond_formats();
+        let after_hl2 = wb.snapshot_all_hyperlinks();
+        wb.undo_stack.push(UndoAction::RenameSheet {
+            sheet_idx: 0,
+            old_name: "Veri".into(),
+            new_name: "YeniVeri".into(),
+            prev_all_formulas: Vec::new(),
+            after_all_formulas: Vec::new(),
+            prev_defined_names: Default::default(),
+            after_defined_names: Default::default(),
+            prev_all_cond_formats: prev_cf2,
+            after_all_cond_formats: after_cf2,
+            prev_all_hyperlinks: prev_hl2,
+            after_all_hyperlinks: after_hl2,
+        });
+
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].name, "Veri");
+        assert_eq!(
+            wb.sheets[1].cond_formats[0].kind,
+            CondFormatKind::Formula("=Veri!A2>10".into())
+        );
+        assert_eq!(
+            wb.sheets[1].hyperlinks.get(&(0, 0)).map(String::as_str),
+            Some("#Veri!A1")
+        );
+        assert!(wb.redo());
+        assert_eq!(wb.sheets[0].name, "YeniVeri");
+        assert_eq!(
+            wb.sheets[1].cond_formats[0].kind,
+            CondFormatKind::Formula("=YeniVeri!A2>10".into())
+        );
+        assert_eq!(
+            wb.sheets[1].hyperlinks.get(&(0, 0)).map(String::as_str),
+            Some("#YeniVeri!A1")
+        );
+    }
+
+    #[test]
+    fn test_wave2_p1_duplicate_sheet_31_char_and_unique_tables() {
+        let mut wb = Workbook::new_empty();
+        // Tam 31 karakterlik Türkçe ad
+        let long_name = "İstanbul_Satış_Raporu_2026_Özet";
+        assert_eq!(long_name.chars().count(), 31);
+        wb.sheets[0] = Sheet::new(long_name);
+        wb.sheets[0].tables.push(TableSpec {
+            name: "Tablo1".into(),
+            r0: 0,
+            c0: 0,
+            r1: 3,
+            c1: 2,
+            style_name: "TableStyleMedium2".into(),
+            has_filter: true,
+        });
+
+        let dup1 = wb.duplicate_sheet(0).expect("duplicate_sheet başarılı olmalı");
+        let dup1_name = wb.sheets[dup1].name.clone();
+        let dup1_tbl = wb.sheets[dup1].tables[0].name.clone();
+        assert!(
+            dup1_name.chars().count() <= 31,
+            "Kopyalanan sayfa adı 31 karakteri aşmamalı: '{}'",
+            dup1_name
+        );
+        assert_ne!(
+            lower_tr_str(&dup1_tbl),
+            lower_tr_str(&wb.sheets[0].tables[0].name),
+            "Kopyalanan sayfadaki tablo adı benzersiz olmalı"
+        );
+
+        // Türkçe büyük/küçük harf duyarsız çakışma kontrolü (dup1 adını küçük harfle değiştirsek bile çakışmayı algılamalı!)
+        wb.sheets[dup1].name = lower_tr_str(&dup1_name);
+        let dup2 = wb.duplicate_sheet(0).expect("ikinci kopya başarılı olmalı");
+        assert!(wb.sheets[dup2].name.chars().count() <= 31);
+        assert_ne!(
+            lower_tr_str(&dup1_name),
+            lower_tr_str(&wb.sheets[dup2].name)
+        );
+        assert_ne!(
+            lower_tr_str(&dup1_tbl),
+            lower_tr_str(&wb.sheets[dup2].tables[0].name)
+        );
+    }
+
+    #[test]
+    fn test_wave2_p1_pivot_revision_bounds_empty_min_max_and_header_only() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Satis");
+        wb.sheets[0].ensure_dimensions(4, 3);
+        wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kategori".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Bolge".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(0, 2, CellValue::Text("Tutar".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("A".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(1, 1, CellValue::Text("Kuzey".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(1, 2, CellValue::Float(100.0), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("B".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(2, 1, CellValue::Text("Guney".into()), &mut wb.string_pool);
+        wb.sheets[0].set_cell_raw(2, 2, CellValue::Float(200.0), &mut wb.string_pool);
+
+        // 1. OOB col_col hata dönmeli ve boş sayfa bırakmamalı
+        let sheets_before = wb.sheets.len();
+        let oob_err = create_pivot_sheet(
+            &mut wb,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: Some(99),
+                val_col: 2,
+                agg: PivotAgg::Sum,
+                has_header: true,
+            },
+        );
+        assert!(oob_err.is_err());
+        assert_eq!(wb.sheets.len(), sheets_before);
+
+        // 2. Min çapraz tablosunda boş hücre (A, Guney) sahte 0.0 yerine "—" olmalı
+        let p_idx = create_pivot_sheet(
+            &mut wb,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: Some(1),
+                val_col: 2,
+                agg: PivotAgg::Min,
+                has_header: true,
+            },
+        )
+        .expect("Min pivot oluşmalı");
+        assert_eq!(
+            wb.sheets[p_idx].get_cell(1, 1, &wb.string_pool),
+            CellValue::Text("—".into()),
+            "(A, Guney) boş Min hücresi '—' olmalı, sahte 0.0 değil!"
+        );
+
+        // 3. rebuild_pivot_sheet data_revision'ı sıfırlamamalı, kesinlikle artırmalı!
+        let rev_before = wb.sheets[p_idx].data_revision;
+        rebuild_pivot_sheet(
+            &mut wb,
+            p_idx,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: Some(1),
+                val_col: 2,
+                agg: PivotAgg::Max,
+                has_header: true,
+            },
+            None,
+        )
+        .expect("rebuild başarılı olmalı");
+        assert!(
+            wb.sheets[p_idx].data_revision > rev_before,
+            "rebuild_pivot_sheet data_revision artırmalı ({} > {})",
+            wb.sheets[p_idx].data_revision,
+            rev_before
+        );
+
+        // 4. Yalnızca başlık satırlı 1 satırlık sayfada başlık toplanmamalı ve bağlı grafik boş aralık almalı
+        let mut wb_hdr = Workbook::new_empty();
+        wb_hdr.sheets[0] = Sheet::new("Baslik");
+        wb_hdr.sheets[0].set_cell_raw(0, 0, CellValue::Text("Ad".into()), &mut wb_hdr.string_pool);
+        wb_hdr.sheets[0].set_cell_raw(0, 1, CellValue::Text("Tutar".into()), &mut wb_hdr.string_pool);
+        wb_hdr.sheets[0].finalize_dimensions();
+        let hp = create_pivot_sheet(
+            &mut wb_hdr,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: None,
+                val_col: 1,
+                agg: PivotAgg::Sum,
+                has_header: true,
+            },
+        )
+        .expect("Tek başlık satırlı pivot hatasız çalışmalı");
+        // Yalnızca Başlık (satır 0) + Genel Toplam (satır 1) = 2 satır
+        assert_eq!(wb_hdr.sheets[hp].row_count, 2);
+        wb_hdr.sheets[hp].charts.push(ChartSpec {
+            title: "Pivot Grafik".into(),
+            kind: ChartKind::Bar,
+            label_col: 0,
+            value_col: 1,
+            r0: 1,
+            r1: 1,
+            linked_pivot: true,
+        });
+        rebuild_pivot_sheet(
+            &mut wb_hdr,
+            hp,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: None,
+                val_col: 1,
+                agg: PivotAgg::Sum,
+                has_header: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            wb_hdr.sheets[hp].charts[0].r0 > wb_hdr.sheets[hp].charts[0].r1,
+            "Boş pivot grafiği 'Genel Toplam' satırını hedeflememeli"
+        );
+
+        // 5. >1000 benzersiz sütunlu çapraz tablo temiz Err dönmeli
+        let mut wb_wide = Workbook::new_empty();
+        wb_wide.sheets[0] = Sheet::new("Genis");
+        wb_wide.sheets[0].ensure_dimensions(1_005, 3);
+        for r in 1..=1_003 {
+            wb_wide.sheets[0].set_cell_raw(r, 0, CellValue::Text("R1".into()), &mut wb_wide.string_pool);
+            wb_wide.sheets[0].set_cell_raw(r, 1, CellValue::Text(format!("C{r}")), &mut wb_wide.string_pool);
+            wb_wide.sheets[0].set_cell_raw(r, 2, CellValue::Int(1), &mut wb_wide.string_pool);
+        }
+        let wide_err = create_pivot_sheet(
+            &mut wb_wide,
+            &PivotSpec {
+                source_sheet: 0,
+                row_col: 0,
+                col_col: Some(1),
+                val_col: 2,
+                agg: PivotAgg::Sum,
+                has_header: true,
+            },
+        );
+        assert!(wide_err.is_err(), ">1000 çapraz sütunlu pivot reddedilmeli");
+    }
+
+    #[test]
+    fn test_wave2_p1_chart_row_shift_and_undo() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Grafik");
+        wb.sheets[0].ensure_dimensions(10, 3);
+        wb.sheets[0].charts.push(ChartSpec {
+            title: "C1".into(),
+            kind: ChartKind::Line,
+            label_col: 0,
+            value_col: 1,
+            r0: 2,
+            r1: 5,
+            linked_pivot: false,
+        });
+
+        // Satır 1'e 3 satır ekle -> grafik aralığı 5..=8 olmalı
+        wb.sheets[0].insert_empty_rows_bulk(1, 3);
+        assert_eq!((wb.sheets[0].charts[0].r0, wb.sheets[0].charts[0].r1), (5, 8));
+
+        // Grafik satırlarının tamamını sil -> grafik budanmalı, Undo geri getirmeli!
+        wb.delete_rows_by_indices(0, &[5, 6, 7, 8], true);
+        assert!(wb.sheets[0].charts.is_empty());
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].charts.len(), 1);
+        assert_eq!((wb.sheets[0].charts[0].r0, wb.sheets[0].charts[0].r1), (5, 8));
+    }
+
+    #[test]
+    fn test_wave2_p2_data_validation_tr_and_cond_format_cache_guards() {
+        // 1. DataValidation Türkçe liste + sayı formatları
+        let dv_list = DataValidation {
+            r0: 0,
+            c0: 0,
+            r1: 10,
+            c1: 0,
+            kind: ValidationKind::List(vec!["İstanbul".into(), "ISPARTA".into(), "İzmir".into()]),
+        };
+        assert!(dv_list.validate("istanbul").is_ok());
+        assert!(dv_list.validate("ısparta").is_ok());
+        assert!(dv_list.validate("İZMİR").is_ok());
+        assert!(dv_list.validate("Ankara").is_err());
+
+        let dv_num = DataValidation {
+            r0: 0,
+            c0: 0,
+            r1: 10,
+            c1: 0,
+            kind: ValidationKind::NumberRange {
+                min: 100.0,
+                max: 2_000.0,
+            },
+        };
+        assert!(dv_num.validate("1.250,50").is_ok());
+        assert!(dv_num.validate("1.000").is_ok());
+        assert!(dv_num.validate("1.25").is_err()); // 1.25 < 100
+        assert!(dv_num.validate("NaN").is_err());
+        assert!(dv_num.validate("inf").is_err());
+
+        // 2. 0-sütunlu / 0-satırlı sayfada CondFormatCache::build ve selection_stats paniklememeli
+        let mut wb0 = Workbook::new_empty();
+        wb0.sheets[0] = Sheet::new("Bos");
+        wb0.sheets[0].cond_formats.push(CondFormatRule {
+            r0: 0,
+            c0: 0,
+            r1: 100,
+            c1: 100,
+            kind: CondFormatKind::DataBar {
+                color: ColorRgb::new(0, 120, 215),
+            },
+            fill_color: None,
+            text_color: None,
+        });
+        let cache0 = CondFormatCache::build(&wb0.sheets[0], &wb0.string_pool, &wb0.style_table);
+        assert_eq!(cache0.rule_count, 1);
+        let stats0 = wb0.selection_stats(0, 0, 10, 0, 10);
+        assert_eq!(stats0.count, 0);
+
+        // 3. A1:XFD1048576 koşullu biçimlendirme 2M hücre sınırı sayesinde hızla bitmeli
+        wb0.sheets[0].ensure_dimensions(1_000, 16_384);
+        wb0.sheets[0].cond_formats[0].r1 = EXCEL_MAX_ROWS - 1;
+        wb0.sheets[0].cond_formats[0].c1 = EXCEL_MAX_COLS - 1;
+        let t0 = std::time::Instant::now();
+        let _cache_big = CondFormatCache::build(&wb0.sheets[0], &wb0.string_pool, &wb0.style_table);
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "Geniş sqref üzerinde CondFormatCache::build donmamalı"
+        );
     }
 }

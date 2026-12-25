@@ -1266,6 +1266,75 @@ pub fn normalize_cf_formula(raw: &str) -> String {
     normalize_to_canonical_en(&with_eq)
 }
 
+/// Ön-normalize edilmiş ve taban AST'si ayrıştırılmış koşullu biçimlendirme formülü.
+/// `grid.rs` / `CondFormatCache` içinde kural başına bir kez oluşturulup hücre başına
+/// yeniden normalize etmeden değerlendirilebilir; yalnızca mutlak başvuru içeren kurallarda
+/// kaydırma ve yeniden ayrıştırmayı tamamen atlar.
+#[derive(Clone, Debug)]
+pub struct PreparedCfFormula {
+    pub canonical: String,
+    pub rule_r0: usize,
+    pub rule_c0: usize,
+    base_expr: Option<Expr>,
+    has_relative_refs: bool,
+}
+
+impl PreparedCfFormula {
+    pub fn new(raw: &str, rule_r0: usize, rule_c0: usize) -> Self {
+        let canonical = normalize_cf_formula(raw);
+        if canonical.is_empty() {
+            return Self {
+                canonical,
+                rule_r0,
+                rule_c0,
+                base_expr: None,
+                has_relative_refs: false,
+            };
+        }
+        let base_expr = parse_formula(&canonical).ok();
+        let has_relative_refs = shift_formula_references(&canonical, 1, 1) != canonical;
+        Self {
+            canonical,
+            rule_r0,
+            rule_c0,
+            base_expr,
+            has_relative_refs,
+        }
+    }
+
+    /// Hazırlanmış koşullu biçimlendirme formülünü `(row, col)` hücresi için değerlendirir.
+    pub fn eval_at(&self, wb: &Workbook, sheet_idx: usize, row: usize, col: usize) -> bool {
+        if self.canonical.is_empty() || sheet_idx >= wb.sheets.len() {
+            return false;
+        }
+        let d_row = row as isize - self.rule_r0 as isize;
+        let d_col = col as isize - self.rule_c0 as isize;
+        if !self.has_relative_refs || (d_row == 0 && d_col == 0) {
+            let Some(ref expr) = self.base_expr else {
+                return false;
+            };
+            let ctx = EvalCtx {
+                wb,
+                sheet_idx,
+                cur_row: row,
+                cur_col: col,
+            };
+            return eval_expr(expr, &ctx).as_bool().unwrap_or(false);
+        }
+        let shifted = shift_formula_references(&self.canonical, d_row, d_col);
+        let Ok(expr) = parse_formula(&shifted) else {
+            return false;
+        };
+        let ctx = EvalCtx {
+            wb,
+            sheet_idx,
+            cur_row: row,
+            cur_col: col,
+        };
+        eval_expr(&expr, &ctx).as_bool().unwrap_or(false)
+    }
+}
+
 /// Ön-normalize edilmiş kanonik formülü (`=$C2>1000`, `=B2="İstanbul"` vb.) `(r0, c0)` tabanından
 /// `(row, col)` hücresine göreli kaydırarak değerlendirir.
 pub fn evaluate_cf_formula_canonical(

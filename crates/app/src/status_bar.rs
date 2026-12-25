@@ -33,6 +33,8 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
         )
         .show(ctx, |ui| {
+            // `exact_height(24.0)` (iç 20px) içinde düğmelerin asla taşmaması için kompakt dikey dolgu
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
             ui.horizontal_centered(|ui| {
                 let total_w = ui.available_width();
                 let has_stats = state.cached_stats.count > 1 || is_multi_sel;
@@ -72,6 +74,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                                     .fill(badge_bg)
                                     .stroke(Stroke::new(1.0_f32, badge_brd))
                                     .corner_radius(CornerRadius::same(4))
+                                    .small()
                                     .min_size(egui::vec2(0.0, 18.0)),
                                 )
                                 .on_hover_text(
@@ -186,6 +189,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                                     .fill(tn_bg)
                                     .stroke(Stroke::new(1.0_f32, egui::Color32::from_rgb(217, 119, 6)))
                                     .corner_radius(CornerRadius::same(4))
+                                    .small()
                                     .min_size(egui::vec2(0.0, 17.0)),
                                 )
                                 .on_hover_text(
@@ -318,6 +322,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         egui::Button::new(RichText::new("+").font(bold_font(11.5)).color(pal.text_primary))
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
+                            .small()
                             .min_size(egui::vec2(18.0, 18.0)),
                     );
                     right_min_x = right_min_x.min(zoom_plus.rect.min.x);
@@ -336,6 +341,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         )
                         .fill(egui::Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
+                        .small()
                         .min_size(egui::vec2(38.0, 18.0)),
                     );
                     right_min_x = right_min_x.min(zoom_pct.rect.min.x);
@@ -369,6 +375,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         egui::Button::new(RichText::new("−").font(bold_font(11.5)).color(pal.text_primary))
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
+                            .small()
                             .min_size(egui::vec2(18.0, 18.0)),
                     );
                     right_min_x = right_min_x.min(zoom_minus.rect.min.x);
@@ -524,6 +531,8 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
         )
         .show(ctx, |ui| {
+            // `exact_height(24.0)` (iç 20px) içinde düğmelerin asla taşmaması için kompakt dikey dolgu
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
             ui.horizontal_centered(|ui| {
                 // Sol uç: Hızlı Sayfa Seçici (`≡` vektör çizgileri — Ctrl+Shift+G)
                 let (pick_rect, pick_resp) =

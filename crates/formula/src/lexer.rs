@@ -29,6 +29,9 @@ pub enum Token {
     Eof,
 }
 
+/// Tek bir formülde izin verilen azami token sayısı (DoS / yığın taşması koruması).
+pub const MAX_FORMULA_TOKENS: usize = 4096;
+
 /// Kanonik (İngilizce/normalize) Excel formülünü token listesine ayırır.
 pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     let s = input.trim().strip_prefix('=').unwrap_or(input.trim());
@@ -41,6 +44,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         if ch.is_whitespace() {
             i += 1;
             continue;
+        }
+        if tokens.len() >= MAX_FORMULA_TOKENS {
+            return Err("Formül azami token sınırını aştı".to_string());
         }
 
         // Metin sabiti "..."

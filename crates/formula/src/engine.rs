@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use ahash::{AHashMap, AHashSet, AHasher};
 use anvilgrid_core::{CellValue, Workbook};
 
-use crate::eval::{eval_expr, EvalCtx};
+use crate::eval::{
+    begin_lookup_session, clear_lookup_cache, eval_expr, invalidate_lookup_column, EvalCtx,
+};
 use crate::locale::normalize_to_canonical_en;
 use crate::parser::{collect_dependencies_with_wb, parse_formula, Expr, FormulaDeps};
 
@@ -432,6 +434,7 @@ impl FormulaEngine {
         DAG_CACHE.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        clear_lookup_cache();
     }
 
     /// Kullanıcıdan gelen (Türkçe veya İngilizce) formülü kanonik İngilizceye çevirip hücreye yazar,
@@ -952,6 +955,9 @@ fn execute_eval_plan_progress(
                         }
                     }
                 }
+                for c in ac..=(old_ec as usize) {
+                    invalidate_lookup_column(wb.id, s_idx, c);
+                }
             }
             wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
             wb.sheets[s_idx]
@@ -966,6 +972,7 @@ fn execute_eval_plan_progress(
                 report.cycles_detected += 1;
             }
             wb.sheets[s_idx].set_cell_raw(ar, ac, scalar, &mut wb.string_pool);
+            invalidate_lookup_column(wb.id, s_idx, ac);
         } else {
             // Dinamik dizi (Spill) sonucu: sayfa sınırı, birleştirilmiş hücre ve kullanıcı verisi/diğer spill çakışması kontrolü
             let anchor = (ar_u32, ac_u32);
@@ -1033,6 +1040,9 @@ fn execute_eval_plan_progress(
                             }
                         }
                     }
+                    for c in ac..=(old_ec as usize) {
+                        invalidate_lookup_column(wb.id, s_idx, c);
+                    }
                 }
                 wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
                 wb.sheets[s_idx].spill_blocked_anchors.insert(anchor);
@@ -1042,6 +1052,7 @@ fn execute_eval_plan_progress(
                     CellValue::Error("#SPILL!".to_string()),
                     &mut wb.string_pool,
                 );
+                invalidate_lookup_column(wb.id, s_idx, ac);
             } else {
                 wb.sheets[s_idx].spill_blocked_anchors.remove(&anchor);
                 // Eski taşan hücreleri temizle (küçülme durumunda artık hücre kalmasın)
@@ -1052,6 +1063,9 @@ fn execute_eval_plan_progress(
                                 spilled_touched.push((s_idx, r as u32, c as u32));
                             }
                         }
+                    }
+                    for c in ac..=(old_ec as usize) {
+                        invalidate_lookup_column(wb.id, s_idx, c);
                     }
                 }
                 wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
@@ -1067,6 +1081,9 @@ fn execute_eval_plan_progress(
                             spilled_touched.push((s_idx, tr as u32, tc as u32));
                         }
                     }
+                }
+                for dc in 0..cols {
+                    invalidate_lookup_column(wb.id, s_idx, ac + dc);
                 }
                 wb.sheets[s_idx]
                     .spill_ranges
@@ -1088,6 +1105,7 @@ fn execute_eval_plan_progress(
             CellValue::Error("#CYCLE!".to_string()),
             &mut wb.string_pool,
         );
+        invalidate_lookup_column(wb.id, addr.0, addr.2 as usize);
         report.cycles_detected += 1;
     }
 
@@ -1110,6 +1128,7 @@ fn execute_eval_plan_with_spill_followups_progress(
     progress_tenths: Option<&AtomicU32>,
     cancel: Option<&AtomicBool>,
 ) -> Result<RecalcReport, &'static str> {
+    let _lookup_session = begin_lookup_session();
     let (mut total, mut touched, initial_anchors) =
         execute_eval_plan_progress(wb, order, cycle_nodes, progress_tenths, cancel)?;
     // Yalnızca taşma üreten anchor'ları hariç tut — 1. geçişte taşma hücresinden ÖNCE hesaplanan

@@ -16,6 +16,7 @@ pub const GITHUB_REPO: &str = "AnvilGrid";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MIN_VALID_PE_BYTES: u64 = 100 * 1024; // > 100 KB
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB üst sınırı
 
 /// Windows Schannel (`native-tls`) destekli, zaman aşımlı HTTPS istemcisi oluşturur.
 fn build_https_agent() -> Result<ureq::Agent, String> {
@@ -28,35 +29,86 @@ fn build_https_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-/// İndirme adresinin yalnızca güvenilir HTTPS GitHub Releases kaynaklarına işaret ettiğini doğrular (HTTP düşüşü yasak!).
-pub fn is_trusted_download_url(url: &str) -> bool {
+fn parse_https_host_and_path(url: &str) -> Option<(String, &str)> {
     let u = url.trim();
-    if !u.starts_with("https://") || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
     }
-    let expected_prefix = format!(
-        "https://github.com/{}/{}/releases/download/",
-        GITHUB_OWNER, GITHUB_REPO
-    );
-    u.starts_with(&expected_prefix)
-        || u.starts_with("https://objects.githubusercontent.com/")
-        || u.starts_with("https://release-assets.githubusercontent.com/")
+    let rest = u.strip_prefix("https://")?;
+    let slash_idx = rest.find('/')?;
+    let authority = &rest[..slash_idx];
+    let path_and_query = &rest[slash_idx..];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let path_only = path_and_query.split(['?', '#']).next().unwrap_or("");
+    if path_only.contains('\\') || path_only.contains("..") {
+        return None;
+    }
+    let lower_path = path_only.to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return None;
+    }
+    Some((authority.to_ascii_lowercase(), path_only))
 }
 
-/// İndirilen akışı 64 KB tamponla benzersiz geçici dosyaya yazar; PE `MZ` sihirli başlığını ve `> 100 KB` boyutunu doğrular.
-/// Herhangi bir doğrulama veya G/Ç hatasında geçici dosyayı mutlaka siler!
-fn stream_and_verify_pe(mut reader: impl Read, dst_path: &Path) -> Result<u64, String> {
+/// İndirme adresinin yalnızca güvenilir HTTPS GitHub Releases kaynaklarına işaret ettiğini doğrular (HTTP düşüşü ve yol geçişi yasak!).
+pub fn is_trusted_download_url(url: &str) -> bool {
+    let Some((host, path)) = parse_https_host_and_path(url) else {
+        return false;
+    };
+    match host.as_str() {
+        "github.com" => {
+            let expected_path = format!("/{}/{}/releases/download/", GITHUB_OWNER, GITHUB_REPO);
+            path.starts_with(&expected_path) && path.len() > expected_path.len()
+        }
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => path.len() > 1,
+        _ => false,
+    }
+}
+
+/// İndirilen akışı 64 KB tamponla benzersiz geçici dosyaya yazar; PE `MZ` sihirli başlığını, `> 100 KB` alt sınırını,
+/// `<= 256 MiB` üst sınırını ve varsa `Content-Length` tam eşitliğini doğrular. Hata durumunda geçici dosyayı siler!
+pub(crate) fn stream_and_verify_pe(
+    reader: impl Read,
+    dst_path: &Path,
+    expected_len: Option<u64>,
+) -> Result<u64, String> {
+    if let Some(exp) = expected_len {
+        if exp <= MIN_VALID_PE_BYTES {
+            return Err(format!(
+                "Sunucu beklenenden küçük dosya bildirdi ({} bayt); indirme reddedildi.",
+                exp
+            ));
+        }
+        if exp > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "Güncelleme dosyası 256 MB güvenlik sınırını aşıyor ({} bayt).",
+                exp
+            ));
+        }
+    }
+
     let mut out_file = std::fs::File::create(dst_path)
         .map_err(|e| format!("Geçici güncelleme dosyası oluşturulamadı: {}", e))?;
+    let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_written: u64 = 0;
     let mut magic = [0u8; 2];
     let mut magic_len = 0usize;
 
     loop {
-        match reader.read(&mut buf) {
+        match limited.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                total_written += n as u64;
+                if total_written > MAX_DOWNLOAD_BYTES {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(dst_path);
+                    return Err("İndirme 256 MB güvenlik sınırını aştığı için iptal edildi.".to_string());
+                }
                 if magic_len < 2 {
                     let take = (2 - magic_len).min(n);
                     magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
@@ -67,7 +119,6 @@ fn stream_and_verify_pe(mut reader: impl Read, dst_path: &Path) -> Result<u64, S
                     let _ = std::fs::remove_file(dst_path);
                     return Err(format!("İndirme yazma hatası: {}", e));
                 }
-                total_written += n as u64;
             }
             Err(e) => {
                 drop(out_file);
@@ -83,6 +134,16 @@ fn stream_and_verify_pe(mut reader: impl Read, dst_path: &Path) -> Result<u64, S
         return Err(format!("Disk eşitleme hatası: {}", e));
     }
     drop(out_file);
+
+    if let Some(exp) = expected_len {
+        if total_written != exp {
+            let _ = std::fs::remove_file(dst_path);
+            return Err(format!(
+                "İndirme eksik veya kesilmiş (beklenen {} bayt, alınan {} bayt).",
+                exp, total_written
+            ));
+        }
+    }
 
     if magic_len < 2 || &magic[..2] != b"MZ" {
         let _ = std::fs::remove_file(dst_path);
@@ -130,12 +191,21 @@ pub enum UpdateEvent {
     DownloadError(String),
 }
 
-/// Önceki taşınabilir güncellemeden kalan `AnvilGrid.old.exe` dosyasını temizler.
+/// Önceki güncellemelerden kalan `AnvilGrid.old.exe` ve `%TEMP%\AnvilGrid-Setup-Update-*.exe` artıklarını temizler.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("old.exe");
         if old.exists() {
             let _ = std::fs::remove_file(old);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("AnvilGrid-Setup-Update-") && name.ends_with(".exe") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
     }
 }
@@ -296,11 +366,15 @@ fn download_and_install_worker(download_url: &str, is_setup_installer: bool) -> 
         );
     }
 
+    let expected_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
     let tag = unique_update_tag();
     if is_setup_installer {
         let setup_path =
             std::env::temp_dir().join(format!("AnvilGrid-Setup-Update-{tag}.exe"));
-        if let Err(e) = stream_and_verify_pe(resp.into_reader(), &setup_path) {
+        if let Err(e) = stream_and_verify_pe(resp.into_reader(), &setup_path, expected_len) {
             return UpdateEvent::DownloadError(e);
         }
 
@@ -319,7 +393,7 @@ fn download_and_install_worker(download_url: &str, is_setup_installer: bool) -> 
         Err(e) => return UpdateEvent::DownloadError(e.to_string()),
     };
     let new_path = exe_path.with_extension(format!("new.{tag}.exe"));
-    if let Err(e) = stream_and_verify_pe(resp.into_reader(), &new_path) {
+    if let Err(e) = stream_and_verify_pe(resp.into_reader(), &new_path, expected_len) {
         return UpdateEvent::DownloadError(e);
     }
 

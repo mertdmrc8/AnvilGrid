@@ -19,111 +19,89 @@ use crate::theme::{
 use crate::updater;
 
 pub fn draw_dialogs(ctx: &egui::Context, state: &mut AppState) {
-    // Tek merkezli Escape kapatma: açık tüm modal/diyalog pencerelerini tutarlı biçimde kapatır
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // Tek merkezli Escape kapatma: açık ComboBox/açılır liste varsa önce o kapanır; çoklu modalda YALNIZCA en üstteki tek modal kapanır!
+    if !ctx.memory(|m| m.any_popup_open())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         if state.bg_progress.is_some() {
             state.cancel_active_bg_job();
             return;
         }
         let mut closed_any = false;
-        let flags: [&mut bool; 35] = [
-            &mut state.confirm_close_open,
-            &mut state.confirm_delete_filtered_open,
-            &mut state.print_dialog.open,
-            &mut state.stats_modal_open,
-            &mut state.shortcuts_modal_open,
-            &mut state.quick_analysis_open,
-            &mut state.update_modal_open,
-            &mut state.fx_dialog_open,
-            &mut state.find_dialog.open,
-            &mut state.cond_fmt_dialog.open,
-            &mut state.cf_manager_dialog.open,
-            &mut state.formula_eval_dialog.open,
-            &mut state.scenario_dialog.open,
-            &mut state.data_table_dialog.open,
-            &mut state.feedback_dialog.open,
-            &mut state.validation_dialog.open,
-            &mut state.comment_dialog.open,
-            &mut state.sort_dialog.open,
-            &mut state.pivot_dialog.open,
-            &mut state.chart_dialog.open,
-            &mut state.command_palette_open,
-            &mut state.name_manager_dialog.open,
-            &mut state.row_height_dialog.open,
-            &mut state.paste_special_open,
-            &mut state.table_format_dialog.open,
-            &mut state.hyperlink_dialog.open,
-            &mut state.goal_seek_dialog.open,
-            &mut state.error_audit_dialog.open,
-            &mut state.delete_cells_dialog.open,
-            &mut state.insert_cells_dialog.open,
-            &mut state.format_cells_dialog.open,
-            &mut state.protect_sheet_dialog.open,
-            &mut state.settings_open,
-            &mut state.text_to_cols_dialog.open,
-            &mut state.remove_dups_dialog.open,
-        ];
-        for f in flags {
-            if *f {
-                *f = false;
-                closed_any = true;
-            }
-        }
-        if state.col_summary_dialog.open {
-            state.col_summary_dialog.open = false;
-            closed_any = true;
-        }
-        if state.subtotal_dialog.open {
-            state.subtotal_dialog.open = false;
-            closed_any = true;
-        }
-        if state.sheet_picker_open {
-            state.sheet_picker_open = false;
-            closed_any = true;
-        }
-        if state.unhide_sheets_modal_open {
-            state.unhide_sheets_modal_open = false;
-            closed_any = true;
-        }
-        if state.custom_numfmt_dialog.open {
-            state.custom_numfmt_dialog.open = false;
-            closed_any = true;
-        }
-        if state.charts_window_open {
-            state.charts_window_open = false;
-            closed_any = true;
-        }
-        if state.rename_sheet_modal.take().is_some() {
-            closed_any = true;
-        }
-        if state.autorecover_prompt.take().is_some() {
-            closed_any = true;
-        }
-        if state.large_copy_warning.take().is_some() {
-            closed_any = true;
-        }
-        if state.debit_credit_dialog.open {
-            state.debit_credit_dialog.open = false;
-            closed_any = true;
-        }
-        if state.vat_tevkifat_dialog.open {
-            state.vat_tevkifat_dialog.open = false;
-            closed_any = true;
-        }
-        if state.compare_sheets_dialog.open {
-            state.compare_sheets_dialog.open = false;
-            closed_any = true;
-        }
-        if state.pending_formula_overwrite.take().is_some() {
-            closed_any = true;
-        }
-        if state.text_numbers_dialog.open {
-            state.text_numbers_dialog.open = false;
-            closed_any = true;
-        }
+        // Öncelik sırası: en üst onay/uyarı istemleri → alt diyaloglar → ana modallar → yardımcı pencereler
         if state.smart_paste_menu_open {
             state.smart_paste_menu_open = false;
             closed_any = true;
+        } else if state.pending_formula_overwrite.take().is_some() {
+            closed_any = true;
+        } else if state.large_copy_warning.take().is_some() {
+            closed_any = true;
+        } else if state.confirm_close_open {
+            state.confirm_close_open = false;
+            closed_any = true;
+        } else if state.confirm_delete_filtered_open {
+            state.confirm_delete_filtered_open = false;
+            closed_any = true;
+        } else if state.autorecover_prompt.take().is_some() {
+            closed_any = true;
+        } else if state.rename_sheet_modal.take().is_some() {
+            closed_any = true;
+        } else if state.custom_numfmt_dialog.open {
+            state.custom_numfmt_dialog.open = false;
+            closed_any = true;
+        } else {
+            let flags: [&mut bool; 43] = [
+                &mut state.command_palette_open,
+                &mut state.sheet_picker_open,
+                &mut state.print_dialog.open,
+                &mut state.settings_open,
+                &mut state.delete_cells_dialog.open,
+                &mut state.insert_cells_dialog.open,
+                &mut state.format_cells_dialog.open,
+                &mut state.protect_sheet_dialog.open,
+                &mut state.find_dialog.open,
+                &mut state.cond_fmt_dialog.open,
+                &mut state.cf_manager_dialog.open,
+                &mut state.formula_eval_dialog.open,
+                &mut state.scenario_dialog.open,
+                &mut state.data_table_dialog.open,
+                &mut state.feedback_dialog.open,
+                &mut state.validation_dialog.open,
+                &mut state.comment_dialog.open,
+                &mut state.sort_dialog.open,
+                &mut state.pivot_dialog.open,
+                &mut state.chart_dialog.open,
+                &mut state.name_manager_dialog.open,
+                &mut state.row_height_dialog.open,
+                &mut state.paste_special_open,
+                &mut state.table_format_dialog.open,
+                &mut state.hyperlink_dialog.open,
+                &mut state.goal_seek_dialog.open,
+                &mut state.error_audit_dialog.open,
+                &mut state.text_to_cols_dialog.open,
+                &mut state.remove_dups_dialog.open,
+                &mut state.col_summary_dialog.open,
+                &mut state.subtotal_dialog.open,
+                &mut state.unhide_sheets_modal_open,
+                &mut state.debit_credit_dialog.open,
+                &mut state.vat_tevkifat_dialog.open,
+                &mut state.compare_sheets_dialog.open,
+                &mut state.text_numbers_dialog.open,
+                &mut state.fx_dialog_open,
+                &mut state.quick_analysis_open,
+                &mut state.update_modal_open,
+                &mut state.stats_modal_open,
+                &mut state.shortcuts_modal_open,
+                &mut state.charts_window_open,
+                &mut state.watch_window_open,
+            ];
+            for f in flags {
+                if *f {
+                    *f = false;
+                    closed_any = true;
+                    break;
+                }
+            }
         }
         if closed_any {
             ctx.memory_mut(|m| {
@@ -4174,6 +4152,9 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
         return;
     }
     state.poll_async_printers();
+    if state.print_dialog.printers_loading {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
     state.sync_print_sheet_flags();
     let pal = state.palette();
     let mut open = state.print_dialog.open;
@@ -6281,7 +6262,9 @@ pub fn draw_pivot_fields_panel(ctx: &egui::Context, state: &mut AppState) {
     }
     if changed {
         state.active_pivot = Some(cfg);
-        let _ = state.recalculate_active_pivot();
+        if let Err(e) = state.recalculate_active_pivot() {
+            state.status_message = e;
+        }
     }
     if add_pivot_chart_now {
         if let Err(e) = state.add_pivot_chart(ChartKind::Bar) {
@@ -6605,7 +6588,7 @@ fn draw_cf_manager_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                 if r_del.clicked() {
                                                     del_idx = Some(i);
                                                 }
-                                                let r_ed = ui.small_button(if is_editing { "Vazgeç" } else { "Düzenle" });
+                                                let r_ed = ui.small_button(if is_editing { "İptal" } else { "Düzenle" });
                                                 if r_ed.hovered() {
                                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                 }

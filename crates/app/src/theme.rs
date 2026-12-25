@@ -12,6 +12,7 @@ pub enum ThemeMode {
     DarkGray,
     Light,
     White,
+    #[serde(alias = "Colorful")]
     Midnight,
 }
 
@@ -26,11 +27,11 @@ impl ThemeMode {
 
     pub fn label_tr(self) -> &'static str {
         match self {
-            ThemeMode::Dark => "Obsidian Koyu",
+            ThemeMode::Dark => "Koyu",
             ThemeMode::DarkGray => "Koyu Gri",
-            ThemeMode::Light => "Alabaster Açık",
-            ThemeMode::White => "Beyaz (Minimal)",
-            ThemeMode::Midnight => "Gece Mavisi",
+            ThemeMode::Light => "Açık",
+            ThemeMode::White => "Beyaz",
+            ThemeMode::Midnight => "Renkli",
         }
     }
 
@@ -234,12 +235,12 @@ impl ExcelPalette {
         }
     }
 
-    /// Alabaster Bento Studio (Açık) teması.
+    /// Alabaster Bento Studio (Açık) teması (WCAG AA >= 4.5:1 tüm metin ve aktif vurgular).
     pub fn light() -> Self {
         Self {
             dark: false,
-            excel_green: Color32::from_rgb(5, 150, 105),
-            excel_green_bright: Color32::from_rgb(5, 150, 105),
+            excel_green: Color32::from_rgb(4, 120, 87),
+            excel_green_bright: Color32::from_rgb(4, 120, 87),
             danger_red: Color32::from_rgb(220, 38, 38),
 
             title_bg: Color32::from_rgb(248, 250, 252),
@@ -249,8 +250,8 @@ impl ExcelPalette {
             ribbon_divider: Color32::from_rgb(216, 224, 236),
             ribbon_group_label: Color32::from_rgb(71, 85, 105),
             btn_hover_bg: Color32::from_rgb(233, 239, 247),
-            btn_active_bg: Color32::from_rgba_unmultiplied(5, 150, 105, 38),
-            btn_active_border: Color32::from_rgba_unmultiplied(5, 150, 105, 133),
+            btn_active_bg: Color32::from_rgba_unmultiplied(4, 120, 87, 36),
+            btn_active_border: Color32::from_rgba_unmultiplied(4, 120, 87, 133),
 
             formula_bar_bg: Color32::from_rgb(255, 255, 255),
             input_bg: Color32::from_rgb(244, 247, 251),
@@ -265,8 +266,8 @@ impl ExcelPalette {
             header_active_bg: Color32::from_rgb(223, 244, 236),
             header_border: Color32::from_rgb(216, 224, 236),
             header_text: Color32::from_rgb(71, 85, 105),
-            header_active_text: Color32::from_rgb(5, 150, 105),
-            selection_fill: Color32::from_rgba_unmultiplied(5, 150, 105, 26),
+            header_active_text: Color32::from_rgb(6, 95, 70),
+            selection_fill: Color32::from_rgba_unmultiplied(4, 120, 87, 26),
             filter_row_blue: Color32::from_rgb(2, 132, 199),
 
             tab_bar_bg: Color32::from_rgb(248, 250, 252),
@@ -324,12 +325,12 @@ impl ExcelPalette {
         }
     }
 
-    /// Beyaz (Minimal White) teması.
+    /// Beyaz (Minimal White) teması (WCAG AA >= 4.5:1 tüm metin ve aktif vurgular).
     pub fn white() -> Self {
         Self {
             dark: false,
-            excel_green: Color32::from_rgb(5, 150, 105),
-            excel_green_bright: Color32::from_rgb(5, 150, 105),
+            excel_green: Color32::from_rgb(4, 120, 87),
+            excel_green_bright: Color32::from_rgb(4, 120, 87),
             danger_red: Color32::from_rgb(220, 38, 38),
 
             title_bg: Color32::from_rgb(250, 251, 253),
@@ -339,8 +340,8 @@ impl ExcelPalette {
             ribbon_divider: Color32::from_rgb(224, 230, 239),
             ribbon_group_label: Color32::from_rgb(100, 116, 139),
             btn_hover_bg: Color32::from_rgb(238, 243, 249),
-            btn_active_bg: Color32::from_rgba_unmultiplied(5, 150, 105, 36),
-            btn_active_border: Color32::from_rgba_unmultiplied(5, 150, 105, 133),
+            btn_active_bg: Color32::from_rgba_unmultiplied(4, 120, 87, 34),
+            btn_active_border: Color32::from_rgba_unmultiplied(4, 120, 87, 133),
 
             formula_bar_bg: Color32::WHITE,
             input_bg: Color32::from_rgb(248, 250, 252),
@@ -355,8 +356,8 @@ impl ExcelPalette {
             header_active_bg: Color32::from_rgb(224, 245, 236),
             header_border: Color32::from_rgb(220, 227, 236),
             header_text: Color32::from_rgb(71, 85, 105),
-            header_active_text: Color32::from_rgb(5, 150, 105),
-            selection_fill: Color32::from_rgba_unmultiplied(5, 150, 105, 24),
+            header_active_text: Color32::from_rgb(6, 95, 70),
+            selection_fill: Color32::from_rgba_unmultiplied(4, 120, 87, 24),
             filter_row_blue: Color32::from_rgb(2, 132, 199),
 
             tab_bar_bg: Color32::from_rgb(250, 251, 253),
@@ -436,7 +437,8 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_fill = pal.ribbon_card_bg;
     visuals.extreme_bg_color = pal.input_bg;
     visuals.faint_bg_color = pal.ribbon_outer_bg;
-    visuals.override_text_color = Some(pal.text_primary);
+    // Seçili ComboBox/selectable_label öğelerinin `selection.stroke` (Color32::WHITE, 5.48:1) alması için override_text_color = None!
+    visuals.override_text_color = None;
     visuals.selection.bg_fill = pal.solid_accent_bg();
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
@@ -563,11 +565,8 @@ fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: Fluent
         match kind {
             FluentBtnKind::Primary => {
                 let idle = pal.solid_accent_bg();
-                let hover = if pal.dark {
-                    Color32::from_rgb(5, 150, 105)
-                } else {
-                    Color32::from_rgb(6, 95, 70)
-                };
+                // WCAG AA (>= 7.6:1 beyaz metinle) koyu zümrüt hover tonu
+                let hover = Color32::from_rgb(6, 95, 70);
                 let active = Color32::from_rgb(6, 78, 59);
                 let f = if resp.is_pointer_button_down_on() {
                     active

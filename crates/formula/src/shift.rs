@@ -3,6 +3,11 @@
 
 use anvilgrid_core::{col_index_to_letters, letters_to_col_index};
 
+const EXCEL_MAX_ROWS: usize = 1_048_576;
+const EXCEL_MAX_COLS: usize = 16_384;
+const EXCEL_MAX_ROW_IDX: usize = EXCEL_MAX_ROWS - 1;
+const EXCEL_MAX_COL_IDX: usize = EXCEL_MAX_COLS - 1;
+
 /// Kanonik formüldeki göreli hücre başvurularını (`A1`, `$A1`, `A$1`) ve tam sütun/satır
 /// aralıklarını (`A:B`, `$A:B`, `2:5`, `$2:5`) `(d_row, d_col)` kadar kaydırır.
 /// `$` ile kilitlenmiş satır/sütunlara ve 3B/tırnaklı sayfa öneklerine (`S1:S3!`, `'Sayfa 1'!`)
@@ -118,7 +123,8 @@ pub fn shift_formula_references(formula: &str, d_row: isize, d_col: isize) -> St
     out
 }
 
-fn try_shift_full_col_range(slice: &[char], d_col: isize) -> Option<(String, usize)> {
+/// Tam sütun aralığını (`A:A`, `$B:$D`) ayrıştırır: `(abs1, c1, abs2, c2, consumed)`.
+fn parse_full_col_range_parts(slice: &[char]) -> Option<(bool, usize, bool, usize, usize)> {
     let mut k = 0usize;
     let abs1 = if slice.get(k) == Some(&'$') {
         k += 1;
@@ -138,8 +144,8 @@ fn try_shift_full_col_range(slice: &[char], d_col: isize) -> Option<(String, usi
         return None;
     }
     let c1_str: String = slice[c1_start..k].iter().collect();
-    let c1_idx = letters_to_col_index(&c1_str)? as isize;
-    if c1_idx >= 16_384 {
+    let c1_idx = letters_to_col_index(&c1_str)?;
+    if c1_idx >= EXCEL_MAX_COLS {
         return None;
     }
     k += 1; // ':'
@@ -159,30 +165,15 @@ fn try_shift_full_col_range(slice: &[char], d_col: isize) -> Option<(String, usi
         return None;
     }
     let c2_str: String = slice[c2_start..k].iter().collect();
-    let c2_idx = letters_to_col_index(&c2_str)? as isize;
-    if c2_idx >= 16_384 {
+    let c2_idx = letters_to_col_index(&c2_str)?;
+    if c2_idx >= EXCEL_MAX_COLS {
         return None;
     }
-
-    let nc1 = if abs1 { c1_idx } else { c1_idx + d_col };
-    let nc2 = if abs2 { c2_idx } else { c2_idx + d_col };
-    if nc1 < 0 || nc1 >= 16_384 || nc2 < 0 || nc2 >= 16_384 {
-        return Some(("#REF!".to_string(), k));
-    }
-    let mut res = String::with_capacity(k + 2);
-    if abs1 {
-        res.push('$');
-    }
-    res.push_str(&col_index_to_letters(nc1 as usize));
-    res.push(':');
-    if abs2 {
-        res.push('$');
-    }
-    res.push_str(&col_index_to_letters(nc2 as usize));
-    Some((res, k))
+    Some((abs1, c1_idx, abs2, c2_idx, k))
 }
 
-fn try_shift_full_row_range(slice: &[char], d_row: isize) -> Option<(String, usize)> {
+/// Tam satır aralığını (`2:5`, `$1:$3`) ayrıştırır: `(abs1, r1, abs2, r2, consumed)` (0-tabanlı satırlar).
+fn parse_full_row_range_parts(slice: &[char]) -> Option<(bool, usize, bool, usize, usize)> {
     let mut k = 0usize;
     let abs1 = if slice.get(k) == Some(&'$') {
         k += 1;
@@ -199,7 +190,7 @@ fn try_shift_full_row_range(slice: &[char], d_row: isize) -> Option<(String, usi
     }
     let r1_str: String = slice[r1_start..k].iter().collect();
     let r1_1: usize = r1_str.parse().ok()?;
-    if r1_1 == 0 || r1_1 > 1_048_576 {
+    if r1_1 == 0 || r1_1 > EXCEL_MAX_ROWS {
         return None;
     }
     k += 1; // ':'
@@ -219,34 +210,58 @@ fn try_shift_full_row_range(slice: &[char], d_row: isize) -> Option<(String, usi
     }
     let r2_str: String = slice[r2_start..k].iter().collect();
     let r2_1: usize = r2_str.parse().ok()?;
-    if r2_1 == 0 || r2_1 > 1_048_576 {
+    if r2_1 == 0 || r2_1 > EXCEL_MAX_ROWS {
         return None;
     }
+    Some((abs1, r1_1 - 1, abs2, r2_1 - 1, k))
+}
 
-    let nr1 = if abs1 {
-        (r1_1 - 1) as isize
-    } else {
-        (r1_1 - 1) as isize + d_row
-    };
-    let nr2 = if abs2 {
-        (r2_1 - 1) as isize
-    } else {
-        (r2_1 - 1) as isize + d_row
-    };
-    if nr1 < 0 || nr1 >= 1_048_576 || nr2 < 0 || nr2 >= 1_048_576 {
-        return Some(("#REF!".to_string(), k));
-    }
-    let mut res = String::with_capacity(k + 2);
+fn fmt_full_col_range(abs1: bool, c1: usize, abs2: bool, c2: usize) -> String {
+    let mut res = String::with_capacity(9);
     if abs1 {
         res.push('$');
     }
-    res.push_str(&(nr1 as usize + 1).to_string());
+    res.push_str(&col_index_to_letters(c1));
     res.push(':');
     if abs2 {
         res.push('$');
     }
-    res.push_str(&(nr2 as usize + 1).to_string());
-    Some((res, k))
+    res.push_str(&col_index_to_letters(c2));
+    res
+}
+
+fn fmt_full_row_range(abs1: bool, r1: usize, abs2: bool, r2: usize) -> String {
+    let mut res = String::with_capacity(18);
+    if abs1 {
+        res.push('$');
+    }
+    res.push_str(&(r1 + 1).to_string());
+    res.push(':');
+    if abs2 {
+        res.push('$');
+    }
+    res.push_str(&(r2 + 1).to_string());
+    res
+}
+
+fn try_shift_full_col_range(slice: &[char], d_col: isize) -> Option<(String, usize)> {
+    let (abs1, c1_idx, abs2, c2_idx, k) = parse_full_col_range_parts(slice)?;
+    let nc1 = if abs1 { c1_idx as isize } else { c1_idx as isize + d_col };
+    let nc2 = if abs2 { c2_idx as isize } else { c2_idx as isize + d_col };
+    if nc1 < 0 || nc1 >= EXCEL_MAX_COLS as isize || nc2 < 0 || nc2 >= EXCEL_MAX_COLS as isize {
+        return Some(("#REF!".to_string(), k));
+    }
+    Some((fmt_full_col_range(abs1, nc1 as usize, abs2, nc2 as usize), k))
+}
+
+fn try_shift_full_row_range(slice: &[char], d_row: isize) -> Option<(String, usize)> {
+    let (abs1, r1_idx, abs2, r2_idx, k) = parse_full_row_range_parts(slice)?;
+    let nr1 = if abs1 { r1_idx as isize } else { r1_idx as isize + d_row };
+    let nr2 = if abs2 { r2_idx as isize } else { r2_idx as isize + d_row };
+    if nr1 < 0 || nr1 >= EXCEL_MAX_ROWS as isize || nr2 < 0 || nr2 >= EXCEL_MAX_ROWS as isize {
+        return Some(("#REF!".to_string(), k));
+    }
+    Some((fmt_full_row_range(abs1, nr1 as usize, abs2, nr2 as usize), k))
 }
 
 /// F4 kısayolu için aktif formüldeki son hücre başvurusunun `$` kilidini döngüsel çevirir:
@@ -379,16 +394,39 @@ fn try_shift_single_ref(slice: &[char], d_row: isize, d_col: isize) -> Option<(S
 }
 
 /// Yapısal satır/sütun değişikliklerinde (`Satır Ekle/Sil`, `Sütun Ekle/Sil`) formül içindeki
-/// tekil hücre (`B5`) ve aralık (`B2:B10`) başvurularını MS Excel kurallarıyla yeniden yazar.
+/// tekil hücre (`B5`), aralık (`B2:B10`) ve tam sütun/satır (`A:C`, `2:5`) başvurularını
+/// MS Excel kurallarıyla yeniden yazar.
 /// Not: Yapısal ekleme/silmede `$B$10` gibi mutlak başvurular da aynı fiziksel veriyi izlemek için kayar!
 fn rewrite_structural_refs<FCell, FRange>(
     formula: &str,
-    mut map_cell: FCell,
-    mut map_range: FRange,
+    map_cell: FCell,
+    map_range: FRange,
 ) -> String
 where
     FCell: FnMut(bool, usize, bool, usize) -> String,
     FRange: FnMut((bool, usize, bool, usize), (bool, usize, bool, usize)) -> String,
+{
+    rewrite_structural_refs_full(
+        formula,
+        map_cell,
+        map_range,
+        |(ac1, c1), (ac2, c2)| fmt_full_col_range(ac1, c1, ac2, c2),
+        |(ar1, r1), (ar2, r2)| fmt_full_row_range(ar1, r1, ar2, r2),
+    )
+}
+
+fn rewrite_structural_refs_full<FCell, FRange, FCol, FRow>(
+    formula: &str,
+    mut map_cell: FCell,
+    mut map_range: FRange,
+    mut map_full_col: FCol,
+    mut map_full_row: FRow,
+) -> String
+where
+    FCell: FnMut(bool, usize, bool, usize) -> String,
+    FRange: FnMut((bool, usize, bool, usize), (bool, usize, bool, usize)) -> String,
+    FCol: FnMut((bool, usize), (bool, usize)) -> String,
+    FRow: FnMut((bool, usize), (bool, usize)) -> String,
 {
     if !formula.starts_with('=') {
         return formula.to_string();
@@ -417,7 +455,12 @@ where
         if in_quoted_sheet {
             out.push(ch);
             if ch == '\'' {
-                in_quoted_sheet = false;
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_quoted_sheet = false;
+                }
             }
             i += 1;
             continue;
@@ -435,16 +478,35 @@ where
             continue;
         }
 
-        // Başka sayfaya ait başvurulara (`Sayfa2!A1` veya `'Sayfa 2'!A1:B5`) bu sayfanın satır/sütun değişiminde
-        // DOKUNMA — özellikle `:` sonrasındaki ikinci koordinatı (`B5`) da atla!
-        if i > 0 && chars[i - 1] == '!' && (ch == '$' || ch.is_ascii_alphabetic()) {
-            if let Some((_, _, _, _, len1)) = parse_ref_parts(&chars[i..]) {
+        // Başka sayfaya ait başvurulara (`Sayfa2!A1`, `'Sayfa 2'!A1:B5`, `Sayfa2!A:C`, `Sayfa2!2:5`)
+        // bu sayfanın satır/sütun değişiminde DOKUNMA!
+        if i > 0 && chars[i - 1] == '!' {
+            if (ch == '$' || ch.is_ascii_alphabetic())
+                && parse_ref_parts(&chars[i..]).is_some()
+            {
+                let (_, _, _, _, len1) = parse_ref_parts(&chars[i..]).unwrap();
                 let mut skip_end = i + len1;
                 if skip_end < chars.len() && chars[skip_end] == ':' {
                     if let Some((_, _, _, _, len2)) = parse_ref_parts(&chars[skip_end + 1..]) {
                         skip_end = skip_end + 1 + len2;
                     }
                 }
+                for &sc in &chars[i..skip_end] {
+                    out.push(sc);
+                }
+                i = skip_end;
+                continue;
+            }
+            if let Some((_, _, _, _, len_fc)) = parse_full_col_range_parts(&chars[i..]) {
+                let skip_end = i + len_fc;
+                for &sc in &chars[i..skip_end] {
+                    out.push(sc);
+                }
+                i = skip_end;
+                continue;
+            }
+            if let Some((_, _, _, _, len_fr)) = parse_full_row_range_parts(&chars[i..]) {
+                let skip_end = i + len_fr;
                 for &sc in &chars[i..skip_end] {
                     out.push(sc);
                 }
@@ -502,6 +564,30 @@ where
                     }
                 }
             }
+            if let Some((ac1, c1, ac2, c2, len_fc)) = parse_full_col_range_parts(&chars[i..]) {
+                let after = i + len_fc;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&map_full_col((ac1, c1), (ac2, c2)));
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        if !prev_is_ident_or_bang && (ch == '$' || ch.is_ascii_digit()) {
+            if let Some((ar1, r1, ar2, r2, len_fr)) = parse_full_row_range_parts(&chars[i..]) {
+                let after = i + len_fr;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&map_full_row((ar1, r1), (ar2, r2)));
+                    i = after;
+                    continue;
+                }
+            }
         }
         out.push(ch);
         i += 1;
@@ -522,21 +608,141 @@ fn fmt_ref(abs_c: bool, c: usize, abs_r: bool, r: usize) -> String {
     s
 }
 
+/// Satır eklemesinde tekil hücre veya aralık ucu için Excel sınır korumalı (`<= 1_048_576`) kaydırma.
+#[inline]
+fn shift_row_on_insert(r: usize, at_row: usize, count: usize) -> usize {
+    if r >= at_row {
+        r.saturating_add(count)
+    } else {
+        r
+    }
+}
+
+/// Sütun eklemesinde tekil hücre veya aralık ucu için Excel sınır korumalı (`<= 16_384`) kaydırma.
+#[inline]
+fn shift_col_on_insert(c: usize, at_col: usize, count: usize) -> usize {
+    if c >= at_col {
+        c.saturating_add(count)
+    } else {
+        c
+    }
+}
+
+fn map_row_range_on_insert(
+    r1: usize,
+    r2: usize,
+    at_row: usize,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let nr1 = shift_row_on_insert(r1, at_row, count);
+    let nr2 = shift_row_on_insert(r2, at_row, count);
+    if nr1 >= EXCEL_MAX_ROWS && nr2 >= EXCEL_MAX_ROWS {
+        None
+    } else {
+        Some((nr1.min(EXCEL_MAX_ROW_IDX), nr2.min(EXCEL_MAX_ROW_IDX)))
+    }
+}
+
+fn map_col_range_on_insert(
+    c1: usize,
+    c2: usize,
+    at_col: usize,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let nc1 = shift_col_on_insert(c1, at_col, count);
+    let nc2 = shift_col_on_insert(c2, at_col, count);
+    if nc1 >= EXCEL_MAX_COLS && nc2 >= EXCEL_MAX_COLS {
+        None
+    } else {
+        Some((nc1.min(EXCEL_MAX_COL_IDX), nc2.min(EXCEL_MAX_COL_IDX)))
+    }
+}
+
+fn map_row_range_on_delete(
+    r1: usize,
+    r2: usize,
+    deleted_rows_sorted: &[u32],
+) -> Option<(usize, usize)> {
+    let is_del = |r: usize| deleted_rows_sorted.binary_search(&(r as u32)).is_ok();
+    let del_before = |r: usize| deleted_rows_sorted.partition_point(|&d| (d as usize) < r);
+    let (lo, hi) = (r1.min(r2), r1.max(r2));
+    let del_in = deleted_rows_sorted.partition_point(|&d| (d as usize) <= hi)
+        - deleted_rows_sorted.partition_point(|&d| (d as usize) < lo);
+    if del_in >= hi - lo + 1 {
+        return None;
+    }
+    let mut nlo = lo;
+    while nlo <= hi && is_del(nlo) {
+        nlo += 1;
+    }
+    let mut nhi = hi;
+    while nhi >= lo && is_del(nhi) {
+        if nhi == 0 {
+            break;
+        }
+        nhi -= 1;
+    }
+    let mapped_lo = nlo - del_before(nlo);
+    let mapped_hi = nhi - del_before(nhi);
+    if r1 <= r2 {
+        Some((mapped_lo, mapped_hi))
+    } else {
+        Some((mapped_hi, mapped_lo))
+    }
+}
+
+fn map_col_range_on_delete(
+    c1: usize,
+    c2: usize,
+    at_col: usize,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let end_del = at_col + count - 1;
+    let is_del = |c: usize| c >= at_col && c <= end_del;
+    let map_c = |c: usize| if c > end_del { c - count } else { c };
+    let (lo, hi) = (c1.min(c2), c1.max(c2));
+    if lo >= at_col && hi <= end_del {
+        return None;
+    }
+    let nlo = if is_del(lo) { end_del + 1 } else { lo };
+    let nhi = if is_del(hi) {
+        at_col.saturating_sub(1)
+    } else {
+        hi
+    };
+    let mapped_lo = map_c(nlo);
+    let mapped_hi = map_c(nhi);
+    if c1 <= c2 {
+        Some((mapped_lo, mapped_hi))
+    } else {
+        Some((mapped_hi, mapped_lo))
+    }
+}
+
 /// `at_row` konumuna `count` adet satır eklendiğinde formüldeki satır başvurularını aşağı kaydırır.
 pub fn rewrite_formula_on_rows_inserted(formula: &str, at_row: usize, count: usize) -> String {
     if count == 0 {
         return formula.to_string();
     }
-    let shift_r = |r: usize| if r >= at_row { r + count } else { r };
-    rewrite_structural_refs(
+    rewrite_structural_refs_full(
         formula,
-        |ac, c, ar, r| fmt_ref(ac, c, ar, shift_r(r)),
-        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-            format!(
-                "{}:{}",
-                fmt_ref(ac1, c1, ar1, shift_r(r1)),
-                fmt_ref(ac2, c2, ar2, shift_r(r2))
-            )
+        |ac, c, ar, r| {
+            let nr = shift_row_on_insert(r, at_row, count);
+            if nr >= EXCEL_MAX_ROWS {
+                "#REF!".to_string()
+            } else {
+                fmt_ref(ac, c, ar, nr)
+            }
+        },
+        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| match map_row_range_on_insert(r1, r2, at_row, count)
+        {
+            Some((nr1, nr2)) => format!("{}:{}", fmt_ref(ac1, c1, ar1, nr1), fmt_ref(ac2, c2, ar2, nr2)),
+            None => "#REF!".to_string(),
+        },
+        |(ac1, c1), (ac2, c2)| fmt_full_col_range(ac1, c1, ac2, c2),
+        |(ar1, r1), (ar2, r2)| match map_row_range_on_insert(r1, r2, at_row, count) {
+            Some((nr1, nr2)) => fmt_full_row_range(ar1, nr1, ar2, nr2),
+            None => "#REF!".to_string(),
         },
     )
 }
@@ -550,7 +756,7 @@ pub fn rewrite_formula_on_rows_deleted(formula: &str, deleted_rows_sorted: &[u32
     let is_del = |r: usize| deleted_rows_sorted.binary_search(&(r as u32)).is_ok();
     let del_before = |r: usize| deleted_rows_sorted.partition_point(|&d| (d as usize) < r);
 
-    rewrite_structural_refs(
+    rewrite_structural_refs_full(
         formula,
         |ac, c, ar, r| {
             if is_del(r) {
@@ -559,32 +765,18 @@ pub fn rewrite_formula_on_rows_deleted(formula: &str, deleted_rows_sorted: &[u32
                 fmt_ref(ac, c, ar, r - del_before(r))
             }
         },
-        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-            let (lo, hi) = (r1.min(r2), r1.max(r2));
-            let del_in = deleted_rows_sorted.partition_point(|&d| (d as usize) <= hi)
-                - deleted_rows_sorted.partition_point(|&d| (d as usize) < lo);
-            if del_in >= hi - lo + 1 {
-                return "#REF!".to_string();
-            }
-            let mut nlo = lo;
-            while nlo <= hi && is_del(nlo) {
-                nlo += 1;
-            }
-            let mut nhi = hi;
-            while nhi >= lo && is_del(nhi) {
-                if nhi == 0 {
-                    break;
-                }
-                nhi -= 1;
-            }
-            let mapped_lo = nlo - del_before(nlo);
-            let mapped_hi = nhi - del_before(nhi);
-            let (nr1, nr2) = if r1 <= r2 {
-                (mapped_lo, mapped_hi)
-            } else {
-                (mapped_hi, mapped_lo)
-            };
-            format!("{}:{}", fmt_ref(ac1, c1, ar1, nr1), fmt_ref(ac2, c2, ar2, nr2))
+        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| match map_row_range_on_delete(
+            r1,
+            r2,
+            deleted_rows_sorted,
+        ) {
+            Some((nr1, nr2)) => format!("{}:{}", fmt_ref(ac1, c1, ar1, nr1), fmt_ref(ac2, c2, ar2, nr2)),
+            None => "#REF!".to_string(),
+        },
+        |(ac1, c1), (ac2, c2)| fmt_full_col_range(ac1, c1, ac2, c2),
+        |(ar1, r1), (ar2, r2)| match map_row_range_on_delete(r1, r2, deleted_rows_sorted) {
+            Some((nr1, nr2)) => fmt_full_row_range(ar1, nr1, ar2, nr2),
+            None => "#REF!".to_string(),
         },
     )
 }
@@ -594,17 +786,26 @@ pub fn rewrite_formula_on_cols_inserted(formula: &str, at_col: usize, count: usi
     if count == 0 {
         return formula.to_string();
     }
-    let shift_c = |c: usize| if c >= at_col { c + count } else { c };
-    rewrite_structural_refs(
+    rewrite_structural_refs_full(
         formula,
-        |ac, c, ar, r| fmt_ref(ac, shift_c(c), ar, r),
-        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-            format!(
-                "{}:{}",
-                fmt_ref(ac1, shift_c(c1), ar1, r1),
-                fmt_ref(ac2, shift_c(c2), ar2, r2)
-            )
+        |ac, c, ar, r| {
+            let nc = shift_col_on_insert(c, at_col, count);
+            if nc >= EXCEL_MAX_COLS {
+                "#REF!".to_string()
+            } else {
+                fmt_ref(ac, nc, ar, r)
+            }
         },
+        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| match map_col_range_on_insert(c1, c2, at_col, count)
+        {
+            Some((nc1, nc2)) => format!("{}:{}", fmt_ref(ac1, nc1, ar1, r1), fmt_ref(ac2, nc2, ar2, r2)),
+            None => "#REF!".to_string(),
+        },
+        |(ac1, c1), (ac2, c2)| match map_col_range_on_insert(c1, c2, at_col, count) {
+            Some((nc1, nc2)) => fmt_full_col_range(ac1, nc1, ac2, nc2),
+            None => "#REF!".to_string(),
+        },
+        |(ar1, r1), (ar2, r2)| fmt_full_row_range(ar1, r1, ar2, r2),
     )
 }
 
@@ -617,7 +818,7 @@ pub fn rewrite_formula_on_cols_deleted(formula: &str, at_col: usize, count: usiz
     let is_del = |c: usize| c >= at_col && c <= end_del;
     let map_c = |c: usize| if c > end_del { c - count } else { c };
 
-    rewrite_structural_refs(
+    rewrite_structural_refs_full(
         formula,
         |ac, c, ar, r| {
             if is_del(c) {
@@ -626,26 +827,16 @@ pub fn rewrite_formula_on_cols_deleted(formula: &str, at_col: usize, count: usiz
                 fmt_ref(ac, map_c(c), ar, r)
             }
         },
-        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-            let (lo, hi) = (c1.min(c2), c1.max(c2));
-            if lo >= at_col && hi <= end_del {
-                return "#REF!".to_string();
-            }
-            let nlo = if is_del(lo) { end_del + 1 } else { lo };
-            let nhi = if is_del(hi) {
-                at_col.saturating_sub(1)
-            } else {
-                hi
-            };
-            let mapped_lo = map_c(nlo);
-            let mapped_hi = map_c(nhi);
-            let (nc1, nc2) = if c1 <= c2 {
-                (mapped_lo, mapped_hi)
-            } else {
-                (mapped_hi, mapped_lo)
-            };
-            format!("{}:{}", fmt_ref(ac1, nc1, ar1, r1), fmt_ref(ac2, nc2, ar2, r2))
+        |(ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| match map_col_range_on_delete(c1, c2, at_col, count)
+        {
+            Some((nc1, nc2)) => format!("{}:{}", fmt_ref(ac1, nc1, ar1, r1), fmt_ref(ac2, nc2, ar2, r2)),
+            None => "#REF!".to_string(),
         },
+        |(ac1, c1), (ac2, c2)| match map_col_range_on_delete(c1, c2, at_col, count) {
+            Some((nc1, nc2)) => fmt_full_col_range(ac1, nc1, ac2, nc2),
+            None => "#REF!".to_string(),
+        },
+        |(ar1, r1), (ar2, r2)| fmt_full_row_range(ar1, r1, ar2, r2),
     )
 }
 
@@ -1097,7 +1288,7 @@ pub fn rewrite_formulas_on_sheet_delete(wb: &mut anvilgrid_core::Workbook, delet
 
 /// Sayfa-duyarlı yapısal formül yeniden yazıcısı: `owner_sheet_idx` sayfasındaki `formula` içindeki
 /// `target_sheet_idx` sayfasına işaret eden (aynı sayfa VEYA çapraz sayfa VEYA isteğe bağlı 3B aralıklı)
-/// tüm hücre ve aralık başvurularını günceller.
+/// tüm hücre, aralık ve tam sütun/satır başvurularını günceller.
 /// `skip_3d_spans = true` ise `Sayfa1:Sayfa3!B2` gibi 3B sayfa aralıklarına dokunmaz.
 fn rewrite_refs_targeting_sheet<FCell, FRange>(
     formula: &str,
@@ -1105,12 +1296,43 @@ fn rewrite_refs_targeting_sheet<FCell, FRange>(
     target_sheet_idx: usize,
     sheet_names: &[String],
     skip_3d_spans: bool,
-    mut map_cell: FCell,
-    mut map_range: FRange,
+    map_cell: FCell,
+    map_range: FRange,
 ) -> String
 where
     FCell: FnMut(Option<&str>, bool, usize, bool, usize) -> String,
     FRange: FnMut(Option<&str>, (bool, usize, bool, usize), (bool, usize, bool, usize)) -> String,
+{
+    rewrite_refs_targeting_sheet_full(
+        formula,
+        owner_sheet_idx,
+        target_sheet_idx,
+        sheet_names,
+        skip_3d_spans,
+        map_cell,
+        map_range,
+        |pref, (ac1, c1), (ac2, c2)| prepend_prefix(pref, fmt_full_col_range(ac1, c1, ac2, c2)),
+        |pref, (ar1, r1), (ar2, r2)| prepend_prefix(pref, fmt_full_row_range(ar1, r1, ar2, r2)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_refs_targeting_sheet_full<FCell, FRange, FCol, FRow>(
+    formula: &str,
+    owner_sheet_idx: usize,
+    target_sheet_idx: usize,
+    sheet_names: &[String],
+    skip_3d_spans: bool,
+    mut map_cell: FCell,
+    mut map_range: FRange,
+    mut map_full_col: FCol,
+    mut map_full_row: FRow,
+) -> String
+where
+    FCell: FnMut(Option<&str>, bool, usize, bool, usize) -> String,
+    FRange: FnMut(Option<&str>, (bool, usize, bool, usize), (bool, usize, bool, usize)) -> String,
+    FCol: FnMut(Option<&str>, (bool, usize), (bool, usize)) -> String,
+    FRow: FnMut(Option<&str>, (bool, usize), (bool, usize)) -> String,
 {
     if !formula.starts_with('=') {
         return formula.to_string();
@@ -1148,7 +1370,7 @@ where
             continue;
         }
 
-        // 1. Sayfa önekli başvuru (`Hareket!L2:L2401`, `'Aralık Satış'!A1`, `Ocak:Mart!B2:B10`)
+        // 1. Sayfa önekli başvuru (`Hareket!L2:L2401`, `'Aralık Satış'!A1`, `Sayfa2!A:C`, `Sayfa2!2:5`, `Ocak:Mart!B2:B10`)
         if let Some((raw_prefix, s1, s2_opt, pref_len)) = try_parse_sheet_prefix_at(&chars, i) {
             let ref_start = i + pref_len;
             let matches_target = if let Some(s2) = s2_opt.as_deref() {
@@ -1221,6 +1443,44 @@ where
                         }
                     }
                 }
+                if let Some((ac1, c1, ac2, c2, len_fc)) =
+                    parse_full_col_range_parts(&chars[ref_start..])
+                {
+                    let after = ref_start + len_fc;
+                    let bad_after = after < chars.len()
+                        && (chars[after].is_alphanumeric()
+                            || matches!(chars[after], '_' | '(' | '!' | '.'));
+                    if !bad_after {
+                        if matches_target {
+                            out.push_str(&map_full_col(Some(&raw_prefix), (ac1, c1), (ac2, c2)));
+                        } else {
+                            for &c in &chars[i..after] {
+                                out.push(c);
+                            }
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
+                if let Some((ar1, r1, ar2, r2, len_fr)) =
+                    parse_full_row_range_parts(&chars[ref_start..])
+                {
+                    let after = ref_start + len_fr;
+                    let bad_after = after < chars.len()
+                        && (chars[after].is_alphanumeric()
+                            || matches!(chars[after], '_' | '(' | '!' | '.'));
+                    if !bad_after {
+                        if matches_target {
+                            out.push_str(&map_full_row(Some(&raw_prefix), (ar1, r1), (ar2, r2)));
+                        } else {
+                            for &c in &chars[i..after] {
+                                out.push(c);
+                            }
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
             }
             out.push_str(&raw_prefix);
             i = ref_start;
@@ -1281,6 +1541,33 @@ where
                     }
                 }
             }
+            if let Some((ac1, c1, ac2, c2, len_fc)) = parse_full_col_range_parts(&chars[i..]) {
+                let after = i + len_fc;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&map_full_col(None, (ac1, c1), (ac2, c2)));
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        if owner_sheet_idx == target_sheet_idx
+            && !prev_is_ident_or_bang
+            && (ch == '$' || ch.is_ascii_digit())
+        {
+            if let Some((ar1, r1, ar2, r2, len_fr)) = parse_full_row_range_parts(&chars[i..]) {
+                let after = i + len_fr;
+                let bad_after = after < chars.len()
+                    && (chars[after].is_alphanumeric()
+                        || matches!(chars[after], '_' | '(' | '!' | '.'));
+                if !bad_after {
+                    out.push_str(&map_full_row(None, (ar1, r1), (ar2, r2)));
+                    i = after;
+                    continue;
+                }
+            }
         }
 
         out.push(ch);
@@ -1299,7 +1586,23 @@ fn prepend_prefix(prefix: Option<&str>, body: String) -> String {
     }
 }
 
-/// G11: Satır eklemesinde hedef sayfadaki VE diğer tüm sayfalardaki + tanımlı adlardaki başvuruları günceller.
+fn rewrite_cf_formula_expr(expr: &mut String, mut rewrite_fn: impl FnMut(&str) -> String) {
+    let had_eq = expr.trim_start().starts_with('=');
+    let temp = if had_eq {
+        expr.clone()
+    } else {
+        format!("={}", expr)
+    };
+    let rewritten = rewrite_fn(&temp);
+    *expr = if had_eq {
+        rewritten
+    } else {
+        rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
+    };
+}
+
+/// G11: Satır eklemesinde hedef sayfadaki VE diğer tüm sayfalardaki formülleri,
+/// koşullu biçimlendirme formüllerini ve tanımlı adları günceller.
 pub fn rewrite_workbook_formulas_on_rows_inserted(
     wb: &mut anvilgrid_core::Workbook,
     target_sheet_idx: usize,
@@ -1310,61 +1613,95 @@ pub fn rewrite_workbook_formulas_on_rows_inserted(
         return;
     }
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let shift_r = |r: usize| if r >= at_row { r + count } else { r };
+
+    let map_cell_fn = |pref: Option<&str>, ac: bool, c: usize, ar: bool, r: usize| -> String {
+        let nr = shift_row_on_insert(r, at_row, count);
+        if nr >= EXCEL_MAX_ROWS {
+            "#REF!".to_string()
+        } else {
+            prepend_prefix(pref, fmt_ref(ac, c, ar, nr))
+        }
+    };
+    let map_range_fn = |pref: Option<&str>,
+                        (ac1, c1, ar1, r1): (bool, usize, bool, usize),
+                        (ac2, c2, ar2, r2): (bool, usize, bool, usize)|
+     -> String {
+        match map_row_range_on_insert(r1, r2, at_row, count) {
+            Some((nr1, nr2)) => prepend_prefix(
+                pref,
+                format!(
+                    "{}:{}",
+                    fmt_ref(ac1, c1, ar1, nr1),
+                    fmt_ref(ac2, c2, ar2, nr2)
+                ),
+            ),
+            None => "#REF!".to_string(),
+        }
+    };
+    let map_full_col_fn =
+        |pref: Option<&str>, (ac1, c1): (bool, usize), (ac2, c2): (bool, usize)| -> String {
+            prepend_prefix(pref, fmt_full_col_range(ac1, c1, ac2, c2))
+        };
+    let map_full_row_fn =
+        |pref: Option<&str>, (ar1, r1): (bool, usize), (ar2, r2): (bool, usize)| -> String {
+            match map_row_range_on_insert(r1, r2, at_row, count) {
+                Some((nr1, nr2)) => prepend_prefix(pref, fmt_full_row_range(ar1, nr1, ar2, nr2)),
+                None => "#REF!".to_string(),
+            }
+        };
 
     for (owner_idx, sheet) in wb.sheets.iter_mut().enumerate() {
         for f in sheet.formulas.values_mut() {
-            *f = rewrite_refs_targeting_sheet(
+            *f = rewrite_refs_targeting_sheet_full(
                 f,
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
                 false,
-                |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, c, ar, shift_r(r))),
-                |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-                    prepend_prefix(
-                        pref,
-                        format!(
-                            "{}:{}",
-                            fmt_ref(ac1, c1, ar1, shift_r(r1)),
-                            fmt_ref(ac2, c2, ar2, shift_r(r2))
-                        ),
-                    )
-                },
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
             );
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                rewrite_cf_formula_expr(expr, |temp| {
+                    rewrite_refs_targeting_sheet_full(
+                        temp,
+                        owner_idx,
+                        target_sheet_idx,
+                        &sheet_names,
+                        false,
+                        map_cell_fn,
+                        map_range_fn,
+                        map_full_col_fn,
+                        map_full_row_fn,
+                    )
+                });
+            }
         }
     }
     for val in wb.defined_names.values_mut() {
-        let had_eq = val.trim_start().starts_with('=');
-        let temp = if had_eq { val.clone() } else { format!("={}", val) };
-        let rewritten = rewrite_refs_targeting_sheet(
-            &temp,
-            usize::MAX,
-            target_sheet_idx,
-            &sheet_names,
-            false,
-            |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, c, ar, shift_r(r))),
-            |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-                prepend_prefix(
-                    pref,
-                    format!(
-                        "{}:{}",
-                        fmt_ref(ac1, c1, ar1, shift_r(r1)),
-                        fmt_ref(ac2, c2, ar2, shift_r(r2))
-                    ),
-                )
-            },
-        );
-        *val = if had_eq {
-            rewritten
-        } else {
-            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
-        };
+        rewrite_cf_formula_expr(val, |temp| {
+            rewrite_refs_targeting_sheet_full(
+                temp,
+                usize::MAX,
+                target_sheet_idx,
+                &sheet_names,
+                false,
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
+            )
+        });
     }
     wb.bump_formula_version();
 }
 
-/// G11 & G17: Satır silinmesinde hedef sayfadaki VE diğer tüm sayfalardaki + tanımlı adlardaki başvuruları günceller.
+/// G11 & G17: Satır silinmesinde hedef sayfadaki VE diğer tüm sayfalardaki formülleri,
+/// koşullu biçimlendirme formüllerini ve tanımlı adları günceller.
 pub fn rewrite_workbook_formulas_on_rows_deleted(
     wb: &mut anvilgrid_core::Workbook,
     target_sheet_idx: usize,
@@ -1388,39 +1725,33 @@ pub fn rewrite_workbook_formulas_on_rows_deleted(
                         (ac1, c1, ar1, r1): (bool, usize, bool, usize),
                         (ac2, c2, ar2, r2): (bool, usize, bool, usize)|
      -> String {
-        let (lo, hi) = (r1.min(r2), r1.max(r2));
-        let del_in = deleted_rows_sorted.partition_point(|&d| (d as usize) <= hi)
-            - deleted_rows_sorted.partition_point(|&d| (d as usize) < lo);
-        if del_in >= hi - lo + 1 {
-            return "#REF!".to_string();
+        match map_row_range_on_delete(r1, r2, deleted_rows_sorted) {
+            Some((nr1, nr2)) => prepend_prefix(
+                pref,
+                format!(
+                    "{}:{}",
+                    fmt_ref(ac1, c1, ar1, nr1),
+                    fmt_ref(ac2, c2, ar2, nr2)
+                ),
+            ),
+            None => "#REF!".to_string(),
         }
-        let mut nlo = lo;
-        while nlo <= hi && is_del(nlo) {
-            nlo += 1;
-        }
-        let mut nhi = hi;
-        while nhi >= lo && is_del(nhi) {
-            if nhi == 0 {
-                break;
-            }
-            nhi -= 1;
-        }
-        let mapped_lo = nlo - del_before(nlo);
-        let mapped_hi = nhi - del_before(nhi);
-        let (nr1, nr2) = if r1 <= r2 {
-            (mapped_lo, mapped_hi)
-        } else {
-            (mapped_hi, mapped_lo)
-        };
-        prepend_prefix(
-            pref,
-            format!("{}:{}", fmt_ref(ac1, c1, ar1, nr1), fmt_ref(ac2, c2, ar2, nr2)),
-        )
     };
+    let map_full_col_fn =
+        |pref: Option<&str>, (ac1, c1): (bool, usize), (ac2, c2): (bool, usize)| -> String {
+            prepend_prefix(pref, fmt_full_col_range(ac1, c1, ac2, c2))
+        };
+    let map_full_row_fn =
+        |pref: Option<&str>, (ar1, r1): (bool, usize), (ar2, r2): (bool, usize)| -> String {
+            match map_row_range_on_delete(r1, r2, deleted_rows_sorted) {
+                Some((nr1, nr2)) => prepend_prefix(pref, fmt_full_row_range(ar1, nr1, ar2, nr2)),
+                None => "#REF!".to_string(),
+            }
+        };
 
     for (owner_idx, sheet) in wb.sheets.iter_mut().enumerate() {
         for f in sheet.formulas.values_mut() {
-            *f = rewrite_refs_targeting_sheet(
+            *f = rewrite_refs_targeting_sheet_full(
                 f,
                 owner_idx,
                 target_sheet_idx,
@@ -1428,31 +1759,48 @@ pub fn rewrite_workbook_formulas_on_rows_deleted(
                 false,
                 map_cell_fn,
                 map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
             );
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                rewrite_cf_formula_expr(expr, |temp| {
+                    rewrite_refs_targeting_sheet_full(
+                        temp,
+                        owner_idx,
+                        target_sheet_idx,
+                        &sheet_names,
+                        false,
+                        map_cell_fn,
+                        map_range_fn,
+                        map_full_col_fn,
+                        map_full_row_fn,
+                    )
+                });
+            }
         }
     }
     for val in wb.defined_names.values_mut() {
-        let had_eq = val.trim_start().starts_with('=');
-        let temp = if had_eq { val.clone() } else { format!("={}", val) };
-        let rewritten = rewrite_refs_targeting_sheet(
-            &temp,
-            usize::MAX,
-            target_sheet_idx,
-            &sheet_names,
-            false,
-            map_cell_fn,
-            map_range_fn,
-        );
-        *val = if had_eq {
-            rewritten
-        } else {
-            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
-        };
+        rewrite_cf_formula_expr(val, |temp| {
+            rewrite_refs_targeting_sheet_full(
+                temp,
+                usize::MAX,
+                target_sheet_idx,
+                &sheet_names,
+                false,
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
+            )
+        });
     }
     wb.bump_formula_version();
 }
 
-/// G11: Sütun eklemesinde hedef sayfadaki VE diğer tüm sayfalardaki + tanımlı adlardaki başvuruları günceller.
+/// G11: Sütun eklemesinde hedef sayfadaki VE diğer tüm sayfalardaki formülleri,
+/// koşullu biçimlendirme formüllerini ve tanımlı adları günceller.
 pub fn rewrite_workbook_formulas_on_cols_inserted(
     wb: &mut anvilgrid_core::Workbook,
     target_sheet_idx: usize,
@@ -1463,61 +1811,95 @@ pub fn rewrite_workbook_formulas_on_cols_inserted(
         return;
     }
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let shift_c = |c: usize| if c >= at_col { c + count } else { c };
+
+    let map_cell_fn = |pref: Option<&str>, ac: bool, c: usize, ar: bool, r: usize| -> String {
+        let nc = shift_col_on_insert(c, at_col, count);
+        if nc >= EXCEL_MAX_COLS {
+            "#REF!".to_string()
+        } else {
+            prepend_prefix(pref, fmt_ref(ac, nc, ar, r))
+        }
+    };
+    let map_range_fn = |pref: Option<&str>,
+                        (ac1, c1, ar1, r1): (bool, usize, bool, usize),
+                        (ac2, c2, ar2, r2): (bool, usize, bool, usize)|
+     -> String {
+        match map_col_range_on_insert(c1, c2, at_col, count) {
+            Some((nc1, nc2)) => prepend_prefix(
+                pref,
+                format!(
+                    "{}:{}",
+                    fmt_ref(ac1, nc1, ar1, r1),
+                    fmt_ref(ac2, nc2, ar2, r2)
+                ),
+            ),
+            None => "#REF!".to_string(),
+        }
+    };
+    let map_full_col_fn =
+        |pref: Option<&str>, (ac1, c1): (bool, usize), (ac2, c2): (bool, usize)| -> String {
+            match map_col_range_on_insert(c1, c2, at_col, count) {
+                Some((nc1, nc2)) => prepend_prefix(pref, fmt_full_col_range(ac1, nc1, ac2, nc2)),
+                None => "#REF!".to_string(),
+            }
+        };
+    let map_full_row_fn =
+        |pref: Option<&str>, (ar1, r1): (bool, usize), (ar2, r2): (bool, usize)| -> String {
+            prepend_prefix(pref, fmt_full_row_range(ar1, r1, ar2, r2))
+        };
 
     for (owner_idx, sheet) in wb.sheets.iter_mut().enumerate() {
         for f in sheet.formulas.values_mut() {
-            *f = rewrite_refs_targeting_sheet(
+            *f = rewrite_refs_targeting_sheet_full(
                 f,
                 owner_idx,
                 target_sheet_idx,
                 &sheet_names,
                 false,
-                |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, shift_c(c), ar, r)),
-                |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-                    prepend_prefix(
-                        pref,
-                        format!(
-                            "{}:{}",
-                            fmt_ref(ac1, shift_c(c1), ar1, r1),
-                            fmt_ref(ac2, shift_c(c2), ar2, r2)
-                        ),
-                    )
-                },
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
             );
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                rewrite_cf_formula_expr(expr, |temp| {
+                    rewrite_refs_targeting_sheet_full(
+                        temp,
+                        owner_idx,
+                        target_sheet_idx,
+                        &sheet_names,
+                        false,
+                        map_cell_fn,
+                        map_range_fn,
+                        map_full_col_fn,
+                        map_full_row_fn,
+                    )
+                });
+            }
         }
     }
     for val in wb.defined_names.values_mut() {
-        let had_eq = val.trim_start().starts_with('=');
-        let temp = if had_eq { val.clone() } else { format!("={}", val) };
-        let rewritten = rewrite_refs_targeting_sheet(
-            &temp,
-            usize::MAX,
-            target_sheet_idx,
-            &sheet_names,
-            false,
-            |pref, ac, c, ar, r| prepend_prefix(pref, fmt_ref(ac, shift_c(c), ar, r)),
-            |pref, (ac1, c1, ar1, r1), (ac2, c2, ar2, r2)| {
-                prepend_prefix(
-                    pref,
-                    format!(
-                        "{}:{}",
-                        fmt_ref(ac1, shift_c(c1), ar1, r1),
-                        fmt_ref(ac2, shift_c(c2), ar2, r2)
-                    ),
-                )
-            },
-        );
-        *val = if had_eq {
-            rewritten
-        } else {
-            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
-        };
+        rewrite_cf_formula_expr(val, |temp| {
+            rewrite_refs_targeting_sheet_full(
+                temp,
+                usize::MAX,
+                target_sheet_idx,
+                &sheet_names,
+                false,
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
+            )
+        });
     }
     wb.bump_formula_version();
 }
 
-/// G11: Sütun silinmesinde hedef sayfadaki VE diğer tüm sayfalardaki + tanımlı adlardaki başvuruları günceller.
+/// G11: Sütun silinmesinde hedef sayfadaki VE diğer tüm sayfalardaki formülleri,
+/// koşullu biçimlendirme formüllerini ve tanımlı adları günceller.
 pub fn rewrite_workbook_formulas_on_cols_deleted(
     wb: &mut anvilgrid_core::Workbook,
     target_sheet_idx: usize,
@@ -1543,32 +1925,33 @@ pub fn rewrite_workbook_formulas_on_cols_deleted(
                         (ac1, c1, ar1, r1): (bool, usize, bool, usize),
                         (ac2, c2, ar2, r2): (bool, usize, bool, usize)|
      -> String {
-        let (lo, hi) = (c1.min(c2), c1.max(c2));
-        if lo >= at_col && hi <= end_del {
-            return "#REF!".to_string();
+        match map_col_range_on_delete(c1, c2, at_col, count) {
+            Some((nc1, nc2)) => prepend_prefix(
+                pref,
+                format!(
+                    "{}:{}",
+                    fmt_ref(ac1, nc1, ar1, r1),
+                    fmt_ref(ac2, nc2, ar2, r2)
+                ),
+            ),
+            None => "#REF!".to_string(),
         }
-        let nlo = if is_del(lo) { end_del + 1 } else { lo };
-        let nhi = if is_del(hi) {
-            at_col.saturating_sub(1)
-        } else {
-            hi
-        };
-        let mapped_lo = map_c(nlo);
-        let mapped_hi = map_c(nhi);
-        let (nc1, nc2) = if c1 <= c2 {
-            (mapped_lo, mapped_hi)
-        } else {
-            (mapped_hi, mapped_lo)
-        };
-        prepend_prefix(
-            pref,
-            format!("{}:{}", fmt_ref(ac1, nc1, ar1, r1), fmt_ref(ac2, nc2, ar2, r2)),
-        )
     };
+    let map_full_col_fn =
+        |pref: Option<&str>, (ac1, c1): (bool, usize), (ac2, c2): (bool, usize)| -> String {
+            match map_col_range_on_delete(c1, c2, at_col, count) {
+                Some((nc1, nc2)) => prepend_prefix(pref, fmt_full_col_range(ac1, nc1, ac2, nc2)),
+                None => "#REF!".to_string(),
+            }
+        };
+    let map_full_row_fn =
+        |pref: Option<&str>, (ar1, r1): (bool, usize), (ar2, r2): (bool, usize)| -> String {
+            prepend_prefix(pref, fmt_full_row_range(ar1, r1, ar2, r2))
+        };
 
     for (owner_idx, sheet) in wb.sheets.iter_mut().enumerate() {
         for f in sheet.formulas.values_mut() {
-            *f = rewrite_refs_targeting_sheet(
+            *f = rewrite_refs_targeting_sheet_full(
                 f,
                 owner_idx,
                 target_sheet_idx,
@@ -1576,26 +1959,42 @@ pub fn rewrite_workbook_formulas_on_cols_deleted(
                 false,
                 map_cell_fn,
                 map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
             );
+        }
+        for cf in &mut sheet.cond_formats {
+            if let anvilgrid_core::CondFormatKind::Formula(ref mut expr) = cf.kind {
+                rewrite_cf_formula_expr(expr, |temp| {
+                    rewrite_refs_targeting_sheet_full(
+                        temp,
+                        owner_idx,
+                        target_sheet_idx,
+                        &sheet_names,
+                        false,
+                        map_cell_fn,
+                        map_range_fn,
+                        map_full_col_fn,
+                        map_full_row_fn,
+                    )
+                });
+            }
         }
     }
     for val in wb.defined_names.values_mut() {
-        let had_eq = val.trim_start().starts_with('=');
-        let temp = if had_eq { val.clone() } else { format!("={}", val) };
-        let rewritten = rewrite_refs_targeting_sheet(
-            &temp,
-            usize::MAX,
-            target_sheet_idx,
-            &sheet_names,
-            false,
-            map_cell_fn,
-            map_range_fn,
-        );
-        *val = if had_eq {
-            rewritten
-        } else {
-            rewritten.strip_prefix('=').unwrap_or(&rewritten).to_string()
-        };
+        rewrite_cf_formula_expr(val, |temp| {
+            rewrite_refs_targeting_sheet_full(
+                temp,
+                usize::MAX,
+                target_sheet_idx,
+                &sheet_names,
+                false,
+                map_cell_fn,
+                map_range_fn,
+                map_full_col_fn,
+                map_full_row_fn,
+            )
+        });
     }
     wb.bump_formula_version();
 }
@@ -1749,7 +2148,7 @@ pub fn qualify_unqualified_refs_for_sheet(formula: &str, sheet_name: &str) -> St
     }
     let src_prefix = format!("{}!", format_sheet_prefix(sheet_name));
     let names = [sheet_name.to_string()];
-    rewrite_refs_targeting_sheet(
+    rewrite_refs_targeting_sheet_full(
         formula,
         0,
         0,
@@ -1769,6 +2168,22 @@ pub fn qualify_unqualified_refs_for_sheet(formula: &str, sheet_name: &str) -> St
                 fmt_ref(ac1, c1, ar1, r1),
                 fmt_ref(ac2, c2, ar2, r2)
             );
+            if let Some(p) = pref {
+                format!("{}{}", p, body)
+            } else {
+                format!("{}{}", src_prefix, body)
+            }
+        },
+        |pref, (ac1, c1), (ac2, c2)| {
+            let body = fmt_full_col_range(ac1, c1, ac2, c2);
+            if let Some(p) = pref {
+                format!("{}{}", p, body)
+            } else {
+                format!("{}{}", src_prefix, body)
+            }
+        },
+        |pref, (ar1, r1), (ar2, r2)| {
+            let body = fmt_full_row_range(ar1, r1, ar2, r2);
             if let Some(p) = pref {
                 format!("{}{}", p, body)
             } else {

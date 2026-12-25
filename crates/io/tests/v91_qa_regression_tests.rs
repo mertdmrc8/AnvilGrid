@@ -582,3 +582,248 @@ fn test_v952_round10_turkish_number_parsing_formula_xlsx_and_pdf_header_footer()
     assert_eq!(loaded.sheets[0].formulas.get(&(2, 0)).map(String::as_str), Some("=XLOOKUP(\"Elma\",B1:B3,C1:C3,\"Yok\")"));
     assert_eq!(loaded.sheets[0].formulas.get(&(3, 0)).map(String::as_str), Some("=IFERROR(VLOOKUP(\"A\",B1:C3,2,FALSE),0)"));
 }
+
+#[test]
+fn test_round11_sparse_xfd1048576_xlsx_and_csv_fast_io() {
+    // 1. XFD1048576 tek hücreli seyrek kitap -> XLSX (tam + visible_only) ve CSV saniyenin altında ve küçük boyutlu yazılmalı
+    let mut wb = Workbook::new_empty();
+    wb.sheets[0] = Sheet::new("Seyrek");
+    wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Baslik".into()), &mut wb.string_pool);
+    wb.sheets[0].set_cell_raw(
+        1_048_575,
+        16_383,
+        CellValue::Text("test".into()),
+        &mut wb.string_pool,
+    );
+
+    let tmp_xlsx = std::env::temp_dir().join("anvilgrid_r11_xfd1048576.xlsx");
+    let t0 = std::time::Instant::now();
+    anvilgrid_io::save_workbook(&wb, &tmp_xlsx).expect("XFD1048576 XLSX yazılabilmeli");
+    assert!(
+        t0.elapsed().as_secs_f32() < 3.0,
+        "XFD1048576 XLSX yazımı hızlı olmalı, geçen süre: {:?}",
+        t0.elapsed()
+    );
+    let loaded = anvilgrid_io::open_workbook(&tmp_xlsx).expect("XFD1048576 XLSX okunabilmeli");
+    let _ = std::fs::remove_file(&tmp_xlsx);
+    assert_eq!(
+        loaded.sheets[0].get_cell(1_048_575, 16_383, &loaded.string_pool),
+        CellValue::Text("test".into())
+    );
+
+    let tmp_vis_xlsx = std::env::temp_dir().join("anvilgrid_r11_xfd1048576_vis.xlsx");
+    let t1 = std::time::Instant::now();
+    anvilgrid_io::xlsx_writer::export_visible_xlsx(&wb, 0, &tmp_vis_xlsx)
+        .expect("visible_only XFD1048576 XLSX yazılabilmeli");
+    assert!(
+        t1.elapsed().as_secs_f32() < 3.0,
+        "visible_only XFD1048576 XLSX yazımı hızlı olmalı, geçen süre: {:?}",
+        t1.elapsed()
+    );
+    let _ = std::fs::remove_file(&tmp_vis_xlsx);
+
+    let tmp_xfd_csv = std::env::temp_dir().join("anvilgrid_r11_xfd1048576.csv");
+    let t2 = std::time::Instant::now();
+    anvilgrid_io::csv_io::write_csv(&wb, 0, &tmp_xfd_csv, b',', false)
+        .expect("XFD1048576 CSV yazılabilmeli");
+    assert!(
+        t2.elapsed().as_secs_f32() < 3.0,
+        "XFD1048576 CSV yazımı hızlı olmalı, geçen süre: {:?}",
+        t2.elapsed()
+    );
+    let csv_size = std::fs::metadata(&tmp_xfd_csv).unwrap().len();
+    let _ = std::fs::remove_file(&tmp_xfd_csv);
+    assert!(
+        csv_size < 10 * 1024 * 1024,
+        "XFD1048576 CSV boyutu GB değil <10MB olmalı, gerçek: {} bayt",
+        csv_size
+    );
+
+    // 2. Sondaki boş satır ve sütunlar CSV'de tamamen budanmalı
+    let mut wb_trim = Workbook::new_empty();
+    wb_trim.sheets[0] = Sheet::new("Budama");
+    wb_trim.sheets[0].ensure_dimensions(50_000, 200);
+    wb_trim.sheets[0].set_cell_raw(0, 0, CellValue::Text("A".into()), &mut wb_trim.string_pool);
+    wb_trim.sheets[0].set_cell_raw(0, 1, CellValue::Text("B".into()), &mut wb_trim.string_pool);
+    wb_trim.sheets[0].set_cell_raw(1, 0, CellValue::Int(10), &mut wb_trim.string_pool);
+    wb_trim.sheets[0].set_cell_raw(1, 1, CellValue::Int(20), &mut wb_trim.string_pool);
+    let tmp_trim = std::env::temp_dir().join("anvilgrid_r11_trimmed.csv");
+    anvilgrid_io::csv_io::write_csv(&wb_trim, 0, &tmp_trim, b',', false).unwrap();
+    let content = std::fs::read_to_string(&tmp_trim).unwrap();
+    let _ = std::fs::remove_file(&tmp_trim);
+    let stripped = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+    let lines: Vec<&str> = stripped.lines().collect();
+    assert_eq!(lines, vec!["A,B", "10,20"]);
+}
+
+#[test]
+fn test_round11_malicious_oob_xlsx_rejected_without_oom() {
+    use std::io::Write;
+    let tmp_xlsx = std::env::temp_dir().join("anvilgrid_r11_oob_malicious.xlsx");
+    {
+        let f = std::fs::File::create(&tmp_xlsx).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#).unwrap();
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#).unwrap();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="OobTest" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><v>42</v></c><c r="A3000000000"><v>1</v></c><c r="ZZZZZZZ1"><v>2</v></c><c r="XFE1"><v>3</v></c><c r="A1048577"><v>4</v></c></row><row r="3000000000"><c><v>9</v></c></row></sheetData></worksheet>"#).unwrap();
+        zip.finish().unwrap();
+    }
+
+    let wb = anvilgrid_io::open_workbook(&tmp_xlsx).expect("Bozuk OOB hücreler OOM yapmadan atlanmalı");
+    let _ = std::fs::remove_file(&tmp_xlsx);
+    assert!(wb.sheets[0].row_count <= 100);
+    assert!(wb.sheets[0].col_count() <= 26);
+    assert_eq!(wb.sheets[0].get_cell(1, 1, &wb.string_pool), CellValue::Int(42));
+}
+
+#[test]
+fn test_round11_xlsx_time_datetime_numfmt_roundtrip() {
+    use std::io::Write;
+    let tmp_in = std::env::temp_dir().join("anvilgrid_r11_time_in.xlsx");
+    let tmp_out = std::env::temp_dir().join("anvilgrid_r11_time_out.xlsx");
+    {
+        let f = std::fs::File::create(&tmp_in).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#).unwrap();
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#).unwrap();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Saatler" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#).unwrap();
+        zip.start_file("xl/styles.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd.mm.yyyy hh:mm"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="20" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/><xf numFmtId="18" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/><xf numFmtId="45" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/><xf numFmtId="46" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/></cellXfs></styleSheet>"#).unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><v>0.3541666666666667</v></c><c r="B1" s="2"><v>0.3541666666666667</v></c><c r="C1" s="3"><v>0.0021412037037037038</v></c><c r="D1" s="4"><v>1.5</v></c><c r="E1" s="5"><v>45365.35416666667</v></c></row></sheetData></worksheet>"#).unwrap();
+        zip.finish().unwrap();
+    }
+
+    let wb1 = anvilgrid_io::open_workbook(&tmp_in).expect("Saatli XLSX okunmalı");
+    let mut buf = String::new();
+    let expected = ["8:30", "8:30 AM", "03:05", "36:00:00", "14.03.2024 08:30"];
+    for (col, exp) in expected.iter().enumerate() {
+        let sid = wb1.sheets[0].get_style_id(0, col);
+        assert!(
+            matches!(wb1.style_table.get(sid).num_fmt, anvilgrid_core::NumberFormat::Custom(_)),
+            "Col {col} saat/tarih-saat biçimi NumberFormat::Custom olarak korunmalı!"
+        );
+        wb1.sheets[0].format_cell_into(0, col, &wb1.string_pool, &wb1.style_table, &mut buf);
+        assert_eq!(&buf, exp, "Col {col} ilk okuma biçimlendirmesi eşleşmeli");
+    }
+
+    // Round-trip: kaydet ve tekrar oku
+    anvilgrid_io::save_workbook(&wb1, &tmp_out).expect("Saatli XLSX kaydedilmeli");
+    let wb2 = anvilgrid_io::open_workbook(&tmp_out).expect("Kaydedilen XLSX okunmalı");
+    let _ = std::fs::remove_file(&tmp_in);
+    let _ = std::fs::remove_file(&tmp_out);
+    for (col, exp) in expected.iter().enumerate() {
+        let sid = wb2.sheets[0].get_style_id(0, col);
+        assert!(
+            matches!(wb2.style_table.get(sid).num_fmt, anvilgrid_core::NumberFormat::Custom(_)),
+            "Col {col} gidiş-dönüş sonrası da NumberFormat::Custom kalmalı!"
+        );
+        wb2.sheets[0].format_cell_into(0, col, &wb2.string_pool, &wb2.style_table, &mut buf);
+        assert_eq!(&buf, exp, "Col {col} gidiş-dönüş sonrası biçim eşleşmeli");
+    }
+}
+
+#[test]
+fn test_round11_turkish_semicolon_csv_thousands_and_decimals() {
+    let tmp_tr = std::env::temp_dir().join("anvilgrid_r11_tr_thousands.csv");
+    std::fs::write(
+        &tmp_tr,
+        "Ad;Binlik;Milyon;Negatif;KucukOndalik;IkiHane;TrOndalik;Bozuk\nA;1.234;1.234.567;-12.345;0.123;1.23;1.234,56;1.2,3\n",
+    )
+    .unwrap();
+    let wb_tr = anvilgrid_io::csv_io::read_csv(&tmp_tr).expect("TR CSV okunmalı");
+    let _ = std::fs::remove_file(&tmp_tr);
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 1, &wb_tr.string_pool), CellValue::Int(1234));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 2, &wb_tr.string_pool), CellValue::Int(1_234_567));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 3, &wb_tr.string_pool), CellValue::Int(-12_345));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 4, &wb_tr.string_pool), CellValue::Float(0.123));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 5, &wb_tr.string_pool), CellValue::Float(1.23));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 6, &wb_tr.string_pool), CellValue::Float(1234.56));
+    assert_eq!(wb_tr.sheets[0].get_cell(1, 7, &wb_tr.string_pool), CellValue::Text("1.2,3".into()));
+
+    // Virgüllü İngilizce CSV'de 1.234 ondalık olarak kalmalı
+    let tmp_en = std::env::temp_dir().join("anvilgrid_r11_en_decimal.csv");
+    std::fs::write(&tmp_en, "Name,Val\nA,1.234\n").unwrap();
+    let wb_en = anvilgrid_io::csv_io::read_csv(&tmp_en).expect("EN CSV okunmalı");
+    let _ = std::fs::remove_file(&tmp_en);
+    assert_eq!(wb_en.sheets[0].get_cell(1, 1, &wb_en.string_pool), CellValue::Float(1.234));
+}
+
+#[test]
+fn test_round11_1m_row_html_and_pdf_export_capped_safely() {
+    use anvilgrid_io::html_export::{
+        build_excel_print_pages_with_limit, export_excel_print_html, ExcelPrintOptions,
+        MAX_EXPORT_ROWS, MAX_PRINT_PAGES,
+    };
+
+    // 1. Seyrek 1M satırlık sayfada sondaki boş satırlar budanır ve kırpma olmaz
+    let mut wb_sparse = Workbook::new_empty();
+    wb_sparse.sheets[0] = Sheet::new("Seyrek1M");
+    wb_sparse.sheets[0].ensure_dimensions(1_048_576, 26);
+    for r in 0..5 {
+        wb_sparse.sheets[0].set_cell_raw(r, 0, CellValue::Int(r as i64), &mut wb_sparse.string_pool);
+    }
+    let (sparse_pages, sparse_trunc) =
+        build_excel_print_pages_with_limit(&wb_sparse, 0, &ExcelPrintOptions::default());
+    assert!(!sparse_trunc);
+    assert_eq!(sparse_pages.len(), 1);
+    assert_eq!(sparse_pages[0].phys_rows.len(), 5);
+
+    // 2. Yoğun 100K satırlık sayfada MAX_PRINT_PAGES / MAX_EXPORT_ROWS sınırı devreye girer
+    let mut wb_big = Workbook::new_empty();
+    wb_big.sheets[0] = Sheet::new("Yogun100K");
+    wb_big.sheets[0].ensure_dimensions(100_000, 3);
+    for r in 0..100_000 {
+        wb_big.sheets[0].set_cell_raw(r, 0, CellValue::Int(r as i64), &mut wb_big.string_pool);
+        wb_big.sheets[0].set_cell_raw(r, 1, CellValue::Int((r * 2) as i64), &mut wb_big.string_pool);
+    }
+
+    let opts = ExcelPrintOptions::default();
+    let (pages, truncated) = build_excel_print_pages_with_limit(&wb_big, 0, &opts);
+    assert!(truncated, "100K satırlık yoğun tablo güvenli üst sınıra kırpılmalı");
+    assert!(pages.len() <= MAX_PRINT_PAGES);
+    let total_rows: usize = pages.iter().map(|p| p.phys_rows.len()).sum();
+    assert!(total_rows <= MAX_EXPORT_ROWS + MAX_PRINT_PAGES);
+
+    let tmp_html = std::env::temp_dir().join("anvilgrid_r11_capped.html");
+    let t_html = std::time::Instant::now();
+    let html_rows = export_excel_print_html(&wb_big, 0, &tmp_html, &opts).expect("HTML export");
+    assert!(t_html.elapsed().as_secs_f32() < 5.0);
+    assert!(html_rows > 0);
+    let html_txt = std::fs::read_to_string(&tmp_html).unwrap();
+    let _ = std::fs::remove_file(&tmp_html);
+    assert!(
+        html_txt.contains("truncation-note") && html_txt.contains("sınırlandırıldı"),
+        "HTML çıktısı açık kırpma notu içermeli"
+    );
+
+    let tmp_pdf = std::env::temp_dir().join("anvilgrid_r11_capped.pdf");
+    let t_pdf = std::time::Instant::now();
+    let pdf_rows = anvilgrid_io::pdf_export::export_excel_print_pdf(&wb_big, 0, &tmp_pdf, &opts)
+        .expect("PDF export");
+    assert!(t_pdf.elapsed().as_secs_f32() < 5.0);
+    assert!(pdf_rows > 0);
+    let pdf_raw = std::fs::read(&tmp_pdf).unwrap();
+    let _ = std::fs::remove_file(&tmp_pdf);
+    assert!(pdf_raw.starts_with(b"%PDF-1.4\n"));
+    let pdf_txt = String::from_utf8_lossy(&pdf_raw);
+    assert!(pdf_txt.contains("%%EOF"));
+    assert!(
+        pdf_txt.contains("sinirlandirildi"),
+        "PDF çıktısı kırpma notu içermeli"
+    );
+}

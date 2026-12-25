@@ -206,8 +206,26 @@ pub fn normalize_tr_search(s: &str) -> String {
     out
 }
 
+/// Excel uyumluluk öneklerini (`_xlfn.`, `_xlws.`, ör. `_xlfn._xlws.FILTER`)
+/// büyük/küçük harf duyarsız ve yinelemeli olarak soyar.
+pub fn strip_xl_func_prefixes(mut name: &str) -> &str {
+    loop {
+        let b = name.as_bytes();
+        if b.len() >= 6
+            && (b[..6].eq_ignore_ascii_case(b"_xlfn.")
+                || b[..6].eq_ignore_ascii_case(b"_xlws."))
+        {
+            name = &name[6..];
+        } else {
+            break;
+        }
+    }
+    name
+}
+
 /// Türkçe veya İngilizce fonksiyon adını kanonik İngilizce adına çevirir.
 pub fn resolve_canonical_func_name(name: &str) -> String {
+    let name = strip_xl_func_prefixes(name);
     let up_en = name.to_ascii_uppercase();
     let up_tr = to_upper_tr(name);
 
@@ -261,15 +279,16 @@ pub fn resolve_canonical_func_name(name: &str) -> String {
 
 /// Kanonik İngilizce fonksiyon adını Türkçe veya İngilizce gösterim adına çevirir.
 pub fn display_func_name(canonical_en: &str, turkish: bool) -> &str {
+    let clean = strip_xl_func_prefixes(canonical_en);
     if !turkish {
-        return canonical_en;
+        return clean;
     }
     for meta in FUNCTION_CATALOG {
-        if meta.en.eq_ignore_ascii_case(canonical_en) {
+        if meta.en.eq_ignore_ascii_case(clean) {
             return meta.tr;
         }
     }
-    canonical_en
+    clean
 }
 
 /// Kullanıcı girişini (Türkçe veya İngilizce) kanonik İngilizce Excel formülüne dönüştürür.

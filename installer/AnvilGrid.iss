@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilGrid (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "9.5.5"
 #endif
 
 #define MyAppName "AnvilGrid"
@@ -75,9 +75,11 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGr
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xls\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xls\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xls\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
@@ -85,22 +87,42 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGri
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.csv\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tsv\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tsv\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tsv\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ods\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ods\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ods\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
-; İsteğe bağlı varsayılan dosya ilişkilendirmesi
+; İsteğe bağlı dosya ilişkilendirmesi (kaldırmada temiz OpenWithProgids silme — ölü ProgID bırakmaz!)
 Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet"; ValueType: string; ValueData: "AnvilGrid Elektronik Tablo"; Tasks: assoc_xlsx; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet\DefaultIcon"; ValueType: string; ValueData: "{app}\anvilgrid.ico"; Tasks: assoc_xlsx
 Root: HKLM; Subkey: "Software\Classes\AnvilGrid.Spreadsheet\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_xlsx
-Root: HKLM; Subkey: "Software\Classes\.xlsx"; ValueType: string; ValueData: "AnvilGrid.Spreadsheet"; Tasks: assoc_xlsx
-Root: HKLM; Subkey: "Software\Classes\.csv"; ValueType: string; ValueData: "AnvilGrid.Spreadsheet"; Tasks: assoc_xlsx
+Root: HKLM; Subkey: "Software\Classes\.xlsx\OpenWithProgids"; ValueType: string; ValueName: "AnvilGrid.Spreadsheet"; ValueData: ""; Tasks: assoc_xlsx; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.csv\OpenWithProgids"; ValueType: string; ValueName: "AnvilGrid.Spreadsheet"; ValueData: ""; Tasks: assoc_xlsx; Flags: uninsdeletevalue
 
 [Run]
 ; Windows Masaüstü ve Görev Çubuğu simge önbelleğini kesin olarak yenile (eski/boş simge kalmasın!)
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-ClearIconCache"; Flags: runhidden nowait
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
-; Explorer üzerinden normal (Medium IL) haklarla başlat — sürükle-bırak ve görev çubuğu simgesi %100 çalışır
+; Explorer üzerinden normal (Medium IL) haklarla başlat — /VERYSILENT veya /NOAUTOSTART toplu güncellemede kendiliğinden açılmaz!
 Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{#MyAppName} uygulamasını şimdi başlat"; Flags: nowait postinstall skipifsilent
-Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait skipifnotsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
+
+[Code]
+function ShouldAutoLaunchSilent: Boolean;
+var
+  I: Integer;
+  P: String;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    P := UpperCase(ParamStr(I));
+    if (P = '/VERYSILENT') or (P = '/NOAUTOSTART') then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;

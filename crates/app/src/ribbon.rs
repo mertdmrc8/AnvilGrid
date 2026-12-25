@@ -747,23 +747,13 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             } else {
                                 r.min(crate::grid::EXCEL_MAX_ROWS - 1)
                             };
-                            let row_h = (anvilgrid_core::DEFAULT_ROW_HEIGHT * state.zoom)
-                                .round()
-                                .max(1.0) as f64;
-                            let freeze_c = sheet.freeze_cols.min(clamped_c);
-                            let target_x = crate::grid::col_scroll_x_offset(
-                                sheet,
-                                freeze_c,
-                                clamped_c,
-                                state.zoom,
-                            );
                             state.is_full_row_selection = false;
                             state.is_full_col_selection = false;
+                            state.is_select_all = false;
                             state.selected_extra_rows.clear();
                             state.selected_extra_cols.clear();
                             state.selection.set_single(vis_r, clamped_c);
-                            state.scroll_y = (vis_r as f64 * row_h - 120.0).max(0.0);
-                            state.scroll_x = (target_x - 120.0).max(0.0);
+                            state.ensure_cell_visible(vis_r, clamped_c);
                             state.sync_formula_bar_from_selection();
                         }
                     }
@@ -2600,7 +2590,10 @@ fn draw_tab_button(
     let text_col = if is_file {
         if selected {
             Color32::WHITE
-        } else if pal.dark || light_title_bg {
+        } else if light_title_bg {
+            // Açık/Beyaz temada Dosya hapı üzerinde WCAG AA (>= 5.2:1 boşta/hover) kontrast!
+            pal.header_active_text
+        } else if pal.dark {
             pal.excel_green_bright
         } else {
             Color32::WHITE
@@ -3245,7 +3238,7 @@ fn draw_file_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             ui,
             pal,
             Icon::SettingsGear,
-            "Seçenekler",
+            "Ayarlar",
             "(Ayarlar)",
             state.settings_open,
             false,
@@ -6354,7 +6347,7 @@ pub fn draw_window_control_buttons(
 /// Çerçevesiz (`with_decorations(false)`) pencerede 8 yönlü kenar/köşe yeniden boyutlandırma.
 pub fn handle_borderless_window_resize(ctx: &egui::Context) {
     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_max {
+    if is_max || ctx.is_using_pointer() {
         return;
     }
     let (hover_pos, primary_pressed, any_down) = ctx.input(|i| {
@@ -6379,8 +6372,8 @@ pub fn handle_borderless_window_resize(ctx: &egui::Context) {
     let near_top = pos.y <= screen.min.y + 3.5;
     let near_bottom = pos.y >= screen.max.y - corner;
 
-    // Sağ üstteki Kapat (`×`) butonuna tıklamayı engellememek için yalnızca en dış 2.5px kenarda NE boyutu ver
-    let in_close_zone = pos.x >= screen.max.x - 36.0 && pos.y <= screen.min.y + 36.0;
+    // Sağ üstteki 3 pencere düğmesini (`−`, `□`, `×` — 120px) korumak için kenar boyutlandırmayı hariç tut
+    let in_close_zone = pos.x >= screen.max.x - 120.0 && pos.y <= screen.min.y + 36.0;
     let dir = if (left && near_top) || (top && near_left) {
         Some(egui::ResizeDirection::NorthWest)
     } else if (!in_close_zone && ((right && near_top) || (top && near_right)))

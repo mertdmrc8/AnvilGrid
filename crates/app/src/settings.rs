@@ -50,7 +50,9 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
         return;
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !ctx.memory(|m| m.any_popup_open())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         state.settings_open = false;
         return;
     }
@@ -68,7 +70,7 @@ pub fn draw_settings_dialog(ctx: &egui::Context, state: &mut AppState) {
     let body_h = (win_h - 94.0).max(220.0);
     let right_w = (win_w - 174.0 - 44.0).max(320.0);
 
-    egui::Window::new("AnvilGrid Seçenekleri (Ayarlar)")
+    egui::Window::new("AnvilGrid Ayarlar")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -789,10 +791,23 @@ pub const SUPPORTED_DEFAULT_EXTENSIONS: &[&str] = &[
     ".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".csv", ".tsv",
 ];
 
+/// Windows `\\?\` / `\\?\UNC\` uzun yol önekini kayıt defteri uyumluluğu için temizler.
+fn strip_win32_verbatim_prefix(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
 /// Belgelenmiş kullanıcı bazlı (`HKCU`) Windows dosya ilişkilendirme kayıt planını üretir (UAC gerektirmez).
 /// Her öğe: `(reg_key, value_name, value_data)` — `value_name` boşsa varsayılan `(Default)` değerdir.
+/// `RegisteredApplications` anahtarı, tüm ProgID ve uzantı kayıtları başarılı olduktan sonra EN SON yazılır!
 pub fn default_app_registry_entries(exe_path: &std::path::Path) -> Vec<(String, String, String)> {
-    let exe_str = exe_path.to_string_lossy().to_string();
+    let exe_str = strip_win32_verbatim_prefix(exe_path);
     let prog_id = "AnvilGrid.Spreadsheet";
     let mut entries: Vec<(String, String, String)> = vec![
         (
@@ -820,11 +835,6 @@ pub fn default_app_registry_entries(exe_path: &std::path::Path) -> Vec<(String, 
             "ApplicationDescription".to_string(),
             "Ultra düşük RAM tüketimli, modern elektronik tablo uygulaması".to_string(),
         ),
-        (
-            r"HKCU\Software\RegisteredApplications".to_string(),
-            "AnvilGrid".to_string(),
-            r"Software\AnvilGrid\Capabilities".to_string(),
-        ),
     ];
 
     for &ext in SUPPORTED_DEFAULT_EXTENSIONS {
@@ -840,11 +850,126 @@ pub fn default_app_registry_entries(exe_path: &std::path::Path) -> Vec<(String, 
         ));
     }
 
+    // RegisteredApplications en sona yazılır → kısmi hata durumunda yarım uygulama kaydı oluşmaz!
+    entries.push((
+        r"HKCU\Software\RegisteredApplications".to_string(),
+        "AnvilGrid".to_string(),
+        r"Software\AnvilGrid\Capabilities".to_string(),
+    ));
+
     entries
 }
 
+#[cfg(target_os = "windows")]
+mod win_reg {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2147483647isize; // 0x8000_0001
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const KEY_CREATE_SUB_KEY: u32 = 0x0004;
+    const REG_SZ: u32 = 1;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attrs: *const core::ffi::c_void,
+            result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            event_id: i32,
+            flags: u32,
+            item1: *const core::ffi::c_void,
+            item2: *const core::ffi::c_void,
+        );
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn write_hkcu_sz(full_key: &str, value_name: &str, data: &str) -> Result<(), String> {
+        let subkey = full_key
+            .strip_prefix(r"HKCU\")
+            .or_else(|| full_key.strip_prefix(r"HKEY_CURRENT_USER\"))
+            .ok_or_else(|| format!("Desteklenmeyen kayıt kökü: {}", full_key))?;
+        let w_sub = to_wide(subkey);
+        let mut hkey: Hkey = 0;
+        let mut disp: u32 = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w_sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("Kayıt anahtarı açılamadı ({}): hata {}", full_key, rc));
+        }
+        let w_val = if value_name.is_empty() {
+            None
+        } else {
+            Some(to_wide(value_name))
+        };
+        let w_data = to_wide(data);
+        let byte_len = (w_data.len() * std::mem::size_of::<u16>()) as u32;
+        let set_rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                w_val.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                0,
+                REG_SZ,
+                w_data.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if set_rc != 0 {
+            return Err(format!("Kayıt değeri yazılamadı ({}): hata {}", full_key, set_rc));
+        }
+        Ok(())
+    }
+
+    pub fn notify_assoc_changed() {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        }
+    }
+}
+
 /// AnvilGrid'i yalnızca geçerli kullanıcı için (`HKCU`) Windows dosya ilişkilendirmelerine kaydeder
-/// ve resmi Windows Varsayılan Uygulamalar ayar penceresini (`ms-settings:defaultapps`) açar.
+/// (doğrudan Win32 Registry API + `SHChangeNotify`) ve Windows Varsayılan Uygulamalar ayarını açar.
 pub fn register_as_default_app() -> Result<String, String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {}", e))?;
@@ -857,25 +982,10 @@ pub fn register_as_default_app() -> Result<String, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         for (key, val_name, data) in &entries {
-            let mut cmd = std::process::Command::new("reg.exe");
-            cmd.arg("add").arg(key);
-            if val_name.is_empty() {
-                cmd.arg("/ve");
-            } else {
-                cmd.arg("/v").arg(val_name);
-            }
-            cmd.arg("/t").arg("REG_SZ").arg("/d").arg(data).arg("/f");
-            let status = cmd
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("reg.exe çalıştırılamadı: {}", e))?;
-            if !status.success() {
-                return Err(format!("Kayıt anahtarı yazılamadı: {}", key));
-            }
+            win_reg::write_hkcu_sz(key, val_name, data)?;
         }
+        win_reg::notify_assoc_changed();
         let _ = crate::win_icon::open_shell_target("ms-settings:defaultapps");
         Ok("AnvilGrid kaydedildi — Windows Varsayılan Uygulamalar açıldı".to_string())
     }

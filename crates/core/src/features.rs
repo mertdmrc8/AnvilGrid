@@ -119,21 +119,67 @@ struct RuleStats {
 }
 
 /// Kare başına bir kez oluşturulan hızlı koşullu biçimlendirme önbelleği.
+#[derive(Default)]
 pub struct CondFormatCache {
     stats: Vec<RuleStats>,
+    /// Önbelleğin üretildiği sayfa `data_revision` değeri.
+    pub data_revision: u64,
+    /// Önbelleğin üretildiği kural sayısı.
+    pub rule_count: usize,
+    /// `CondFormatKind::Formula` değerlendirme sonuçları önbelleği: `(rule_idx, phys_row, col) -> bool`.
+    /// `data_revision` veya `rule_count` değiştiğinde temizlenir.
+    pub formula_results: AHashMap<(usize, usize, usize), bool>,
 }
 
 impl CondFormatCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Tüm istatistik ve formül önbelleklerini temizler.
+    pub fn invalidate(&mut self) {
+        self.stats.clear();
+        self.formula_results.clear();
+        self.data_revision = 0;
+        self.rule_count = 0;
+    }
+
+    /// `data_revision` veya `rule_count` değiştiyse formül sonuç önbelleğini temizler.
+    pub fn ensure_valid(&mut self, data_revision: u64, rule_count: usize) {
+        if self.data_revision != data_revision || self.rule_count != rule_count {
+            self.formula_results.clear();
+            self.data_revision = data_revision;
+            self.rule_count = rule_count;
+        }
+    }
+
     pub fn build(sheet: &Sheet, pool: &StringPool, style_table: &StyleTable) -> Self {
         let mut stats = Vec::with_capacity(sheet.cond_formats.len());
+        if sheet.col_count() == 0 || sheet.row_count == 0 {
+            for _ in &sheet.cond_formats {
+                stats.push(RuleStats {
+                    min: f64::INFINITY,
+                    max: f64::NEG_INFINITY,
+                    duplicates: AHashSet::new(),
+                });
+            }
+            return Self {
+                stats,
+                data_revision: sheet.data_revision,
+                rule_count: sheet.cond_formats.len(),
+                formula_results: AHashMap::new(),
+            };
+        }
+        const MAX_CF_TOTAL_SCAN_CELLS: usize = 2_000_000;
+        let mut total_scanned = 0usize;
         let mut buf = String::with_capacity(64);
         for rule in &sheet.cond_formats {
             let mut min = f64::INFINITY;
             let mut max = f64::NEG_INFINITY;
             let mut duplicates = AHashSet::new();
 
-            let r_end = rule.r1.min(sheet.row_count.saturating_sub(1));
-            let c_end = rule.c1.min(sheet.col_count().saturating_sub(1));
+            let r_end = rule.r1.min(sheet.row_count - 1);
+            let c_end = rule.c1.min(sheet.col_count() - 1);
             let need_minmax = matches!(
                 rule.kind,
                 CondFormatKind::DataBar { .. }
@@ -142,19 +188,29 @@ impl CondFormatCache {
             );
             let need_dups = matches!(rule.kind, CondFormatKind::Duplicates);
 
-            if (need_minmax || need_dups) && rule.r0 <= r_end && rule.c0 <= c_end {
+            if (need_minmax || need_dups)
+                && rule.r0 <= r_end
+                && rule.c0 <= c_end
+                && total_scanned < MAX_CF_TOTAL_SCAN_CELLS
+            {
                 let mut seen: AHashSet<String> = AHashSet::new();
-                // En fazla 50.000 hücreyi tarayarak büyük dosyalarda kare süresini koru
-                let max_r = r_end.min(rule.r0 + 50_000);
-                for r in rule.r0..=max_r {
+                // En fazla 50.000 satır ve toplam 2.000.000 hücreyi tarayarak büyük dosyalarda kare süresini koru
+                let max_r = r_end.min(rule.r0.saturating_add(50_000));
+                'row_loop: for r in rule.r0..=max_r {
                     for c in rule.c0..=c_end {
+                        total_scanned += 1;
+                        if total_scanned > MAX_CF_TOTAL_SCAN_CELLS {
+                            break 'row_loop;
+                        }
                         if need_minmax {
                             if let Some(n) = sheet.columns[c].get_numeric(r) {
-                                if n < min {
-                                    min = n;
-                                }
-                                if n > max {
-                                    max = n;
+                                if n.is_finite() {
+                                    if n < min {
+                                        min = n;
+                                    }
+                                    if n > max {
+                                        max = n;
+                                    }
                                 }
                             }
                         }
@@ -174,7 +230,12 @@ impl CondFormatCache {
                 duplicates,
             });
         }
-        Self { stats }
+        Self {
+            stats,
+            data_revision: sheet.data_revision,
+            rule_count: sheet.cond_formats.len(),
+            formula_results: AHashMap::new(),
+        }
     }
 
     pub fn evaluate_cell(
@@ -329,7 +390,17 @@ impl CondFormatCache {
                     }
                 }
                 CondFormatKind::Formula(_) => {
-                    // Formül tabanlı kurallar `anvilgrid-formula` motoru ile değerlendirilir.
+                    if self.formula_results.get(&(idx, row, col)).copied() == Some(true) {
+                        if idx < 32 {
+                            out.matched_mask |= 1u32 << idx;
+                        }
+                        if rule.fill_color.is_some() {
+                            out.bg_color = rule.fill_color;
+                        }
+                        if rule.text_color.is_some() {
+                            out.text_color = rule.text_color;
+                        }
+                    }
                 }
             }
         }
@@ -375,7 +446,11 @@ impl DataValidation {
         }
         match &self.kind {
             ValidationKind::List(items) => {
-                if items.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                let trimmed_low = crate::lower_tr_str(trimmed);
+                if items
+                    .iter()
+                    .any(|x| crate::lower_tr_str(x.trim()) == trimmed_low)
+                {
                     Ok(())
                 } else {
                     Err(format!(
@@ -386,11 +461,9 @@ impl DataValidation {
                 }
             }
             ValidationKind::NumberRange { min, max } => {
-                let parsed = trimmed
-                    .parse::<f64>()
-                    .or_else(|_| trimmed.replace(',', ".").parse::<f64>());
+                let parsed = parse_validation_number(trimmed);
                 match parsed {
-                    Ok(v) if v >= *min && v <= *max => Ok(()),
+                    Some(v) if v.is_finite() && v >= *min && v <= *max => Ok(()),
                     _ => Err(format!(
                         "Geçersiz sayı: değer {} ile {} arasında olmalıdır",
                         min, max
@@ -399,6 +472,82 @@ impl DataValidation {
             }
         }
     }
+}
+
+/// Türkçe binlik nokta ve ondalık virgül (`1.250,50`, `1.000`, `-12.345,6`) ile
+/// standart noktalı sayıları (`1250.5`, `0.125`) güvenli biçimde çözümler.
+fn parse_validation_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (sign, unsigned) = if let Some(rest) = t.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        ("+", rest)
+    } else {
+        ("", t)
+    };
+
+    // 1. Türkçe ondalık virgüllü format: `12,50` veya `1.250,50`
+    if unsigned.contains(',') && unsigned.matches(',').count() == 1 {
+        if let Some((int_part, frac_part)) = unsigned.split_once(',') {
+            let frac_ok = !frac_part.is_empty() && frac_part.bytes().all(|b| b.is_ascii_digit());
+            let int_ok = if !frac_ok || int_part.is_empty() {
+                false
+            } else if int_part.contains('.') {
+                let groups: Vec<&str> = int_part.split('.').collect();
+                groups.len() >= 2
+                    && !groups[0].is_empty()
+                    && groups[0].len() <= 3
+                    && groups[0].bytes().all(|b| b.is_ascii_digit())
+                    && !(groups[0].len() > 1 && groups[0].starts_with('0'))
+                    && groups[1..]
+                        .iter()
+                        .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            } else {
+                int_part.bytes().all(|b| b.is_ascii_digit())
+            };
+            if int_ok {
+                let clean_int = if int_part.contains('.') {
+                    int_part.replace('.', "")
+                } else {
+                    int_part.to_string()
+                };
+                let normalized = format!("{sign}{clean_int}.{frac_part}");
+                return normalized.parse::<f64>().ok().filter(|v| v.is_finite());
+            }
+        }
+        return None;
+    }
+
+    // 2. Türkçe binlik noktalı tam sayı formatı: `1.000`, `1.250.000` (0.123 veya 1.25 hariç!)
+    if unsigned.contains('.') {
+        let groups: Vec<&str> = unsigned.split('.').collect();
+        if groups.len() >= 2
+            && !groups[0].is_empty()
+            && groups[0].len() <= 3
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && !groups[0].starts_with('0')
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let mut digits = String::with_capacity(t.len());
+            digits.push_str(sign);
+            for g in &groups {
+                digits.push_str(g);
+            }
+            if let Ok(v) = digits.parse::<f64>() {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+
+    // 3. Standart sayı formatı (`42`, `12.5`, `0.125`, `1e3`)
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 // ======================= ÖZET TABLO (PIVOT TABLE) MOTORU =======================
@@ -510,7 +659,10 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
     }
     let src_name = wb.sheets[spec.source_sheet].name.clone();
     let src_cols = wb.sheets[spec.source_sheet].col_count();
-    if spec.row_col >= src_cols || spec.val_col >= src_cols {
+    if spec.row_col >= src_cols
+        || spec.val_col >= src_cols
+        || spec.col_col.is_some_and(|cc| cc >= src_cols)
+    {
         return Err("Seçilen sütun sayfa sınırları dışında".to_string());
     }
 
@@ -529,7 +681,10 @@ pub fn create_pivot_sheet(wb: &mut Workbook, spec: &PivotSpec) -> Result<usize, 
 
     let new_idx = wb.sheets.len();
     wb.sheets.push(Sheet::new(final_name));
-    rebuild_pivot_sheet(wb, new_idx, spec, None)?;
+    if let Err(e) = rebuild_pivot_sheet(wb, new_idx, spec, None) {
+        wb.sheets.pop();
+        return Err(e);
+    }
     wb.active_sheet = new_idx;
     wb.dirty = true;
     Ok(new_idx)
@@ -542,6 +697,9 @@ pub fn rebuild_pivot_sheet(
     spec: &PivotSpec,
     filter: Option<(usize, &str)>,
 ) -> Result<(), String> {
+    const MAX_PIVOT_COL_GROUPS: usize = 1_000;
+    const MAX_PIVOT_CELLS: usize = 2_000_000;
+
     if spec.source_sheet >= wb.sheets.len() {
         return Err("Kaynak sayfa bulunamadı".to_string());
     }
@@ -558,14 +716,13 @@ pub fn rebuild_pivot_sheet(
         return Err("Kaynak ve hedef sayfa aynı olamaz".to_string());
     }
     let src = &wb.sheets[spec.source_sheet];
-    if spec.row_col >= src.col_count() || spec.val_col >= src.col_count() {
+    if spec.row_col >= src.col_count()
+        || spec.val_col >= src.col_count()
+        || spec.col_col.is_some_and(|cc| cc >= src.col_count())
+    {
         return Err("Seçilen sütun sayfa sınırları dışında".to_string());
     }
-    let start_row = if spec.has_header && src.row_count > 1 {
-        1
-    } else {
-        0
-    };
+    let start_row = if spec.has_header { 1 } else { 0 };
 
     let mut row_hdr = String::new();
     let mut val_hdr = String::new();
@@ -645,10 +802,45 @@ pub fn rebuild_pivot_sheet(
         let num = src.columns[spec.val_col].get_numeric(pr);
         row_keys.insert(rk.clone());
         col_keys.insert(ck.clone());
+        if spec.col_col.is_some() && col_keys.len() > MAX_PIVOT_COL_GROUPS {
+            return Err(format!(
+                "Çapraz özet tablo sütun sayısı sınırı ({MAX_PIVOT_COL_GROUPS}) aşıldı"
+            ));
+        }
+        if row_keys.len() + 2 > crate::EXCEL_MAX_ROWS {
+            return Err(format!(
+                "Özet tablo satır sayısı Excel sınırını ({}) aşıyor",
+                crate::EXCEL_MAX_ROWS
+            ));
+        }
+        if row_keys.len().saturating_mul(col_keys.len()) > MAX_PIVOT_CELLS {
+            return Err(format!(
+                "Özet tablo hücre sayısı güvenli sınırı ({MAX_PIVOT_CELLS}) aşıyor"
+            ));
+        }
         cells.entry((rk.clone(), ck.clone())).or_default().push(num);
         row_totals.entry(rk).or_default().push(num);
         col_totals.entry(ck).or_default().push(num);
         grand_total.push(num);
+    }
+
+    let has_col_group = spec.col_col.is_some();
+    let col_list: Vec<String> = col_keys.into_iter().collect();
+    let row_list: Vec<String> = row_keys.into_iter().collect();
+    let total_out_cols = col_list.len() + 1 + usize::from(has_col_group);
+    let total_out_rows = row_list.len() + 2;
+    if has_col_group && col_list.len() > MAX_PIVOT_COL_GROUPS {
+        return Err(format!(
+            "Çapraz özet tablo sütun sayısı sınırı ({MAX_PIVOT_COL_GROUPS}) aşıldı"
+        ));
+    }
+    if total_out_cols > crate::EXCEL_MAX_COLS || total_out_rows > crate::EXCEL_MAX_ROWS {
+        return Err("Özet tablo boyutları Excel satır/sütun sınırlarını aşıyor".to_string());
+    }
+    if row_list.len().saturating_mul(col_list.len()) > MAX_PIVOT_CELLS {
+        return Err(format!(
+            "Özet tablo hücre sayısı güvenli sınırı ({MAX_PIVOT_CELLS}) aşıyor"
+        ));
     }
 
     let hdr_style = wb.style_table.intern(CellStyle {
@@ -688,12 +880,15 @@ pub fn rebuild_pivot_sheet(
     });
 
     let target_name = wb.sheets[target_sheet].name.clone();
+    let prev_data_rev = wb.sheets[target_sheet].data_revision;
+    let prev_layout_rev = wb.sheets[target_sheet].layout_revision;
+    let prev_filter_rev = wb.sheets[target_sheet].filter_revision;
     let existing_charts = std::mem::take(&mut wb.sheets[target_sheet].charts);
     let existing_slicers = std::mem::take(&mut wb.sheets[target_sheet].slicers);
     wb.sheets[target_sheet] = Sheet::new(target_name);
-    let has_col_group = spec.col_col.is_some();
-    let col_list: Vec<String> = col_keys.into_iter().collect();
-    let row_list: Vec<String> = row_keys.into_iter().collect();
+    wb.sheets[target_sheet].data_revision = prev_data_rev.wrapping_add(1).max(1);
+    wb.sheets[target_sheet].layout_revision = prev_layout_rev.wrapping_add(1).max(1);
+    wb.sheets[target_sheet].filter_revision = prev_filter_rev.wrapping_add(1).max(1);
 
     // Başlık satırı
     wb.sheets[target_sheet].set_cell_raw(0, 0, CellValue::Text(row_hdr), &mut wb.string_pool);
@@ -719,9 +914,7 @@ pub fn rebuild_pivot_sheet(
         wb.sheets[target_sheet].set_cell_raw(r, 0, CellValue::Text(rk.clone()), &mut wb.string_pool);
         for (ci, ck) in col_list.iter().enumerate() {
             let cell_agg = cells.get(&(rk.clone(), ck.clone()));
-            if spec.agg == PivotAgg::Average
-                && cell_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
-            {
+            if cell_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true) {
                 wb.sheets[target_sheet].set_cell_raw(
                     r,
                     ci + 1,
@@ -739,9 +932,7 @@ pub fn rebuild_pivot_sheet(
         if has_col_group {
             let tc = col_list.len() + 1;
             let row_agg = row_totals.get(rk);
-            if spec.agg == PivotAgg::Average
-                && row_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
-            {
+            if row_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true) {
                 wb.sheets[target_sheet].set_cell_raw(r, tc, CellValue::Text("—".into()), &mut wb.string_pool);
                 wb.sheets[target_sheet].set_style_id(r, tc, total_style);
             } else {
@@ -759,9 +950,7 @@ pub fn rebuild_pivot_sheet(
     wb.sheets[target_sheet].set_style_id(gt_row, 0, total_style);
     for (ci, ck) in col_list.iter().enumerate() {
         let col_agg = col_totals.get(ck);
-        if spec.agg == PivotAgg::Average
-            && col_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true)
-        {
+        if col_agg.map(|a| a.is_empty_for(spec.agg)).unwrap_or(true) {
             wb.sheets[target_sheet].set_cell_raw(gt_row, ci + 1, CellValue::Text("—".into()), &mut wb.string_pool);
             wb.sheets[target_sheet].set_style_id(gt_row, ci + 1, total_style);
         } else {
@@ -773,7 +962,7 @@ pub fn rebuild_pivot_sheet(
     }
     if has_col_group {
         let tc = col_list.len() + 1;
-        if spec.agg == PivotAgg::Average && grand_total.is_empty_for(spec.agg) {
+        if grand_total.is_empty_for(spec.agg) {
             wb.sheets[target_sheet].set_cell_raw(gt_row, tc, CellValue::Text("—".into()), &mut wb.string_pool);
         } else {
             let gt_val = grand_total.finish(spec.agg);
@@ -794,7 +983,6 @@ pub fn rebuild_pivot_sheet(
         wb.sheets[target_sheet].auto_fit_col(c, &wb.string_pool, &wb.style_table);
     }
     // Özet sayfaya bağlı Pivot Grafikleri ve Dilimleyicileri koru ve aralıklarını güncelle!
-    let data_end_row = wb.sheets[target_sheet].row_count.saturating_sub(2).max(1);
     let default_val_col = if cc > 1 { 1 } else { 0 };
     let mut restored_charts = existing_charts;
     for ch in &mut restored_charts {
@@ -803,12 +991,21 @@ pub fn rebuild_pivot_sheet(
             if ch.value_col == 0 || ch.value_col >= cc {
                 ch.value_col = default_val_col;
             }
-            ch.r0 = 1;
-            ch.r1 = data_end_row;
+            if row_list.is_empty() {
+                // Boş özet tabloda "Genel Toplam" satırını grafik olarak çizme!
+                ch.r0 = 1;
+                ch.r1 = 0;
+            } else {
+                ch.r0 = 1;
+                ch.r1 = row_list.len();
+            }
         }
     }
     wb.sheets[target_sheet].charts = restored_charts;
     wb.sheets[target_sheet].slicers = existing_slicers;
+    if wb.sheets[target_sheet].data_revision <= prev_data_rev {
+        wb.sheets[target_sheet].data_revision = prev_data_rev.wrapping_add(1).max(1);
+    }
     wb.dirty = true;
     Ok(())
 }

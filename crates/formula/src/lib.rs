@@ -13,13 +13,15 @@ pub use audit::{
     build_formula_eval_trace, build_formula_eval_trace_with_precision, error_code_description_tr,
     evaluate_cf_formula_canonical, evaluate_cf_formula_for_cell, goal_seek, normalize_cf_formula,
     trace_dependents, trace_precedents, trace_precedents_detailed, FormulaEvalTrace,
-    FormulaRefItem, OmittedSumWarning, PrecedentDetail, RootCauseErrorGroup, AUDITED_ERROR_TYPES,
+    FormulaRefItem, OmittedSumWarning, PrecedentDetail, PreparedCfFormula, RootCauseErrorGroup,
+    AUDITED_ERROR_TYPES,
 };
 pub use engine::{FormulaEngine, RecalcReport};
 pub use eval::{eval_expr, EvalCtx, Val};
 pub use locale::{
     autocomplete_functions, display_func_name, format_formula_for_display, normalize_tr_search,
-    normalize_to_canonical_en, resolve_canonical_func_name, FuncMeta, FUNCTION_CATALOG,
+    normalize_to_canonical_en, resolve_canonical_func_name, strip_xl_func_prefixes, FuncMeta,
+    FUNCTION_CATALOG,
 };
 pub use parser::{
     collect_dependencies, collect_dependencies_with_wb, parse_formula, CellRef, Expr, FormulaDeps,
