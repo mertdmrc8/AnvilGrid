@@ -1020,6 +1020,8 @@ pub struct AppState {
     pub active_tab: RibbonTab,
     pub selection: Selection,
     pub is_dragging_selection: bool,
+    /// Windows uyumlu (≤ 480ms) hücre çift-tık algılama kaydı: `(visual_row, col, egui_time_sec)`.
+    pub last_cell_click: Option<(usize, usize, f64)>,
     pub is_row_header_drag: bool,
     pub is_full_row_selection: bool,
     /// `Ctrl+Tık` ile satır başlığından seçilen ek görsel satır indeksleri.
@@ -1266,6 +1268,7 @@ impl AppState {
             active_tab: RibbonTab::Home,
             selection: Selection::default(),
             is_dragging_selection: false,
+            last_cell_click: None,
             is_row_header_drag: false,
             is_full_row_selection: false,
             selected_extra_rows: AHashSet::new(),
@@ -2653,6 +2656,7 @@ impl AppState {
         self.pending_row_resize = None;
         self.edit_started_by_typing = false;
         self.is_dragging_selection = false;
+        self.last_cell_click = None;
         self.is_row_header_drag = false;
         self.is_col_header_drag = false;
         self.is_full_row_selection = false;

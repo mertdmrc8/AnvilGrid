@@ -2910,9 +2910,17 @@ fn handle_grid_pointer(
             }
         } else {
             state.fill_handle_drag = None;
-            state.apply_fill_handle((sr0, sr1, sc0, sc1), tr, tc);
+            if tr != sr1 || tc != sc1 {
+                state.apply_fill_handle((sr0, sr1, sc0, sc1), tr, tc);
+                return;
+            }
+            if !response.double_clicked() {
+                return;
+            }
         }
-        return;
+        if state.fill_handle_drag.is_some() {
+            return;
+        }
     }
 
     // Seçim kenarından sürükle-bırak hücre taşıma kontrolü
@@ -3254,11 +3262,26 @@ fn handle_grid_pointer(
                 state.status_message =
                     "Biçim seçili aralığa uygulandı (Ctrl+Z ile geri alınabilir)".to_string();
             }
+            let was_cell_drag = state.is_dragging_selection;
+            let is_multi_range = state.selection.anchor != state.selection.focus;
             state.is_dragging_selection = false;
             state.is_row_header_drag = false;
             state.is_col_header_drag = false;
+            if is_multi_range {
+                state.last_cell_click = None;
+            }
+            // Gerçek aralık sürüklemesi veya başlık sürüklemesi bittiyse seçimi koruyarak dön.
+            // Tek/çift tıklama bırakışında (`double_clicked()` veya tek hücre `clicked()`)
+            // aşağıya düş ki hücre içi çift-tık düzenleme, Ctrl+Tık köprü ve filtre oku çalışsın!
+            let allow_fallthrough = was_cell_drag
+                && (response.double_clicked() || (response.clicked() && !is_multi_range));
+            if !allow_fallthrough {
+                return;
+            }
         }
-        return;
+        if state.is_row_header_drag || state.is_col_header_drag || state.is_dragging_selection {
+            return;
+        }
     }
 
     // 0. Formül yazarken fareyle hücre/aralık seçme (MS Excel Point Mode: tıkla = A3, sürükle = A3:A7!)
@@ -3911,21 +3934,35 @@ fn handle_grid_pointer(
                     };
                     state.selection.set_single(snap_r, snap_c);
                     state.sync_formula_bar_from_selection();
-                    if response.double_clicked() {
+                    let now_t = ui.input(|i| i.time);
+                    let timed_double_click = response.clicked()
+                        && !shift
+                        && !ctrl
+                        && state
+                            .last_cell_click
+                            .map(|(lr, lc, lt)| {
+                                lr == snap_r && lc == snap_c && (now_t - lt) > 0.01 && (now_t - lt) <= 0.48
+                            })
+                            .unwrap_or(false);
+                    if response.double_clicked() || timed_double_click {
+                        state.last_cell_click = None;
                         let s_idx = state.wb.active_sheet;
                         let snap_pr = state.wb.sheets[s_idx].filter.physical_row(snap_r);
-                        if let Some(pr) = snap_pr {
-                            if state.wb.is_cell_locked(s_idx, pr, snap_c) {
-                                state.status_message =
-                                    "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
-                                        .to_string();
-                            } else {
-                                state.editing = true;
-                                state.edit_started_by_typing = false;
-                            }
+                        let is_locked = snap_pr
+                            .map(|pr| state.wb.is_cell_locked(s_idx, pr, snap_c))
+                            .unwrap_or(false);
+                        if is_locked {
+                            state.status_message =
+                                "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                                    .to_string();
                         } else {
                             state.editing = true;
                             state.edit_started_by_typing = false;
+                            state.formula_cursor_to_end = true;
+                            ui.ctx().memory_mut(|m| {
+                                m.request_focus(egui::Id::new("inline_cell_editor_input"));
+                            });
+                            ui.ctx().request_repaint();
                         }
                     } else if primary_pressed_in_grid || response.drag_started() {
                         state.is_dragging_selection = true;
@@ -3938,9 +3975,12 @@ fn handle_grid_pointer(
                                 if fvr != snap_r || fc != snap_c {
                                     state.selection.focus = CellCoord { row: fvr, col: fc };
                                     state.stats_dirty = true;
+                                    state.last_cell_click = None;
                                 }
                             }
                         }
+                    } else if response.clicked() && !shift && !ctrl {
+                        state.last_cell_click = Some((snap_r, snap_c, now_t));
                     }
                 }
                 // Biçim Boyacısı aktifse seçili hücreye kopyalanmış stili hemen uygula!

@@ -4272,7 +4272,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4773,7 +4773,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5142,7 +5142,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5523,7 +5523,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5623,7 +5623,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6087,7 +6087,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6152,7 +6152,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7037,5 +7037,183 @@ mod ui_smoke_tests {
         assert_eq!(rep.evaluated_cells, 199);
         assert_eq!(prog.load(Ordering::Relaxed), 1000);
         assert_eq!(cell_num(&wb_c.sheets[0].get_cell(1, 1, &wb_c.string_pool)), Some(398.0));
+    }
+
+    #[test]
+    fn test_v941_double_click_cell_enters_inline_edit_and_preserves_drag_select() {
+        use crate::state::CellCoord;
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        state.wb.sheets[0].ensure_dimensions(20, 8);
+        state.wb.set_cell_with_undo(0, 1, 1, CellValue::Text("Merhaba".into()));
+        state.wb.set_cell_with_undo(0, 2, 1, CellValue::Text("Kilitli".into()));
+
+        let run_at = |ctx: &egui::Context, state: &mut AppState, t: f64, events: Vec<Event>| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 780.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            input.focused = true;
+            let _ = run_frame_with_input(ctx, state, input);
+        };
+
+        // İlk düzeni ısıt
+        run_at(&ctx, &mut state, 0.5, vec![]);
+        let grid_top = state.last_cells_rect.expect("cells rect").min;
+        // B2 hücresi merkezi (col 1 ≈ +145px, row 1 ≈ +34px)
+        let b2_pos = Pos2::new(grid_top.x + 145.0, grid_top.y + 34.0);
+        let a1_pos = Pos2::new(grid_top.x + 30.0, grid_top.y + 10.0);
+        let c3_pos = Pos2::new(grid_top.x + 240.0, grid_top.y + 56.0);
+
+        // 1. Tek tık B2'yi seçer ama düzenleme moduna girmez
+        run_at(&ctx, &mut state, 1.00, vec![Event::PointerMoved(b2_pos)]);
+        run_at(
+            &ctx,
+            &mut state,
+            1.02,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_at(
+            &ctx,
+            &mut state,
+            1.06,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.selection.anchor, CellCoord { row: 1, col: 1 });
+        assert!(!state.editing, "Tek tık düzenleme modunu açmamalı!");
+
+        // 2. İkinci tık (çift tık, 1.16→1.20s) hücre içi düzenleme moduna GİRMELİ!
+        run_at(
+            &ctx,
+            &mut state,
+            1.16,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_at(
+            &ctx,
+            &mut state,
+            1.20,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            state.editing,
+            "Hücreye çift tıklayınca hücre içi düzenleme modu (state.editing) açılmalı!"
+        );
+        assert!(
+            !state.edit_started_by_typing,
+            "Çift tıkla girilen düzenlemede ok tuşları metin içinde gezmeli!"
+        );
+        assert_eq!(state.edit_buffer, "Merhaba");
+
+        // Çık ve Windows hızında (380ms) çift tıkı da doğrula
+        state.cancel_edit();
+        run_at(&ctx, &mut state, 2.00, vec![Event::PointerMoved(b2_pos)]);
+        run_at(
+            &ctx,
+            &mut state,
+            2.02,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_at(
+            &ctx,
+            &mut state,
+            2.06,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.editing);
+        run_at(
+            &ctx,
+            &mut state,
+            2.40,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_at(
+            &ctx,
+            &mut state,
+            2.44,
+            vec![Event::PointerButton {
+                pos: b2_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            state.editing,
+            "Windows varsayılan çift tık hızında (380ms) da hücre içi düzenlemeye girmeli!"
+        );
+
+        // 3. Sürükle-seçim (A1 → C3) bırakılınca çoklu seçimi bozmamalı ve editing açmamalı!
+        state.cancel_edit();
+        run_at(&ctx, &mut state, 3.00, vec![Event::PointerMoved(a1_pos)]);
+        run_at(
+            &ctx,
+            &mut state,
+            3.02,
+            vec![Event::PointerButton {
+                pos: a1_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_at(&ctx, &mut state, 3.06, vec![Event::PointerMoved(c3_pos)]);
+        run_at(
+            &ctx,
+            &mut state,
+            3.10,
+            vec![Event::PointerButton {
+                pos: c3_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.editing, "Sürükle-seçim düzenleme modunu açmamalı!");
+        assert_eq!(
+            state.selection.normalized(),
+            (0, 2, 0, 2),
+            "Sürükle-seçim bırakışında A1:C3 çoklu seçimi korunmalı!"
+        );
     }
 }
