@@ -4515,7 +4515,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -5016,7 +5016,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5385,7 +5385,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5766,7 +5766,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5866,7 +5866,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6330,7 +6330,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6395,7 +6395,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7206,10 +7206,13 @@ mod ui_smoke_tests {
         assert!(state.formula_overwrite_guard);
         state.toggle_qat_pin("formula_guard");
         state.formula_overwrite_guard = false;
-        state.toggle_crosshair_highlight();
+        // Varsayılan olarak çapraz odak vurgusu kapalı (`false`) olmalı; aç/kapa eksiksiz çalışmalı
         assert!(!state.highlight_active_crosshair);
+        assert!(!persistence::parse_settings_json("{}").highlight_active_crosshair);
         state.toggle_crosshair_highlight();
         assert!(state.highlight_active_crosshair);
+        state.toggle_crosshair_highlight();
+        assert!(!state.highlight_active_crosshair);
 
         // UI kare testi (tüm yeni sekmeler + BorderMenu x=305, y=88!)
         state.active_tab = RibbonTab::Home;
@@ -7843,7 +7846,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8106,7 +8109,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8479,7 +8482,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.2");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.3");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {

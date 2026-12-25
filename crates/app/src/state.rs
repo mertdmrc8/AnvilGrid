@@ -1452,7 +1452,7 @@ impl AppState {
             pending_formula_overwrite: None,
             text_numbers_dialog: TextNumbersDialogState::default(),
             cached_text_num_count: 0,
-            highlight_active_crosshair: true,
+            highlight_active_crosshair: false,
             bg_progress: None,
             charts_window_open: false,
             active_chart_idx: 0,
@@ -9077,7 +9077,9 @@ impl AppState {
     pub fn toggle_crosshair_highlight(&mut self) {
         self.highlight_active_crosshair = !self.highlight_active_crosshair;
         self.settings.highlight_active_crosshair = self.highlight_active_crosshair;
-        crate::persistence::save_settings(&self.settings);
+        if !cfg!(test) {
+            crate::persistence::save_settings(&self.settings);
+        }
         self.status_message = if self.highlight_active_crosshair {
             "Aktif satır ve sütun çapraz odak vurgusu açıldı".to_string()
         } else {

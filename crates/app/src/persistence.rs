@@ -146,7 +146,7 @@ impl Default for AppSettings {
             show_headers: true,
             show_formula_bar: true,
             show_status_bar: true,
-            highlight_active_crosshair: true,
+            highlight_active_crosshair: false,
             formula_overwrite_guard: false,
             pinned_qat_actions: Vec::new(),
             saved_cell_styles: Vec::new(),
