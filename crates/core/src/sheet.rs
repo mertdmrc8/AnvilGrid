@@ -3157,6 +3157,7 @@ impl Workbook {
     }
 
     /// Seçili sütun için hızlı özet analiz (benzersiz, boş, toplam, ortalama, min, max, ilk 15 değer).
+    /// Aktif Otomatik Filtre ve gizli satırları saygıyla dikkate alır; çok büyük sayılarda `NaN`/`Inf` taşması üretmez.
     pub fn column_summary(&self, sheet_idx: usize, col: usize, has_header: bool) -> ColumnSummary {
         let sheet = &self.sheets[sheet_idx];
         let mut out = ColumnSummary {
@@ -3174,12 +3175,17 @@ impl Workbook {
         let mut freq: AHashMap<String, usize> = AHashMap::new();
         let mut numeric_samples: Vec<f64> = Vec::new();
         let mut buf = String::with_capacity(64);
+        let filter_active = sheet.filter.has_active_rules();
+        let header_row = sheet.filter.header_row;
 
-        for r in start..sheet.row_count {
+        let mut process_row = |r: usize| {
+            if r >= sheet.row_count || sheet.is_row_hidden(r) {
+                return;
+            }
             out.total_rows += 1;
             if col_data.is_cell_empty(r) {
                 out.blanks += 1;
-                continue;
+                return;
             }
             out.non_empty += 1;
             if let Some(num) = col_data.get_numeric(r) {
@@ -3203,34 +3209,88 @@ impl Workbook {
             } else if freq.len() < 100_000 {
                 freq.insert(buf.clone(), 1);
             }
+        };
+
+        if filter_active {
+            for &pr_u32 in &sheet.filter.visible_rows {
+                let r = pr_u32 as usize;
+                if has_header && r == header_row {
+                    continue;
+                }
+                process_row(r);
+            }
+        } else {
+            for r in start..sheet.row_count {
+                process_row(r);
+            }
         }
 
         out.unique_count = freq.len();
         if out.numeric_count > 0 {
-            out.avg = out.sum / out.numeric_count as f64;
             if !numeric_samples.is_empty() {
                 numeric_samples.sort_by(|a, b| a.total_cmp(b));
                 let n = numeric_samples.len();
                 out.median = if n % 2 == 1 {
                     numeric_samples[n / 2]
                 } else {
-                    (numeric_samples[n / 2 - 1] + numeric_samples[n / 2]) * 0.5
+                    // Taşmasız orta nokta: `(a + b) * 0.5` yerine `a * 0.5 + b * 0.5`
+                    numeric_samples[n / 2 - 1] * 0.5 + numeric_samples[n / 2] * 0.5
                 };
-                if n > 1 {
+                // Çok büyük f64 değerlerinde (`1e308`) taşmasız ortalama & standart sapma
+                let max_abs = out.min.abs().max(out.max.abs());
+                if max_abs > 1e150 {
+                    let inv = 1.0 / max_abs;
+                    let mean_s = numeric_samples.iter().map(|&x| x * inv).sum::<f64>() / n as f64;
+                    out.avg = mean_s * max_abs;
+                    if n > 1 {
+                        let var_s = numeric_samples
+                            .iter()
+                            .map(|&x| {
+                                let d = x * inv - mean_s;
+                                d * d
+                            })
+                            .sum::<f64>()
+                            / (n - 1) as f64;
+                        let sd = if var_s.is_finite() && var_s >= 0.0 {
+                            var_s.sqrt() * max_abs
+                        } else {
+                            0.0
+                        };
+                        out.std_dev = if sd.is_finite() { sd } else { 0.0 };
+                    }
+                } else {
                     let mean = numeric_samples.iter().sum::<f64>() / n as f64;
-                    let var = numeric_samples
-                        .iter()
-                        .map(|x| {
-                            let d = x - mean;
-                            d * d
-                        })
-                        .sum::<f64>()
-                        / (n - 1) as f64;
-                    out.std_dev = if var.is_finite() && var >= 0.0 {
-                        var.sqrt()
+                    out.avg = if out.sum.is_finite() {
+                        out.sum / out.numeric_count as f64
+                    } else if mean.is_finite() {
+                        mean
                     } else {
                         0.0
                     };
+                    if n > 1 {
+                        let var = numeric_samples
+                            .iter()
+                            .map(|x| {
+                                let d = x - mean;
+                                d * d
+                            })
+                            .sum::<f64>()
+                            / (n - 1) as f64;
+                        out.std_dev = if var.is_finite() && var >= 0.0 {
+                            var.sqrt()
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                if !out.avg.is_finite() {
+                    out.avg = 0.0;
+                }
+                if !out.median.is_finite() {
+                    out.median = 0.0;
+                }
+                if !out.std_dev.is_finite() {
+                    out.std_dev = 0.0;
                 }
                 // 10 dilimli dağılım histogramı (sparkline mini grafiği için)
                 let bins = 10usize;
@@ -3242,10 +3302,29 @@ impl Workbook {
                         let idx = ((frac * bins as f64).floor() as usize).min(bins - 1);
                         hist[idx] += 1;
                     }
+                } else if !span.is_finite() && max_abs > 0.0 {
+                    let inv = 1.0 / max_abs;
+                    let min_s = out.min * inv;
+                    let span_s = out.max * inv - min_s;
+                    if span_s > 1e-12 && span_s.is_finite() {
+                        for &v in &numeric_samples {
+                            let frac = ((v * inv - min_s) / span_s).clamp(0.0, 1.0);
+                            let idx = ((frac * bins as f64).floor() as usize).min(bins - 1);
+                            hist[idx] += 1;
+                        }
+                    } else {
+                        hist[bins / 2] = numeric_samples.len();
+                    }
                 } else {
                     hist[bins / 2] = numeric_samples.len();
                 }
                 out.histogram_bins = hist;
+            } else {
+                out.avg = if out.sum.is_finite() {
+                    out.sum / out.numeric_count as f64
+                } else {
+                    0.0
+                };
             }
         } else {
             out.min = 0.0;

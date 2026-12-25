@@ -2065,8 +2065,9 @@ fn draw_cell_styles_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
         let enter_save = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if save_btn.clicked() || enter_save {
             let nm = state.saved_style_name_input.clone();
-            if state.save_active_cell_as_style_preset(&nm).is_ok() {
-                state.saved_style_name_input.clear();
+            match state.save_active_cell_as_style_preset(&nm) {
+                Ok(_) => state.saved_style_name_input.clear(),
+                Err(e) => state.status_message = e,
             }
         }
     });

@@ -1908,9 +1908,11 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                         sh.formulas.get(&(grp.root_row as u32, grp.root_col as u32))
                                     })
                                     .cloned();
-                                let can_wrap_root = root_formula_opt
-                                    .as_ref()
-                                    .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
+                                let can_wrap_root = grp.error_code != "#CYCLE!"
+                                    && grp.error_code != "#SPILL!"
+                                    && root_formula_opt
+                                        .as_ref()
+                                        .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
 
                                 egui::Frame::new()
                                     .fill(pal.grid_bg)
@@ -2007,12 +2009,14 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
                                         if expanded && !grp.affected_cells.is_empty() {
                                             ui.add_space(3.0);
                                             for (s_i, s_name, r, c, ec) in &grp.affected_cells {
-                                                let dep_can_wrap = state
-                                                    .wb
-                                                    .sheets
-                                                    .get(*s_i)
-                                                    .and_then(|sh| sh.formulas.get(&(*r as u32, *c as u32)))
-                                                    .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
+                                                let dep_can_wrap = ec != "#CYCLE!"
+                                                    && ec != "#SPILL!"
+                                                    && state
+                                                        .wb
+                                                        .sheets
+                                                        .get(*s_i)
+                                                        .and_then(|sh| sh.formulas.get(&(*r as u32, *c as u32)))
+                                                        .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f));
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(18.0);
                                                     let dep_lbl = format!(
@@ -2153,7 +2157,17 @@ fn draw_error_audit_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if root_count > 0
+                let has_wrappable_root = state.error_audit_dialog.root_groups.iter().any(|g| {
+                    g.error_code != "#CYCLE!"
+                        && g.error_code != "#SPILL!"
+                        && state
+                            .wb
+                            .sheets
+                            .get(g.root_sheet_idx)
+                            .and_then(|sh| sh.formulas.get(&(g.root_row as u32, g.root_col as u32)))
+                            .is_some_and(|f| !crate::state::is_already_iferror_wrapped(f))
+                });
+                if has_wrappable_root
                     && fluent_primary_btn(ui, &pal, "Tüm Kök Hataları EĞERHATA(..., 0) ile Sar")
                         .clicked()
                 {
@@ -3815,26 +3829,33 @@ fn draw_col_summary_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let fmt_stat = |v: f64| -> String {
+                            if v.is_finite() {
+                                format!("{:.2}", v)
+                            } else {
+                                "Taşma".to_string()
+                            }
+                        };
                         egui::Grid::new("col_sum_num_grid")
                             .num_columns(4)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Toplam:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.sum)).font(bold_font(11.5)).color(accent_fg));
+                                ui.label(RichText::new(fmt_stat(sum.sum)).font(bold_font(11.5)).color(accent_fg));
                                 ui.label(RichText::new("Ortalama:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.avg)).font(bold_font(11.5)));
+                                ui.label(RichText::new(fmt_stat(sum.avg)).font(bold_font(11.5)));
                                 ui.end_row();
 
                                 ui.label(RichText::new("Medyan:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.median)).font(bold_font(11.5)));
+                                ui.label(RichText::new(fmt_stat(sum.median)).font(bold_font(11.5)));
                                 ui.label(RichText::new("Std. Sapma:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.std_dev)).font(bold_font(11.5)));
+                                ui.label(RichText::new(fmt_stat(sum.std_dev)).font(bold_font(11.5)));
                                 ui.end_row();
 
                                 ui.label(RichText::new("En Küçük:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.min)).font(regular_font(11.0)));
+                                ui.label(RichText::new(fmt_stat(sum.min)).font(regular_font(11.0)));
                                 ui.label(RichText::new("En Büyük:").color(pal.text_muted));
-                                ui.label(RichText::new(format!("{:.2}", sum.max)).font(regular_font(11.0)));
+                                ui.label(RichText::new(fmt_stat(sum.max)).font(regular_font(11.0)));
                                 ui.end_row();
                             });
 
@@ -8412,7 +8433,7 @@ fn draw_vat_tevkifat_dialog(ctx: &egui::Context, state: &mut AppState) {
                         }
                         ui.add(
                             egui::DragValue::new(&mut state.vat_tevkifat_dialog.vat_rate_pct)
-                                .range(1..=100)
+                                .range(0..=100)
                                 .prefix("%"),
                         );
                     });

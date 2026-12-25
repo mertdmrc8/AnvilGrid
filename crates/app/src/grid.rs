@@ -2459,8 +2459,11 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
     }
 
     // 4. Hücre İçi Canlı Düzenleme (Sıfır komşu taşması + Alt+Enter çok satırlı + 3-mod ayrımı + renkli sözdizimi!)
-    state.last_inline_edit_rect = None;
-    if state.editing {
+    // Yalnızca klavye odağına sahip aktif bölme (Yan Yana / Bölünmüş Görünümde çift editör çakışmasını önler!)
+    if handle_keyboard {
+        state.last_inline_edit_rect = None;
+    }
+    if handle_keyboard && state.editing {
         let anchor = state.selection.anchor;
         if let (Some(&(_, sx, cw)), Some(&(_, sy, rh))) = (
             visible_cols.iter().find(|(c, _, _)| *c == anchor.col),

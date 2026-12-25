@@ -379,26 +379,27 @@ fn draw_central_grid_or_split(ui: &mut egui::Ui, state: &mut AppState) {
     std::mem::swap(&mut state.scroll_y, &mut state.split_scroll_y);
 }
 
-/// v9.5.0: Senkronize İki Sayfa Yan Yana Görünüm (sol: etkin sayfa, sağ: seçili ikinci sayfa).
+/// v9.5.1: Senkronize İki Sayfa Yan Yana Görünüm (sol: etkin sayfa, sağ: seçili ikinci sayfa).
 fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
+    state.ensure_side_by_side_valid();
+    if !state.side_by_side_enabled {
+        grid::draw_spreadsheet_grid(ui, state);
+        return;
+    }
     let pal = state.palette();
     let full = ui.available_rect_before_wrap();
     let bar_h = 26.0_f32;
     let div_w = 6.0_f32;
     let ratio = state.side_by_side_ratio.clamp(0.25, 0.75);
 
-    if state.side_by_side_sheet_idx >= state.wb.sheets.len() {
-        state.side_by_side_sheet_idx = (0..state.wb.sheets.len())
-            .find(|&i| i != state.wb.active_sheet && !state.wb.sheets[i].hidden)
-            .unwrap_or(0);
-    }
-
     let header_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), bar_h));
     let body_rect = egui::Rect::from_min_max(
         egui::pos2(full.min.x, header_rect.max.y),
         full.max,
     );
-    let left_w = ((body_rect.width() - div_w) * ratio).max(160.0);
+    let avail_w = (body_rect.width() - div_w).max(160.0);
+    let min_pane = 160.0_f32.min((avail_w * 0.4).max(80.0));
+    let left_w = (avail_w * ratio).clamp(min_pane, (avail_w - min_pane).max(min_pane));
     let left_rect = egui::Rect::from_min_size(body_rect.min, egui::vec2(left_w, body_rect.height()));
     let div_rect = egui::Rect::from_min_size(
         egui::pos2(left_rect.max.x, body_rect.min.y),
@@ -423,8 +424,24 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         pal.solid_accent_bg()
     };
-    let left_name = state.wb.sheets[state.wb.active_sheet].name.clone();
-    let right_name = state.wb.sheets[state.side_by_side_sheet_idx].name.clone();
+    let narrow = header_rect.width() < 980.0;
+    let trunc_name = |raw: &str, max_chars: usize| -> String {
+        if raw.chars().count() > max_chars {
+            let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+            s.push('…');
+            s
+        } else {
+            raw.to_string()
+        }
+    };
+    let left_name = trunc_name(
+        &state.wb.sheets[state.wb.active_sheet].name,
+        if narrow { 16 } else { 24 },
+    );
+    let right_name = trunc_name(
+        &state.wb.sheets[state.side_by_side_sheet_idx].name,
+        if narrow { 16 } else { 24 },
+    );
     let sheet_options: Vec<(usize, String)> = state
         .wb
         .sheets
@@ -439,21 +456,21 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 2.0))), |ui| {
         ui.horizontal_centered(|ui| {
             ui.label(
-                egui::RichText::new(format!("Sol Bölme: {}", left_name))
+                egui::RichText::new(format!("Sol: {}", left_name))
                     .font(theme::bold_font(11.0))
                     .color(accent_fg),
             );
-            ui.add_space(12.0);
+            ui.add_space(if narrow { 6.0 } else { 12.0 });
             ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(if narrow { 4.0 } else { 8.0 });
             ui.label(
-                egui::RichText::new("Sağ Bölme:")
+                egui::RichText::new("Sağ:")
                     .font(theme::regular_font(11.0))
                     .color(pal.text_muted),
             );
             egui::ComboBox::from_id_salt("sbs_right_sheet_combo")
                 .selected_text(&right_name)
-                .width(150.0)
+                .width(if narrow { 118.0 } else { 150.0 })
                 .show_ui(ui, |ui| {
                     for (idx, nm) in &sheet_options {
                         let sel = *idx == state.side_by_side_sheet_idx;
@@ -462,10 +479,12 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
                         }
                     }
                 });
-            ui.add_space(10.0);
-            ui.checkbox(&mut state.side_by_side_sync_scroll, "Eşzamanlı Dikey Kaydır");
+            ui.add_space(if narrow { 6.0 } else { 10.0 });
+            let sync_lbl = if narrow { "Eşzamanlı" } else { "Eşzamanlı Dikey Kaydır" };
+            ui.checkbox(&mut state.side_by_side_sync_scroll, sync_lbl);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let cb = ui.small_button("Yan Yana Kapat");
+                let close_lbl = if narrow { "Kapat" } else { "Yan Yana Kapat" };
+                let cb = ui.small_button(close_lbl);
                 if cb.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -480,8 +499,10 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
         state.set_side_by_side_sheet(idx);
     }
     if close_sbs {
+        state.commit_edit();
         state.side_by_side_enabled = false;
         state.side_by_side_active_pane = false;
+        state.side_by_side_editing_right = false;
         return;
     }
 
@@ -494,15 +515,7 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
         }
     }) {
         if left_rect.contains(p) && state.side_by_side_active_pane {
-            if state.editing {
-                let saved_sh = state.wb.active_sheet;
-                let r_sh = state.side_by_side_sheet_idx.min(state.wb.sheets.len() - 1);
-                state.wb.active_sheet = r_sh;
-                std::mem::swap(&mut state.selection, &mut state.side_by_side_selection);
-                state.commit_edit();
-                std::mem::swap(&mut state.selection, &mut state.side_by_side_selection);
-                state.wb.active_sheet = saved_sh;
-            }
+            state.commit_edit();
             state.side_by_side_active_pane = false;
             state.sync_formula_bar_from_selection();
         } else if right_rect.contains(p) && !state.side_by_side_active_pane {
@@ -510,6 +523,18 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
             state.side_by_side_active_pane = true;
         }
     }
+
+    let (pointer_in_right, pointer_wheel_or_drag) = ui.ctx().input(|i| {
+        let in_r = i
+            .pointer
+            .hover_pos()
+            .or_else(|| i.pointer.interact_pos())
+            .is_some_and(|p| right_rect.contains(p));
+        let active_input = i.raw_scroll_delta.y.abs() > 0.01
+            || i.smooth_scroll_delta.y.abs() > 0.01
+            || i.pointer.primary_down();
+        (in_r, active_input)
+    });
 
     // 1. Sol Bölme (Etkin sayfa)
     let left_scroll_before = state.scroll_y;
@@ -519,6 +544,9 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
             grid::draw_spreadsheet_grid_pane(ui, state, left_kbd);
         });
     });
+    if left_kbd && state.editing {
+        state.side_by_side_editing_right = false;
+    }
     let left_cells_rect = state.last_cells_rect;
     let left_scroll_delta = state.scroll_y - left_scroll_before;
     if state.side_by_side_sync_scroll && left_scroll_delta.abs() > 0.01 {
@@ -557,6 +585,7 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
     std::mem::swap(&mut state.selection, &mut state.side_by_side_selection);
     let right_scroll_before = state.scroll_y;
     let right_kbd = state.side_by_side_active_pane;
+    state.side_by_side_in_right_draw = true;
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
         ui.push_id("sbs_right_pane", |ui| {
@@ -564,6 +593,10 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
         });
     });
 
+    state.side_by_side_in_right_draw = false;
+    if right_kbd {
+        state.side_by_side_editing_right = state.editing;
+    }
     let right_scroll_delta = state.scroll_y - right_scroll_before;
     let right_scroll_after = state.scroll_y;
     std::mem::swap(&mut state.selection, &mut state.side_by_side_selection);
@@ -572,7 +605,15 @@ fn draw_side_by_side_sheets(ui: &mut egui::Ui, state: &mut AppState) {
     state.wb.active_sheet = saved_sheet;
     state.last_cells_rect = left_cells_rect;
 
-    if state.side_by_side_sync_scroll && right_scroll_delta.abs() > 0.01 {
+    // Farklı satır sayılı veya filtreli sağ bölmenin otomatik kaydırma kırpması (`clamp`) sol bölmeyi
+    // asla 0. satıra geri fırlatmamalı: yalnızca kullanıcı sağ bölmeyi fiilen kaydırdığında sol bölmeyi senkronize et!
+    let right_user_drove_scroll = (pointer_in_right && pointer_wheel_or_drag)
+        || (right_kbd && ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))));
+    if state.side_by_side_sync_scroll
+        && left_scroll_delta.abs() <= 0.01
+        && right_scroll_delta.abs() > 0.01
+        && right_user_drove_scroll
+    {
         state.scroll_y = right_scroll_after;
     }
 }
@@ -4474,7 +4515,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4975,7 +5016,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5344,7 +5385,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5725,7 +5766,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5825,7 +5866,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6289,7 +6330,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6354,7 +6395,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7802,7 +7843,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.0");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8056,6 +8097,379 @@ mod ui_smoke_tests {
         assert!(
             matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
             "CRITICAL: v9.5.0 sonrası BorderMenu x=305, y=88 konumunda kalmalı!"
+        );
+    }
+
+    #[test]
+    fn test_v951_round9_stability_audit_all_5_features_and_invariants() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+
+        assert_eq!(updater::CURRENT_VERSION, "9.5.1");
+
+        let cell_num = |cv: &CellValue| -> Option<f64> {
+            match cv {
+                CellValue::Int(i) => Some(*i as f64),
+                CellValue::Float(f) => Some(*f),
+                _ => None,
+            }
+        };
+
+        // ── 1. KDV & Tevkifat uç durumları: 0%, 100%, negatif, karışık metin, birleşik hücre,
+        //       korumalı hücre, satır/sütun sınırı, aktif AutoFilter & Undo/Redo ──
+        state.wb.sheets[0].ensure_dimensions(8, 10);
+        state.wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Kalem".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(0, 1, CellValue::Text("Matrah".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("Satış".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(1000.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 0, CellValue::Text("İade".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(2, 1, CellValue::Float(-200.0), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(3, 0, CellValue::Text("Açıklama".into()), &mut state.wb.string_pool);
+        state.wb.sheets[0].set_cell_raw(3, 1, CellValue::Text("Ara Başlık".into()), &mut state.wb.string_pool);
+
+        // OOM/DoS satır aralığı ve sütun üst sınırı reddi
+        state.vat_tevkifat_dialog.source_col = 1;
+        state.vat_tevkifat_dialog.target_start_col = 2;
+        state.vat_tevkifat_dialog.start_row = 1;
+        state.vat_tevkifat_dialog.end_row = 500_000;
+        assert!(state.apply_vat_tevkifat().is_err(), "200.000+ satır aralığı reddedilmeli");
+        state.vat_tevkifat_dialog.end_row = 3;
+        state.vat_tevkifat_dialog.target_start_col = 16_383;
+        assert!(state.apply_vat_tevkifat().is_err(), "16.384 (XFD) aşan hedef sütun reddedilmeli");
+        state.vat_tevkifat_dialog.target_start_col = 2;
+
+        // Birleştirilmiş hücre çakışması reddi
+        state.wb.sheets[0].merged_ranges.push((1, 2, 1, 3));
+        assert!(state.apply_vat_tevkifat().is_err(), "Birleştirilmiş hücreye çakışan KDV reddedilmeli");
+        state.wb.sheets[0].merged_ranges.clear();
+
+        // Yalnızca saf metin satırından oluşan aralık başlık/toplam yazmadan reddedilmeli
+        state.vat_tevkifat_dialog.start_row = 3;
+        state.vat_tevkifat_dialog.end_row = 3;
+        assert!(
+            state.apply_vat_tevkifat().is_err(),
+            "0 sayısal/boş satırlı saf metin KDV aralığı reddedilmeli"
+        );
+        state.vat_tevkifat_dialog.start_row = 1;
+        state.vat_tevkifat_dialog.end_row = 3;
+
+        // %0 KDV istisnası + negatif iade + saf metin satırını atlayıp Genel Toplam'ı koruma!
+        state.vat_tevkifat_dialog.mode = state::VatCalcMode::ExcludeToInclude;
+        state.vat_tevkifat_dialog.vat_rate_pct = 0;
+        state.vat_tevkifat_dialog.tevkifat_num = 0;
+        state.vat_tevkifat_dialog.add_grand_total = true;
+        let done_0 = state.apply_vat_tevkifat().expect("%0 KDV uygulanabilmeli");
+        assert_eq!(done_0, 2, "Saf metin satırı atlanıp 2 sayısal satır hesaplanmalı");
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 2, &state.wb.string_pool)), Some(0.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(2, 3, &state.wb.string_pool)), Some(-200.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(4, 3, &state.wb.string_pool)), Some(800.0));
+        assert!(state.wb.sheets[0].formulas.get(&(3, 2)).is_none(), "Metin satırına #VALUE! üreten formül yazılmamalı");
+
+        // %100 KDV + Aktif AutoFilter + Undo/Redo tutarlılığı
+        let mut allow_sat = anvilgrid_core::AHashSet::new();
+        allow_sat.insert("Satış".to_string());
+        state.wb.set_column_filter(
+            0,
+            0,
+            Some(anvilgrid_core::ColumnFilterRule {
+                allowed_values: Some(allow_sat),
+                include_blanks: false,
+                condition: None,
+            }),
+        );
+        state.vat_tevkifat_dialog.vat_rate_pct = 100;
+        state.vat_tevkifat_dialog.add_grand_total = true;
+        assert_eq!(state.apply_vat_tevkifat().expect("%100 KDV uygulanabilmeli"), 2);
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 2, &state.wb.string_pool)), Some(1000.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 3, &state.wb.string_pool)), Some(2000.0));
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(4, 3, &state.wb.string_pool)), Some(1600.0));
+        assert!(state.perform_undo());
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 2, &state.wb.string_pool)), Some(0.0));
+        assert!(state.perform_redo());
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(1, 2, &state.wb.string_pool)), Some(1000.0));
+        state.wb.toggle_autofilter(0);
+
+        // ── 2. Formül Hata İzleyici & EĞERHATA uç durumları: #CYCLE!, #SPILL!, Türkçe `;`, çapraz sayfa ──
+        state.wb.add_sheet(Some("Kaynak".into()));
+        state.wb.sheets[1].ensure_dimensions(5, 5);
+        state.wb.sheets[1].set_cell_raw(0, 0, CellValue::Float(0.0), &mut state.wb.string_pool);
+        // Çapraz sayfa Türkçe ayırıcılı formül -> #DIV/0!
+        state.wb.sheets[0].formulas.insert((6, 0), "=EĞER(Kaynak!A1=0; 10/Kaynak!A1; 1)".to_string());
+        // Döngüsel başvuru -> #CYCLE!
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 1, "=C7+1");
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 2, "=B7+1");
+        // Taşma engeli -> #SPILL!
+        state.wb.sheets[0].set_cell_raw(7, 4, CellValue::Text("ENGEL".into()), &mut state.wb.string_pool);
+        anvilgrid_formula::FormulaEngine::set_formula_cell(&mut state.wb, 0, 6, 4, "=SEQUENCE(3,1)");
+        anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+
+        assert_eq!(state.wb.sheets[0].get_cell(6, 1, &state.wb.string_pool), CellValue::Error("#CYCLE!".into()));
+        assert_eq!(state.wb.sheets[0].get_cell(6, 4, &state.wb.string_pool), CellValue::Error("#SPILL!".into()));
+        assert!(
+            state.wrap_cell_formula_with_iferror(0, 6, 1, "0").is_err(),
+            "#CYCLE! formülü EĞERHATA ile sarılamamalı"
+        );
+        assert!(
+            state.wrap_cell_formula_with_iferror(0, 6, 4, "0").is_err(),
+            "#SPILL! formülü EĞERHATA ile sarılamamalı"
+        );
+        // Bileşik IFERROR + hata ifadesi yanlışlıkla "zaten sarılı" sayılmamalı
+        assert!(state::is_already_iferror_wrapped("=IFERROR(A1/0, 0)"));
+        assert!(state::is_already_iferror_wrapped("=EĞERHATA(A1/0; \"a)b\")"));
+        assert!(
+            !state::is_already_iferror_wrapped("=IFERROR(A1/0, 0) + 1/0"),
+            "Bileşik IFERROR(...) + 1/0 ifadesi tamamen sarılı sayılmamalı"
+        );
+
+        // Türkçe `;` + çapraz sayfa formülü kanonik biçime çevrilip güvenle sarılmalı!
+        state.open_error_audit();
+        let wrapped_cnt = state
+            .wrap_all_audit_root_errors_with_iferror("0")
+            .expect("Çapraz sayfa Türkçe formül sarılmalı");
+        assert_eq!(wrapped_cnt, 1, "Yalnızca sarılabilir #DIV/0! kökü sarılmalı (#CYCLE!/#SPILL! atlanmalı)");
+        assert_eq!(cell_num(&state.wb.sheets[0].get_cell(6, 0, &state.wb.string_pool)), Some(0.0));
+        assert!(state.perform_undo());
+        assert_eq!(state.wb.sheets[0].get_cell(6, 0, &state.wb.string_pool), CellValue::Error("#DIV/0!".into()));
+        state.error_audit_dialog.open = false;
+
+        // ── 3. Yan Yana Görünüm: gizleme, silme, 900px dar ekran, farklı satır sayısında snap-back yok, sağ bölme edit ──
+        state.wb.add_sheet(Some("Çok Uzun İsimli Üçüncü Sayfa 2026".into()));
+        state.wb.sheets[0].ensure_dimensions(200, 6);
+        state.wb.sheets[1].ensure_dimensions(5, 4);
+        state.wb.active_sheet = 0;
+        assert!(state.toggle_side_by_side_view());
+        assert_eq!(state.side_by_side_sheet_idx, 1);
+
+        // Farklı satır sayılı sağ bölmede (5 satır) sol bölme 1200px aşağıda iken 0'a geri fırlamamalı!
+        state.scroll_y = 1200.0;
+        state.side_by_side_scroll_y = 1200.0;
+        state.side_by_side_active_pane = false;
+        let mut narrow_in = RawInput::default();
+        narrow_in.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        let _ = ctx.run(narrow_in, |ctx| {
+            ribbon::draw_top_chrome(ctx, &mut state);
+            status_bar::draw_bottom_bars(ctx, &mut state);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut state);
+                });
+        });
+        assert!(
+            state.scroll_y >= 1100.0,
+            "Kısa sağ bölmenin kaydırma kırpması sol bölmeyi 0'a geri fırlatmamalı! scroll_y={}",
+            state.scroll_y
+        );
+
+        // Sağ bölmede başlayan düzenleme dışarıdan commit_edit() çağrılınca sağ sayfaya yazılmalı ve Undo ile geri alınmalı!
+        state.scroll_y = 0.0;
+        state.side_by_side_scroll_y = 0.0;
+        state.side_by_side_active_pane = true;
+        state.side_by_side_selection.set_single(1, 1);
+        state.editing = true;
+        state.side_by_side_editing_right = true;
+        state.edit_buffer = "SağBölmeDeğeri".to_string();
+        // Sağ bölme düzenlenirken sol bölme çift inline editör çizmemeli (yalnızca aktif sağ bölme çizer)
+        let mut sbs_edit_in = RawInput::default();
+        sbs_edit_in.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 640.0)));
+        let _ = ctx.run(sbs_edit_in, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_central_grid_or_split(ui, &mut state);
+                });
+        });
+        let edit_r = state
+            .last_inline_edit_rect
+            .expect("Sağ bölmede canlı düzenleme sırasında last_inline_edit_rect aktif bölme tarafından korunmalı");
+        assert!(
+            edit_r.min.x > 500.0,
+            "Sağ bölme inline editörü sol bölmede değil sağ bölmede çizilmeli! edit_r={:?}",
+            edit_r
+        );
+        assert!(state.commit_edit());
+        assert_eq!(
+            state.wb.sheets[1].get_cell(1, 1, &state.wb.string_pool),
+            CellValue::Text("SağBölmeDeğeri".into()),
+            "Sağ bölme düzenlemesi aktif sol sayfaya değil sağ bölme sayfasına yazılmalı!"
+        );
+        assert_ne!(
+            state.wb.sheets[0].get_cell(1, 1, &state.wb.string_pool),
+            CellValue::Text("SağBölmeDeğeri".into())
+        );
+        assert!(state.perform_undo(), "Sağ bölme düzenlemesi Ctrl+Z ile geri alınabilmeli");
+        assert_ne!(
+            state.wb.sheets[1].get_cell(1, 1, &state.wb.string_pool),
+            CellValue::Text("SağBölmeDeğeri".into())
+        );
+
+        // Sağ bölme aktifken formül çubuğu odağından yapılan düzenleme de sağ sayfaya yazılmalı!
+        state.side_by_side_active_pane = true;
+        state.side_by_side_selection.set_single(2, 1);
+        state.editing = false;
+        state.side_by_side_editing_right = false;
+        state.formula_bar_focused = true;
+        state.edit_buffer = "FormülÇubuğuSağ".to_string();
+        assert!(state.commit_edit());
+        assert_eq!(
+            state.wb.sheets[1].get_cell(2, 1, &state.wb.string_pool),
+            CellValue::Text("FormülÇubuğuSağ".into()),
+            "Sağ bölme aktifken formül çubuğu düzenlemesi sağ sayfaya yazılmalı!"
+        );
+
+        // Sağ bölme gizlenirse otomatik başka görünür sayfaya geçmeli; <2 görünür sayfa kalırsa kapanmalı!
+        assert!(state.wb.hide_sheet(1));
+        state.ensure_side_by_side_valid();
+        assert!(state.side_by_side_enabled);
+        assert_eq!(state.side_by_side_sheet_idx, 2);
+        assert!(state.wb.hide_sheet(2));
+        state.ensure_side_by_side_valid();
+        assert!(!state.side_by_side_enabled, "Tek görünür sayfa kalınca Yan Yana kapanmalı");
+
+        // ── 4. Sütun Özeti: 0 sayısal, tek değer, 1e308 taşma koruması, gizli/filtreli satır, Türkçe çakışma ──
+        state.wb.add_sheet(Some("OzetTest".into()));
+        let oz = state.wb.sheets.len() - 1;
+        state.wb.active_sheet = oz;
+        state.wb.sheets[oz].ensure_dimensions(6, 4);
+        // Sütun 0: 0 sayısal (saf metin)
+        state.wb.sheets[oz].set_cell_raw(0, 0, CellValue::Text("Ad".into()), &mut state.wb.string_pool);
+        state.wb.sheets[oz].set_cell_raw(1, 0, CellValue::Text("Ali".into()), &mut state.wb.string_pool);
+        let s_zero = state.wb.column_summary(oz, 0, true);
+        assert_eq!(s_zero.numeric_count, 0);
+        assert!(s_zero.avg.is_finite() && s_zero.std_dev.is_finite());
+
+        // Sütun 1: tek değer (std_dev 0, NaN yok) + gizli satır dışlanmalı!
+        state.wb.sheets[oz].set_cell_raw(0, 1, CellValue::Text("Tek".into()), &mut state.wb.string_pool);
+        state.wb.sheets[oz].set_cell_raw(1, 1, CellValue::Float(42.0), &mut state.wb.string_pool);
+        state.wb.sheets[oz].set_cell_raw(2, 1, CellValue::Float(999.0), &mut state.wb.string_pool);
+        state.wb.sheets[oz].hidden_rows.insert(2);
+        let s_one = state.wb.column_summary(oz, 1, true);
+        assert_eq!(s_one.numeric_count, 1, "Gizli satır sütun özetinden dışlanmalı");
+        assert_eq!(s_one.std_dev, 0.0);
+        assert_eq!(s_one.median, 42.0);
+
+        // Sütun 2: çok büyük sonlu sayılar (1e308, 1e308) -> avg/median/std_dev ASLA NaN/Inf olmamalı!
+        state.wb.sheets[oz].set_cell_raw(0, 2, CellValue::Text("Dev".into()), &mut state.wb.string_pool);
+        state.wb.sheets[oz].set_cell_raw(1, 2, CellValue::Float(1e308), &mut state.wb.string_pool);
+        state.wb.sheets[oz].set_cell_raw(2, 2, CellValue::Float(1e308), &mut state.wb.string_pool);
+        let s_huge = state.wb.column_summary(oz, 2, true);
+        assert!(s_huge.avg.is_finite(), "avg sonlu olmalı: {}", s_huge.avg);
+        assert!(s_huge.median.is_finite(), "median sonlu olmalı: {}", s_huge.median);
+        assert!(s_huge.std_dev.is_finite(), "std_dev sonlu olmalı: {}", s_huge.std_dev);
+
+        // Türkçe büyük/küçük harf çakışmasında ("sütun c özeti") yeni özet sayfası çakışmamalı
+        state.wb.add_sheet(Some("sütun c özeti".into()));
+        state.wb.active_sheet = oz;
+        state.col_summary_dialog.col = 2;
+        state.col_summary_dialog.summary = s_huge;
+        let sh_oz = state.create_column_summary_sheet().expect("Özet sayfası oluşmalı");
+        assert_eq!(state.wb.sheets[sh_oz].name, "Sütun C Özeti 2");
+
+        // ── 5. Kayıtlı Hücre Stilleri: bozuk/dev JSON, 24 sınır tahliyesi, koruma bayrağı korunması, çoklu seçim Undo ──
+        let corrupt = persistence::parse_settings_json("{bozuk json!!!");
+        assert!(corrupt.saved_cell_styles.is_empty());
+        let oversized = " ".repeat((persistence::MAX_SETTINGS_FILE_BYTES as usize) + 16);
+        let over_parsed = persistence::parse_settings_json(&oversized);
+        assert!(over_parsed.saved_cell_styles.is_empty());
+        let dirty_json = r#"{"saved_cell_styles":[
+            {"name":"   ","style":{}},
+            {"name":"İskonto","style":{"font_size":250}},
+            {"name":"iskonto","style":{"font_size":14}}
+        ]}"#;
+        let sanitized = persistence::parse_settings_json(dirty_json);
+        assert_eq!(sanitized.saved_cell_styles.len(), 1, "Boş adlar ve Türkçe büyük/küçük yinelenenler ayıklanmalı");
+        assert_eq!(sanitized.saved_cell_styles[0].style.font_size, 72, "font_size 72 ile sınırlandırılmalı");
+
+        // 24 sınır tahliyesi (25. benzersiz stil eklendiğinde en eski çıkarılıp 24 korunmalı)
+        let saved_backup = state.settings.saved_cell_styles.clone();
+        state.settings.saved_cell_styles.clear();
+        state.wb.active_sheet = 0;
+        for i in 1..=25 {
+            state
+                .save_active_cell_as_style_preset(&format!("Stil {}", i))
+                .expect("24 sınırında en eski çıkarılarak kaydedilmeli");
+        }
+        assert_eq!(state.settings.saved_cell_styles.len(), 24);
+        assert_eq!(state.settings.saved_cell_styles[0].name, "Stil 2");
+        assert_eq!(state.settings.saved_cell_styles[23].name, "Stil 25");
+
+        // Korumalı sayfada kilitsiz hücreye stil uygularken `locked=false` korunmalı, kilitli hücre içeren çoklu seçim reddedilmeli!
+        let unlocked_sid = state.wb.style_table.intern(anvilgrid_core::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        state.wb.sheets[0].set_style_id(10, 0, unlocked_sid);
+        state.wb.sheets[0].set_style_id(10, 1, 0); // varsayılan locked = true
+        state.wb.sheets[0].protected = true;
+        state.selection.anchor = state::CellCoord { row: 10, col: 0 };
+        state.selection.focus = state::CellCoord { row: 10, col: 1 };
+        assert!(!state.apply_saved_cell_style(0), "Kilitli hücre içeren çoklu seçime stil uygulanmamalı");
+        state.selection.set_single(10, 0);
+        assert!(state.apply_saved_cell_style(0), "Kilitsiz hücreye stil uygulanabilmeli");
+        assert!(
+            !state.wb.style_table.get(state.wb.sheets[0].get_style_id(10, 0)).locked,
+            "Görsel stil uygulanması kilitsiz hücreyi gizlice kilitlememeli!"
+        );
+        state.wb.sheets[0].protected = false;
+        state.settings.saved_cell_styles = saved_backup;
+
+        // ── Kritik Değişmezler (900px dar görünüm + 8 sekme 0 taşma + çok satırlı formül çubuğu 0 siyah boşluk + BorderMenu) ──
+        state.wb.active_sheet = 0;
+        state.wb.sheets[0].set_cell_raw(
+            0,
+            0,
+            CellValue::Text("Satır 1\nSatır 2\nSatır 3".into()),
+            &mut state.wb.string_pool,
+        );
+        state.selection.set_single(0, 0);
+        state.sync_formula_bar_from_selection();
+        for tab in [
+            RibbonTab::File,
+            RibbonTab::Home,
+            RibbonTab::Insert,
+            RibbonTab::PageLayout,
+            RibbonTab::Formulas,
+            RibbonTab::Data,
+            RibbonTab::Review,
+            RibbonTab::View,
+        ] {
+            state.active_tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+            let cr = state.last_cells_rect.expect("cells_rect");
+            assert!(
+                cr.min.y <= 198.0,
+                "v9.5.1 sekme {:?} dikey taştı! cells_rect.min.y = {:.1}",
+                tab,
+                cr.min.y
+            );
+        }
+        state.active_tab = RibbonTab::Home;
+        run_frame(&ctx, &mut state, vec![]);
+        let pos_b = Pos2::new(305.0, 88.0);
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(pos_b),
+                Event::PointerButton {
+                    pos: pos_b,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos_b,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(state.active_ribbon_popup, Some(RibbonPopup::BorderMenu(_))),
+            "CRITICAL: v9.5.1 sonrası BorderMenu x=305, y=88 konumunda kalmalı!"
         );
     }
 }

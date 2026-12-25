@@ -77,6 +77,7 @@ impl BorderLine {
 
 /// Hücrenin 4 kenarı için bağımsız kenarlık tanımı ve kenarlık rengi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CellBorders {
     pub top: BorderLine,
     pub bottom: BorderLine,
@@ -157,6 +158,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CellStyle {
     pub font_name: String,
     pub bold: bool,

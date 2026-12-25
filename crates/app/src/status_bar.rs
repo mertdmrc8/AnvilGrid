@@ -804,6 +804,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 if let Some(idx) = hide_req {
                     let sname = state.wb.sheets.get(idx).map(|s| s.name.clone()).unwrap_or_default();
                     if state.wb.hide_sheet(idx) {
+                        state.ensure_side_by_side_valid();
                         state.selection = Default::default();
                         state.sync_formula_bar_from_selection();
                         state.status_message = format!("Sayfa gizlendi: {}", sname);

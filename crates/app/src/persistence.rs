@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::theme::ThemeMode;
 
 const MAX_RECENT_FILES: usize = 12;
+pub const MAX_SETTINGS_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_SAVED_CELL_STYLES: usize = 24;
 
 /// Gelişmiş: Enter tuşuna basınca seçimin hareket edeceği yön.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -157,12 +159,73 @@ fn settings_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
+/// Deserialized kullanıcı ayarlarını bozuk/aşırı değerlere karşı güvenli sınırlara getirir.
+pub fn sanitize_settings(s: &mut AppSettings) {
+    s.default_font_size = s.default_font_size.clamp(6, 72);
+    s.default_sheet_count = s.default_sheet_count.clamp(1, 32);
+    s.default_zoom_pct = s.default_zoom_pct.clamp(50, 400);
+    s.autorecover_minutes = s.autorecover_minutes.clamp(1, 120);
+    if s.default_font_name.trim().is_empty() {
+        s.default_font_name = "Segoe UI".to_string();
+    } else if s.default_font_name.chars().count() > 64 {
+        s.default_font_name = s.default_font_name.chars().take(64).collect();
+    }
+    if s.pinned_qat_actions.len() > 24 {
+        s.pinned_qat_actions.truncate(24);
+    }
+
+    let mut clean_styles: Vec<SavedCellStylePreset> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for mut preset in std::mem::take(&mut s.saved_cell_styles) {
+        let trimmed = preset.name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean_name: String = trimmed.chars().take(32).collect();
+        let low = anvilgrid_core::lower_tr_str(&clean_name);
+        if !seen.insert(low) {
+            continue;
+        }
+        preset.name = clean_name;
+        preset.style.font_size = preset.style.font_size.clamp(6, 72);
+        if preset.style.font_name.chars().count() > 64 {
+            preset.style.font_name = preset.style.font_name.chars().take(64).collect();
+        }
+        if let anvilgrid_core::NumberFormat::Custom(ref mut fmt) = preset.style.num_fmt {
+            if fmt.chars().count() > 128 {
+                *fmt = fmt.chars().take(128).collect();
+            }
+        }
+        clean_styles.push(preset);
+        if clean_styles.len() >= MAX_SAVED_CELL_STYLES {
+            break;
+        }
+    }
+    s.saved_cell_styles = clean_styles;
+}
+
+/// Ham `settings.json` metnini boyut sınırı ve alan doğrulamasıyla güvenli biçimde ayrıştırır.
+pub fn parse_settings_json(raw: &str) -> AppSettings {
+    if raw.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+        return AppSettings::default();
+    }
+    let mut settings: AppSettings = serde_json::from_str(raw).unwrap_or_default();
+    sanitize_settings(&mut settings);
+    settings
+}
+
 pub fn load_settings() -> AppSettings {
     let p = settings_path();
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return AppSettings::default();
+    };
+    if meta.len() > MAX_SETTINGS_FILE_BYTES {
+        return AppSettings::default();
+    }
     let Ok(raw) = std::fs::read_to_string(&p) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    parse_settings_json(&raw)
 }
 
 pub fn save_settings(settings: &AppSettings) {
