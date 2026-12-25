@@ -4011,54 +4011,54 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbo
         );
 
         // Bölünmüş Σ Otomatik Toplam ▾ düğmesi (ana tık = TOPLA, ▾ = 6 hızlı işlev menüsü)
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
-            if big_btn(
-                ui,
-                pal,
-                Icon::AutoSum,
-                "Otomatik",
-                "Toplam",
-                false,
-                false,
-                true,
-                "Otomatik Toplam (=TOPLA / Alt+=) — seçili sütun/satır toplamını anında ekler",
-            )
+        // Not: `ribbon_group` zaten `ui.horizontal` içinde çalıştığı için iç içe `ui.horizontal`
+        // kullanılmaz (aksi halde egui dikey taşma yaratıp şerit altında siyah boşluk bırakır).
+        if big_btn(
+            ui,
+            pal,
+            Icon::AutoSum,
+            "Otomatik",
+            "Toplam",
+            false,
+            false,
+            true,
+            "Otomatik Toplam (=TOPLA / Alt+=) — seçili sütun/satır toplamını anında ekler",
+        )
+        .clicked()
+        {
+            state.insert_quick_aggregate("SUM");
+        }
+        ui.add_space(-2.0);
+        let (arr_rect, arr_resp) =
+            ui.allocate_exact_size(Vec2::new(16.0, RIBBON_CONTENT_HEIGHT), Sense::click());
+        if arr_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if qf_open {
+            paint_active_plate(ui.painter(), arr_rect, pal, 5);
+        } else if arr_resp.hovered() {
+            paint_hover_plate(ui.painter(), arr_rect, pal, 5);
+        }
+        ui.painter().text(
+            arr_rect.center(),
+            Align2::CENTER_CENTER,
+            "▾",
+            bold_font(11.0),
+            if qf_open { pal.excel_green_bright } else { pal.text_primary },
+        );
+        if arr_resp
+            .on_hover_text("Hızlı İşlevler: Toplam, Ortalama, Sayıları Say, Mak, Min, İşlev Ekle (fx)")
             .clicked()
-            {
-                state.insert_quick_aggregate("SUM");
-            }
-            let (arr_rect, arr_resp) =
-                ui.allocate_exact_size(Vec2::new(18.0, RIBBON_CONTENT_HEIGHT), Sense::click());
-            if arr_resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if qf_open {
-                paint_active_plate(ui.painter(), arr_rect, pal, 5);
-            } else if arr_resp.hovered() {
-                paint_hover_plate(ui.painter(), arr_rect, pal, 5);
-            }
-            ui.painter().text(
-                arr_rect.center(),
-                Align2::CENTER_CENTER,
-                "▾",
-                bold_font(11.0),
-                if qf_open { pal.excel_green_bright } else { pal.text_primary },
+        {
+            toggle_ribbon_popup(
+                state,
+                RibbonPopup::QuickFormulaMenu(Pos2::new(
+                    arr_rect.min.x - 56.0,
+                    arr_rect.max.y + 4.0,
+                )),
+                arr_rect,
             );
-            if arr_resp
-                .on_hover_text("Hızlı İşlevler: Toplam, Ortalama, Sayıları Say, Mak, Min, İşlev Ekle (fx)")
-                .clicked()
-            {
-                toggle_ribbon_popup(
-                    state,
-                    RibbonPopup::QuickFormulaMenu(Pos2::new(
-                        arr_rect.min.x - 56.0,
-                        arr_rect.max.y + 4.0,
-                    )),
-                    arr_rect,
-                );
-            }
-        });
+        }
 
         if big_btn(
             ui,
@@ -5752,33 +5752,31 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Göster", |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
-                if ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri").changed() {
-                    state.settings.show_gridlines = state.show_gridlines;
-                }
-                ui.add_space(4.0);
-                if ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu").changed() {
-                    state.settings.show_formula_bar = state.show_formula_bar;
-                }
-            });
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
-                if ui.checkbox(&mut state.show_headers, "Başlıklar").changed() {
-                    state.settings.show_headers = state.show_headers;
-                }
-                ui.add_space(4.0);
-                if ui
-                    .checkbox(&mut state.highlight_active_crosshair, "Çapraz Odak")
-                    .on_hover_text("Aktif satır ve sütunu hafif zümrüt tonuyla vurgula")
-                    .changed()
-                {
-                    state.settings.highlight_active_crosshair = state.highlight_active_crosshair;
-                    crate::persistence::save_settings(&state.settings);
-                }
-            });
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            if ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri").changed() {
+                state.settings.show_gridlines = state.show_gridlines;
+            }
+            ui.add_space(4.0);
+            if ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu").changed() {
+                state.settings.show_formula_bar = state.show_formula_bar;
+            }
+        });
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            if ui.checkbox(&mut state.show_headers, "Başlıklar").changed() {
+                state.settings.show_headers = state.show_headers;
+            }
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut state.highlight_active_crosshair, "Çapraz Odak")
+                .on_hover_text("Aktif satır ve sütunu hafif zümrüt tonuyla vurgula")
+                .changed()
+            {
+                state.settings.highlight_active_crosshair = state.highlight_active_crosshair;
+                crate::persistence::save_settings(&state.settings);
+            }
         });
         ui.add_space(6.0);
         if big_btn(

@@ -49,16 +49,20 @@ Name: "desktopicon"; Description: "Masaüstünde kısayol oluştur"; GroupDescri
 Name: "contextmenu"; Description: "Sağ tık menüsüne 'AnvilGrid ile Aç' ekle (.xlsx, .xlsm, .xlsb, .xls, .csv, .tsv, .ods)"; GroupDescription: "Windows entegrasyonu:"
 Name: "assoc_xlsx"; Description: ".xlsx ve .csv dosyalarını varsayılan olarak AnvilGrid ile ilişkilendir"; GroupDescription: "Dosya ilişkilendirmeleri (İsteğe bağlı):"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\icons\*.ico"
+
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "anvilgrid.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "anvilgrid.ico"; DestDir: "{app}\icons"; DestName: "anvilgrid_v{#MyAppVersion}.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icons\anvilgrid_v{#MyAppVersion}.ico"
 Name: "{group}\AnvilGrid Kaldır"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilgrid.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icons\anvilgrid_v{#MyAppVersion}.ico"; Tasks: desktopicon
 
 [Registry]
 ; "AnvilGrid ile Aç" sağ tık menüsü (mevcut varsayılan ilişkilendirmeleri bozmadan!)

@@ -4272,7 +4272,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4773,7 +4773,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5142,7 +5142,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5523,7 +5523,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5623,7 +5623,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6087,7 +6087,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6152,7 +6152,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.4.1");
+        assert_eq!(updater::CURRENT_VERSION, "9.4.2");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7215,5 +7215,38 @@ mod ui_smoke_tests {
             (0, 2, 0, 2),
             "Sürükle-seçim bırakışında A1:C3 çoklu seçimi korunmalı!"
         );
+    }
+
+    #[test]
+    fn test_v942_zero_ribbon_overflow_black_gap_on_all_8_tabs() {
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        state.set_theme(theme::ThemeMode::Light);
+
+        // Her 8 sekmede şerit yüksekliği (36 titlebar + 100 ribbon + 34 formula bar = 170px)
+        // taşma yapmamalı ve şerit ile formül çubuğu arasında ASLA siyah boşluk kalmamalı!
+        for tab in [
+            RibbonTab::File,
+            RibbonTab::Home,
+            RibbonTab::Insert,
+            RibbonTab::PageLayout,
+            RibbonTab::Formulas,
+            RibbonTab::Data,
+            RibbonTab::Review,
+            RibbonTab::View,
+        ] {
+            state.active_tab = tab;
+            run_frame(&ctx, &mut state, vec![]);
+            run_frame(&ctx, &mut state, vec![]);
+            let cells_r = state.last_cells_rect.expect("cells_rect");
+            // Beklenen üst krom toplamı: 36 (başlık) + 100 (şerit) + 34 (formül çubuğu) + 22 (sütun başlığı) = 192px (±4px tolerans)
+            assert!(
+                cells_r.min.y <= 198.0,
+                "Sekme {:?} şeridi dikey taştı (siyah boşluk riski)! cells_rect.min.y = {:.1}",
+                tab,
+                cells_r.min.y
+            );
+        }
     }
 }
