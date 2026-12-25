@@ -2548,6 +2548,9 @@ fn draw_office_swatch_grid(
                 let c32 = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
                 let is_sel = *selected == Some(rgb);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 ui.painter().rect_filled(rect, 3.0, c32);
                 let border = if is_sel {
                     egui::Stroke::new(2.0_f32, Color32::from_rgb(33, 150, 83))
@@ -2669,7 +2672,7 @@ fn draw_fx_dialog(ctx: &egui::Context, state: &mut AppState) {
                                                             .font(bold_font(11.0))
                                                             .color(Color32::WHITE),
                                                     )
-                                                    .fill(pal.excel_green),
+                                                    .fill(pal.solid_accent_bg()),
                                                 )
                                                 .clicked()
                                             {
@@ -3427,7 +3430,7 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
     let modal_w = (screen.width() - 40.0).clamp(760.0, 900.0);
     let modal_h = (screen.height() - 68.0).clamp(440.0, 568.0);
     let left_w = 344.0_f32;
-    let scroll_h = (modal_h - 86.0).max(260.0);
+    let scroll_h = (modal_h - 122.0).max(220.0);
     let stage_w = (modal_w - left_w - 46.0).max(360.0);
     let stage_h = (modal_h - 40.0).max(320.0);
 
@@ -4095,6 +4098,7 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        ui.set_width(left_w);
                         ui.add_enabled_ui(can_print, |ui| {
                             if fluent_primary_btn(ui, &pal, "Yazdır").clicked() {
                                 state.execute_print_now();
@@ -4103,14 +4107,22 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                             if fluent_secondary_btn(ui, &pal, "PDF Kaydet").clicked() {
                                 state.export_pdf_report_dialog(true);
                             }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(left_w);
+                        ui.add_enabled_ui(can_print, |ui| {
                             if fluent_secondary_btn(ui, &pal, "HTML Kaydet").clicked() {
                                 state.print_dialog.open = false;
                                 state.export_html_report_dialog(true);
                             }
                         });
-                        if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
-                            state.print_dialog.open = false;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_secondary_btn(ui, &pal, "Kapat").clicked() {
+                                state.print_dialog.open = false;
+                            }
+                        });
                     });
                 });
 
@@ -4132,7 +4144,15 @@ fn draw_print_dialog(ctx: &egui::Context, state: &mut AppState) {
                         ui.vertical(|ui| {
                             ui.set_min_size(egui::vec2(stage_w, stage_h));
                             ui.set_max_size(egui::vec2(stage_w, stage_h));
-                            draw_excel_live_print_preview(ui, &pal, state, &pages, &selected_pages);
+                            draw_excel_live_print_preview(
+                                ui,
+                                &pal,
+                                state,
+                                &pages,
+                                &selected_pages,
+                                stage_w,
+                                stage_h,
+                            );
                         });
                     });
             });
@@ -4156,7 +4176,7 @@ fn print_pill_btn(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let fill = if active {
-        pal.excel_green
+        pal.solid_accent_bg()
     } else if resp.hovered() {
         pal.btn_hover_bg
     } else {
@@ -4229,6 +4249,8 @@ fn draw_excel_live_print_preview(
     state: &mut AppState,
     pages: &[anvilgrid_io::html_export::ExcelPrintPagePlan],
     selected_pages: &[usize],
+    stage_w: f32,
+    stage_h: f32,
 ) {
     let total_pages = pages.len().max(1);
     let cur_idx = state.print_dialog.preview_page.min(total_pages - 1);
@@ -4240,9 +4262,9 @@ fn draw_excel_live_print_preview(
     let landscape = ps.landscape;
     let is_selected = selected_pages.contains(&page_num);
 
-    // 1. Üst Önizleme Başlık Çubuğu (tam genişlik 494px; uzun sayfa adları kırpılır)
+    // 1. Üst Önizleme Başlık Çubuğu (dinamik genişlik; uzun sayfa adları kırpılır)
     ui.horizontal(|ui| {
-        ui.set_width(494.0);
+        ui.set_width(stage_w);
         let short_name: String = if plan.sheet_name.chars().count() > 16 {
             format!("{}…", plan.sheet_name.chars().take(15).collect::<String>())
         } else {
@@ -4266,7 +4288,7 @@ fn draw_excel_live_print_preview(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let tfill = if is_selected {
-                pal.excel_green
+                pal.solid_accent_bg()
             } else {
                 pal.input_bg
             };
@@ -4326,10 +4348,10 @@ fn draw_excel_live_print_preview(
 
     ui.add_space(8.0);
 
-    // 2. Ortalanmış Kağıt Önizleme Sahnesi (tam genişlik 494px, sıfır taşma!)
-    let stage_w = 494.0_f32;
-    let stage_h = 446.0_f32;
-    let (stage_rect, _) = ui.allocate_exact_size(egui::vec2(stage_w, stage_h), egui::Sense::hover());
+    // 2. Ortalanmış Kağıt Önizleme Sahnesi (dinamik boyutlu, sıfır taşma!)
+    let paper_stage_h = (stage_h - 58.0).max(200.0);
+    let (stage_rect, _) =
+        ui.allocate_exact_size(egui::vec2(stage_w, paper_stage_h), egui::Sense::hover());
 
     // Gerçek kağıt en-boy oranı (A4 210:297, A3 297:420, Letter 215.9:279.4)
     let (raw_w, raw_h) = match ps.paper_size {
@@ -4342,8 +4364,8 @@ fn draw_excel_live_print_preview(
     } else {
         (raw_w, raw_h)
     };
-    let max_pw = stage_w - 28.0;
-    let max_ph = stage_h - 24.0;
+    let max_pw = (stage_w - 28.0).max(120.0);
+    let max_ph = (paper_stage_h - 24.0).max(120.0);
     let scale_fit = (max_pw / aspect_w).min(max_ph / aspect_h);
     let paper_w = (aspect_w * scale_fit).round();
     let paper_h = (aspect_h * scale_fit).round();
@@ -4394,8 +4416,9 @@ fn draw_excel_live_print_preview(
         );
     }
 
-    // Üstbilgi & Altbilgi (yalnızca tanımlıysa, kağıt içine kırpılmış!)
-    let inner_painter = painter.with_clip_rect(inner);
+    // Üstbilgi & Altbilgi (yalnızca tanımlıysa, kağıt ve görünüm içine kırpılmış!)
+    let inner_clip = inner.intersect(ui.clip_rect());
+    let inner_painter = painter.with_clip_rect(inner_clip);
     let mut grid_top = inner.min.y;
     if !state.print_dialog.header_text.trim().is_empty() {
         inner_painter.text(
@@ -4414,7 +4437,7 @@ fn draw_excel_live_print_preview(
             egui::Align2::LEFT_TOP,
             format!("{} (Sayfa {} / {})", plan.sheet_name, plan.page_in_sheet, plan.total_in_sheet),
             bold_font(7.5),
-            pal.excel_green,
+            Color32::from_rgb(4, 120, 87),
         );
         grid_top += 12.0;
     }
@@ -4705,7 +4728,7 @@ fn draw_excel_live_print_preview(
                         }
                         _ => (egui::pos2(cr.min.x + 2.0, cr.center().y), egui::Align2::LEFT_CENTER),
                     };
-                    let cell_painter = inner_painter.with_clip_rect(cr.shrink(1.0));
+                    let cell_painter = inner_painter.with_clip_rect(cr.shrink(1.0).intersect(inner_clip));
                     let first_line = buf.lines().next().unwrap_or(&buf);
                     cell_painter.text(pos, align, first_line, font, fg);
                 }
@@ -4739,7 +4762,7 @@ fn draw_excel_live_print_preview(
 
     // 3. Alt Çoklu Sayfa Seçici Çubuğu (UI/UX Pro Max — tek tıkla birden fazla sayfa seç!)
     ui.horizontal(|ui| {
-        ui.set_width(494.0);
+        ui.set_width(stage_w);
         ui.label(
             RichText::new("Sayfalar:")
                 .font(bold_font(10.2))
@@ -4747,7 +4770,7 @@ fn draw_excel_live_print_preview(
         );
         egui::ScrollArea::horizontal()
             .id_salt("anvilgrid_print_page_chips")
-            .max_width(372.0)
+            .max_width((stage_w - 122.0).max(160.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -4762,7 +4785,7 @@ fn draw_excel_live_print_preview(
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         let fill = if p_sel {
-                            pal.excel_green
+                            pal.solid_accent_bg()
                         } else if cresp.hovered() {
                             pal.btn_hover_bg
                         } else {
@@ -5198,7 +5221,7 @@ pub fn draw_pivot_fields_panel(ctx: &egui::Context, state: &mut AppState) {
                                             cfg.spec.col_col = if is_col { None } else { Some(ci) };
                                             changed = true;
                                         }
-                                        if pill_btn(ui, "Sat", is_row, pal.excel_green, "Satırlar alanına ata") {
+                                        if pill_btn(ui, "Sat", is_row, pal.solid_accent_bg(), "Satırlar alanına ata") {
                                             cfg.spec.row_col = ci;
                                             changed = true;
                                         }
@@ -5308,7 +5331,7 @@ pub fn draw_pivot_fields_panel(ctx: &egui::Context, state: &mut AppState) {
                                         .font(if active { bold_font(10.5) } else { crate::theme::regular_font(10.5) })
                                         .color(if active { Color32::WHITE } else { pal.text_primary }),
                                 )
-                                .fill(if active { pal.excel_green } else { pal.input_bg })
+                                .fill(if active { pal.solid_accent_bg() } else { pal.input_bg })
                                 .stroke(egui::Stroke::new(1.0_f32, if active { pal.excel_green_bright } else { pal.ribbon_border }))
                                 .corner_radius(egui::CornerRadius::same(10));
                                 let r = ui.add(btn);
@@ -5585,7 +5608,7 @@ fn draw_custom_numfmt_dialog(ctx: &egui::Context, state: &mut AppState) {
                             .font(if active { bold_font(11.0) } else { crate::theme::regular_font(11.0) })
                             .color(if active { Color32::WHITE } else { pal.text_primary }),
                     )
-                    .fill(if active { pal.excel_green } else { pal.input_bg })
+                    .fill(if active { pal.solid_accent_bg() } else { pal.input_bg })
                     .stroke(egui::Stroke::new(1.0_f32, if active { pal.excel_green_bright } else { pal.ribbon_border }))
                     .corner_radius(egui::CornerRadius::same(12));
                     let r = ui.add(btn).on_hover_text(desc);
@@ -6069,7 +6092,7 @@ fn draw_formula_eval_dialog(ctx: &egui::Context, state: &mut AppState) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let seg_btn = |ui: &mut egui::Ui, lbl: &str, active: bool| -> bool {
                         let fill = if active {
-                            pal.excel_green
+                            pal.solid_accent_bg()
                         } else {
                             pal.tab_inactive_bg
                         };
@@ -7088,13 +7111,19 @@ fn draw_sheet_picker_popup(ctx: &egui::Context, state: &mut AppState) {
                         if is_active {
                             ui.painter().rect_filled(
                                 r,
-                                egui::CornerRadius::same(5),
+                                egui::CornerRadius::same(6),
                                 pal.btn_active_bg,
+                            );
+                            ui.painter().rect_stroke(
+                                r,
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(1.0_f32, pal.btn_active_border),
+                                egui::StrokeKind::Inside,
                             );
                         } else if resp.hovered() {
                             ui.painter().rect_filled(
                                 r,
-                                egui::CornerRadius::same(5),
+                                egui::CornerRadius::same(6),
                                 pal.btn_hover_bg,
                             );
                         }

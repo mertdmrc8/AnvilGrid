@@ -1,4 +1,4 @@
-//! MS Excel AutoFilter açılır penceresi (Koyu ve Açık tema uyumlu, emoji olmadan temiz metin/simge).
+//! AnvilGrid AutoFilter açılır penceresi (Obsidian / Alabaster Bento tema uyumlu, sıfır emoji).
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
@@ -135,13 +135,13 @@ pub fn draw_filter_popup(ctx: &egui::Context, state: &mut AppState) {
             Frame::new()
                 .fill(pal.ribbon_card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10))
                 .shadow(egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 14,
+                    offset: [0, 6],
+                    blur: 18,
                     spread: 0,
-                    color: Color32::from_black_alpha(70),
+                    color: Color32::from_black_alpha(if pal.dark { 140 } else { 36 }),
                 })
                 .show(ui, |ui| {
                     ui.set_width(popup_w - 20.0);

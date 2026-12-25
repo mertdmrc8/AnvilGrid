@@ -26,9 +26,9 @@ impl ThemeMode {
 
     pub fn label_tr(self) -> &'static str {
         match self {
-            ThemeMode::Dark => "Koyu (Siyah)",
+            ThemeMode::Dark => "Obsidian Koyu",
             ThemeMode::DarkGray => "Koyu Gri",
-            ThemeMode::Light => "Renkli (Anvil Yeşili)",
+            ThemeMode::Light => "Alabaster Açık",
             ThemeMode::White => "Beyaz (Minimal)",
             ThemeMode::Midnight => "Gece Mavisi",
         }
@@ -36,9 +36,9 @@ impl ThemeMode {
 
     pub fn desc_tr(self) -> &'static str {
         match self {
-            ThemeMode::Dark => "Yüksek kontrastlı modern koyu AnvilGrid görünümü",
+            ThemeMode::Dark => "Obsidian Bento Studio — derin koyu çalışma alanı ve zümrüt vurgular",
             ThemeMode::DarkGray => "Koyu Gri — göz yormayan nötr grafit tonlar",
-            ThemeMode::Light => "İmza Anvil yeşili üst bar ve aydınlık beyaz çalışma alanı",
+            ThemeMode::Light => "Alabaster Bento Studio — aydınlık yüzeyler ve zümrüt vurgular",
             ThemeMode::White => "Beyaz — ultra sade ve minimalist açık tema",
             ThemeMode::Midnight => "Derin lacivert-slate arka plan ve zümrüt yeşili vurgular",
         }
@@ -48,9 +48,9 @@ impl ThemeMode {
         matches!(self, ThemeMode::Dark | ThemeMode::DarkGray | ThemeMode::Midnight)
     }
 
-    /// Üst sekme çubuğu açık renkli mi? (`White` temada üst çubuk metin/simgeleri koyu çizilir.)
+    /// Üst sekme çubuğu açık renkli mi? (`Light` ve `White` temalarda üst çubuk metin/simgeleri koyu çizilir.)
     pub fn has_light_title_bar(self) -> bool {
-        matches!(self, ThemeMode::White)
+        matches!(self, ThemeMode::Light | ThemeMode::White)
     }
 
     /// Windows 10/11 DWM üst başlık çubuğu renkleri: `(caption_rgb, text_rgb, border_rgb, dark_caption)`.
@@ -144,6 +144,7 @@ pub struct ExcelPalette {
     pub ribbon_group_label: Color32,
     pub btn_hover_bg: Color32,
     pub btn_active_bg: Color32,
+    pub btn_active_border: Color32,
 
     pub formula_bar_bg: Color32,
     pub input_bg: Color32,
@@ -172,6 +173,12 @@ pub struct ExcelPalette {
 }
 
 impl ExcelPalette {
+    /// Beyaz metin (`Color32::WHITE`) üzerinde WCAG-AA uyumlu (5.48:1) koyu zümrüt dolgu rengi (`#047857`).
+    #[inline]
+    pub fn solid_accent_bg(&self) -> Color32 {
+        Color32::from_rgb(4, 120, 87)
+    }
+
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self::dark(),
@@ -182,177 +189,183 @@ impl ExcelPalette {
         }
     }
 
+    /// Obsidian Bento Studio (Koyu) teması.
     pub fn dark() -> Self {
         Self {
             dark: true,
-            excel_green: Color32::from_rgb(24, 128, 72),
-            excel_green_bright: Color32::from_rgb(62, 198, 122),
-            danger_red: Color32::from_rgb(220, 62, 66),
+            excel_green: Color32::from_rgb(16, 185, 129),
+            excel_green_bright: Color32::from_rgb(16, 185, 129),
+            danger_red: Color32::from_rgb(239, 68, 68),
 
-            title_bg: Color32::from_rgb(24, 27, 31),
-            ribbon_outer_bg: Color32::from_rgb(24, 27, 31),
-            ribbon_card_bg: Color32::from_rgb(35, 39, 45),
-            ribbon_border: Color32::from_rgb(56, 62, 70),
-            ribbon_divider: Color32::from_rgb(60, 66, 75),
-            ribbon_group_label: Color32::from_rgb(154, 162, 174),
-            btn_hover_bg: Color32::from_rgb(50, 56, 64),
-            btn_active_bg: Color32::from_rgb(26, 74, 49),
+            title_bg: Color32::from_rgb(18, 22, 32),
+            ribbon_outer_bg: Color32::from_rgb(18, 22, 32),
+            ribbon_card_bg: Color32::from_rgb(21, 26, 37),
+            ribbon_border: Color32::from_rgb(38, 48, 68),
+            ribbon_divider: Color32::from_rgb(38, 48, 68),
+            ribbon_group_label: Color32::from_rgb(139, 149, 167),
+            btn_hover_bg: Color32::from_rgb(34, 41, 58),
+            btn_active_bg: Color32::from_rgba_unmultiplied(16, 185, 129, 38),
+            btn_active_border: Color32::from_rgba_unmultiplied(16, 185, 129, 133),
 
-            formula_bar_bg: Color32::from_rgb(29, 32, 37),
-            input_bg: Color32::from_rgb(22, 25, 29),
-            input_border: Color32::from_rgb(60, 66, 76),
-            text_primary: Color32::from_rgb(240, 243, 247),
-            text_muted: Color32::from_rgb(160, 168, 180),
-            icon_stroke: Color32::from_rgb(218, 224, 232),
+            formula_bar_bg: Color32::from_rgb(21, 26, 37),
+            input_bg: Color32::from_rgb(26, 32, 46),
+            input_border: Color32::from_rgb(38, 48, 68),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_muted: Color32::from_rgb(139, 149, 167),
+            icon_stroke: Color32::from_rgb(154, 164, 184),
 
-            grid_bg: Color32::from_rgb(21, 24, 28),
-            grid_line: Color32::from_rgb(42, 47, 54),
-            header_bg: Color32::from_rgb(31, 35, 40),
-            header_active_bg: Color32::from_rgb(26, 64, 45),
-            header_border: Color32::from_rgb(54, 60, 68),
-            header_text: Color32::from_rgb(196, 203, 212),
-            header_active_text: Color32::from_rgb(96, 226, 152),
-            selection_fill: Color32::from_rgba_unmultiplied(62, 198, 122, 36),
-            filter_row_blue: Color32::from_rgb(104, 182, 255),
+            grid_bg: Color32::from_rgb(14, 17, 23),
+            grid_line: Color32::from_rgb(30, 37, 52),
+            header_bg: Color32::from_rgb(26, 32, 46),
+            header_active_bg: Color32::from_rgb(20, 44, 42),
+            header_border: Color32::from_rgb(38, 48, 68),
+            header_text: Color32::from_rgb(154, 164, 184),
+            header_active_text: Color32::from_rgb(16, 185, 129),
+            selection_fill: Color32::from_rgba_unmultiplied(16, 185, 129, 34),
+            filter_row_blue: Color32::from_rgb(96, 165, 250),
 
-            tab_bar_bg: Color32::from_rgb(26, 29, 34),
-            tab_inactive_bg: Color32::from_rgb(36, 40, 47),
-            tab_active_bg: Color32::from_rgb(21, 24, 28),
-            status_bg: Color32::from_rgb(22, 25, 29),
-            scrollbar_track: Color32::from_rgb(26, 29, 34),
-            scrollbar_thumb: Color32::from_rgb(76, 84, 94),
-            scrollbar_thumb_hover: Color32::from_rgb(110, 120, 134),
+            tab_bar_bg: Color32::from_rgb(18, 22, 32),
+            tab_inactive_bg: Color32::from_rgb(26, 32, 46),
+            tab_active_bg: Color32::from_rgb(21, 26, 37),
+            status_bg: Color32::from_rgb(18, 22, 32),
+            scrollbar_track: Color32::from_rgb(18, 22, 32),
+            scrollbar_thumb: Color32::from_rgb(44, 54, 76),
+            scrollbar_thumb_hover: Color32::from_rgb(64, 78, 108),
         }
     }
 
+    /// Alabaster Bento Studio (Açık) teması.
     pub fn light() -> Self {
         Self {
             dark: false,
-            excel_green: Color32::from_rgb(16, 124, 65),
-            excel_green_bright: Color32::from_rgb(16, 124, 65),
-            danger_red: Color32::from_rgb(196, 43, 28),
+            excel_green: Color32::from_rgb(5, 150, 105),
+            excel_green_bright: Color32::from_rgb(5, 150, 105),
+            danger_red: Color32::from_rgb(220, 38, 38),
 
-            title_bg: Color32::from_rgb(16, 124, 65),
-            ribbon_outer_bg: Color32::from_rgb(242, 244, 247),
+            title_bg: Color32::from_rgb(248, 250, 252),
+            ribbon_outer_bg: Color32::from_rgb(241, 245, 249),
             ribbon_card_bg: Color32::from_rgb(255, 255, 255),
-            ribbon_border: Color32::from_rgb(216, 222, 229),
-            ribbon_divider: Color32::from_rgb(224, 229, 235),
-            ribbon_group_label: Color32::from_rgb(98, 108, 120),
-            btn_hover_bg: Color32::from_rgb(232, 244, 237),
-            btn_active_bg: Color32::from_rgb(208, 236, 220),
+            ribbon_border: Color32::from_rgb(216, 224, 236),
+            ribbon_divider: Color32::from_rgb(216, 224, 236),
+            ribbon_group_label: Color32::from_rgb(71, 85, 105),
+            btn_hover_bg: Color32::from_rgb(233, 239, 247),
+            btn_active_bg: Color32::from_rgba_unmultiplied(5, 150, 105, 38),
+            btn_active_border: Color32::from_rgba_unmultiplied(5, 150, 105, 133),
 
-            formula_bar_bg: Color32::from_rgb(246, 248, 250),
-            input_bg: Color32::WHITE,
-            input_border: Color32::from_rgb(206, 213, 221),
-            text_primary: Color32::from_rgb(28, 33, 40),
-            text_muted: Color32::from_rgb(96, 106, 118),
-            icon_stroke: Color32::from_rgb(52, 60, 70),
+            formula_bar_bg: Color32::from_rgb(255, 255, 255),
+            input_bg: Color32::from_rgb(244, 247, 251),
+            input_border: Color32::from_rgb(216, 224, 236),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_muted: Color32::from_rgb(71, 85, 105),
+            icon_stroke: Color32::from_rgb(71, 85, 105),
 
-            grid_bg: Color32::WHITE,
-            grid_line: Color32::from_rgb(223, 228, 234),
-            header_bg: Color32::from_rgb(244, 246, 249),
-            header_active_bg: Color32::from_rgb(214, 241, 226),
-            header_border: Color32::from_rgb(204, 211, 219),
-            header_text: Color32::from_rgb(66, 74, 84),
-            header_active_text: Color32::from_rgb(16, 104, 56),
-            selection_fill: Color32::from_rgba_unmultiplied(16, 124, 65, 26),
-            filter_row_blue: Color32::from_rgb(0, 102, 204),
+            grid_bg: Color32::from_rgb(255, 255, 255),
+            grid_line: Color32::from_rgb(226, 232, 240),
+            header_bg: Color32::from_rgb(244, 247, 251),
+            header_active_bg: Color32::from_rgb(223, 244, 236),
+            header_border: Color32::from_rgb(216, 224, 236),
+            header_text: Color32::from_rgb(71, 85, 105),
+            header_active_text: Color32::from_rgb(5, 150, 105),
+            selection_fill: Color32::from_rgba_unmultiplied(5, 150, 105, 26),
+            filter_row_blue: Color32::from_rgb(2, 132, 199),
 
-            tab_bar_bg: Color32::from_rgb(236, 240, 244),
-            tab_inactive_bg: Color32::from_rgb(226, 231, 236),
-            tab_active_bg: Color32::WHITE,
-            status_bg: Color32::from_rgb(244, 246, 249),
-            scrollbar_track: Color32::from_rgb(240, 243, 246),
-            scrollbar_thumb: Color32::from_rgb(184, 192, 202),
-            scrollbar_thumb_hover: Color32::from_rgb(138, 148, 160),
+            tab_bar_bg: Color32::from_rgb(248, 250, 252),
+            tab_inactive_bg: Color32::from_rgb(241, 245, 249),
+            tab_active_bg: Color32::from_rgb(255, 255, 255),
+            status_bg: Color32::from_rgb(248, 250, 252),
+            scrollbar_track: Color32::from_rgb(241, 245, 249),
+            scrollbar_thumb: Color32::from_rgb(203, 213, 225),
+            scrollbar_thumb_hover: Color32::from_rgb(148, 163, 184),
         }
     }
 
-    /// MS Excel 365 Koyu Gri (Dark Gray) teması.
+    /// Koyu Gri (Graphite Bento) teması.
     pub fn dark_gray() -> Self {
         Self {
             dark: true,
-            excel_green: Color32::from_rgb(33, 138, 82),
-            excel_green_bright: Color32::from_rgb(76, 208, 136),
-            danger_red: Color32::from_rgb(226, 74, 78),
+            excel_green: Color32::from_rgb(16, 185, 129),
+            excel_green_bright: Color32::from_rgb(52, 211, 153),
+            danger_red: Color32::from_rgb(239, 68, 68),
 
-            title_bg: Color32::from_rgb(48, 52, 58),
-            ribbon_outer_bg: Color32::from_rgb(56, 60, 67),
-            ribbon_card_bg: Color32::from_rgb(68, 73, 81),
-            ribbon_border: Color32::from_rgb(88, 94, 104),
-            ribbon_divider: Color32::from_rgb(92, 99, 110),
-            ribbon_group_label: Color32::from_rgb(184, 191, 202),
-            btn_hover_bg: Color32::from_rgb(82, 88, 98),
-            btn_active_bg: Color32::from_rgb(42, 92, 65),
+            title_bg: Color32::from_rgb(40, 44, 52),
+            ribbon_outer_bg: Color32::from_rgb(44, 49, 58),
+            ribbon_card_bg: Color32::from_rgb(54, 60, 70),
+            ribbon_border: Color32::from_rgb(74, 82, 96),
+            ribbon_divider: Color32::from_rgb(74, 82, 96),
+            ribbon_group_label: Color32::from_rgb(166, 175, 190),
+            btn_hover_bg: Color32::from_rgb(66, 73, 86),
+            btn_active_bg: Color32::from_rgba_unmultiplied(16, 185, 129, 42),
+            btn_active_border: Color32::from_rgba_unmultiplied(52, 211, 153, 133),
 
-            formula_bar_bg: Color32::from_rgb(60, 64, 72),
-            input_bg: Color32::from_rgb(46, 50, 56),
-            input_border: Color32::from_rgb(92, 99, 110),
-            text_primary: Color32::from_rgb(242, 244, 248),
-            text_muted: Color32::from_rgb(184, 191, 202),
-            icon_stroke: Color32::from_rgb(228, 232, 238),
+            formula_bar_bg: Color32::from_rgb(54, 60, 70),
+            input_bg: Color32::from_rgb(42, 47, 55),
+            input_border: Color32::from_rgb(74, 82, 96),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_muted: Color32::from_rgb(166, 175, 190),
+            icon_stroke: Color32::from_rgb(186, 194, 208),
 
-            grid_bg: Color32::from_rgb(42, 46, 52),
-            grid_line: Color32::from_rgb(66, 72, 80),
-            header_bg: Color32::from_rgb(54, 58, 66),
-            header_active_bg: Color32::from_rgb(40, 86, 62),
-            header_border: Color32::from_rgb(78, 84, 94),
-            header_text: Color32::from_rgb(212, 218, 226),
-            header_active_text: Color32::from_rgb(112, 234, 166),
-            selection_fill: Color32::from_rgba_unmultiplied(76, 208, 136, 38),
+            grid_bg: Color32::from_rgb(36, 40, 48),
+            grid_line: Color32::from_rgb(58, 64, 76),
+            header_bg: Color32::from_rgb(46, 51, 60),
+            header_active_bg: Color32::from_rgb(34, 74, 60),
+            header_border: Color32::from_rgb(70, 78, 92),
+            header_text: Color32::from_rgb(190, 198, 212),
+            header_active_text: Color32::from_rgb(52, 211, 153),
+            selection_fill: Color32::from_rgba_unmultiplied(52, 211, 153, 36),
             filter_row_blue: Color32::from_rgb(122, 194, 255),
 
-            tab_bar_bg: Color32::from_rgb(50, 54, 60),
-            tab_inactive_bg: Color32::from_rgb(62, 67, 75),
-            tab_active_bg: Color32::from_rgb(42, 46, 52),
-            status_bg: Color32::from_rgb(46, 50, 56),
-            scrollbar_track: Color32::from_rgb(50, 54, 60),
-            scrollbar_thumb: Color32::from_rgb(104, 112, 124),
-            scrollbar_thumb_hover: Color32::from_rgb(138, 148, 162),
+            tab_bar_bg: Color32::from_rgb(40, 44, 52),
+            tab_inactive_bg: Color32::from_rgb(52, 57, 67),
+            tab_active_bg: Color32::from_rgb(54, 60, 70),
+            status_bg: Color32::from_rgb(40, 44, 52),
+            scrollbar_track: Color32::from_rgb(40, 44, 52),
+            scrollbar_thumb: Color32::from_rgb(90, 98, 114),
+            scrollbar_thumb_hover: Color32::from_rgb(124, 134, 152),
         }
     }
 
-    /// MS Excel 365 Beyaz (Minimal White) teması.
+    /// Beyaz (Minimal White) teması.
     pub fn white() -> Self {
         Self {
             dark: false,
-            excel_green: Color32::from_rgb(16, 124, 65),
-            excel_green_bright: Color32::from_rgb(16, 124, 65),
-            danger_red: Color32::from_rgb(196, 43, 28),
+            excel_green: Color32::from_rgb(5, 150, 105),
+            excel_green_bright: Color32::from_rgb(5, 150, 105),
+            danger_red: Color32::from_rgb(220, 38, 38),
 
-            title_bg: Color32::from_rgb(246, 247, 249),
-            ribbon_outer_bg: Color32::from_rgb(250, 251, 252),
+            title_bg: Color32::from_rgb(250, 251, 253),
+            ribbon_outer_bg: Color32::from_rgb(248, 250, 252),
             ribbon_card_bg: Color32::WHITE,
-            ribbon_border: Color32::from_rgb(225, 229, 235),
-            ribbon_divider: Color32::from_rgb(232, 236, 240),
-            ribbon_group_label: Color32::from_rgb(110, 118, 129),
-            btn_hover_bg: Color32::from_rgb(238, 246, 241),
-            btn_active_bg: Color32::from_rgb(214, 239, 225),
+            ribbon_border: Color32::from_rgb(224, 230, 239),
+            ribbon_divider: Color32::from_rgb(224, 230, 239),
+            ribbon_group_label: Color32::from_rgb(100, 116, 139),
+            btn_hover_bg: Color32::from_rgb(238, 243, 249),
+            btn_active_bg: Color32::from_rgba_unmultiplied(5, 150, 105, 36),
+            btn_active_border: Color32::from_rgba_unmultiplied(5, 150, 105, 133),
 
             formula_bar_bg: Color32::WHITE,
-            input_bg: Color32::WHITE,
-            input_border: Color32::from_rgb(214, 220, 226),
-            text_primary: Color32::from_rgb(24, 28, 34),
-            text_muted: Color32::from_rgb(102, 110, 122),
-            icon_stroke: Color32::from_rgb(48, 56, 66),
+            input_bg: Color32::from_rgb(248, 250, 252),
+            input_border: Color32::from_rgb(220, 227, 236),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_muted: Color32::from_rgb(71, 85, 105),
+            icon_stroke: Color32::from_rgb(71, 85, 105),
 
             grid_bg: Color32::WHITE,
-            grid_line: Color32::from_rgb(228, 232, 238),
-            header_bg: Color32::from_rgb(248, 249, 251),
-            header_active_bg: Color32::from_rgb(222, 244, 231),
-            header_border: Color32::from_rgb(214, 220, 226),
-            header_text: Color32::from_rgb(72, 80, 90),
-            header_active_text: Color32::from_rgb(16, 110, 58),
-            selection_fill: Color32::from_rgba_unmultiplied(16, 124, 65, 22),
-            filter_row_blue: Color32::from_rgb(0, 102, 204),
+            grid_line: Color32::from_rgb(232, 237, 244),
+            header_bg: Color32::from_rgb(248, 250, 252),
+            header_active_bg: Color32::from_rgb(224, 245, 236),
+            header_border: Color32::from_rgb(220, 227, 236),
+            header_text: Color32::from_rgb(71, 85, 105),
+            header_active_text: Color32::from_rgb(5, 150, 105),
+            selection_fill: Color32::from_rgba_unmultiplied(5, 150, 105, 24),
+            filter_row_blue: Color32::from_rgb(2, 132, 199),
 
-            tab_bar_bg: Color32::from_rgb(246, 247, 249),
-            tab_inactive_bg: Color32::from_rgb(236, 239, 243),
+            tab_bar_bg: Color32::from_rgb(250, 251, 253),
+            tab_inactive_bg: Color32::from_rgb(241, 245, 249),
             tab_active_bg: Color32::WHITE,
-            status_bg: Color32::from_rgb(248, 249, 251),
-            scrollbar_track: Color32::from_rgb(244, 246, 248),
-            scrollbar_thumb: Color32::from_rgb(194, 200, 208),
-            scrollbar_thumb_hover: Color32::from_rgb(148, 156, 168),
+            status_bg: Color32::from_rgb(250, 251, 253),
+            scrollbar_track: Color32::from_rgb(248, 250, 252),
+            scrollbar_thumb: Color32::from_rgb(203, 213, 225),
+            scrollbar_thumb_hover: Color32::from_rgb(148, 163, 184),
         }
     }
 
@@ -360,43 +373,44 @@ impl ExcelPalette {
     pub fn midnight() -> Self {
         Self {
             dark: true,
-            excel_green: Color32::from_rgb(16, 148, 96),
+            excel_green: Color32::from_rgb(16, 185, 129),
             excel_green_bright: Color32::from_rgb(52, 211, 153),
             danger_red: Color32::from_rgb(244, 63, 94),
 
             title_bg: Color32::from_rgb(15, 23, 42),
             ribbon_outer_bg: Color32::from_rgb(15, 23, 42),
-            ribbon_card_bg: Color32::from_rgb(24, 35, 58),
-            ribbon_border: Color32::from_rgb(45, 62, 92),
-            ribbon_divider: Color32::from_rgb(51, 69, 102),
+            ribbon_card_bg: Color32::from_rgb(22, 33, 56),
+            ribbon_border: Color32::from_rgb(42, 58, 88),
+            ribbon_divider: Color32::from_rgb(42, 58, 88),
             ribbon_group_label: Color32::from_rgb(148, 163, 184),
-            btn_hover_bg: Color32::from_rgb(36, 51, 82),
-            btn_active_bg: Color32::from_rgb(17, 74, 62),
+            btn_hover_bg: Color32::from_rgb(34, 49, 78),
+            btn_active_bg: Color32::from_rgba_unmultiplied(16, 185, 129, 38),
+            btn_active_border: Color32::from_rgba_unmultiplied(52, 211, 153, 133),
 
-            formula_bar_bg: Color32::from_rgb(19, 29, 50),
-            input_bg: Color32::from_rgb(12, 19, 36),
-            input_border: Color32::from_rgb(51, 69, 102),
+            formula_bar_bg: Color32::from_rgb(22, 33, 56),
+            input_bg: Color32::from_rgb(18, 27, 48),
+            input_border: Color32::from_rgb(42, 58, 88),
             text_primary: Color32::from_rgb(241, 245, 249),
             text_muted: Color32::from_rgb(148, 163, 184),
-            icon_stroke: Color32::from_rgb(203, 213, 225),
+            icon_stroke: Color32::from_rgb(160, 174, 196),
 
-            grid_bg: Color32::from_rgb(13, 20, 36),
-            grid_line: Color32::from_rgb(30, 43, 68),
+            grid_bg: Color32::from_rgb(12, 18, 34),
+            grid_line: Color32::from_rgb(28, 41, 66),
             header_bg: Color32::from_rgb(20, 30, 52),
-            header_active_bg: Color32::from_rgb(18, 68, 58),
+            header_active_bg: Color32::from_rgb(18, 60, 56),
             header_border: Color32::from_rgb(42, 58, 88),
-            header_text: Color32::from_rgb(186, 200, 220),
-            header_active_text: Color32::from_rgb(74, 222, 170),
+            header_text: Color32::from_rgb(166, 182, 206),
+            header_active_text: Color32::from_rgb(52, 211, 153),
             selection_fill: Color32::from_rgba_unmultiplied(52, 211, 153, 34),
             filter_row_blue: Color32::from_rgb(96, 165, 250),
 
-            tab_bar_bg: Color32::from_rgb(16, 25, 44),
-            tab_inactive_bg: Color32::from_rgb(26, 38, 64),
-            tab_active_bg: Color32::from_rgb(13, 20, 36),
-            status_bg: Color32::from_rgb(14, 21, 38),
-            scrollbar_track: Color32::from_rgb(16, 25, 44),
-            scrollbar_thumb: Color32::from_rgb(64, 84, 120),
-            scrollbar_thumb_hover: Color32::from_rgb(94, 118, 160),
+            tab_bar_bg: Color32::from_rgb(15, 23, 42),
+            tab_inactive_bg: Color32::from_rgb(24, 36, 62),
+            tab_active_bg: Color32::from_rgb(22, 33, 56),
+            status_bg: Color32::from_rgb(15, 23, 42),
+            scrollbar_track: Color32::from_rgb(15, 23, 42),
+            scrollbar_thumb: Color32::from_rgb(58, 76, 112),
+            scrollbar_thumb_hover: Color32::from_rgb(88, 112, 154),
         }
     }
 }
@@ -423,8 +437,9 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.extreme_bg_color = pal.input_bg;
     visuals.faint_bg_color = pal.ribbon_outer_bg;
     visuals.override_text_color = Some(pal.text_primary);
-    visuals.selection.bg_fill = pal.excel_green;
+    visuals.selection.bg_fill = pal.solid_accent_bg();
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
@@ -436,19 +451,19 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     let (btn_idle, btn_border, btn_hover, btn_hover_border, btn_active) = if pal.dark {
         (
-            pal.tab_inactive_bg,
+            pal.input_bg,
             pal.ribbon_border,
             pal.btn_hover_bg,
-            pal.input_border,
+            pal.ribbon_border,
             pal.btn_active_bg,
         )
     } else {
         (
-            Color32::from_rgb(252, 252, 253),
-            Color32::from_rgb(206, 210, 214),
-            Color32::from_rgb(240, 245, 242),
-            Color32::from_rgb(168, 196, 180),
-            Color32::from_rgb(225, 238, 230),
+            pal.input_bg,
+            pal.ribbon_border,
+            pal.btn_hover_bg,
+            pal.ribbon_border,
+            pal.btn_active_bg,
         )
     };
 
@@ -466,7 +481,7 @@ pub fn apply_excel_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     visuals.widgets.active.bg_fill = btn_active;
     visuals.widgets.active.weak_bg_fill = btn_active;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.excel_green);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.btn_active_border);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
@@ -547,17 +562,13 @@ fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: Fluent
     } else {
         match kind {
             FluentBtnKind::Primary => {
-                let idle = if pal.dark {
-                    Color32::from_rgb(32, 134, 76)
-                } else {
-                    Color32::from_rgb(24, 118, 66)
-                };
+                let idle = pal.solid_accent_bg();
                 let hover = if pal.dark {
-                    Color32::from_rgb(42, 154, 90)
+                    Color32::from_rgb(5, 150, 105)
                 } else {
-                    Color32::from_rgb(30, 136, 78)
+                    Color32::from_rgb(6, 95, 70)
                 };
-                let active = Color32::from_rgb(18, 94, 52);
+                let active = Color32::from_rgb(6, 78, 59);
                 let f = if resp.is_pointer_button_down_on() {
                     active
                 } else if resp.hovered() {
@@ -567,9 +578,9 @@ fn draw_fluent_button(ui: &mut Ui, pal: &ExcelPalette, label: &str, kind: Fluent
                 };
                 (
                     f,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 44 } else { 22 }),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 48 } else { 24 }),
                     Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 58),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 52),
                 )
             }
             FluentBtnKind::Danger => {
@@ -673,11 +684,11 @@ pub fn fluent_secondary_btn(ui: &mut Ui, pal: &ExcelPalette, label: &str) -> Res
     draw_fluent_button(ui, pal, label, FluentBtnKind::Secondary)
 }
 
-/// Modal içi modern Fluent segmentli sekme düğmesi (yüksek kontrastlı aktif kapsül + zümrüt vurgu).
+/// Modal içi modern Bento segmentli sekme düğmesi (zümrüt aktif kapsül + hairline kenarlık).
 pub fn fluent_segmented_tab(ui: &mut Ui, pal: &ExcelPalette, label: &str, active: bool) -> Response {
     let font = if active { bold_font(12.0) } else { regular_font(12.0) };
     let text_color = if active {
-        pal.text_primary
+        pal.excel_green_bright
     } else {
         pal.text_muted
     };
@@ -688,26 +699,21 @@ pub fn fluent_segmented_tab(ui: &mut Ui, pal: &ExcelPalette, label: &str, active
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let p = ui.painter();
-    let rnd = CornerRadius::same(6);
+    let rnd = CornerRadius::same(7);
     if active {
-        let bg = if pal.dark {
-            pal.btn_hover_bg
-        } else {
-            Color32::WHITE
-        };
-        let border = if pal.dark {
-            pal.input_border
-        } else {
-            Color32::from_rgb(206, 213, 221)
-        };
-        p.rect_filled(rect, rnd, bg);
-        p.rect_stroke(rect, rnd, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-        // Alt kısımda zarif zümrüt aktif sekme kapsülü
+        p.rect_filled(rect, rnd, pal.btn_active_bg);
+        p.rect_stroke(
+            rect,
+            rnd,
+            Stroke::new(1.0_f32, pal.btn_active_border),
+            egui::StrokeKind::Inside,
+        );
+        // Alt kısımda zarif 2px zümrüt aktif sekme göstergesi
         let bar = Rect::from_min_max(
             Pos2::new(rect.min.x + 12.0, rect.max.y - 2.5),
             Pos2::new(rect.max.x - 12.0, rect.max.y - 0.5),
         );
-        p.rect_filled(bar, CornerRadius::same(2), pal.excel_green_bright);
+        p.rect_filled(bar, CornerRadius::same(1), pal.excel_green_bright);
     } else if resp.hovered() {
         p.rect_filled(rect, rnd, pal.btn_hover_bg);
     }

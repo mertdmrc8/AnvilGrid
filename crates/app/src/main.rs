@@ -4213,7 +4213,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -4714,7 +4714,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5083,7 +5083,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5464,20 +5464,20 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
-            "https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.3/AnvilGrid-Setup-v9.2.3.exe"
+            "https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.3.0/AnvilGrid-Setup-v9.3.0.exe"
         ));
         assert!(updater::is_trusted_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc"
         ));
         assert!(!updater::is_trusted_download_url(
-            "http://github.com/mertdmrc8/AnvilGrid/releases/download/v9.2.3/AnvilGrid-Setup-v9.2.3.exe"
+            "http://github.com/mertdmrc8/AnvilGrid/releases/download/v9.3.0/AnvilGrid-Setup-v9.3.0.exe"
         ));
         assert!(!updater::is_trusted_download_url(
-            "https://evil.example.com/AnvilGrid-Setup-v9.2.3.exe"
+            "https://evil.example.com/AnvilGrid-Setup-v9.3.0.exe"
         ));
 
         use egui::{Event, Modifiers, Pos2};
@@ -5550,7 +5550,7 @@ mod ui_smoke_tests {
         );
         assert!(
             matches!(state.active_ribbon_popup, Some(state::RibbonPopup::BorderMenu(_))),
-            "BorderMenu MUST stay at x=305 in v9.2.3!"
+            "BorderMenu MUST stay at x=305 in v9.3.0!"
         );
     }
 
@@ -5564,7 +5564,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.2.3");
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6018,6 +6018,70 @@ mod ui_smoke_tests {
             state.zoom > 1.04,
             "Small touchpad Point deltas must accumulate smoothly without snapping back! zoom={}",
             state.zoom
+        );
+    }
+
+    #[test]
+    fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
+        use egui::Color32;
+
+        assert_eq!(updater::CURRENT_VERSION, "9.3.0");
+
+        // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
+        let dark = theme::ExcelPalette::dark();
+        assert_eq!(dark.title_bg, Color32::from_rgb(18, 22, 32));
+        assert_eq!(dark.grid_bg, Color32::from_rgb(14, 17, 23));
+        assert_eq!(dark.ribbon_card_bg, Color32::from_rgb(21, 26, 37));
+        assert_eq!(dark.input_bg, Color32::from_rgb(26, 32, 46));
+        assert_eq!(dark.btn_hover_bg, Color32::from_rgb(34, 41, 58));
+        assert_eq!(dark.ribbon_border, Color32::from_rgb(38, 48, 68));
+        assert_eq!(dark.text_primary, Color32::from_rgb(241, 245, 249));
+        assert_eq!(dark.text_muted, Color32::from_rgb(139, 149, 167));
+        assert_eq!(dark.icon_stroke, Color32::from_rgb(154, 164, 184));
+        assert_eq!(dark.excel_green_bright, Color32::from_rgb(16, 185, 129));
+
+        let light = theme::ExcelPalette::light();
+        assert_eq!(light.title_bg, Color32::from_rgb(248, 250, 252));
+        assert_eq!(light.ribbon_outer_bg, Color32::from_rgb(241, 245, 249));
+        assert_eq!(light.ribbon_card_bg, Color32::from_rgb(255, 255, 255));
+        assert_eq!(light.input_bg, Color32::from_rgb(244, 247, 251));
+        assert_eq!(light.btn_hover_bg, Color32::from_rgb(233, 239, 247));
+        assert_eq!(light.ribbon_border, Color32::from_rgb(216, 224, 236));
+        assert_eq!(light.text_primary, Color32::from_rgb(15, 23, 42));
+        assert_eq!(light.text_muted, Color32::from_rgb(71, 85, 105));
+        assert_eq!(light.excel_green_bright, Color32::from_rgb(5, 150, 105));
+        assert!(theme::ThemeMode::Light.has_light_title_bar());
+        assert!(!theme::ThemeMode::Dark.has_light_title_bar());
+
+        // 2. Geometric Fold Anvil runtime icon + titlebar texture + all 8 tabs in Dark & Light
+        let icon = load_app_icon().expect("assets/anvilgrid_icon.png must decode cleanly");
+        assert!(icon.width >= 64 && icon.height >= 64);
+
+        let ctx = egui::Context::default();
+        let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
+        let mut state = AppState::new(font_mgr);
+        state.wb.add_sheet(Some("Renkli".into()));
+        state.wb.sheets[1].tab_color = Some(ColorRgb::new(0, 112, 192));
+
+        for mode in [theme::ThemeMode::Dark, theme::ThemeMode::Light] {
+            state.set_theme(mode);
+            for tab in [
+                RibbonTab::File,
+                RibbonTab::Home,
+                RibbonTab::Insert,
+                RibbonTab::PageLayout,
+                RibbonTab::Formulas,
+                RibbonTab::Data,
+                RibbonTab::Review,
+                RibbonTab::View,
+            ] {
+                state.active_tab = tab;
+                run_frame(&ctx, &mut state, vec![]);
+            }
+        }
+        assert!(
+            state.app_icon_tex.is_some(),
+            "Titlebar Geometric Fold Anvil icon texture must be loaded"
         );
     }
 }

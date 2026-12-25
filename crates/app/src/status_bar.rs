@@ -1,4 +1,4 @@
-//! Alt sayfa sekmeleri (`Sayfa1`, `+`) ve MS Excel durum çubuğu (Koyu/Açık tema uyumlu).
+//! Alt Bento sayfa sekmesi hapları (`Sayfa1`, `+`) ve AnvilGrid durum çubuğu (Obsidian / Alabaster tema uyumlu).
 
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 
@@ -15,7 +15,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         state.stats_dirty = false;
     }
 
-    // 1. En Altta: MS Excel Durum Çubuğu (Ayarlar → Gelişmiş'ten gizlenebilir)
+    // 1. En Altta: AnvilGrid Durum Çubuğu (Ayarlar → Gelişmiş'ten gizlenebilir)
     if state.settings.show_status_bar {
     egui::TopBottomPanel::bottom("excel_status_bar")
         .exact_height(24.0)
@@ -307,36 +307,40 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
         });
     }
 
-    // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Sayfa Sekmeleri + Hızlı Sayfa Seçici
+    // 2. Durum Çubuğunun Üstünde (Doğrudan Tablonun Altında): Bento Sayfa Sekmeleri + Hızlı Sayfa Seçici
     let sheet_bar_resp = egui::TopBottomPanel::bottom("excel_sheet_tabs")
-        .exact_height(28.0)
+        .exact_height(30.0)
         .frame(
             Frame::new()
                 .fill(pal.tab_bar_bg)
-                .inner_margin(Margin::symmetric(8, 2))
+                .inner_margin(Margin::symmetric(8, 3))
                 .stroke(Stroke::new(1.0_f32, pal.ribbon_border)),
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 // Sol uç: Hızlı Sayfa Seçici (`≡` vektör çizgileri — Ctrl+Shift+G)
                 let (pick_rect, pick_resp) =
-                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(24.0, 23.0), egui::Sense::click());
                 if pick_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if state.sheet_picker_open || pick_resp.hovered() {
-                    let bg = if state.sheet_picker_open {
-                        pal.btn_active_bg
-                    } else {
-                        pal.btn_hover_bg
-                    };
+                if state.sheet_picker_open {
                     ui.painter()
-                        .rect_filled(pick_rect, CornerRadius::same(4), bg);
+                        .rect_filled(pick_rect, CornerRadius::same(6), pal.btn_active_bg);
+                    ui.painter().rect_stroke(
+                        pick_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0_f32, pal.btn_active_border),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if pick_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(pick_rect, CornerRadius::same(6), pal.btn_hover_bg);
                 }
                 let line_col = if state.sheet_picker_open {
                     pal.excel_green_bright
                 } else {
-                    pal.text_primary
+                    pal.icon_stroke
                 };
                 let cx = pick_rect.center().x;
                 let cy = pick_rect.center().y;
@@ -346,7 +350,7 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                             egui::Pos2::new(cx - 5.5, (cy + dy).round()),
                             egui::Pos2::new(cx + 5.5, (cy + dy).round()),
                         ],
-                        Stroke::new(1.5_f32, line_col),
+                        Stroke::new(1.4_f32, line_col),
                     );
                 }
                 if pick_resp
@@ -383,8 +387,13 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                         continue;
                     }
                     let active = idx == state.wb.active_sheet;
+                    let custom_col = sheet.tab_color.map(|tc| egui::Color32::from_rgb(tc.r, tc.g, tc.b));
                     let text_col = if active {
-                        pal.excel_green_bright
+                        if custom_col.is_some() {
+                            pal.text_primary
+                        } else {
+                            pal.excel_green_bright
+                        }
                     } else {
                         pal.text_muted
                     };
@@ -396,28 +405,35 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     let galley = ui
                         .painter()
                         .layout_no_wrap(sheet.name.clone(), font, text_col);
-                    let tab_w = (galley.size().x + 24.0).max(74.0);
+                    let tab_w = (galley.size().x + 26.0).max(76.0);
                     let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(tab_w, 22.0), egui::Sense::click());
+                        ui.allocate_exact_size(egui::vec2(tab_w, 23.0), egui::Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    let fill = if active {
-                        pal.tab_active_bg
+                    let (fill, border_col) = if active {
+                        if let Some(ic) = custom_col {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(ic.r(), ic.g(), ic.b(), 34),
+                                egui::Color32::from_rgba_unmultiplied(ic.r(), ic.g(), ic.b(), 145),
+                            )
+                        } else {
+                            (pal.btn_active_bg, pal.btn_active_border)
+                        }
                     } else if resp.hovered() {
-                        pal.btn_hover_bg
+                        (pal.btn_hover_bg, pal.ribbon_border)
                     } else {
-                        pal.tab_inactive_bg
+                        (egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT)
                     };
-                    let rnd = CornerRadius::same(5);
+                    let rnd = CornerRadius::same(7);
+                    if active {
+                        ui.painter().rect_filled(rect, rnd, pal.tab_active_bg);
+                    }
                     ui.painter().rect_filled(rect, rnd, fill);
                     ui.painter().rect_stroke(
                         rect,
                         rnd,
-                        Stroke::new(
-                            1.0_f32,
-                            if active { pal.ribbon_border } else { egui::Color32::TRANSPARENT },
-                        ),
+                        Stroke::new(1.0_f32, border_col),
                         egui::StrokeKind::Inside,
                     );
                     let tpos = egui::Pos2::new(
@@ -426,18 +442,17 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                     );
                     ui.painter().galley(tpos, galley, text_col);
 
-                    // Renkli sekmelerde keskin 3px alt vurgu şeridi; renksiz aktif sekmede yeşil gösterge
-                    if let Some(tc) = sheet.tab_color {
-                        let ic = egui::Color32::from_rgb(tc.r, tc.g, tc.b);
+                    // Renkli sekmelerde kullanıcı rengini koruyan 3px alt vurgu; renksiz aktif sekmede zümrüt gösterge
+                    if let Some(ic) = custom_col {
                         let bar = egui::Rect::from_min_max(
-                            egui::Pos2::new(rect.min.x + 4.0, rect.max.y - 3.0),
-                            egui::Pos2::new(rect.max.x - 4.0, rect.max.y),
+                            egui::Pos2::new(rect.min.x + 8.0, rect.max.y - 2.8),
+                            egui::Pos2::new(rect.max.x - 8.0, rect.max.y - 0.3),
                         );
-                        ui.painter().rect_filled(bar, CornerRadius::same(1), ic);
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), ic);
                     } else if active {
                         let bar = egui::Rect::from_min_max(
-                            egui::Pos2::new(rect.min.x + 8.0, rect.max.y - 2.5),
-                            egui::Pos2::new(rect.max.x - 8.0, rect.max.y - 0.5),
+                            egui::Pos2::new(rect.min.x + 10.0, rect.max.y - 2.5),
+                            egui::Pos2::new(rect.max.x - 10.0, rect.max.y - 0.5),
                         );
                         ui.painter()
                             .rect_filled(bar, CornerRadius::same(2), pal.excel_green_bright);
@@ -597,18 +612,22 @@ pub fn draw_bottom_bars(ctx: &egui::Context, state: &mut AppState) {
                 }
 
                 let (plus_rect, plus_resp) =
-                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(23.0, 23.0), egui::Sense::click());
                 if plus_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    ui.painter().circle_filled(plus_rect.center(), 10.0, pal.btn_hover_bg);
+                    ui.painter()
+                        .rect_filled(plus_rect, CornerRadius::same(6), pal.btn_hover_bg);
+                    ui.painter().rect_stroke(
+                        plus_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0_f32, pal.ribbon_border),
+                        egui::StrokeKind::Inside,
+                    );
                 }
-                ui.painter().text(
-                    plus_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "+",
-                    bold_font(14.0),
-                    pal.text_primary,
-                );
+                let pc = plus_rect.center();
+                let pst = Stroke::new(1.4_f32, if plus_resp.hovered() { pal.excel_green_bright } else { pal.icon_stroke });
+                ui.painter().line_segment([egui::Pos2::new(pc.x - 4.5, pc.y), egui::Pos2::new(pc.x + 4.5, pc.y)], pst);
+                ui.painter().line_segment([egui::Pos2::new(pc.x, pc.y - 4.5), egui::Pos2::new(pc.x, pc.y + 4.5)], pst);
                 if plus_resp.on_hover_text("Yeni sayfa ekle").clicked() {
                     state.wb.add_sheet(None);
                     state.scroll_x = 0.0;

@@ -1,4 +1,4 @@
-//! MS Excel 365 tarzı bağlam duyarlı sağ tık menüleri (Hücre, Satır Başlığı, Sütun Başlığı)
+//! AnvilGrid bağlam duyarlı sağ tık menüleri (Hücre, Satır Başlığı, Sütun Başlığı)
 //! ve menünün hemen üstünde açılan Mini Biçimlendirme Çubuğu (Mini Toolbar).
 
 use egui::{
@@ -92,17 +92,17 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
-                // 1. ÜST MİNİ BİÇİMLENDİRME ÇUBUĞU (MS Excel 365 Floating Mini Toolbar)
+                // 1. ÜST MİNİ BİÇİMLENDİRME ÇUBUĞU (Floating Bento Mini Toolbar)
                 let mini_frame = Frame::new()
                     .fill(pal.ribbon_card_bg)
                     .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(7, 5))
                     .shadow(egui::Shadow {
-                        offset: [0, 3],
-                        blur: 10,
+                        offset: [0, 4],
+                        blur: 14,
                         spread: 0,
-                        color: Color32::from_black_alpha(120),
+                        color: Color32::from_black_alpha(if pal.dark { 135 } else { 36 }),
                     })
                     .show(ui, |ui| {
                         ui.set_width(mini_w - 14.0);
@@ -322,7 +322,7 @@ pub fn draw_context_menu(ctx: &egui::Context, state: &mut AppState) {
                         ui.set_width(menu_w);
                         ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
 
-                        // "Menülerde ara" kutusu (MS Excel 365!)
+                        // "Menülerde ara" kutusu
                         ui.add(
                             egui::TextEdit::singleline(&mut query)
                                 .hint_text("Menülerde ara")

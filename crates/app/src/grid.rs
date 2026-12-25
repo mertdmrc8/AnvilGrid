@@ -605,8 +605,21 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     }
                     if let Some(fgc) = st.font_color {
                         let f_lum = 0.299 * fgc.r as f32 + 0.587 * fgc.g as f32 + 0.114 * fgc.b as f32;
-                        // Dolgusuz hücrelerde koyu temada saf siyah / açık temada saf beyaz yazı rengini tema metnine uyarla
-                        if st.bg_color.is_none() && ((pal.dark && f_lum < 55.0) || (!pal.dark && f_lum > 225.0)) {
+                        // Dolgusuz hücrelerde koyu temada düşük parlaklıklı yazıları okunaklı tona uyarla
+                        if st.bg_color.is_none() && pal.dark && f_lum < 95.0 {
+                            let spread = fgc.r.max(fgc.g).max(fgc.b) - fgc.r.min(fgc.g).min(fgc.b);
+                            if spread <= 20 {
+                                fg = pal.text_primary;
+                            } else {
+                                let target = Color32::from_rgb(226, 238, 255);
+                                let t = 0.58_f32;
+                                fg = Color32::from_rgb(
+                                    (fgc.r as f32 * (1.0 - t) + target.r() as f32 * t).round() as u8,
+                                    (fgc.g as f32 * (1.0 - t) + target.g() as f32 * t).round() as u8,
+                                    (fgc.b as f32 * (1.0 - t) + target.b() as f32 * t).round() as u8,
+                                );
+                            }
+                        } else if st.bg_color.is_none() && !pal.dark && f_lum > 225.0 {
                             fg = pal.text_primary;
                         } else {
                             fg = Color32::from_rgb(fgc.r, fgc.g, fgc.b);
@@ -1048,7 +1061,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                     .sort_state
                     .and_then(|(sc, asc)| if sc == c { Some(asc) } else { None });
                 let btn_bg = if col_filtered {
-                    pal.excel_green
+                    pal.solid_accent_bg()
                 } else if sort_dir.is_some() {
                     pal.header_active_bg
                 } else {
@@ -1664,6 +1677,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                 Stroke::NONE,
             ));
             let dv_resp = ui.interact(dv_btn, ui.id().with("dv_drop_btn"), Sense::click());
+            if dv_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             if dv_resp.clicked() {
                 state.validation_dropdown_cell = Some((
                     anchor_pr,
@@ -1759,7 +1775,7 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                 let max_by = (cells_rect.max.y - 24.0).max(min_by);
                 let by = (prect.max.y - 22.0).clamp(min_by, max_by);
                 let br = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 20.0));
-                cell_painter.rect_filled(br, 4.0, pal.excel_green);
+                cell_painter.rect_filled(br, 4.0, pal.solid_accent_bg());
                 cell_painter.text(
                     br.center(),
                     Align2::CENTER_CENTER,
@@ -4238,6 +4254,10 @@ fn draw_vertical_scrollbar(
     let resp = ui.allocate_rect(track, Sense::click_and_drag());
     let painter = ui.painter();
     painter.rect_filled(track, 0.0, pal.scrollbar_track);
+    painter.line_segment(
+        [track.left_top(), track.left_bottom()],
+        Stroke::new(1.0_f32, pal.ribbon_border),
+    );
     if max_scroll <= 0.0 || content_h <= 0.0 {
         return;
     }
@@ -4246,14 +4266,17 @@ fn draw_vertical_scrollbar(
     let travel = (track.height() - thumb_h).max(1.0);
     let frac = (*scroll_y / max_scroll).clamp(0.0, 1.0) as f32;
     let thumb = Rect::from_min_size(
-        Pos2::new(track.min.x + 2.0, track.min.y + frac * travel),
-        Vec2::new(track.width() - 4.0, thumb_h),
+        Pos2::new(track.min.x + 2.5, track.min.y + frac * travel),
+        Vec2::new(track.width() - 5.0, thumb_h),
     );
 
     let hovered = resp.hovered() || resp.dragged();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     painter.rect_filled(
         thumb,
-        3.0,
+        4.0,
         if hovered {
             pal.scrollbar_thumb_hover
         } else {
@@ -4284,6 +4307,10 @@ fn draw_horizontal_scrollbar(
     let resp = ui.allocate_rect(track, Sense::click_and_drag());
     let painter = ui.painter();
     painter.rect_filled(track, 0.0, pal.scrollbar_track);
+    painter.line_segment(
+        [track.left_top(), track.right_top()],
+        Stroke::new(1.0_f32, pal.ribbon_border),
+    );
     if max_scroll <= 0.0 || content_w <= 0.0 {
         return;
     }
@@ -4292,14 +4319,17 @@ fn draw_horizontal_scrollbar(
     let travel = (track.width() - thumb_w).max(1.0);
     let frac = (*scroll_x / max_scroll).clamp(0.0, 1.0) as f32;
     let thumb = Rect::from_min_size(
-        Pos2::new(track.min.x + frac * travel, track.min.y + 2.0),
-        Vec2::new(thumb_w, track.height() - 4.0),
+        Pos2::new(track.min.x + frac * travel, track.min.y + 2.5),
+        Vec2::new(thumb_w, track.height() - 5.0),
     );
 
     let hovered = resp.hovered() || resp.dragged();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     painter.rect_filled(
         thumb,
-        3.0,
+        4.0,
         if hovered {
             pal.scrollbar_thumb_hover
         } else {
@@ -5171,7 +5201,7 @@ fn draw_floating_objects_overlay(
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 let fill = if is_active {
-                                    pal.excel_green
+                                    pal.solid_accent_bg()
                                 } else if presp.hovered() {
                                     pal.btn_hover_bg
                                 } else {
@@ -5197,7 +5227,7 @@ fn draw_floating_objects_overlay(
                                     pal.text_primary
                                 };
                                 let cnt_col = if is_active {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                                    Color32::WHITE
                                 } else {
                                     pal.text_muted
                                 };

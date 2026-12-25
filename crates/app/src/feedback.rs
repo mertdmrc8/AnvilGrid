@@ -193,6 +193,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
     let mut open = true;
     let theme_label = state.theme_mode.label_tr();
     let ram_mb = state.last_ram_mb;
+    let modal_w = (ctx.screen_rect().width() - 32.0).min(560.0).max(320.0);
 
     egui::Window::new("Geri Bildirim / Sorun Bildir — AnvilGrid")
         .open(&mut open)
@@ -207,7 +208,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
                 .inner_margin(Margin::same(14)),
         )
         .show(ctx, |ui| {
-            ui.set_width(500.0);
+            ui.set_width(modal_w);
 
             ui.label(
                 RichText::new("Kategori Seçin")
@@ -233,7 +234,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
                             }),
                     )
                     .fill(if active {
-                        pal.excel_green
+                        pal.solid_accent_bg()
                     } else {
                         pal.input_bg
                     })
@@ -265,7 +266,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.feedback_dialog.title)
-                    .desired_width(488.0)
+                    .desired_width(modal_w - 12.0)
                     .hint_text("Kısa ve açıklayıcı bir başlık yazın..."),
             );
 
@@ -278,7 +279,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::multiline(&mut state.feedback_dialog.description)
-                    .desired_width(488.0)
+                    .desired_width(modal_w - 12.0)
                     .desired_rows(5)
                     .hint_text("Adımları, beklenen davranışı veya önerinizi ayrıntılı yazın..."),
             );
@@ -295,7 +296,7 @@ pub fn draw_feedback_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.set_width(472.0);
+                        ui.set_width((modal_w - 28.0).max(200.0));
                         ui.label(
                             RichText::new(format!(
                                 "AnvilGrid v{}  |  Windows  |  {}  |  RAM: {:.1} MB  |  multisampling=0",

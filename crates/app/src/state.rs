@@ -856,6 +856,8 @@ pub struct AppState {
     pub floating_chart_layouts: std::collections::HashMap<(usize, usize), (f32, f32, f32, f32)>,
     /// Gömülü görsel doku önbelleği: `(sheet_idx, img_idx, bytes_len) -> egui::TextureHandle`.
     pub image_tex_cache: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    /// Başlık çubuğundaki Geometric Fold Anvil uygulama simgesi GPU dokusu (bir kez yüklenir).
+    pub app_icon_tex: Option<egui::TextureHandle>,
     pub selected_floating_obj: Option<FloatingObjId>,
     /// Yüzen nesne sürükleme/boyutlandırma: `(id, is_resize, start_mouse, init_x, init_y, init_w, init_h)`.
     pub floating_drag: Option<(FloatingObjId, bool, egui::Pos2, f32, f32, f32, f32)>,
@@ -1042,6 +1044,7 @@ impl AppState {
             move_cells_drag: None,
             floating_chart_layouts: std::collections::HashMap::new(),
             image_tex_cache: std::collections::HashMap::new(),
+            app_icon_tex: None,
             selected_floating_obj: None,
             floating_drag: None,
             show_floating_objects: true,
@@ -1576,6 +1579,31 @@ impl AppState {
 
     pub fn palette(&self) -> ExcelPalette {
         ExcelPalette::for_mode(self.theme_mode)
+    }
+
+    /// Gömülü `assets/anvilgrid_icon.png` (Geometric Fold Anvil) uygulama simgesini GPU dokusu olarak önbellekler.
+    pub fn ensure_app_icon_tex(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.app_icon_tex.is_none() {
+            const ICON_PNG: &[u8] = include_bytes!("../assets/anvilgrid_icon.png");
+            if let Ok(dyn_img) = image::load_from_memory(ICON_PNG) {
+                let rgba = dyn_img.to_rgba8();
+                let resized = image::imageops::resize(
+                    &rgba,
+                    48,
+                    48,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                let size = [resized.width() as usize, resized.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
+                let tex = ctx.load_texture(
+                    "anvilgrid_titlebar_icon",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.app_icon_tex = Some(tex);
+            }
+        }
+        self.app_icon_tex.as_ref().map(|t| t.id())
     }
 
     /// Seçili aralık için satır bazlı (veya tek sütun seçildiyse alttaki boş hücreye) hücre içi Mini Grafik (Sparkline) ekler.
