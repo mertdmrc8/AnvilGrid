@@ -178,6 +178,26 @@ impl BitMask {
         self.set(pos, val);
     }
 
+    /// Inserts `count` zero bits at `pos` in a single pass, shifting subsequent bits right by `count`.
+    pub fn insert_zeros(&mut self, pos: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let old_len = self.len;
+        if pos >= old_len {
+            self.resize(pos + count, false);
+            return;
+        }
+        self.resize(old_len + count, false);
+        for i in (pos..old_len).rev() {
+            let v = self.get(i);
+            self.set(i + count, v);
+        }
+        for i in pos..(pos + count) {
+            self.set(i, false);
+        }
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.words.capacity() * std::mem::size_of::<u64>()
     }

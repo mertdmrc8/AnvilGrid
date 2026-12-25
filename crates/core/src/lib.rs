@@ -19,8 +19,9 @@ pub mod undo;
 pub use ahash::{AHashMap, AHashSet};
 pub use bitmask::BitMask;
 pub use column::{
-    col_index_to_letters, format_excel_date, format_general_float, format_with_excel_pattern,
-    letters_to_col_index, parse_a1_ref, round_decimal_f64, CellValue, ColumnData,
+    col_index_to_letters, format_cell_value_with_fmt, format_excel_date, format_general_float,
+    format_with_excel_pattern, letters_to_col_index, parse_a1_ref, round_decimal_f64, CellValue,
+    ColumnData,
 };
 pub use features::{
     apply_subtotals, apply_subtotals_tracked, create_pivot_sheet, flash_fill_column,
@@ -35,16 +36,16 @@ pub use filter::{
     UniqueColumnValues,
 };
 pub use sheet::{
-    cmp_tr_collation, lower_tr_char, lower_tr_str, ColumnSummary, EmbeddedImage, FindMatch,
-    MarginPreset, PageSetup, PaperSize, SelectionStats, Sheet, TableSpec, Workbook,
-    DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
+    cmp_tr_collation, lower_tr_char, lower_tr_str, tr_sort_key, ColumnSummary, EmbeddedImage,
+    FindMatch, MarginPreset, PageSetup, PaperSize, SelectionStats, Sheet, TableSpec, Workbook,
+    WorkbookFindMatch, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT,
 };
 pub use string_pool::StringPool;
 pub use style::{
     BorderLine, CellBorders, CellStyle, ColorRgb, HAlign, NumberFormat, RleStyleColumn, StyleId,
     StyleTable, VAlign,
 };
-pub use undo::{RowMetadataSnapshot, UndoAction, UndoStack};
+pub use undo::{RowMetadataSnapshot, UndoAction, UndoStack, MAX_UNDO_BYTES};
 
 #[cfg(test)]
 mod tests {
@@ -202,5 +203,145 @@ mod tests {
             vec![(2, 2, 2, 3)],
             "split_column_by_delimiter must shift merged_ranges in columns to the right!"
         );
+    }
+
+    #[test]
+    fn test_stage_a_cell_style_protection_and_revisions() {
+        let mut wb = Workbook::new_empty();
+        let def = CellStyle::default();
+        assert!(def.locked);
+        assert!(!def.hidden_formula);
+
+        let unlocked_sid = wb.style_table.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        wb.sheets[0].set_style_id(0, 0, unlocked_sid);
+        wb.sheets[0].formulas.insert((1, 0), "=1+1".to_string());
+
+        // Unprotected -> nothing locked
+        assert!(!wb.is_cell_locked(0, 0, 0));
+        assert!(!wb.is_cell_locked(0, 1, 0));
+        assert!(!wb.is_cell_locked(0, 2, 0));
+
+        // Protected (full) -> unlocked cell is editable, default cells are locked
+        wb.sheets[0].protected = true;
+        wb.sheets[0].protect_formulas_only = false;
+        assert!(!wb.is_cell_locked(0, 0, 0));
+        assert!(wb.is_cell_locked(0, 1, 0));
+        assert!(wb.is_cell_locked(0, 2, 0));
+
+        // Protected (formulas only) -> only formula cell is locked
+        wb.sheets[0].protect_formulas_only = true;
+        assert!(!wb.is_cell_locked(0, 0, 0));
+        assert!(wb.is_cell_locked(0, 1, 0));
+        assert!(!wb.is_cell_locked(0, 2, 0));
+
+        // Monotonic revisions
+        let d0 = wb.sheets[0].data_revision;
+        let l0 = wb.sheets[0].layout_revision;
+        let f0 = wb.sheets[0].filter_revision;
+        wb.sheets[0].set_cell_raw(0, 0, CellValue::Int(42), &mut wb.string_pool);
+        assert!(wb.sheets[0].data_revision > d0);
+        wb.sheets[0].set_col_width(0, 140.0);
+        assert!(wb.sheets[0].layout_revision > l0);
+        wb.toggle_autofilter(0);
+        assert!(wb.sheets[0].filter_revision > f0);
+    }
+
+    #[test]
+    fn test_stage_a_bulk_row_insert_and_autofit() {
+        let mut wb = Workbook::new_empty();
+        wb.sheets[0] = Sheet::new("Bulk");
+        wb.sheets[0].ensure_dimensions(10, 4);
+        for r in 0..10 {
+            wb.sheets[0].set_cell_raw(r, 0, CellValue::Int(r as i64), &mut wb.string_pool);
+        }
+        wb.sheets[0].formulas.insert((5, 1), "=A6*2".to_string());
+        wb.sheets[0].comments.insert((5, 0), "Note5".to_string());
+        wb.sheets[0].merged_ranges.push((4, 1, 4, 3));
+
+        wb.sheets[0].insert_empty_rows_bulk(2, 250);
+        assert_eq!(wb.sheets[0].row_count, 260);
+        assert_eq!(wb.sheets[0].get_cell(1, 0, &wb.string_pool), CellValue::Int(1));
+        assert_eq!(wb.sheets[0].get_cell(2, 0, &wb.string_pool), CellValue::Empty);
+        assert_eq!(wb.sheets[0].get_cell(251, 0, &wb.string_pool), CellValue::Empty);
+        assert_eq!(wb.sheets[0].get_cell(252, 0, &wb.string_pool), CellValue::Int(2));
+        assert_eq!(wb.sheets[0].get_cell(259, 0, &wb.string_pool), CellValue::Int(9));
+        assert_eq!(wb.sheets[0].formulas.get(&(255, 1)).map(|s| s.as_str()), Some("=A6*2"));
+        assert_eq!(wb.sheets[0].comments.get(&(255, 0)).map(|s| s.as_str()), Some("Note5"));
+        assert_eq!(wb.sheets[0].merged_ranges, vec![(254, 1, 254, 3)]);
+
+        // Auto-fit col: multi-line text uses longest line, not sum of all lines; skips horizontal merge
+        let mut wb2 = Workbook::new_empty();
+        wb2.sheets[0] = Sheet::new("Fit");
+        wb2.sheets[0].ensure_dimensions(6, 4);
+        wb2.sheets[0].set_cell_raw(0, 0, CellValue::Text("A\nB\nC\nD\nE\nF\nG\nH".into()), &mut wb2.string_pool);
+        // Horizontal merge A2:C2 with very long text should NOT inflate col 0
+        wb2.sheets[0].merged_ranges.push((1, 0, 1, 2));
+        wb2.sheets[0].set_cell_raw(
+            1,
+            0,
+            CellValue::Text("Çok uzun birleştirilmiş başlık metni bu tek sütunu şişirmemeli".into()),
+            &mut wb2.string_pool,
+        );
+        wb2.sheets[0].auto_fit_col(0, &wb2.string_pool, &wb2.style_table);
+        assert!(
+            wb2.sheets[0].col_width(0) < 90.0,
+            "Multi-line 1-char lines + horizontal merge must not inflate col width: {}",
+            wb2.sheets[0].col_width(0)
+        );
+
+        // Auto-fit row: wrapped text in 3-col horizontal merge uses full 3-col width (~288px)
+        let wrap_sid = wb2.style_table.intern(CellStyle {
+            wrap_text: true,
+            ..Default::default()
+        });
+        wb2.sheets[0].set_style_id(1, 0, wrap_sid);
+        wb2.sheets[0].set_cell_raw(
+            1,
+            0,
+            CellValue::Text("Kısa bir birleştirilmiş cümle".into()),
+            &mut wb2.string_pool,
+        );
+        let merged_h = wb2.sheets[0].auto_fit_row(1, &wb2.string_pool, &wb2.style_table);
+        assert!(
+            (merged_h - DEFAULT_ROW_HEIGHT).abs() < 1.0,
+            "Single-line text across 3 merged cols must fit in 1 line (~22px), got {merged_h}"
+        );
+
+        // Tall multi-line row > 320px up to 640px
+        let many_lines = (0..25).map(|i| format!("Satır {i}")).collect::<Vec<_>>().join("\n");
+        wb2.sheets[0].set_cell_raw(3, 0, CellValue::Text(many_lines), &mut wb2.string_pool);
+        let tall_h = wb2.sheets[0].auto_fit_row(3, &wb2.string_pool, &wb2.style_table);
+        assert!(
+            tall_h > 320.0 && tall_h <= 640.0,
+            "25-line row should expand beyond 320px cap up to 640px, got {tall_h}"
+        );
+    }
+
+    #[test]
+    fn test_stage_a_undo_memory_budget_64mb() {
+        let mut stack = UndoStack::new();
+        // Push 10 actions each ~10 MB of Text strings -> total would be 100 MB, budget must evict oldest <= 64 MB!
+        for i in 0..10 {
+            let big = "X".repeat(10 * 1024 * 1024);
+            stack.push(UndoAction::SetCell {
+                sheet_idx: 0,
+                row: i,
+                col: 0,
+                old_val: CellValue::Empty,
+                new_val: CellValue::Text(big),
+                old_style: 0,
+                new_style: 0,
+            });
+        }
+        assert!(
+            stack.heap_bytes() <= MAX_UNDO_BYTES,
+            "UndoStack heap_bytes ({}) must stay <= MAX_UNDO_BYTES ({})",
+            stack.heap_bytes(),
+            MAX_UNDO_BYTES
+        );
+        assert!(stack.undo_len() >= 1 && stack.undo_len() <= 6);
     }
 }

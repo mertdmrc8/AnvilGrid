@@ -432,6 +432,9 @@ fn collect_arg_values(args: &[Expr], ctx: &EvalCtx<'_>, skip_hidden: bool) -> Re
     collect_arg_values_ex(args, ctx, skip_hidden, skip_hidden, false)
 }
 
+const MAX_COLLECTED_ARG_VALS: usize = 2_000_000;
+const MAX_COLLECTED_NUMS: usize = 4_000_000;
+
 fn collect_arg_values_ex(
     args: &[Expr],
     ctx: &EvalCtx<'_>,
@@ -445,10 +448,19 @@ fn collect_arg_values_ex(
             Expr::Range(rr) => {
                 let sheets = resolve_sheet_indices(rr, ctx)?;
                 for s_idx in sheets {
-                    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, s_idx, ctx);
                     let sheet = &ctx.wb.sheets[s_idx];
+                    if sheet.row_count == 0 || sheet.col_count() == 0 {
+                        continue;
+                    }
+                    let (r0, r1_raw, c0, c1_raw) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let r1 = r1_raw.min(sheet.row_count.saturating_sub(1));
+                    let c1 = c1_raw.min(sheet.col_count().saturating_sub(1));
                     if r0 > r1 || c0 > c1 {
                         continue;
+                    }
+                    let span_cells = (r1 - r0 + 1).saturating_mul(c1 - c0 + 1);
+                    if out.len().saturating_add(span_cells) > MAX_COLLECTED_ARG_VALS {
+                        return Err("#NUM!".to_string());
                     }
                     for r in r0..=r1 {
                         if (skip_filtered || skip_manual_hidden)
@@ -530,9 +542,22 @@ fn collect_numbers_ex(
             Expr::Range(rr) => {
                 let sheets = resolve_sheet_indices(rr, ctx)?;
                 for s_idx in sheets {
-                    let (r0, r1, c0, c1) = read_range_bounds_for_sheet(rr, s_idx, ctx);
                     let sheet = &ctx.wb.sheets[s_idx];
+                    if sheet.row_count == 0 || sheet.col_count() == 0 {
+                        continue;
+                    }
+                    let (r0, r1_raw, c0, c1_raw) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let r1 = r1_raw.min(sheet.row_count.saturating_sub(1));
+                    let c1 = c1_raw.min(sheet.col_count().saturating_sub(1));
                     if r0 > r1 || c0 > c1 {
+                        continue;
+                    }
+                    let non_empty_cols: Vec<usize> = (c0..=c1)
+                        .filter(|&c| {
+                            !matches!(sheet.columns[c], anvilgrid_core::ColumnData::Empty { .. })
+                        })
+                        .collect();
+                    if non_empty_cols.is_empty() {
                         continue;
                     }
                     for r in r0..=r1 {
@@ -541,13 +566,18 @@ fn collect_numbers_ex(
                         {
                             continue;
                         }
-                        for c in c0..=c1 {
+                        for &c in &non_empty_cols {
                             if skip_subtotals && is_subtotal_formula_cell(sheet, r, c) {
                                 continue;
                             }
                             if let Some(n) = sheet.columns[c].get_numeric(r) {
+                                if nums.len() >= MAX_COLLECTED_NUMS {
+                                    return Err("#NUM!".to_string());
+                                }
                                 nums.push(n);
-                            } else if let CellValue::Error(e) = sheet.get_cell(r, c, &ctx.wb.string_pool) {
+                            } else if let CellValue::Error(e) =
+                                sheet.get_cell(r, c, &ctx.wb.string_pool)
+                            {
                                 return Err(e);
                             }
                         }
@@ -615,25 +645,131 @@ fn push_val_numbers(v: Val, nums: &mut Vec<f64>) -> Result<(), String> {
     Ok(())
 }
 
+/// Sıfır bellek tahsisli (streaming) sayısal kümeleme: `SUM`, `SUMSQ`, `AVERAGE`, `MIN`, `MAX` için
+/// 1M satırlık tam sütun aralıklarında `Vec<f64>` ayırmadan doğrudan gezerek toplar.
+fn stream_numbers_ex(
+    args: &[Expr],
+    ctx: &EvalCtx<'_>,
+    skip_filtered: bool,
+    skip_manual_hidden: bool,
+    skip_subtotals: bool,
+    on_num: &mut impl FnMut(f64),
+) -> Result<(), String> {
+    for arg in args {
+        match arg {
+            Expr::Range(rr) => {
+                let sheets = resolve_sheet_indices(rr, ctx)?;
+                for s_idx in sheets {
+                    let sheet = &ctx.wb.sheets[s_idx];
+                    if sheet.row_count == 0 || sheet.col_count() == 0 {
+                        continue;
+                    }
+                    let (r0, r1_raw, c0, c1_raw) = read_range_bounds_for_sheet(rr, s_idx, ctx);
+                    let r1 = r1_raw.min(sheet.row_count.saturating_sub(1));
+                    let c1 = c1_raw.min(sheet.col_count().saturating_sub(1));
+                    if r0 > r1 || c0 > c1 {
+                        continue;
+                    }
+                    let non_empty_cols: Vec<usize> = (c0..=c1)
+                        .filter(|&c| {
+                            !matches!(sheet.columns[c], anvilgrid_core::ColumnData::Empty { .. })
+                        })
+                        .collect();
+                    if non_empty_cols.is_empty() {
+                        continue;
+                    }
+                    for r in r0..=r1 {
+                        if (skip_filtered || skip_manual_hidden)
+                            && !is_row_visible(ctx.wb, s_idx, r, skip_manual_hidden)
+                        {
+                            continue;
+                        }
+                        for &c in &non_empty_cols {
+                            if skip_subtotals && is_subtotal_formula_cell(sheet, r, c) {
+                                continue;
+                            }
+                            if let Some(n) = sheet.columns[c].get_numeric(r) {
+                                on_num(n);
+                            } else if let CellValue::Error(e) =
+                                sheet.get_cell(r, c, &ctx.wb.string_pool)
+                            {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Name(name) => {
+                let key = name.trim().to_uppercase();
+                let is_cycle = ACTIVE_DEFINED_NAMES.with(|stk| {
+                    let b = stk.borrow();
+                    b.len() >= 16 || b.iter().any(|x| x == &key)
+                });
+                if is_cycle {
+                    return Err("#REF!".to_string());
+                } else if let Some(resolved) = resolve_defined_name_expr(&key, ctx) {
+                    ACTIVE_DEFINED_NAMES.with(|stk| stk.borrow_mut().push(key));
+                    let sub = stream_numbers_ex(
+                        &[resolved],
+                        ctx,
+                        skip_filtered,
+                        skip_manual_hidden,
+                        skip_subtotals,
+                        on_num,
+                    );
+                    ACTIVE_DEFINED_NAMES.with(|stk| {
+                        stk.borrow_mut().pop();
+                    });
+                    sub?;
+                } else {
+                    return Err("#NAME?".to_string());
+                }
+            }
+            other => {
+                let v = eval_expr(other, ctx);
+                let mut tmp = Vec::new();
+                push_val_numbers(v, &mut tmp)?;
+                for n in tmp {
+                    on_num(n);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
     match name {
         // =================== MATEMATİK & İSTATİSTİK ===================
-        "SUM" => match collect_numbers(args, ctx, false) {
-            Ok(nums) => Val::Num(nums.iter().sum()),
-            Err(e) => Val::Error(e),
-        },
-        "SUMSQ" => match collect_numbers(args, ctx, false) {
-            Ok(nums) => Val::Num(nums.iter().map(|x| x * x).sum()),
-            Err(e) => Val::Error(e),
-        },
+        "SUM" => {
+            let mut sum = 0.0_f64;
+            match stream_numbers_ex(args, ctx, false, false, false, &mut |x| sum += x) {
+                Ok(()) => Val::Num(sum),
+                Err(e) => Val::Error(e),
+            }
+        }
+        "SUMSQ" => {
+            let mut sum = 0.0_f64;
+            match stream_numbers_ex(args, ctx, false, false, false, &mut |x| sum += x * x) {
+                Ok(()) => Val::Num(sum),
+                Err(e) => Val::Error(e),
+            }
+        }
         "SUBTOTAL" => eval_subtotal(args, ctx),
-        "AVERAGE" => match collect_numbers(args, ctx, false) {
-            Ok(nums) if nums.is_empty() => Val::Error("#DIV/0!".to_string()),
-            Ok(nums) => Val::Num(nums.iter().sum::<f64>() / nums.len() as f64),
-            Err(e) => Val::Error(e),
-        },
+        "AVERAGE" => {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            match stream_numbers_ex(args, ctx, false, false, false, &mut |x| {
+                sum += x;
+                cnt += 1;
+            }) {
+                Ok(()) if cnt == 0 => Val::Error("#DIV/0!".to_string()),
+                Ok(()) => Val::Num(sum / cnt as f64),
+                Err(e) => Val::Error(e),
+            }
+        }
         "COUNT" => {
-            // MS Excel uyumu: COUNT aralıktaki hata/metin/boş hücreleri yok sayarak yalnızca geçerli sayıları sayar!
+            // Aralıktaki hata/metin/boş hücreleri yok sayarak yalnızca geçerli sayıları sayar!
             match collect_arg_values(args, ctx, false) {
                 Ok(vals) => {
                     let cnt = vals.iter().filter(|v| matches!(v, Val::Num(_))).count();
@@ -659,16 +795,34 @@ fn eval_function(name: &str, args: &[Expr], ctx: &EvalCtx<'_>) -> Val {
                 Err(e) => Val::Error(e),
             }
         }
-        "MIN" => match collect_numbers(args, ctx, false) {
-            Ok(nums) if nums.is_empty() => Val::Num(0.0),
-            Ok(nums) => Val::Num(nums.into_iter().fold(f64::INFINITY, f64::min)),
-            Err(e) => Val::Error(e),
-        },
-        "MAX" => match collect_numbers(args, ctx, false) {
-            Ok(nums) if nums.is_empty() => Val::Num(0.0),
-            Ok(nums) => Val::Num(nums.into_iter().fold(f64::NEG_INFINITY, f64::max)),
-            Err(e) => Val::Error(e),
-        },
+        "MIN" => {
+            let mut min_v = f64::INFINITY;
+            let mut any = false;
+            match stream_numbers_ex(args, ctx, false, false, false, &mut |x| {
+                if x < min_v {
+                    min_v = x;
+                }
+                any = true;
+            }) {
+                Ok(()) if !any => Val::Num(0.0),
+                Ok(()) => Val::Num(min_v),
+                Err(e) => Val::Error(e),
+            }
+        }
+        "MAX" => {
+            let mut max_v = f64::NEG_INFINITY;
+            let mut any = false;
+            match stream_numbers_ex(args, ctx, false, false, false, &mut |x| {
+                if x > max_v {
+                    max_v = x;
+                }
+                any = true;
+            }) {
+                Ok(()) if !any => Val::Num(0.0),
+                Ok(()) => Val::Num(max_v),
+                Err(e) => Val::Error(e),
+            }
+        }
         "MEDIAN" => match collect_numbers(args, ctx, false) {
             Ok(mut nums) if !nums.is_empty() => {
                 nums.sort_by(|a, b| a.total_cmp(b));
@@ -2049,6 +2203,10 @@ fn eval_matrix(expr: &Expr, ctx: &EvalCtx<'_>) -> Result<Vec<Vec<Val>>, String> 
             } else {
                 return Err("#VALUE!".to_string());
             };
+            const MAX_BROADCAST_CELLS: usize = 250_000;
+            if out_r.saturating_mul(out_c) > MAX_BROADCAST_CELLS {
+                return Err("#NUM!".to_string());
+            }
             let mut out = Vec::with_capacity(out_r);
             for r in 0..out_r {
                 let mut row_v = Vec::with_capacity(out_c);

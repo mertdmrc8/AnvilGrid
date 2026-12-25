@@ -551,6 +551,15 @@ fn draw_formulas_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> b
     {
         changed = true;
     }
+    if ui
+        .checkbox(
+            &mut state.settings.formula_overwrite_guard,
+            "Formül Koruması: Formül hücresinin üzerine düz veri yazarken / silerken onay sor",
+        )
+        .changed()
+    {
+        changed = true;
+    }
 
     ui.add_space(12.0);
     section_heading(ui, pal, "Formül Bellek Yönetimi");
@@ -696,6 +705,15 @@ fn draw_advanced_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> b
     }
     if ui
         .checkbox(&mut state.settings.show_status_bar, "Alt durum çubuğunu göster")
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut state.settings.highlight_active_crosshair,
+            "Aktif satır ve sütun çapraz odak vurgusunu göster",
+        )
         .changed()
     {
         changed = true;

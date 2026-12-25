@@ -252,114 +252,93 @@ pub fn download_and_install_async(
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
-        if !is_trusted_download_url(&download_url) {
-            let _ = tx.send(UpdateEvent::DownloadError(
-                "Güvenlik reddi: İndirme adresi güvenilir HTTPS GitHub Releases kaynağı değil."
-                    .to_string(),
-            ));
-            ctx.request_repaint();
-            return;
-        }
-        let agent = match build_https_agent() {
-            Ok(a) => a,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadError(e));
-                ctx.request_repaint();
-                return;
-            }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            download_and_install_worker(&download_url, is_setup_installer)
+        }));
+        let ev = match res {
+            Ok(ev) => ev,
+            Err(_) => UpdateEvent::DownloadError(
+                "Güncelleme indirilirken beklenmeyen bir hata oluştu.".to_string(),
+            ),
         };
-        let resp = agent
-            .get(&download_url)
-            .set("User-Agent", &format!("AnvilGrid/{}", CURRENT_VERSION))
-            .call();
-
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadError(format!("İndirme hatası: {}", e)));
-                ctx.request_repaint();
-                return;
-            }
-        };
-
-        // Yönlendirme sonrası son URL de HTTPS ve güvenilir GitHub/release-assets olmalı (HTTP düşüşü engeli)
-        let final_url = resp.get_url().to_string();
-        if !is_trusted_download_url(&final_url) {
-            let _ = tx.send(UpdateEvent::DownloadError(
-                "Güvenlik reddi: Güncelleme yönlendirmesi güvenilir olmayan bir adrese gitti."
-                    .to_string(),
-            ));
-            ctx.request_repaint();
-            return;
-        }
-
-        let tag = unique_update_tag();
-        if is_setup_installer {
-            let setup_path =
-                std::env::temp_dir().join(format!("AnvilGrid-Setup-Update-{tag}.exe"));
-            if let Err(e) = stream_and_verify_pe(resp.into_reader(), &setup_path) {
-                let _ = tx.send(UpdateEvent::DownloadError(e));
-                ctx.request_repaint();
-                return;
-            }
-
-            match launch_elevated_setup(&setup_path) {
-                Ok(()) => {
-                    let _ = tx.send(UpdateEvent::InstallerLaunched);
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&setup_path);
-                    let _ = tx.send(UpdateEvent::DownloadError(format!(
-                        "Kurulum başlatılamadı: {}",
-                        e
-                    )));
-                }
-            }
-            ctx.request_repaint();
-            return;
-        }
-
-        // Taşınabilir `.exe` hot-swap güncelleme
-        let exe_path = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
-                ctx.request_repaint();
-                return;
-            }
-        };
-        let new_path = exe_path.with_extension(format!("new.{tag}.exe"));
-        if let Err(e) = stream_and_verify_pe(resp.into_reader(), &new_path) {
-            let _ = tx.send(UpdateEvent::DownloadError(e));
-            ctx.request_repaint();
-            return;
-        }
-
-        let old_path = exe_path.with_extension("old.exe");
-        let _ = std::fs::remove_file(&old_path);
-        if let Err(e) = std::fs::rename(&exe_path, &old_path) {
-            let _ = std::fs::remove_file(&new_path);
-            let _ = tx.send(UpdateEvent::DownloadError(format!(
-                "Mevcut uygulama yeniden adlandırılamadı: {}",
-                e
-            )));
-            ctx.request_repaint();
-            return;
-        }
-        if let Err(e) = std::fs::rename(&new_path, &exe_path) {
-            let _ = std::fs::rename(&old_path, &exe_path);
-            let _ = std::fs::remove_file(&new_path);
-            let _ = tx.send(UpdateEvent::DownloadError(format!(
-                "Yeni sürüm yerleştirilemedi: {}",
-                e
-            )));
-            ctx.request_repaint();
-            return;
-        }
-
-        let _ = tx.send(UpdateEvent::DownloadFinished(exe_path));
+        let _ = tx.send(ev);
         ctx.request_repaint();
     });
+}
+
+fn download_and_install_worker(download_url: &str, is_setup_installer: bool) -> UpdateEvent {
+    if !is_trusted_download_url(download_url) {
+        return UpdateEvent::DownloadError(
+            "Güvenlik reddi: İndirme adresi güvenilir HTTPS GitHub Releases kaynağı değil."
+                .to_string(),
+        );
+    }
+    let agent = match build_https_agent() {
+        Ok(a) => a,
+        Err(e) => return UpdateEvent::DownloadError(e),
+    };
+    let resp = agent
+        .get(download_url)
+        .set("User-Agent", &format!("AnvilGrid/{}", CURRENT_VERSION))
+        .call();
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return UpdateEvent::DownloadError(format!("İndirme hatası: {}", e)),
+    };
+
+    // Yönlendirme sonrası son URL de HTTPS ve güvenilir GitHub/release-assets olmalı (HTTP düşüşü engeli)
+    let final_url = resp.get_url().to_string();
+    if !is_trusted_download_url(&final_url) {
+        return UpdateEvent::DownloadError(
+            "Güvenlik reddi: Güncelleme yönlendirmesi güvenilir olmayan bir adrese gitti."
+                .to_string(),
+        );
+    }
+
+    let tag = unique_update_tag();
+    if is_setup_installer {
+        let setup_path =
+            std::env::temp_dir().join(format!("AnvilGrid-Setup-Update-{tag}.exe"));
+        if let Err(e) = stream_and_verify_pe(resp.into_reader(), &setup_path) {
+            return UpdateEvent::DownloadError(e);
+        }
+
+        return match launch_elevated_setup(&setup_path) {
+            Ok(()) => UpdateEvent::InstallerLaunched,
+            Err(e) => {
+                let _ = std::fs::remove_file(&setup_path);
+                UpdateEvent::DownloadError(format!("Kurulum başlatılamadı: {}", e))
+            }
+        };
+    }
+
+    // Taşınabilir `.exe` hot-swap güncelleme
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return UpdateEvent::DownloadError(e.to_string()),
+    };
+    let new_path = exe_path.with_extension(format!("new.{tag}.exe"));
+    if let Err(e) = stream_and_verify_pe(resp.into_reader(), &new_path) {
+        return UpdateEvent::DownloadError(e);
+    }
+
+    let old_path = exe_path.with_extension("old.exe");
+    let _ = std::fs::remove_file(&old_path);
+    if let Err(e) = std::fs::rename(&exe_path, &old_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return UpdateEvent::DownloadError(format!(
+            "Mevcut uygulama yeniden adlandırılamadı: {}",
+            e
+        ));
+    }
+    if let Err(e) = std::fs::rename(&new_path, &exe_path) {
+        let _ = std::fs::rename(&old_path, &exe_path);
+        let _ = std::fs::remove_file(&new_path);
+        return UpdateEvent::DownloadError(format!("Yeni sürüm yerleştirilemedi: {}", e));
+    }
+
+    UpdateEvent::DownloadFinished(exe_path)
 }
 
 fn launch_elevated_setup(setup_path: &std::path::Path) -> Result<(), String> {

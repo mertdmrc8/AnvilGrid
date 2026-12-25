@@ -1948,3 +1948,185 @@ pub fn extract_formula_ref_highlights(formula: &str) -> Vec<(usize, usize, usize
     );
     refs.into_inner()
 }
+
+/// Canlı düzenlenen formüldeki (TR veya EN) belirtilen `current_sheet_name` sayfasını hedefleyen
+/// tüm yerel VE çapraz sayfa (`Sayfa1!A1:B5`, `'Sayfa 1'!A1:B5`, 3B `S1:S3!A1`) hücre/aralık başvurularını çıkarır.
+pub fn extract_formula_ref_highlights_for_sheet(
+    formula: &str,
+    active_sheet_name: &str,
+    current_sheet_name: &str,
+) -> Vec<(usize, usize, usize, usize)> {
+    let trimmed = formula.trim_start();
+    if !trimmed.starts_with('=') {
+        return Vec::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut i = 1usize;
+    let mut in_string = false;
+    let same_as_owner = eq_sheet_name_tr_shift(active_sheet_name, current_sheet_name);
+
+    let push_unique = |out: &mut Vec<(usize, usize, usize, usize)>, item: (usize, usize, usize, usize)| {
+        if !out.contains(&item) && out.len() < 16 {
+            out.push(item);
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        // Çapraz sayfa veya nitelikli sayfa öneki (`Sayfa1!A1:B5`, `'Sayfa 1'!A1`, `S1:S3!A1`)
+        if let Some((_raw_pref, s1, s2_opt, consumed)) = try_parse_sheet_prefix_at(&chars, i) {
+            let targets_current = eq_sheet_name_tr_shift(&s1, current_sheet_name)
+                || s2_opt
+                    .as_deref()
+                    .is_some_and(|s2| eq_sheet_name_tr_shift(s2, current_sheet_name));
+            let ref_start = i + consumed;
+            if ref_start < chars.len()
+                && (chars[ref_start] == '$' || chars[ref_start].is_ascii_alphabetic())
+            {
+                if let Some((_ac1, cs1, _ar1, rs1, len1)) = parse_ref_parts(&chars[ref_start..]) {
+                    let after1 = ref_start + len1;
+                    let bad_after1 = after1 < chars.len()
+                        && (chars[after1] == '('
+                            || chars[after1] == '!'
+                            || chars[after1].is_alphanumeric()
+                            || chars[after1] == '_');
+                    if !bad_after1 {
+                        if let (Some(c1), Ok(r1_1)) =
+                            (letters_to_col_index(&cs1), rs1.parse::<usize>())
+                        {
+                            let r1 = r1_1 - 1;
+                            if after1 < chars.len() && chars[after1] == ':' {
+                                if let Some((_ac2, cs2, _ar2, rs2, len2)) =
+                                    parse_ref_parts(&chars[after1 + 1..])
+                                {
+                                    let after2 = after1 + 1 + len2;
+                                    let bad_after2 = after2 < chars.len()
+                                        && (chars[after2] == '('
+                                            || chars[after2] == '!'
+                                            || chars[after2].is_alphanumeric()
+                                            || chars[after2] == '_');
+                                    if !bad_after2 {
+                                        if let (Some(c2), Ok(r2_1)) =
+                                            (letters_to_col_index(&cs2), rs2.parse::<usize>())
+                                        {
+                                            let r2 = r2_1 - 1;
+                                            if targets_current {
+                                                push_unique(
+                                                    &mut out,
+                                                    (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)),
+                                                );
+                                            }
+                                            i = after2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            if targets_current {
+                                push_unique(&mut out, (r1, c1, r1, c1));
+                            }
+                            i = after1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i = ref_start;
+            continue;
+        }
+
+        // Tek tırnaklı ama '!' ile bitmeyen parça varsa güvenli atla
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Yerel (sayfa öneksiz) hücre / aralık başvurusu — yalnızca sahip sayfa görüntüleniyorsa vurgula
+        let prev_is_ident_or_bang = i > 0
+            && (chars[i - 1].is_alphanumeric()
+                || chars[i - 1] == '_'
+                || chars[i - 1] == '.'
+                || chars[i - 1] == '!');
+        if !prev_is_ident_or_bang && (ch == '$' || ch.is_ascii_alphabetic()) {
+            if let Some((_ac1, cs1, _ar1, rs1, len1)) = parse_ref_parts(&chars[i..]) {
+                let after1 = i + len1;
+                let bad_after1 = after1 < chars.len()
+                    && (chars[after1] == '('
+                        || chars[after1] == '!'
+                        || chars[after1].is_alphanumeric()
+                        || chars[after1] == '_');
+                if !bad_after1 {
+                    if let (Some(c1), Ok(r1_1)) =
+                        (letters_to_col_index(&cs1), rs1.parse::<usize>())
+                    {
+                        let r1 = r1_1 - 1;
+                        if after1 < chars.len() && chars[after1] == ':' {
+                            if let Some((_ac2, cs2, _ar2, rs2, len2)) =
+                                parse_ref_parts(&chars[after1 + 1..])
+                            {
+                                let after2 = after1 + 1 + len2;
+                                let bad_after2 = after2 < chars.len()
+                                    && (chars[after2] == '('
+                                        || chars[after2] == '!'
+                                        || chars[after2].is_alphanumeric()
+                                        || chars[after2] == '_');
+                                if !bad_after2 {
+                                    if let (Some(c2), Ok(r2_1)) =
+                                        (letters_to_col_index(&cs2), rs2.parse::<usize>())
+                                    {
+                                        let r2 = r2_1 - 1;
+                                        if same_as_owner {
+                                            push_unique(
+                                                &mut out,
+                                                (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)),
+                                            );
+                                        }
+                                        i = after2;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if same_as_owner {
+                            push_unique(&mut out, (r1, c1, r1, c1));
+                        }
+                        i = after1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}

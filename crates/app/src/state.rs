@@ -9,7 +9,7 @@ use anvilgrid_core::{
     col_index_to_letters, flash_fill_column, infer_fill_value_signed, parse_a1_ref, AHashSet,
     BorderLine,
     CellStyle, CellValue, ChartKind, ColorRgb, ColumnSummary, FindMatch, PivotAgg, SelectionStats,
-    TablePreset, UniqueColumnValues, Workbook,
+    TablePreset, UniqueColumnValues, Workbook, WorkbookFindMatch,
 };
 
 use crate::context_menu::ContextMenuState;
@@ -27,6 +27,10 @@ pub enum RibbonPopup {
     CellStyles(egui::Pos2),
     CondFormatMenu(egui::Pos2),
     RibbonOverflow(egui::Pos2),
+    QuickFormulaMenu(egui::Pos2),
+    UndoHistory(egui::Pos2),
+    RedoHistory(egui::Pos2),
+    QatCustomize(egui::Pos2),
 }
 
 /// İzleme Penceresi satırı — kullanıcı tarafından satır içi düzenlenebilir özel etiket taşır.
@@ -172,7 +176,11 @@ pub struct FindDialogState {
     pub find_text: String,
     pub replace_text: String,
     pub case_sensitive: bool,
+    /// `false` = Etkin Sayfa, `true` = Tüm Çalışma Kitabı
+    pub search_workbook: bool,
     pub matches: Vec<FindMatch>,
+    pub detailed_matches: Vec<WorkbookFindMatch>,
+    pub total_match_count: usize,
     pub current_match: usize,
     pub status: String,
 }
@@ -185,12 +193,192 @@ impl Default for FindDialogState {
             find_text: String::new(),
             replace_text: String::new(),
             case_sensitive: false,
+            search_workbook: false,
             matches: Vec::new(),
+            detailed_matches: Vec::new(),
+            total_match_count: 0,
             current_match: 0,
             status: String::new(),
         }
     }
 }
+
+/// 1.000.000 hücre kapasitesi aşıldığında gösterilen Büyük Kopyalama Uyarısı durumu.
+#[derive(Clone, Debug)]
+pub struct LargeCopyWarningState {
+    pub total_cells: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Muhasebe: Borç / Alacak ve Otomatik Yürüyen Bakiye penceresi durumu.
+#[derive(Clone, Debug)]
+pub struct DebitCreditDialogState {
+    pub open: bool,
+    pub debit_col: usize,
+    pub credit_col: usize,
+    pub balance_col: usize,
+    pub start_row: usize,
+    pub end_row: usize,
+    pub opening_balance_str: String,
+    pub add_grand_total: bool,
+    pub error_msg: String,
+}
+
+impl Default for DebitCreditDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            debit_col: 1,
+            credit_col: 2,
+            balance_col: 3,
+            start_row: 1,
+            end_row: 10,
+            opening_balance_str: "0".to_string(),
+            add_grand_total: true,
+            error_msg: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetDiffKind {
+    OnlyInA,
+    OnlyInB,
+    ValueDiff,
+}
+
+impl SheetDiffKind {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            SheetDiffKind::OnlyInA => "Yalnız A'da (Eksik)",
+            SheetDiffKind::OnlyInB => "Yalnız B'de (Yeni)",
+            SheetDiffKind::ValueDiff => "Farklı Değer",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SheetDiffEntry {
+    pub kind: SheetDiffKind,
+    pub location: String,
+    pub row_a: Option<usize>,
+    pub row_b: Option<usize>,
+    pub col: usize,
+    pub val_a: String,
+    pub val_b: String,
+    pub numeric_delta: Option<f64>,
+}
+
+/// İki Tablo / Sayfa Karşılaştırma penceresi durumu.
+#[derive(Clone, Debug)]
+pub struct CompareSheetsDialogState {
+    pub open: bool,
+    pub sheet_a: usize,
+    pub sheet_b: usize,
+    pub range_a: String,
+    pub range_b: String,
+    pub use_key_col: bool,
+    pub key_col: usize,
+    pub diffs: Vec<SheetDiffEntry>,
+    pub only_a_count: usize,
+    pub only_b_count: usize,
+    pub changed_count: usize,
+    pub ran: bool,
+    pub status: String,
+}
+
+impl Default for CompareSheetsDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            sheet_a: 0,
+            sheet_b: 0,
+            range_a: String::new(),
+            range_b: String::new(),
+            use_key_col: false,
+            key_col: 0,
+            diffs: Vec::new(),
+            only_a_count: 0,
+            only_b_count: 0,
+            changed_count: 0,
+            ran: false,
+            status: String::new(),
+        }
+    }
+}
+
+/// Formül Koruması aktifken bir formül hücresinin üzerine düz veri yazma / silme onay isteği.
+#[derive(Clone, Debug)]
+pub enum PendingFormulaOverwrite {
+    EditCell {
+        sheet_idx: usize,
+        phys_row: usize,
+        col: usize,
+        existing_formula: String,
+        new_text: String,
+    },
+    ClearSelection {
+        sheet_idx: usize,
+        formula_cells: Vec<(usize, usize, String)>,
+    },
+}
+
+/// Metin Olarak Saklanan Sayıları Algıla & Topluca Dönüştür penceresi durumu.
+#[derive(Clone, Debug)]
+pub struct TextNumbersDialogState {
+    pub open: bool,
+    pub scope_selection_only: bool,
+    /// `(phys_row, col, raw_text, parsed_f64)`
+    pub candidates: Vec<(usize, usize, String, f64)>,
+    pub status: String,
+}
+
+impl Default for TextNumbersDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            scope_selection_only: true,
+            candidates: Vec::new(),
+            status: String::new(),
+        }
+    }
+}
+
+/// Yapıştırma sonrası yüzen `(Ctrl) Yapıştır ▾` Akıllı Yapıştırma hapı bağlamı.
+#[derive(Clone, Debug)]
+pub struct LastPasteContext {
+    pub sheet_idx: usize,
+    pub start_vr: usize,
+    pub start_c: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub mode: PasteSpecialMode,
+    pub transpose: bool,
+    pub post_paste_rev: u64,
+}
+
+/// Arka plan hesaplama / sıralama işleminin canlı ilerleme ve iptal bağlamı.
+pub struct ActiveBgProgress {
+    pub title: String,
+    pub progress_tenths: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub started_at: Instant,
+}
+
+/// Özelleştirilebilir Hızlı Erişim Araç Çubuğu (QAT) komut kataloğu.
+pub const QAT_CATALOG: &[(&str, &str)] = &[
+    ("auto_sum", "Otomatik Toplam"),
+    ("average", "Ortalama"),
+    ("format_painter", "Biçim Boyacısı"),
+    ("format_cells", "Hücreleri Biçimlendir"),
+    ("sort_asc", "Sırala A→Z"),
+    ("autofilter", "Otomatik Filtre"),
+    ("formula_guard", "Formül Koruması"),
+    ("compare_sheets", "Tablo Karşılaştır"),
+    ("export_pdf", "PDF Dışa Aktar"),
+    ("recalc_now", "Şimdi Hesapla (F9)"),
+];
 
 pub struct SortDialogState {
     pub open: bool,
@@ -383,7 +571,7 @@ impl Default for CommentDialogState {
     }
 }
 
-/// MS Excel "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresi sekmeleri.
+/// AnvilGrid "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresi sekmeleri.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatCellsTab {
     Number,
@@ -391,12 +579,17 @@ pub enum FormatCellsTab {
     Font,
     Border,
     Fill,
+    Protection,
 }
 
 pub struct FormatCellsDialogState {
     pub open: bool,
     pub tab: FormatCellsTab,
+    pub orig_style: CellStyle,
     pub draft: CellStyle,
+    pub preview_value: CellValue,
+    pub preview_is_fallback: bool,
+    pub decimal_places: u8,
     pub custom_fmt_text: String,
     pub font_search: String,
     pub border_line: BorderLine,
@@ -408,7 +601,11 @@ impl Default for FormatCellsDialogState {
         Self {
             open: false,
             tab: FormatCellsTab::Number,
+            orig_style: CellStyle::default(),
             draft: CellStyle::default(),
+            preview_value: CellValue::Float(125.5),
+            preview_is_fallback: true,
+            decimal_places: 2,
             custom_fmt_text: "#,##0.00".to_string(),
             font_search: String::new(),
             border_line: BorderLine::Thin,
@@ -545,6 +742,8 @@ pub enum PasteSpecialMode {
     ValuesOnly,
     FormulasOnly,
     FormatsOnly,
+    AllWithSourceSizes,
+    ColumnWidths,
 }
 
 #[derive(Clone, Debug)]
@@ -559,6 +758,12 @@ pub struct InternalClipboard {
     pub origin: (usize, usize),
     /// G06: Aktif filtre altında kesintili olabilen her kopyalanmış satırın gerçek fiziksel satır indeksi.
     pub row_phys_origins: Vec<usize>,
+    /// Kopyalanan seçim içinde tamamen kalan birleştirilmiş aralıklar: göreli `(r0, c0, r1, c1)`.
+    pub merged_ranges: Vec<(usize, usize, usize, usize)>,
+    /// Kaynak satır yükseklikleri (varsayılan dışındakiler `Some(px)`).
+    pub row_heights: Vec<Option<f32>>,
+    /// Kaynak sütun genişlikleri (varsayılan dışındakiler `Some(px)`).
+    pub col_widths: Vec<Option<f32>>,
 }
 
 pub struct NameManagerDialogState {
@@ -788,6 +993,18 @@ pub enum BgTaskResult {
         result: Result<Workbook, String>,
         elapsed_ms: u128,
     },
+    RecalcComplete {
+        wb: Option<Workbook>,
+        report: Option<anvilgrid_formula::RecalcReport>,
+        cancelled: bool,
+        elapsed_ms: u128,
+    },
+    SortComplete {
+        wb: Option<Workbook>,
+        keys_desc: String,
+        cancelled: bool,
+        elapsed_ms: u128,
+    },
 }
 
 /// Izgara üzerinde yüzen (sürüklenebilir/boyutlandırılabilir) resim, grafik veya dilimleyici kimliği.
@@ -820,6 +1037,10 @@ pub struct AppState {
 
     // Inline / Formula bar editing
     pub editing: bool,
+    /// Doğrudan yazmaya başlayarak (Enter Modu) girildiyse `true`; `F2`/çift-tık/formül çubuğu ile girildiyse `false`.
+    pub edit_started_by_typing: bool,
+    /// Hücre içi düzenleyicinin son çizilen ekran dikdörtgeni (komşu sütun taşma doğrulaması için).
+    pub last_inline_edit_rect: Option<egui::Rect>,
     pub edit_buffer: String,
     pub name_box_buffer: String,
     pub formula_bar_focused: bool,
@@ -848,6 +1069,9 @@ pub struct AppState {
     pub resizing_col: Option<(usize, f32, Vec<(usize, f32)>)>,
     /// `(görsel_satır, fiziksel_satır, başlangıç_y, Vec<(fiziksel_satır, ilk_yükseklik_px)>)`
     pub resizing_row: Option<(usize, usize, f32, Vec<(usize, f32)>)>,
+    /// 2px sürükleme eşiği aşılana kadar bekleyen sütun/satır boyutlandırma (çift-tık sığdırmayı asla yutmaz!).
+    pub pending_col_resize: Option<(usize, f32, Vec<(usize, f32)>)>,
+    pub pending_row_resize: Option<(usize, usize, f32, Vec<(usize, f32)>)>,
     /// Gerçek `Ctrl+X` Kes-Taşı kaynağı: `(sheet_idx, vis_r0, vis_r1, c0, c1)` (kesikli çerçeve ile gösterilir).
     pub cut_source_range: Option<(usize, usize, usize, usize, usize)>,
     /// Seçim kenarından sürükleyip hücre bloğu taşıma: `(sr0, sr1, sc0, sc1, target_r0, target_c0)`.
@@ -856,6 +1080,14 @@ pub struct AppState {
     pub floating_chart_layouts: std::collections::HashMap<(usize, usize), (f32, f32, f32, f32)>,
     /// Gömülü görsel doku önbelleği: `(sheet_idx, img_idx, bytes_len) -> egui::TextureHandle`.
     pub image_tex_cache: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    /// Çözümlenemeyen bozuk gömülü görseller (her karede tekrar `image::load_from_memory` denemesini önler).
+    pub image_tex_failed: AHashSet<(usize, usize, usize)>,
+    /// Kare-başı performans önbellekleri (Koşullu Biçim, Dilimleyici, Grafik, Pivot Filtre, RowMetrics).
+    pub cached_cf: Option<((usize, u64, usize, u64), std::sync::Arc<anvilgrid_core::CondFormatCache>)>,
+    pub slicer_unique_cache: std::collections::HashMap<(usize, u32), ((u64, u64), Vec<(String, usize)>)>,
+    pub chart_series_cache: std::collections::HashMap<(usize, usize), ((u64, u64, usize, usize, usize, usize), Vec<(String, f64)>)>,
+    pub pivot_filter_vals_cache: Option<((usize, usize, u64), Vec<String>)>,
+    pub cached_row_metrics: Option<((usize, u64, u64, u32, usize, usize), std::sync::Arc<crate::grid::RowMetrics>)>,
     /// Başlık çubuğundaki Geometric Fold Anvil uygulama simgesi GPU dokusu (bir kez yüklenir).
     pub app_icon_tex: Option<egui::TextureHandle>,
     pub selected_floating_obj: Option<FloatingObjId>,
@@ -915,6 +1147,10 @@ pub struct AppState {
     /// Çökme / ani kapanma sonrası algılanan Otomatik Kurtarma yedeği.
     pub autorecover_prompt: Option<crate::persistence::AutoRecoverInfo>,
     pub last_autorecover_save: Instant,
+    /// En son otomatik kurtarma alınan değişiklik revizyonu (değişmemiş kitap tekrar yazılmaz).
+    pub last_autorecovered_rev: u64,
+    /// Arka plan Otomatik Kurtarma yazımı sürüyorsa `true`.
+    pub autorecover_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Bölünmüş Görünüm (`Görünüm → Böl / Split View`).
     pub split_view_enabled: bool,
     pub split_scroll_y: f64,
@@ -931,6 +1167,17 @@ pub struct AppState {
     pub paste_special_mode: PasteSpecialMode,
     pub paste_special_transpose: bool,
     pub internal_clipboard: Option<InternalClipboard>,
+    pub large_copy_warning: Option<LargeCopyWarningState>,
+    pub last_paste_ctx: Option<LastPasteContext>,
+    pub smart_paste_menu_open: bool,
+    pub debit_credit_dialog: DebitCreditDialogState,
+    pub compare_sheets_dialog: CompareSheetsDialogState,
+    pub formula_overwrite_guard: bool,
+    pub pending_formula_overwrite: Option<PendingFormulaOverwrite>,
+    pub text_numbers_dialog: TextNumbersDialogState,
+    pub cached_text_num_count: usize,
+    pub highlight_active_crosshair: bool,
+    pub bg_progress: Option<ActiveBgProgress>,
     pub charts_window_open: bool,
     pub active_chart_idx: usize,
     pub command_palette_open: bool,
@@ -947,12 +1194,17 @@ pub struct AppState {
     pub last_fill_preview_rect: Option<egui::Rect>,
     pub validation_dropdown_cell: Option<(usize, usize, egui::Pos2)>,
     pub context_menu: Option<ContextMenuState>,
+    /// Her sağ tık menüsü açılışında artan monotonik sayaç (`ScrollArea` üstten açılış garantisi).
+    pub context_menu_open_seq: u64,
+    /// Sağ tık menüsünde şu anda açık olan alt menü (Özel Yapıştır / Ekle / Sil / Temizle / Sırala).
+    pub context_menu_submenu: Option<crate::context_menu::ContextSubmenu>,
 
     // Cached Status Bar stats
     pub cached_stats: SelectionStats,
     pub stats_dirty: bool,
     pub status_message: String,
     pub last_ram_mb: f64,
+    pub last_est_heap_mb: f64,
     pub last_ram_check: Instant,
     /// Duyarlı yerleşim (responsive) sıfır-çakışma doğrulama ölçümleri: `(sol_bitis_x, sag_baslangic_x)`.
     pub last_top_bar_bounds: (f32, f32),
@@ -1025,6 +1277,8 @@ impl AppState {
             zoom: 1.0,
             show_gridlines: true,
             editing: false,
+            edit_started_by_typing: false,
+            last_inline_edit_rect: None,
             edit_buffer: String::new(),
             name_box_buffer: "A1".to_string(),
             formula_bar_focused: false,
@@ -1040,10 +1294,18 @@ impl AppState {
             formula_bar_expanded: false,
             resizing_col: None,
             resizing_row: None,
+            pending_col_resize: None,
+            pending_row_resize: None,
             cut_source_range: None,
             move_cells_drag: None,
             floating_chart_layouts: std::collections::HashMap::new(),
             image_tex_cache: std::collections::HashMap::new(),
+            image_tex_failed: AHashSet::new(),
+            cached_cf: None,
+            slicer_unique_cache: std::collections::HashMap::new(),
+            chart_series_cache: std::collections::HashMap::new(),
+            pivot_filter_vals_cache: None,
+            cached_row_metrics: None,
             app_icon_tex: None,
             selected_floating_obj: None,
             floating_drag: None,
@@ -1093,6 +1355,8 @@ impl AppState {
             recent_files: Vec::new(),
             autorecover_prompt: None,
             last_autorecover_save: Instant::now(),
+            last_autorecovered_rev: 0,
+            autorecover_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             split_view_enabled: false,
             split_scroll_y: 0.0,
             split_ratio: 0.5,
@@ -1104,6 +1368,17 @@ impl AppState {
             paste_special_mode: PasteSpecialMode::ValuesOnly,
             paste_special_transpose: false,
             internal_clipboard: None,
+            large_copy_warning: None,
+            last_paste_ctx: None,
+            smart_paste_menu_open: false,
+            debit_credit_dialog: DebitCreditDialogState::default(),
+            compare_sheets_dialog: CompareSheetsDialogState::default(),
+            formula_overwrite_guard: false,
+            pending_formula_overwrite: None,
+            text_numbers_dialog: TextNumbersDialogState::default(),
+            cached_text_num_count: 0,
+            highlight_active_crosshair: true,
+            bg_progress: None,
             charts_window_open: false,
             active_chart_idx: 0,
             command_palette_open: false,
@@ -1117,10 +1392,13 @@ impl AppState {
             last_fill_preview_rect: None,
             validation_dropdown_cell: None,
             context_menu: None,
+            context_menu_open_seq: 0,
+            context_menu_submenu: None,
             cached_stats: SelectionStats::default(),
             stats_dirty: true,
             status_message: "Hazır — Dosya açmak için Ctrl+O veya sürükleyip bırakın".to_string(),
             last_ram_mb: 0.0,
+            last_est_heap_mb: 0.0,
             last_ram_check: Instant::now(),
             last_top_bar_bounds: (0.0, 9999.0),
             last_status_bar_bounds: (0.0, 9999.0),
@@ -1400,18 +1678,14 @@ impl AppState {
                         .get(&(target_pr as u32, col as u32))
                         .cloned();
                     let sid = self.wb.sheets[s_idx].get_style_id(target_pr, col);
-                    let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
-                        &mut self.wb,
-                        s_idx,
-                        target_pr,
-                        col,
-                        &canonical,
-                    );
+                    self.wb.sheets[s_idx]
+                        .formulas
+                        .insert((target_pr as u32, col as u32), canonical.clone());
                     batch_changes.push((
                         target_pr,
                         col,
                         old,
-                        val,
+                        CellValue::Empty,
                         sid,
                         sid,
                         old_formula,
@@ -1439,18 +1713,14 @@ impl AppState {
                     .get(&(pr as u32, target_col as u32))
                     .cloned();
                 let sid = self.wb.sheets[s_idx].get_style_id(pr, target_col);
-                let val = anvilgrid_formula::FormulaEngine::set_formula_cell(
-                    &mut self.wb,
-                    s_idx,
-                    pr,
-                    target_col,
-                    &canonical,
-                );
+                self.wb.sheets[s_idx]
+                    .formulas
+                    .insert((pr as u32, target_col as u32), canonical.clone());
                 batch_changes.push((
                     pr,
                     target_col,
                     old,
-                    val,
+                    CellValue::Empty,
                     sid,
                     sid,
                     old_formula,
@@ -1460,6 +1730,12 @@ impl AppState {
             }
 
             if !batch_changes.is_empty() {
+                self.wb.bump_formula_version();
+                self.wb.dirty = true;
+                self.recalc_if_needed();
+                for ch in &mut batch_changes {
+                    ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+                }
                 self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
                     changes: batch_changes,
@@ -1536,6 +1812,7 @@ impl AppState {
 
         self.selection.set_single(target_vr, col);
         self.editing = true;
+        self.edit_started_by_typing = false;
         self.formula_bar_focused = false;
         self.formula_picking_drag = false;
         self.formula_ac_index = 0;
@@ -1568,9 +1845,8 @@ impl AppState {
                 "Seçili aralık ({range}) — Enter ile onayla veya fareyle farklı hücreleri sürükleyip seç"
             );
         } else {
-            let b0 = disp_prefix.len();
             self.edit_buffer = format!("{disp_prefix})");
-            self.formula_pick_range = Some((b0, b0, target_vr, col, target_vr, col));
+            self.formula_pick_range = None;
             self.formula_cursor_to_end = true;
             self.status_message =
                 "Toplanacak hücreleri fareyle seçip Enter'a basın".to_string();
@@ -1714,6 +1990,8 @@ impl AppState {
         self.show_gridlines = self.settings.show_gridlines;
         self.show_headers = self.settings.show_headers;
         self.show_formula_bar = self.settings.show_formula_bar;
+        self.highlight_active_crosshair = self.settings.highlight_active_crosshair;
+        self.formula_overwrite_guard = self.settings.formula_overwrite_guard;
         self.sync_formula_bar_from_selection();
     }
 
@@ -1728,6 +2006,8 @@ impl AppState {
         self.show_gridlines = self.settings.show_gridlines;
         self.show_headers = self.settings.show_headers;
         self.show_formula_bar = self.settings.show_formula_bar;
+        self.highlight_active_crosshair = self.settings.highlight_active_crosshair;
+        self.formula_overwrite_guard = self.settings.formula_overwrite_guard;
         self.sync_formula_bar_from_selection();
         crate::persistence::save_settings(&self.settings);
     }
@@ -1757,11 +2037,121 @@ impl AppState {
         self.ensure_cell_visible(nr, nc);
     }
 
+    /// Çalışma kitabındaki değişiklikleri O(1) izleyen birleşik revizyon anahtarı (AutoRecover için).
+    pub fn workbook_change_rev(&self) -> u64 {
+        let mut h = self
+            .wb
+            .undo_stack
+            .current_rev()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.wb.formula_version.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (self.wb.sheets.len() as u64);
+        for sh in &self.wb.sheets {
+            h = h
+                .rotate_left(7)
+                ^ sh.data_revision
+                ^ sh.layout_revision.rotate_left(13);
+        }
+        h
+    }
+
     pub fn refresh_ram_usage(&mut self) {
         if let Some(usage) = memory_stats::memory_stats() {
             self.last_ram_mb = usage.physical_mem as f64 / (1024.0 * 1024.0);
         }
         self.last_ram_check = Instant::now();
+        let formula_count: usize = self.wb.sheets.iter().map(|s| s.formulas.len()).sum();
+        let wb_heap_mb = self.wb.estimated_heap_bytes() as f64 / (1024.0 * 1024.0);
+        self.last_est_heap_mb = wb_heap_mb;
+        crate::diagnostics::maybe_record_periodic_snapshot(
+            self.last_ram_mb,
+            wb_heap_mb,
+            self.wb.undo_stack.heap_bytes(),
+            self.wb.undo_stack.undo_len(),
+            formula_count,
+            self.image_tex_cache.len(),
+        );
+    }
+
+    /// Geçici formül/seçim durum mesajlarını (bayat `"Seçili aralık (...)"` dahil) temizler.
+    #[inline]
+    pub fn clear_stale_formula_status(&mut self) {
+        if self.status_message.starts_with("Seçili aralık")
+            || self.status_message.starts_with("Toplanacak hücreleri")
+        {
+            self.status_message = "Hazır".to_string();
+        }
+    }
+
+    /// Durum çubuğu sol mod rozeti: `"Hazır"`, `"Düzenle"` veya `"Başvuru Seç"`.
+    pub fn ui_mode_label(&self) -> &'static str {
+        if self.editing || self.formula_bar_focused {
+            if self.edit_buffer.trim_start().starts_with('=')
+                && (self.formula_picking_drag
+                    || self.formula_pick_range.is_some()
+                    || crate::formula_ui::formula_can_pick_cell(self, false))
+            {
+                "Başvuru Seç"
+            } else {
+                "Düzenle"
+            }
+        } else {
+            "Hazır"
+        }
+    }
+
+    /// Sağ tık bağlam menüsünü monotonik açılış sayacıyla ve temiz alt menüyle açar.
+    pub fn open_context_menu(
+        &mut self,
+        target: crate::context_menu::ContextMenuTarget,
+        pos: egui::Pos2,
+        col_unique_preview: Vec<String>,
+    ) {
+        self.context_menu_open_seq = self.context_menu_open_seq.wrapping_add(1);
+        self.context_menu_submenu = None;
+        self.context_menu = Some(ContextMenuState {
+            target,
+            pos,
+            search_query: String::new(),
+            just_opened: true,
+            pick_from_list_open: false,
+            col_unique_preview,
+            last_mini_rect: None,
+            last_menu_rect: None,
+        });
+    }
+
+    /// Performans önbellekli `CondFormatCache` (yalnızca `data_revision` veya kurallar değiştiğinde yeniden üretilir).
+    pub fn get_or_build_cf_cache(
+        &mut self,
+        s_idx: usize,
+    ) -> Option<std::sync::Arc<anvilgrid_core::CondFormatCache>> {
+        use std::hash::{Hash, Hasher};
+        let sheet = self.wb.sheets.get(s_idx)?;
+        if sheet.cond_formats.is_empty() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in &sheet.cond_formats {
+            r.r0.hash(&mut h);
+            r.r1.hash(&mut h);
+            r.c0.hash(&mut h);
+            r.c1.hash(&mut h);
+            std::mem::discriminant(&r.kind).hash(&mut h);
+        }
+        let key = (s_idx, sheet.data_revision, sheet.cond_formats.len(), h.finish());
+        if let Some((ref k, ref arc)) = self.cached_cf {
+            if *k == key {
+                return Some(std::sync::Arc::clone(arc));
+            }
+        }
+        let built = std::sync::Arc::new(anvilgrid_core::CondFormatCache::build(
+            sheet,
+            &self.wb.string_pool,
+            &self.wb.style_table,
+        ));
+        self.cached_cf = Some((key, std::sync::Arc::clone(&built)));
+        Some(built)
     }
 
     pub fn sync_formula_bar_from_selection(&mut self) {
@@ -1770,9 +2160,15 @@ impl AppState {
         let phys_row = sheet.visual_to_physical_row(c.row);
         self.name_box_buffer = format!("{}{}", col_index_to_letters(c.col), phys_row + 1);
 
+        let sid = sheet.get_style_id(phys_row, c.col);
+        let style = self.wb.style_table.get(sid);
         if let Some(formula) = sheet.formulas.get(&(phys_row as u32, c.col as u32)) {
-            self.edit_buffer =
-                anvilgrid_formula::format_formula_for_display(formula, self.turkish_formulas);
+            if sheet.protected && style.hidden_formula {
+                self.edit_buffer.clear();
+            } else {
+                self.edit_buffer =
+                    anvilgrid_formula::format_formula_for_display(formula, self.turkish_formulas);
+            }
         } else {
             let mut buf = String::new();
             sheet.format_cell_into(
@@ -1783,6 +2179,9 @@ impl AppState {
                 &mut buf,
             );
             self.edit_buffer = buf;
+        }
+        if !self.editing && !self.formula_bar_focused {
+            self.clear_stale_formula_status();
         }
         self.stats_dirty = true;
     }
@@ -1796,6 +2195,7 @@ impl AppState {
     /// Aktif hücre/formül düzenlemesini iptal eder; sayfalar arası formül seçimi aktifse kaynak sayfaya döner.
     pub fn cancel_edit(&mut self) {
         self.editing = false;
+        self.edit_started_by_typing = false;
         self.formula_bar_focused = false;
         self.formula_pick_range = None;
         self.formula_picking_drag = false;
@@ -1813,6 +2213,7 @@ impl AppState {
             self.last_validation_error = false;
             self.status_message = "Hazır".to_string();
         }
+        self.clear_stale_formula_status();
         self.sync_formula_bar_from_selection();
     }
 
@@ -1902,7 +2303,7 @@ impl AppState {
             let pr = self.wb.sheets[s_idx].visual_to_physical_row(c.row);
             (s_idx, pr, c.col)
         };
-        if self.wb.sheets[s_idx].is_cell_locked(phys_row, target_col) {
+        if self.wb.is_cell_locked(s_idx, phys_row, target_col) {
             self.editing = false;
             self.formula_bar_focused = false;
             self.sync_formula_bar_from_selection();
@@ -1911,6 +2312,7 @@ impl AppState {
                     .to_string();
             return false;
         }
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Edit);
         let text = self.edit_buffer.clone();
         // G08: Veri Doğrulama kontrolü — reddedilirse aynı hücrede kal ve anlaşılır hata göster!
         if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys_row, target_col) {
@@ -1972,6 +2374,37 @@ impl AppState {
                 self.wb.dirty = true;
             }
         } else {
+            // Formül Koruması: mevcut formül hücresinin üzerine düz veri / boş değer yazılıyorsa onay iste!
+            if self.formula_overwrite_guard {
+                if let Some(existing_f) = self.wb.sheets[s_idx]
+                    .formulas
+                    .get(&(phys_row as u32, target_col as u32))
+                    .cloned()
+                {
+                    let display_f = anvilgrid_formula::format_formula_for_display(
+                        &existing_f,
+                        self.turkish_formulas,
+                    );
+                    self.pending_formula_overwrite = Some(PendingFormulaOverwrite::EditCell {
+                        sheet_idx: s_idx,
+                        phys_row,
+                        col: target_col,
+                        existing_formula: display_f,
+                        new_text: text,
+                    });
+                    self.editing = false;
+                    self.edit_started_by_typing = false;
+                    self.formula_bar_focused = false;
+                    self.formula_pick_range = None;
+                    self.formula_picking_drag = false;
+                    self.formula_popup_rect = None;
+                    self.sync_formula_bar_from_selection();
+                    self.status_message =
+                        "Formül Koruması: Formül hücresini değiştirmek için onay bekleniyor"
+                            .to_string();
+                    return false;
+                }
+            }
             let was_spilled = self.wb.sheets[s_idx]
                 .spill_sources
                 .contains_key(&(phys_row as u32, target_col as u32));
@@ -1984,20 +2417,50 @@ impl AppState {
             let old_f = self.wb.sheets[s_idx]
                 .formulas
                 .remove(&(phys_row as u32, target_col as u32));
+            let had_formula = old_f.is_some();
+            let had_spill_anchor = self.wb.sheets[s_idx]
+                .spill_ranges
+                .contains_key(&(phys_row as u32, target_col as u32))
+                || self.wb.sheets[s_idx]
+                    .spill_blocked_anchors
+                    .contains(&(phys_row as u32, target_col as u32));
             let val = CellValue::parse_user_input(&text);
-            if old != val || old_f.is_some() || was_spilled {
+            let is_multiline = text.contains('\n');
+            let new_sid = if is_multiline {
+                let mut st = self.wb.style_table.get(sid).clone();
+                if !st.wrap_text {
+                    st.wrap_text = true;
+                    self.wb.style_table.intern(st)
+                } else {
+                    sid
+                }
+            } else {
+                sid
+            };
+            if old != val || had_formula || was_spilled || new_sid != sid {
                 self.wb.sheets[s_idx].set_cell_raw(
                     phys_row,
                     target_col,
                     val.clone(),
                     &mut self.wb.string_pool,
                 );
+                if new_sid != sid {
+                    self.wb.sheets[s_idx].set_style_id(phys_row, target_col, new_sid);
+                }
+                if is_multiline {
+                    let pool = &self.wb.string_pool;
+                    let st = &self.wb.style_table;
+                    self.wb.sheets[s_idx].auto_fit_row(phys_row, pool, st);
+                }
                 self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
-                    changes: vec![(phys_row, target_col, old, val, sid, sid, old_f, None)],
+                    changes: vec![(phys_row, target_col, old, val, sid, new_sid, old_f, None)],
                 });
                 self.wb.dirty = true;
-                self.wb.bump_formula_version();
+                // Yalnızca formül veya taşma çapası değiştiyse DAG önbelleğini geçersizleştir (skaler veri düzenlemesinde DAG korunur!).
+                if had_formula || had_spill_anchor {
+                    self.wb.bump_formula_version();
+                }
             }
             if self.settings.calc_mode == crate::persistence::CalcMode::Automatic {
                 let _ = anvilgrid_formula::FormulaEngine::recalculate_from(
@@ -2028,12 +2491,16 @@ impl AppState {
             self.last_validation_error = false;
         }
         self.editing = false;
+        self.edit_started_by_typing = false;
         self.formula_bar_focused = false;
         self.formula_pick_range = None;
         self.formula_picking_drag = false;
         self.formula_ac_index = 0;
         self.formula_ac_last_prefix.clear();
         self.formula_popup_rect = None;
+        self.clear_stale_formula_status();
+        self.last_paste_ctx = None;
+        self.smart_paste_menu_open = false;
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
         true
@@ -2111,6 +2578,11 @@ impl AppState {
             || self.subtotal_dialog.open
             || self.sheet_picker_open
             || self.unhide_sheets_modal_open
+            || self.large_copy_warning.is_some()
+            || self.debit_credit_dialog.open
+            || self.compare_sheets_dialog.open
+            || self.pending_formula_overwrite.is_some()
+            || self.text_numbers_dialog.open
     }
 
     /// Herhangi bir modal veya açılır pencere açıksa `true` döndürür (klavye/fare sızıntısını önler).
@@ -2160,6 +2632,12 @@ impl AppState {
             || self.subtotal_dialog.open
             || self.sheet_picker_open
             || self.unhide_sheets_modal_open
+            || self.large_copy_warning.is_some()
+            || self.debit_credit_dialog.open
+            || self.compare_sheets_dialog.open
+            || self.pending_formula_overwrite.is_some()
+            || self.text_numbers_dialog.open
+            || self.smart_paste_menu_open
             || self.charts_window_open
             || self.validation_dropdown_cell.is_some()
     }
@@ -2171,6 +2649,9 @@ impl AppState {
         self.move_cells_drag = None;
         self.resizing_col = None;
         self.resizing_row = None;
+        self.pending_col_resize = None;
+        self.pending_row_resize = None;
+        self.edit_started_by_typing = false;
         self.is_dragging_selection = false;
         self.is_row_header_drag = false;
         self.is_col_header_drag = false;
@@ -2181,6 +2662,7 @@ impl AppState {
         self.selected_floating_obj = None;
         self.floating_drag = None;
         self.context_menu = None;
+        self.context_menu_submenu = None;
         self.validation_dropdown_cell = None;
         self.filter_popup = None;
         self.formula_picking_drag = false;
@@ -2198,8 +2680,8 @@ impl AppState {
         self.print_dialog.cached_pages.clear();
     }
 
-    /// Formül veya dinamik dizi taşması bulunan herhangi bir sayfa varsa DAG önbelleğini
-    /// geçersizleştirip tüm çalışma kitabını yeniden hesaplar.
+    /// Formül veya dinamik dizi taşması bulunan herhangi bir sayfa varsa (El İle modda değilse)
+    /// DAG önbelleğini geçersizleştirip tüm çalışma kitabını yeniden hesaplar.
     pub fn recalc_if_needed(&mut self) {
         anvilgrid_formula::FormulaEngine::invalidate_cache();
         if self
@@ -2208,41 +2690,207 @@ impl AppState {
             .iter()
             .any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty())
         {
-            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            if self.settings.calc_mode == crate::persistence::CalcMode::Manual {
+                self.needs_recalc = true;
+                return;
+            }
+            let t0 = Instant::now();
+            crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Recalc);
+            let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            crate::diagnostics::record_op_timing(
+                "recalc",
+                t0.elapsed().as_millis(),
+                &format!("eval={}", rep.evaluated_cells),
+            );
         }
     }
 
     /// Tüm sıralama arayüzlerinin (`context_menu`, `dialogs`, `filter_popup`, `ribbon`) ortak yolu:
     /// aktif sayfayı sıralar, DAG önbelleğini yeniler ve formülleri/taşmaları yeniden hesaplar.
+    /// `> 40.000` satırlı büyük tablolarda (gerçek UI modunda) yüzde ilerlemeli ve güvenli iptal edilebilir
+    /// arka plan iş parçacığında çalışır!
     pub fn sort_active_sheet(&mut self, keys: &[(usize, bool)], has_header: Option<bool>) {
         if keys.is_empty() {
             return;
         }
         let s_idx = self.wb.active_sheet;
+        let rows = self.wb.sheets[s_idx].row_count;
+        let hdr = has_header.unwrap_or_else(|| {
+            self.wb.sheets[s_idx].filter.enabled || self.wb.sheets[s_idx].row_count > 1
+        });
+        if rows > 40_000 && !cfg!(test) {
+            self.start_bg_sort(keys.to_vec(), hdr);
+            return;
+        }
+        let t0 = Instant::now();
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Sort);
         if keys.len() == 1 && has_header.is_none() {
             self.wb.sort_sheet(s_idx, keys[0].0, keys[0].1);
         } else {
-            let hdr = has_header.unwrap_or_else(|| {
-                self.wb.sheets[s_idx].filter.enabled || self.wb.sheets[s_idx].row_count > 1
-            });
             self.wb.sort_sheet_multi(s_idx, keys, hdr);
         }
+        crate::diagnostics::record_op_timing(
+            "sort",
+            t0.elapsed().as_millis(),
+            &format!("rows={rows}"),
+        );
         self.recalc_if_needed();
         self.sync_formula_bar_from_selection();
         self.stats_dirty = true;
     }
 
+    /// Büyük sıralama işlemini kopya çalışma kitabı üzerinde arka plan iş parçacığında (`%0–%100` + güvenli iptal) başlatır.
+    pub fn start_bg_sort(&mut self, keys: Vec<(usize, bool)>, has_header: bool) {
+        if self.bg_progress.is_some() || keys.is_empty() {
+            return;
+        }
+        let s_idx = self.wb.active_sheet;
+        let snap = self.wb.clone_for_snapshot();
+        let tx = self.bg_tx.clone();
+        let progress_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_clone = std::sync::Arc::clone(&progress_tenths);
+        let c_clone = std::sync::Arc::clone(&cancel_flag);
+        let keys_desc = if keys[0].1 {
+            "A'dan Z'ye".to_string()
+        } else {
+            "Z'den A'ya".to_string()
+        };
+        let auto_calc = self.settings.calc_mode == crate::persistence::CalcMode::Automatic;
+        self.bg_progress = Some(ActiveBgProgress {
+            title: format!("Tablo Sıralanıyor ({})...", keys_desc),
+            progress_tenths,
+            cancel_flag,
+            started_at: Instant::now(),
+        });
+        self.busy_label = Some("Tablo sıralanıyor...".to_string());
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut wb_work = snap;
+                match wb_work.sort_sheet_multi_with_progress(
+                    s_idx,
+                    &keys,
+                    has_header,
+                    &p_clone,
+                    &c_clone,
+                ) {
+                    Ok(()) => {
+                        if auto_calc && !c_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = anvilgrid_formula::FormulaEngine::recalculate_all_with_progress(
+                                &mut wb_work,
+                                &p_clone,
+                                &c_clone,
+                            );
+                        }
+                        if c_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                            (None, true)
+                        } else {
+                            (Some(wb_work), false)
+                        }
+                    }
+                    Err(_) => (None, true),
+                }
+            }));
+            let (wb_opt, cancelled) = match outcome {
+                Ok(pair) => pair,
+                Err(_) => (None, true),
+            };
+            let _ = tx.send(BgTaskResult::SortComplete {
+                wb: wb_opt,
+                keys_desc,
+                cancelled,
+                elapsed_ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    /// `F9` / `Şimdi Hesapla`: `> 25.000` formülde (gerçek UI modunda) arka plan yüzdelik ilerlemeli
+    /// + güvenli iptal edilebilir hesaplama başlatır; küçük/orta kitaplarda anında senkron çalışır.
+    pub fn trigger_recalculate_all(&mut self) {
+        let total_formulas: usize = self.wb.sheets.iter().map(|s| s.formulas.len()).sum();
+        if total_formulas > 25_000 && !cfg!(test) {
+            self.start_bg_recalculate_all();
+            return;
+        }
+        let t0 = Instant::now();
+        let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        self.needs_recalc = false;
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!(
+            "{} formül yeniden hesaplandı ({} ms){}",
+            rep.evaluated_cells,
+            t0.elapsed().as_millis(),
+            if rep.cycles_detected > 0 {
+                format!(" — {} döngüsel başvuru!", rep.cycles_detected)
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    /// Büyük çalışma kitabı hesaplamasını arka plan iş parçacığında (`%0–%100` + güvenli iptal) başlatır.
+    pub fn start_bg_recalculate_all(&mut self) {
+        if self.bg_progress.is_some() {
+            return;
+        }
+        let snap = self.wb.clone_for_snapshot();
+        let tx = self.bg_tx.clone();
+        let progress_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_clone = std::sync::Arc::clone(&progress_tenths);
+        let c_clone = std::sync::Arc::clone(&cancel_flag);
+        self.bg_progress = Some(ActiveBgProgress {
+            title: "Formüller Hesaplanıyor...".to_string(),
+            progress_tenths,
+            cancel_flag,
+            started_at: Instant::now(),
+        });
+        self.busy_label = Some("Formüller hesaplanıyor...".to_string());
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut wb_work = snap;
+                match anvilgrid_formula::FormulaEngine::recalculate_all_with_progress(
+                    &mut wb_work,
+                    &p_clone,
+                    &c_clone,
+                ) {
+                    Ok(rep) => (Some(wb_work), Some(rep), false),
+                    Err(_) => (None, None, true),
+                }
+            }));
+            let (wb_opt, rep_opt, cancelled) = match outcome {
+                Ok(v) => v,
+                Err(_) => (None, None, true),
+            };
+            let _ = tx.send(BgTaskResult::RecalcComplete {
+                wb: wb_opt,
+                report: rep_opt,
+                cancelled,
+                elapsed_ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    /// Aktif arka plan hesaplama/sıralama işine güvenli iptal sinyali gönderir.
+    pub fn cancel_active_bg_job(&mut self) {
+        if let Some(ref bg) = self.bg_progress {
+            bg.cancel_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.status_message = "İşlem iptal ediliyor...".to_string();
+        }
+    }
+
     /// Geri Al (`Ctrl+Z` ve araç çubuğu düğmesi ortak yolu) — formülleri ve taşmaları da anında yeniden hesaplar!
     pub fn perform_undo(&mut self) -> bool {
         if self.wb.undo() {
-            if self
-                .wb
-                .sheets
-                .iter()
-                .any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty())
-            {
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
-            }
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
+            self.recalc_if_needed();
             self.sync_formula_bar_from_selection();
             self.refresh_ram_usage();
             self.stats_dirty = true;
@@ -2253,17 +2901,37 @@ impl AppState {
         }
     }
 
+    /// Çoklu Geri Al (`k` adımı tek seferde geri alır — QAT geçmiş açılır listesi için).
+    pub fn perform_undo_steps(&mut self, steps: usize) -> usize {
+        if steps == 0 {
+            return 0;
+        }
+        let mut done = 0usize;
+        for _ in 0..steps {
+            if self.wb.undo() {
+                done += 1;
+            } else {
+                break;
+            }
+        }
+        if done > 0 {
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
+            self.recalc_if_needed();
+            self.sync_formula_bar_from_selection();
+            self.refresh_ram_usage();
+            self.stats_dirty = true;
+            self.status_message = format!("{} işlem geri alındı", done);
+        }
+        done
+    }
+
     /// Yinele (`Ctrl+Y` ve araç çubuğu düğmesi ortak yolu) — formülleri ve taşmaları da anında yeniden hesaplar!
     pub fn perform_redo(&mut self) -> bool {
         if self.wb.redo() {
-            if self
-                .wb
-                .sheets
-                .iter()
-                .any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty())
-            {
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
-            }
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
+            self.recalc_if_needed();
             self.sync_formula_bar_from_selection();
             self.refresh_ram_usage();
             self.stats_dirty = true;
@@ -2272,6 +2940,31 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    /// Çoklu Yinele (`k` adımı tek seferde yineler — QAT geçmiş açılır listesi için).
+    pub fn perform_redo_steps(&mut self, steps: usize) -> usize {
+        if steps == 0 {
+            return 0;
+        }
+        let mut done = 0usize;
+        for _ in 0..steps {
+            if self.wb.redo() {
+                done += 1;
+            } else {
+                break;
+            }
+        }
+        if done > 0 {
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
+            self.recalc_if_needed();
+            self.sync_formula_bar_from_selection();
+            self.refresh_ram_usage();
+            self.stats_dirty = true;
+            self.status_message = format!("{} işlem yinelendi", done);
+        }
+        done
     }
 
     /// Sürükle-bırak dosya açma: kaydedilmemiş değişiklik varsa önce onay sorar!
@@ -2316,6 +3009,13 @@ impl AppState {
         self.scenario_dialog = Default::default();
         self.floating_chart_layouts.clear();
         self.image_tex_cache.clear();
+        self.image_tex_failed.clear();
+        self.cached_cf = None;
+        self.slicer_unique_cache.clear();
+        self.chart_series_cache.clear();
+        self.pivot_filter_vals_cache = None;
+        self.cached_row_metrics = None;
+        self.fonts.clear_cell_used_keys();
         self.active_pivot = None;
         self.pivot_panel_open = false;
         self.reset_transient_interaction_state();
@@ -3345,6 +4045,7 @@ impl AppState {
         if self.busy_label.is_some() {
             return;
         }
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Open);
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -3357,7 +4058,12 @@ impl AppState {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = anvilgrid_io::open_workbook(&path).map_err(|e| e.to_string());
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                anvilgrid_io::open_workbook(&path).map_err(|e| e.to_string())
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("Dosya okunurken beklenmeyen bir hata oluştu".to_string()),
+            };
             let _ = tx.send(BgTaskResult::OpenedWorkbook {
                 result: res,
                 elapsed_ms: t0.elapsed().as_millis(),
@@ -3408,11 +4114,20 @@ impl AppState {
             .map(|s| s.eq_ignore_ascii_case("pdf"))
             .unwrap_or(false);
         let t0 = Instant::now();
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Save);
         match anvilgrid_io::save_workbook(&self.wb, &path) {
             Ok(()) => {
+                let elapsed_ms = t0.elapsed().as_millis();
+                crate::diagnostics::record_op_timing(
+                    "save",
+                    elapsed_ms,
+                    &format!("sheets={}", self.wb.sheets.len()),
+                );
                 if !is_pdf_export {
                     self.wb.file_path = Some(path.clone());
                     self.wb.mark_clean();
+                    self.last_autorecovered_rev = self.workbook_change_rev();
+                    self.last_autorecover_save = Instant::now();
                     crate::persistence::record_recent_file(&mut self.recent_files, &path);
                     crate::persistence::clear_autorecover();
                 }
@@ -3420,7 +4135,7 @@ impl AppState {
                     "{}: {} ({} ms)",
                     if is_pdf_export { "PDF olarak dışa aktarıldı" } else { "Kaydedildi" },
                     path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-                    t0.elapsed().as_millis()
+                    elapsed_ms
                 );
                 true
             }
@@ -3545,8 +4260,8 @@ impl AppState {
         }
     }
 
-    /// Yazdır önizlemesi için önbellekli baskı sayfası planını döndürür (60-FPS akıcılık).
-    pub fn cached_print_pages(&mut self) -> Vec<anvilgrid_io::html_export::ExcelPrintPagePlan> {
+    /// Yazdır önizlemesi için önbellekli baskı sayfası planını döndürür (60-FPS akıcılık, kopyasız dilim).
+    pub fn cached_print_pages(&mut self) -> &[anvilgrid_io::html_export::ExcelPrintPagePlan] {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.wb.active_sheet.hash(&mut h);
@@ -3558,6 +4273,9 @@ impl AppState {
             sh.name.hash(&mut h);
             sh.row_count.hash(&mut h);
             sh.col_count().hash(&mut h);
+            sh.data_revision.hash(&mut h);
+            sh.layout_revision.hash(&mut h);
+            sh.filter_revision.hash(&mut h);
             sh.formulas.len().hash(&mut h);
             sh.merged_ranges.len().hash(&mut h);
             sh.hidden_rows.len().hash(&mut h);
@@ -3587,7 +4305,7 @@ impl AppState {
         self.selection.normalized().hash(&mut h);
         let key = h.finish().max(1);
         if self.print_dialog.cached_plan_key == key && !self.print_dialog.cached_pages.is_empty() {
-            return self.print_dialog.cached_pages.clone();
+            return &self.print_dialog.cached_pages;
         }
         let mut opts = self.build_excel_print_options_base(false);
         opts.selected_pages = None;
@@ -3597,8 +4315,8 @@ impl AppState {
             &opts,
         );
         self.print_dialog.cached_plan_key = key;
-        self.print_dialog.cached_pages = pages.clone();
-        pages
+        self.print_dialog.cached_pages = pages;
+        &self.print_dialog.cached_pages
     }
 
     fn build_excel_print_options_base(&self, auto_print: bool) -> anvilgrid_io::html_export::ExcelPrintOptions {
@@ -4206,21 +4924,58 @@ impl AppState {
     }
 
     pub fn copy_selection_to_clipboard(&mut self) {
+        const MAX_INTERNAL_CLIP_CELLS: usize = 1_000_000;
+        const MAX_OS_TSV_CELLS: usize = 50_000;
         let (r0, r1, c0, c1) = self.selection.normalized();
         let sheet = self.wb.active_sheet();
         let vis_total = sheet.filter.visible_row_count(sheet.row_count);
-        let end_r = r1.min(vis_total.saturating_sub(1)).min(r0 + 50_000);
         let end_c = c1.min(sheet.col_count().saturating_sub(1));
+        let end_r = r1.min(vis_total.saturating_sub(1));
+        if r0 > end_r || c0 > end_c {
+            return;
+        }
+        let copied_cols = end_c.saturating_sub(c0) + 1;
+        let requested_rows = end_r.saturating_sub(r0) + 1;
+        let requested_cells = requested_rows.saturating_mul(copied_cols);
 
-        let mut out = String::new();
+        // 1.000.000 hücre kapasitesi aşılırsa formülleri sessizce düşürme: kullanıcıya açık onay penceresi göster!
+        if requested_cells > MAX_INTERNAL_CLIP_CELLS {
+            self.large_copy_warning = Some(LargeCopyWarningState {
+                total_cells: requested_cells,
+                rows: requested_rows,
+                cols: copied_cols,
+            });
+            self.status_message = format!(
+                "Büyük Kopyalama Uyarısı: {} hücre (1.000.000 sınırı aşıldı)",
+                requested_cells
+            );
+            return;
+        }
+
+        let build_os_tsv = requested_cells <= MAX_OS_TSV_CELLS;
+        let mut out = if build_os_tsv {
+            String::with_capacity(requested_cells.min(4_096) * 8)
+        } else {
+            String::new()
+        };
         let mut cell_buf = String::with_capacity(64);
-        let mut internal_cells = Vec::new();
+        let mut internal_cells = Vec::with_capacity(requested_cells);
         let mut bridge_rows: Vec<Vec<String>> = Vec::new();
         let mut copied_rows = 0usize;
-        let copied_cols = end_c.saturating_sub(c0) + 1;
         let mut first_pr = None;
         let mut last_pr = None;
-        let mut row_phys_origins: Vec<usize> = Vec::new();
+        let mut row_phys_origins: Vec<usize> = Vec::with_capacity(requested_rows);
+        let mut row_heights: Vec<Option<f32>> = Vec::with_capacity(requested_rows);
+        let col_widths: Vec<Option<f32>> = (c0..=end_c)
+            .map(|c| {
+                sheet
+                    .col_widths
+                    .get(c)
+                    .copied()
+                    .filter(|&w| (w - anvilgrid_core::DEFAULT_COL_WIDTH).abs() > 0.1)
+            })
+            .collect();
+
         for vr in r0..=end_r {
             let Some(pr) = sheet.filter.physical_row(vr) else {
                 continue;
@@ -4230,6 +4985,7 @@ impl AppState {
             }
             last_pr = Some(pr);
             row_phys_origins.push(pr);
+            row_heights.push(sheet.row_heights.get(&(pr as u32)).copied());
             copied_rows += 1;
             let collect_bridge = bridge_rows.len() < 500;
             let mut b_row = if collect_bridge {
@@ -4238,35 +4994,84 @@ impl AppState {
                 Vec::new()
             };
             for c in c0..=end_c {
-                if c > c0 {
-                    out.push('\t');
+                if build_os_tsv || (collect_bridge && b_row.len() < 50) {
+                    sheet.format_cell_into(
+                        pr,
+                        c,
+                        &self.wb.string_pool,
+                        &self.wb.style_table,
+                        &mut cell_buf,
+                    );
                 }
-                sheet.format_cell_into(
-                    pr,
-                    c,
-                    &self.wb.string_pool,
-                    &self.wb.style_table,
-                    &mut cell_buf,
-                );
-                out.push_str(&cell_buf);
+                if build_os_tsv {
+                    if c > c0 {
+                        out.push('\t');
+                    }
+                    if cell_buf.contains('\n')
+                        || cell_buf.contains('\r')
+                        || cell_buf.contains('\t')
+                        || cell_buf.contains('"')
+                    {
+                        out.push('"');
+                        for ch in cell_buf.chars() {
+                            if ch == '"' {
+                                out.push_str("\"\"");
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        out.push('"');
+                    } else {
+                        out.push_str(&cell_buf);
+                    }
+                }
                 if collect_bridge && b_row.len() < 50 {
                     b_row.push(cell_buf.clone());
                 }
-                if internal_cells.len() < 100_000 {
-                    internal_cells.push((
-                        sheet.get_cell(pr, c, &self.wb.string_pool),
-                        sheet.formulas.get(&(pr as u32, c as u32)).cloned(),
-                        sheet.get_style_id(pr, c),
-                    ));
-                }
+                internal_cells.push((
+                    sheet.get_cell(pr, c, &self.wb.string_pool),
+                    sheet.formulas.get(&(pr as u32, c as u32)).cloned(),
+                    sheet.get_style_id(pr, c),
+                ));
             }
             if collect_bridge {
                 bridge_rows.push(b_row);
             }
-            if vr < end_r {
+            if build_os_tsv && vr < end_r {
                 out.push('\n');
             }
         }
+
+        // > 50.000 hücrede dev çok-MB OS TSV dizesi kurup RAM'i şişirme; hafif işaretçi (sentinel) kullan!
+        if !build_os_tsv {
+            out = format!(
+                "[AnvilGrid Dahili Pano: {}×{} hücre]",
+                copied_rows, copied_cols
+            );
+        }
+
+        // Kopyalanan seçim içine tamamen sığan birleştirilmiş aralıkları göreli koordinatla kaydet
+        let mut merged_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+        if !sheet.merged_ranges.is_empty() && !row_phys_origins.is_empty() {
+            let mut phys_to_rel: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::with_capacity(row_phys_origins.len());
+            for (rel_r, &pr) in row_phys_origins.iter().enumerate() {
+                phys_to_rel.insert(pr, rel_r);
+            }
+            for &(mr0, mc0, mr1, mc1) in &sheet.merged_ranges {
+                let (mr0, mc0, mr1, mc1) = (mr0 as usize, mc0 as usize, mr1 as usize, mc1 as usize);
+                if mc0 >= c0 && mc1 <= end_c {
+                    if let (Some(&rel_r0), Some(&rel_r1)) =
+                        (phys_to_rel.get(&mr0), phys_to_rel.get(&mr1))
+                    {
+                        if rel_r1.saturating_sub(rel_r0) == mr1.saturating_sub(mr0) {
+                            merged_ranges.push((rel_r0, mc0 - c0, rel_r1, mc1 - c0));
+                        }
+                    }
+                }
+            }
+        }
+
         self.cut_source_range = None;
         if copied_rows > 0 && copied_cols > 0 && internal_cells.len() == copied_rows * copied_cols {
             self.internal_clipboard = Some(InternalClipboard {
@@ -4276,9 +5081,12 @@ impl AppState {
                 plain_text: out.clone(),
                 origin: (first_pr.unwrap_or(r0), c0),
                 row_phys_origins,
+                merged_ranges,
+                row_heights,
+                col_widths,
             });
         }
-        // Cross-Suite Canlı Tablo Köprüsü (AnvilGrid → AnvilWrite JSON anlık görüntüsü)
+        // Cross-Suite Canlı Tablo Köprüsü (arka plan iş parçacığında — UI thread'i ASLA bloklamaz!)
         if !bridge_rows.is_empty() {
             let pr_start = first_pr.unwrap_or(r0);
             let pr_end = last_pr.unwrap_or(pr_start);
@@ -4301,21 +5109,132 @@ impl AppState {
                 updated_at: current_utc_iso_timestamp(),
             };
             if let Some(bridge_path) = bridge_snapshot_path() {
-                let _ = write_bridge_table_snapshot_to(&bridge_path, &snapshot);
+                if cfg!(test) {
+                    let _ = write_bridge_table_snapshot_to(&bridge_path, &snapshot);
+                } else {
+                    std::thread::spawn(move || {
+                        let _ = write_bridge_table_snapshot_to(&bridge_path, &snapshot);
+                    });
+                }
             }
         }
-        if let Ok(mut cb) = arboard::Clipboard::new() {
+        if cfg!(test) {
+            self.status_message = format!(
+                "{} satır × {} sütun panoya kopyalandı",
+                copied_rows,
+                copied_cols
+            );
+        } else if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(out);
             self.status_message = format!(
                 "{} satır × {} sütun panoya kopyalandı",
-                end_r - r0 + 1,
+                copied_rows,
+                copied_cols
+            );
+        } else {
+            self.status_message = format!(
+                "{} satır × {} sütun uygulama panosuna kopyalandı",
+                copied_rows,
                 copied_cols
             );
         }
     }
 
-    /// Özel Yapıştır (`Özel Yapıştır...`): Tümü / Yalnızca Değerler / Formüller / Biçimler + Devrik Dönüşüm (Transpose).
-    /// Sayfa koruması (`is_cell_locked`), göreli formül kaydırması ve tam `Ctrl+Z` geri alma destekli!
+    /// 1.000.000 hücre sınırı aşıldığında kullanıcının açık onayıyla yalnızca değerleri panoya kopyalar.
+    pub fn copy_selection_values_only_fallback(&mut self) {
+        self.large_copy_warning = None;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let sheet = self.wb.active_sheet();
+        let vis_total = sheet.filter.visible_row_count(sheet.row_count);
+        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+        let copied_cols = end_c.saturating_sub(c0) + 1;
+        let max_rows = (1_000_000 / copied_cols.max(1)).max(1);
+        let end_r = r1
+            .min(vis_total.saturating_sub(1))
+            .min(r0 + max_rows.saturating_sub(1));
+        let mut cells = Vec::with_capacity((end_r.saturating_sub(r0) + 1) * copied_cols);
+        let mut row_phys_origins = Vec::new();
+        let mut copied_rows = 0usize;
+        for vr in r0..=end_r {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            row_phys_origins.push(pr);
+            copied_rows += 1;
+            for c in c0..=end_c {
+                cells.push((sheet.get_cell(pr, c, &self.wb.string_pool), None, 0));
+            }
+        }
+        let sentinel = format!(
+            "[AnvilGrid Değer Panosu: {}×{} hücre]",
+            copied_rows, copied_cols
+        );
+        self.cut_source_range = None;
+        self.internal_clipboard = Some(InternalClipboard {
+            rows: copied_rows,
+            cols: copied_cols,
+            cells,
+            plain_text: sentinel.clone(),
+            origin: (row_phys_origins.first().copied().unwrap_or(r0), c0),
+            row_phys_origins,
+            merged_ranges: Vec::new(),
+            row_heights: vec![None; copied_rows],
+            col_widths: vec![None; copied_cols],
+        });
+        if !cfg!(test) {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(sentinel);
+            }
+        }
+        self.status_message = format!(
+            "Yalnızca değerler kopyalandı ({} satır × {} sütun)",
+            copied_rows, copied_cols
+        );
+    }
+
+    /// Kopyalanmış göreli birleştirilmiş aralıkları hedef koordinatlara çakışma temizleyerek uygular.
+    fn apply_pasted_merges(
+        &mut self,
+        s_idx: usize,
+        start_vr: usize,
+        start_c: usize,
+        merged_ranges: &[(usize, usize, usize, usize)],
+        transpose: bool,
+    ) {
+        if merged_ranges.is_empty() {
+            return;
+        }
+        let sh = &mut self.wb.sheets[s_idx];
+        let mut added = false;
+        for &(rel_r0, rel_c0, rel_r1, rel_c1) in merged_ranges {
+            let (dr0, dc0, dr1, dc1) = if transpose {
+                (rel_c0, rel_r0, rel_c1, rel_r1)
+            } else {
+                (rel_r0, rel_c0, rel_r1, rel_c1)
+            };
+            let pr0 = sh.visual_to_physical_row(start_vr + dr0);
+            let pr1 = sh.visual_to_physical_row(start_vr + dr1);
+            let (tr0, tr1) = (pr0.min(pr1) as u32, pr0.max(pr1) as u32);
+            let (tc0, tc1) = ((start_c + dc0) as u32, (start_c + dc1) as u32);
+            if tr0 == tr1 && tc0 == tc1 {
+                continue;
+            }
+            // Hedef aralıkla kesişen eski birleştirmeleri temizle
+            sh.merged_ranges.retain(|&(mr0, mc0, mr1, mc1)| {
+                mr1 < tr0 || mr0 > tr1 || mc1 < tc0 || mc0 > tc1
+            });
+            sh.merged_ranges.push((tr0, tc0, tr1, tc1));
+            added = true;
+        }
+        if added {
+            sh.sanitize_merges();
+            sh.bump_layout_revision();
+            self.wb.dirty = true;
+        }
+    }
+
+    /// Özel Yapıştır (`Özel Yapıştır...`): Tümü / Değerler / Formüller / Biçimler / Kaynak Ölçüleriyle Yapıştır / Sütun Genişlikleri + Devrik Dönüşüm.
+    /// Sayfa koruması (`is_cell_locked`), göreli formül kaydırması, birleştirilmiş hücreler ve tam `Ctrl+Z` destekli!
     pub fn paste_special(&mut self, mode: PasteSpecialMode, transpose: bool) {
         let Some(clip) = self.internal_clipboard.clone() else {
             self.paste_from_clipboard();
@@ -4324,6 +5243,30 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         let start_vr = self.selection.anchor.row;
         let start_c = self.selection.anchor.col;
+
+        // Yalnızca Sütun Genişlikleri modu: hücre değerlerine/stillerine dokunmaz!
+        if mode == PasteSpecialMode::ColumnWidths {
+            let mut col_changes = Vec::new();
+            for (dc, w_opt) in clip.col_widths.iter().enumerate() {
+                if let Some(w) = *w_opt {
+                    let tc = start_c + dc;
+                    let old_w = self.wb.sheets[s_idx].col_width(tc);
+                    if (old_w - w).abs() > 0.1 {
+                        self.wb.sheets[s_idx].set_col_width(tc, w);
+                        col_changes.push((tc, old_w, w));
+                    }
+                }
+            }
+            if !col_changes.is_empty() {
+                self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
+                    sheet_idx: s_idx,
+                    changes: col_changes,
+                });
+                self.wb.dirty = true;
+            }
+            self.status_message = format!("Sütun genişlikleri yapıştırıldı ({} sütun)", clip.cols);
+            return;
+        }
 
         // G14: Yapıştırmadan önce hedef hücrelerin Veri Doğrulama kurallarını kontrol et!
         if !matches!(mode, PasteSpecialMode::FormatsOnly) {
@@ -4337,7 +5280,11 @@ impl AppState {
                     let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
                     if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(pr, tc) {
                         let raw_check = match mode {
-                            PasteSpecialMode::FormulasOnly | PasteSpecialMode::All if formula.is_some() => {
+                            PasteSpecialMode::FormulasOnly
+                            | PasteSpecialMode::All
+                            | PasteSpecialMode::AllWithSourceSizes
+                                if formula.is_some() =>
+                            {
                                 formula.clone().unwrap_or_default()
                             }
                             _ => cell_value_to_validation_str(val),
@@ -4375,7 +5322,7 @@ impl AppState {
                 let vr = start_vr + dr;
                 let tc = start_c + dc;
                 let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-                if self.wb.sheets[s_idx].is_cell_locked(pr, tc) {
+                if self.wb.is_cell_locked(s_idx, pr, tc) {
                     continue;
                 }
                 let old_val = if self.wb.sheets[s_idx]
@@ -4397,7 +5344,7 @@ impl AppState {
                 let col_delta = tc as isize - (clip.origin.1 + c) as isize;
 
                 let (new_val, new_sid, new_f) = match mode {
-                    PasteSpecialMode::All => {
+                    PasteSpecialMode::All | PasteSpecialMode::AllWithSourceSizes => {
                         self.wb.sheets[s_idx].clear_spill_for_anchor(pr, tc, &mut self.wb.string_pool);
                         let (nv, nf) = if let Some(f) = formula {
                             let shifted = anvilgrid_formula::shift_formula_references(f, row_delta, col_delta);
@@ -4434,14 +5381,35 @@ impl AppState {
                         self.wb.sheets[s_idx].set_style_id(pr, tc, *sid);
                         (old_val.clone(), *sid, old_f.clone())
                     }
+                    PasteSpecialMode::ColumnWidths => unreachable!(),
                 };
                 if (old_val != new_val || old_sid != new_sid || old_f != new_f)
-                    && changes.len() < 100_000
+                    && changes.len() < 1_000_000
                 {
                     changes.push((pr, tc, old_val, new_val, old_sid, new_sid, old_f, new_f));
                 }
                 pasted += 1;
             }
+        }
+        if matches!(
+            mode,
+            PasteSpecialMode::All | PasteSpecialMode::FormatsOnly | PasteSpecialMode::AllWithSourceSizes
+        ) {
+            self.apply_pasted_merges(s_idx, start_vr, start_c, &clip.merged_ranges, transpose);
+        }
+        if mode == PasteSpecialMode::AllWithSourceSizes && !transpose {
+            for (dr, h_opt) in clip.row_heights.iter().enumerate() {
+                if let Some(h) = *h_opt {
+                    let pr = self.wb.sheets[s_idx].visual_to_physical_row(start_vr + dr);
+                    self.wb.sheets[s_idx].set_row_height(pr, h);
+                }
+            }
+            for (dc, w_opt) in clip.col_widths.iter().enumerate() {
+                if let Some(w) = *w_opt {
+                    self.wb.sheets[s_idx].set_col_width(start_c + dc, w);
+                }
+            }
+            self.wb.dirty = true;
         }
         self.wb.sheets[s_idx].finalize_dimensions();
         if !changes.is_empty() {
@@ -4451,12 +5419,67 @@ impl AppState {
                     sheet_idx: s_idx,
                     changes,
                 });
+            self.wb.undo_stack.set_last_label("Özel Yapıştır");
             self.wb.dirty = true;
             self.wb.bump_formula_version();
         }
         self.recalc_if_needed();
+        let (eff_rows, eff_cols) = if transpose {
+            (clip.cols, clip.rows)
+        } else {
+            (clip.rows, clip.cols)
+        };
+        self.last_paste_ctx = Some(LastPasteContext {
+            sheet_idx: s_idx,
+            start_vr,
+            start_c,
+            rows: eff_rows,
+            cols: eff_cols,
+            mode,
+            transpose,
+            post_paste_rev: self.wb.undo_stack.current_rev(),
+        });
+        self.smart_paste_menu_open = false;
         self.sync_formula_bar_from_selection();
-        self.status_message = format!("Özel Yapıştır tamamlandı ({} hücre)", pasted);
+        self.stats_dirty = true;
+        self.status_message = if mode == PasteSpecialMode::AllWithSourceSizes {
+            format!("Kaynak ölçüleriyle yapıştırıldı ({} hücre)", pasted)
+        } else {
+            format!("Özel Yapıştır tamamlandı ({} hücre)", pasted)
+        };
+    }
+
+    /// Akıllı Yapıştırma (`(Ctrl) Yapıştır ▾`): az önce yapıştırılan aralığı geri alıp yeni modla canlı yeniden uygular!
+    pub fn switch_last_paste_mode(&mut self, mode: PasteSpecialMode, transpose: bool) -> bool {
+        let Some(ctx) = self.last_paste_ctx.clone() else {
+            return false;
+        };
+        if ctx.sheet_idx != self.wb.active_sheet || self.internal_clipboard.is_none() {
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
+            return false;
+        }
+        if self.wb.undo_stack.current_rev() == ctx.post_paste_rev && self.wb.undo_stack.can_undo() {
+            let _ = self.wb.undo();
+        }
+        self.selection.set_single(ctx.start_vr, ctx.start_c);
+        self.paste_special(mode, transpose);
+        if mode == PasteSpecialMode::ColumnWidths {
+            // Sütun genişliği modunda da hapı güncelle ki kullanıcı tekrar başka moda geçebilsin!
+            if let Some(clip) = &self.internal_clipboard {
+                self.last_paste_ctx = Some(LastPasteContext {
+                    sheet_idx: ctx.sheet_idx,
+                    start_vr: ctx.start_vr,
+                    start_c: ctx.start_c,
+                    rows: clip.rows,
+                    cols: clip.cols,
+                    mode,
+                    transpose,
+                    post_paste_rev: self.wb.undo_stack.current_rev(),
+                });
+            }
+        }
+        true
     }
 
     pub fn hide_selected_rows(&mut self) {
@@ -4776,9 +5799,18 @@ impl AppState {
         self.wb.dirty = true;
     }
 
-    /// MS Excel "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresini aktif hücre stiliyle açar.
+    /// AnvilGrid "Hücreleri Biçimlendir..." (`Ctrl+1`) penceresini aktif hücre stili ve GERÇEK değeriyle açar.
     pub fn open_format_cells_dialog(&mut self) {
         let cur = self.active_cell_style();
+        let s_idx = self.wb.active_sheet;
+        let anchor = self.selection.anchor;
+        let pr = self.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
+        let raw_val = self.wb.sheets[s_idx].get_cell(pr, anchor.col, &self.wb.string_pool);
+        let (preview_value, preview_is_fallback) = if raw_val.is_empty() {
+            (CellValue::Float(125.50), true)
+        } else {
+            (raw_val, false)
+        };
         self.format_cells_dialog.custom_fmt_text = match &cur.num_fmt {
             anvilgrid_core::NumberFormat::Custom(s) => s.clone(),
             anvilgrid_core::NumberFormat::CurrencyTry => "#,##0.00 \"₺\"".to_string(),
@@ -4788,9 +5820,32 @@ impl AppState {
             _ => "#,##0.00".to_string(),
         };
         self.format_cells_dialog.border_color = cur.borders.color;
+        self.format_cells_dialog.orig_style = cur.clone();
         self.format_cells_dialog.draft = cur;
+        self.format_cells_dialog.preview_value = preview_value;
+        self.format_cells_dialog.preview_is_fallback = preview_is_fallback;
         self.format_cells_dialog.font_search.clear();
         self.format_cells_dialog.open = true;
+    }
+
+    /// Metni Kaydır açıldığında seçili satırların yüksekliğini çok satırlı metne sığdırır.
+    pub fn auto_fit_selected_rows_after_wrap(&mut self) {
+        let s_idx = self.wb.active_sheet;
+        let vis_rows = self.selected_visual_rows();
+        let mut row_changes = Vec::new();
+        for vr in vis_rows {
+            let pr = self.wb.sheets[s_idx].visual_to_physical_row(vr);
+            let prev_h = self.wb.sheets[s_idx].row_height(pr);
+            let pool = &self.wb.string_pool;
+            let st = &self.wb.style_table;
+            let new_h = self.wb.sheets[s_idx].auto_fit_row(pr, pool, st);
+            if (prev_h - new_h).abs() > 0.1 {
+                row_changes.push((pr, prev_h, new_h));
+            }
+        }
+        if !row_changes.is_empty() {
+            self.wb.dirty = true;
+        }
     }
 
     /// Belirtilen fiziksel satıra `count` boş satır ekler, TÜM sayfalardaki ve tanımlı adlardaki
@@ -4817,10 +5872,9 @@ impl AppState {
         };
         let prev_all_formulas = self.wb.snapshot_all_formulas();
         let prev_defined_names = self.wb.defined_names.clone();
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::InsertRows);
         let prev_row_meta = self.wb.sheets[s_idx].snapshot_row_metadata();
-        for _ in 0..count {
-            self.wb.sheets[s_idx].insert_empty_row(at_phys_row);
-        }
+        self.wb.sheets[s_idx].insert_empty_rows_bulk(at_phys_row, count);
         anvilgrid_formula::rewrite_workbook_formulas_on_rows_inserted(
             &mut self.wb,
             s_idx,
@@ -5288,20 +6342,34 @@ impl AppState {
         }
         let cross_sheet_cut = pending_cut.filter(|&(cut_s, ..)| cut_s != s_idx);
 
-        let os_text = arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut cb| cb.get_text().ok())
-            .unwrap_or_default();
+        let os_text = if cfg!(test) {
+            String::new()
+        } else {
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut cb| cb.get_text().ok())
+                .unwrap_or_default()
+        };
 
-        // [C9] OS panosundaki metin AnvilGrid'den kopyalanan metinle eşleşiyorsa (veya OS panosu boş/test ortamındaysa),
-        // `internal_clipboard` üzerinden GERÇEK sayısal değerleri, stilleri ve göreli kaydırılmış formülleri yapıştır!
+        // [C9] OS panosundaki metin AnvilGrid'den kopyalanan metinle eşleşiyorsa (CRLF/son satır normalize edilerek)
+        // VEYA OS panosu boş/erişilemez durumdaysa `internal_clipboard` üzerinden tam sadakatle yapıştır!
+        let norm_os = os_text.replace("\r\n", "\n");
+        let norm_os_trimmed = norm_os.trim_end_matches('\n');
         let use_internal = self
             .internal_clipboard
             .as_ref()
-            .map(|c| c.plain_text == os_text || (cfg!(test) && os_text.is_empty()))
+            .map(|c| {
+                let norm_int = c.plain_text.replace("\r\n", "\n");
+                cfg!(test)
+                    || norm_os_trimmed.is_empty()
+                    || norm_int.trim_end_matches('\n') == norm_os_trimmed
+            })
             .unwrap_or(false);
 
+        let paste_t0 = Instant::now();
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::Paste);
         let mut pasted = 0usize;
+        let mut any_formula_changed = false;
         let prev_all_formulas_for_cut = if cross_sheet_cut.is_some() {
             self.wb.snapshot_all_formulas()
         } else {
@@ -5378,7 +6446,7 @@ impl AppState {
                         .unwrap_or(clip.origin.0 + dr);
                     for dc in 0..clip.cols {
                         let col = start_c + dc;
-                        if self.wb.sheets[s_idx].is_cell_locked(phys, col) {
+                        if self.wb.is_cell_locked(s_idx, phys, col) {
                             continue;
                         }
                         if cross_sheet_cut.is_some() {
@@ -5411,33 +6479,24 @@ impl AppState {
                                     f_str, row_delta, col_delta,
                                 )
                             };
-                            if cross_sheet_cut.is_some() {
-                                // Formülü doğrudan yerleştir; bağımlı yönlendirme + tam yeniden hesaplama hemen ardından yapılacak
-                                let canonical =
-                                    anvilgrid_formula::normalize_to_canonical_en(&target_formula);
-                                self.wb.sheets[s_idx]
-                                    .formulas
-                                    .insert((phys as u32, col as u32), canonical.clone());
-                                self.wb.bump_formula_version();
-                                (cv.clone(), Some(canonical))
-                            } else {
-                                let ev = anvilgrid_formula::FormulaEngine::set_formula_cell(
-                                    &mut self.wb,
-                                    s_idx,
-                                    phys,
-                                    col,
-                                    &target_formula,
-                                );
-                                let nf = self.wb.sheets[s_idx]
-                                    .formulas
-                                    .get(&(phys as u32, col as u32))
-                                    .cloned();
-                                (ev, nf)
-                            }
-                        } else {
+                            let canonical =
+                                anvilgrid_formula::normalize_to_canonical_en(&target_formula);
                             self.wb.sheets[s_idx]
                                 .formulas
+                                .insert((phys as u32, col as u32), canonical.clone());
+                            any_formula_changed = true;
+                            (cv.clone(), Some(canonical))
+                        } else {
+                            let removed_f = self.wb.sheets[s_idx]
+                                .formulas
                                 .remove(&(phys as u32, col as u32));
+                            if removed_f.is_some()
+                                || self.wb.sheets[s_idx]
+                                    .spill_ranges
+                                    .contains_key(&(phys as u32, col as u32))
+                            {
+                                any_formula_changed = true;
+                            }
                             self.wb.sheets[s_idx].clear_spill_for_anchor(
                                 phys,
                                 col,
@@ -5453,12 +6512,15 @@ impl AppState {
                         };
                         self.wb.sheets[s_idx].set_style_id(phys, col, src_sid);
                         if (old != new_val || old_sid != src_sid || old_f != new_f)
-                            && changes.len() < 100_000
+                            && changes.len() < 1_000_000
                         {
                             changes.push((phys, col, old, new_val, old_sid, src_sid, old_f, new_f));
                         }
                         pasted += 1;
                     }
+                }
+                if !clip.merged_ranges.is_empty() {
+                    self.apply_pasted_merges(s_idx, start_vr, start_c, &clip.merged_ranges, false);
                 }
             }
         } else {
@@ -5466,12 +6528,13 @@ impl AppState {
             if text.is_empty() {
                 return;
             }
+            let parsed_rows = parse_tsv_cells(&text);
             // G14: Metin/OS panosundan yapıştırmadan önce Veri Doğrulama kontrolü
             let mut violations: Vec<String> = Vec::new();
-            for (dr, line) in text.lines().enumerate() {
+            for (dr, row_fields) in parsed_rows.iter().enumerate() {
                 let vr = start_vr + dr;
                 let phys = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-                for (dc, field) in line.split('\t').enumerate() {
+                for (dc, field) in row_fields.iter().enumerate() {
                     let col = start_c + dc;
                     if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys, col) {
                         if let Err(msg) = dv.validate(field) {
@@ -5498,12 +6561,12 @@ impl AppState {
             if cross_sheet_cut.is_some() {
                 self.cut_source_range = None;
             }
-            for (dr, line) in text.lines().enumerate() {
+            for (dr, row_fields) in parsed_rows.iter().enumerate() {
                 let vr = start_vr + dr;
                 let phys = self.wb.sheets[s_idx].visual_to_physical_row(vr);
-                for (dc, field) in line.split('\t').enumerate() {
+                for (dc, field) in row_fields.iter().enumerate() {
                     let col = start_c + dc;
-                    if self.wb.sheets[s_idx].is_cell_locked(phys, col) {
+                    if self.wb.is_cell_locked(s_idx, phys, col) {
                         continue;
                     }
                     let old = if self.wb.sheets[s_idx]
@@ -5520,22 +6583,23 @@ impl AppState {
                         .get(&(phys as u32, col as u32))
                         .cloned();
                     let (new_val, new_f) = if field.trim_start().starts_with('=') {
-                        let ev = anvilgrid_formula::FormulaEngine::set_formula_cell(
-                            &mut self.wb,
-                            s_idx,
-                            phys,
-                            col,
-                            field,
-                        );
-                        let nf = self.wb.sheets[s_idx]
-                            .formulas
-                            .get(&(phys as u32, col as u32))
-                            .cloned();
-                        (ev, nf)
-                    } else {
+                        let canonical = anvilgrid_formula::normalize_to_canonical_en(field);
                         self.wb.sheets[s_idx]
                             .formulas
+                            .insert((phys as u32, col as u32), canonical.clone());
+                        any_formula_changed = true;
+                        (CellValue::Empty, Some(canonical))
+                    } else {
+                        let removed_f = self.wb.sheets[s_idx]
+                            .formulas
                             .remove(&(phys as u32, col as u32));
+                        if removed_f.is_some()
+                            || self.wb.sheets[s_idx]
+                                .spill_ranges
+                                .contains_key(&(phys as u32, col as u32))
+                        {
+                            any_formula_changed = true;
+                        }
                         self.wb.sheets[s_idx].clear_spill_for_anchor(
                             phys,
                             col,
@@ -5550,7 +6614,7 @@ impl AppState {
                         );
                         (val, None)
                     };
-                    if (old != new_val || old_f != new_f) && changes.len() < 100_000 {
+                    if (old != new_val || old_f != new_f) && changes.len() < 1_000_000 {
                         changes.push((phys, col, old, new_val, sid, sid, old_f, new_f));
                     }
                     pasted += 1;
@@ -5640,28 +6704,54 @@ impl AppState {
                     self.wb.recompute_filter(cut_s);
                 }
             }
+            self.recalc_if_needed();
         } else if !changes.is_empty() {
+            if any_formula_changed {
+                self.wb.bump_formula_version();
+            }
+            self.recalc_if_needed();
+            if any_formula_changed {
+                for ch in &mut changes {
+                    if ch.7.is_some() {
+                        ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+                    }
+                }
+            }
             self.wb
                 .undo_stack
                 .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
                     sheet_idx: s_idx,
                     changes,
                 });
+            self.wb.undo_stack.set_last_label("Yapıştır");
             self.wb.dirty = true;
-            self.wb.bump_formula_version();
         }
-        if self
-            .wb
-            .sheets
-            .iter()
-            .any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty())
-        {
-            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
-        }
+        self.wb.sheets[s_idx].finalize_dimensions();
         if self.wb.sheets[s_idx].filter.has_active_rules() {
             self.wb.recompute_filter(s_idx);
         }
+        if use_internal && cross_sheet_cut.is_none() && pasted > 0 {
+            if let Some(ref clip) = self.internal_clipboard {
+                self.last_paste_ctx = Some(LastPasteContext {
+                    sheet_idx: s_idx,
+                    start_vr,
+                    start_c,
+                    rows: clip.rows,
+                    cols: clip.cols,
+                    mode: PasteSpecialMode::All,
+                    transpose: false,
+                    post_paste_rev: self.wb.undo_stack.current_rev(),
+                });
+                self.smart_paste_menu_open = false;
+            }
+        }
+        crate::diagnostics::record_op_timing(
+            "paste",
+            paste_t0.elapsed().as_millis(),
+            &format!("cells={pasted}"),
+        );
         self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
         self.status_message = format!("{} hücre yapıştırıldı", pasted);
     }
 
@@ -5670,12 +6760,51 @@ impl AppState {
         let s_idx = self.wb.active_sheet;
         let anchor_pr = self.wb.sheets[s_idx]
             .visual_to_physical_row(r0);
-        if self.wb.sheets[s_idx].is_cell_locked(anchor_pr, c0) {
+        if self.wb.is_cell_locked(s_idx, anchor_pr, c0) {
             self.status_message =
-                "Sayfa korumalı! Temizlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                "Bu hücre korumalı! Temizlemek için Gözden Geçir → Korumayı Kaldır kullanın."
                     .to_string();
             return;
         }
+        let vis_total = self.wb.sheets[s_idx]
+            .filter
+            .visible_row_count(self.wb.sheets[s_idx].row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1));
+        let end_c = c1.min(self.wb.sheets[s_idx].col_count().saturating_sub(1));
+
+        // Formül Koruması aktifse ve seçimde en az bir formül hücresi varsa silmeden önce onay iste!
+        if self.formula_overwrite_guard {
+            let mut f_cells = Vec::new();
+            for vr in r0..=end_r {
+                let Some(pr) = self.wb.sheets[s_idx].filter.physical_row(vr) else {
+                    continue;
+                };
+                for c in c0..=end_c {
+                    if let Some(f) = self.wb.sheets[s_idx].formulas.get(&(pr as u32, c as u32)) {
+                        f_cells.push((
+                            pr,
+                            c,
+                            anvilgrid_formula::format_formula_for_display(f, self.turkish_formulas),
+                        ));
+                    }
+                }
+            }
+            if !f_cells.is_empty() {
+                self.pending_formula_overwrite = Some(PendingFormulaOverwrite::ClearSelection {
+                    sheet_idx: s_idx,
+                    formula_cells: f_cells,
+                });
+                self.status_message =
+                    "Formül Koruması: Formül hücrelerini silmek için onay bekleniyor".to_string();
+                return;
+            }
+        }
+        self.clear_selected_cells_unchecked();
+    }
+
+    fn clear_selected_cells_unchecked(&mut self) {
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let s_idx = self.wb.active_sheet;
         let vis_total = self.wb.sheets[s_idx]
             .filter
             .visible_row_count(self.wb.sheets[s_idx].row_count);
@@ -5697,7 +6826,7 @@ impl AppState {
                 continue;
             };
             for c in c0..=end_c {
-                if self.wb.sheets[s_idx].is_cell_locked(pr, c) {
+                if self.wb.is_cell_locked(s_idx, pr, c) {
                     continue;
                 }
                 let old = self.wb.sheets[s_idx].get_cell(pr, c, &self.wb.string_pool);
@@ -5724,13 +6853,67 @@ impl AppState {
                     sheet_idx: s_idx,
                     changes,
                 });
+            self.wb.undo_stack.set_last_label("İçeriği Temizle");
             self.wb.dirty = true;
             self.wb.bump_formula_version();
-            if self.wb.sheets.iter().any(|s| !s.formulas.is_empty() || !s.spill_ranges.is_empty()) {
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
-            }
+            self.recalc_if_needed();
+            self.last_paste_ctx = None;
+            self.smart_paste_menu_open = false;
             self.sync_formula_bar_from_selection();
+            self.stats_dirty = true;
         }
+    }
+
+    /// Formül Koruması onay penceresinde "Yine de Değiştir" seçildiğinde bekleyen değişikliği uygular.
+    pub fn confirm_formula_overwrite(&mut self) {
+        let Some(pending) = self.pending_formula_overwrite.take() else {
+            return;
+        };
+        let prev_guard = self.formula_overwrite_guard;
+        self.formula_overwrite_guard = false;
+        match pending {
+            PendingFormulaOverwrite::EditCell {
+                sheet_idx,
+                phys_row,
+                col,
+                new_text,
+                ..
+            } => {
+                if sheet_idx < self.wb.sheets.len() {
+                    self.wb.active_sheet = sheet_idx;
+                    let vis_r = self.physical_to_visual_row(sheet_idx, phys_row);
+                    self.selection.set_single(vis_r, col);
+                    self.edit_buffer = new_text;
+                    self.editing = true;
+                    self.commit_edit();
+                }
+            }
+            PendingFormulaOverwrite::ClearSelection { sheet_idx, .. } => {
+                if sheet_idx < self.wb.sheets.len() {
+                    self.wb.active_sheet = sheet_idx;
+                    self.clear_selected_cells_unchecked();
+                }
+            }
+        }
+        self.formula_overwrite_guard = prev_guard;
+    }
+
+    /// Seçili görünür satır sayısını ayırma yapmadan `O(extra_rows)` sürede döndürür (durum çubuğu için 0 tahsis).
+    pub fn selected_visual_row_count(&self) -> usize {
+        let (r0, r1, _, _) = self.selection.normalized();
+        let sheet = self.wb.active_sheet();
+        let max_vis = sheet.filter.visible_row_count(sheet.row_count);
+        if max_vis == 0 {
+            return 0;
+        }
+        let end_r = r1.min(max_vis - 1);
+        let mut count = if r0 <= end_r { end_r - r0 + 1 } else { 0 };
+        for &er in &self.selected_extra_rows {
+            if er < max_vis && !(r0 <= end_r && er >= r0 && er <= end_r) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Seçili tüm görsel satırları (aralık + `Ctrl+Tık` ek satırlar) sıralı ve benzersiz döndürür.
@@ -6006,10 +7189,24 @@ impl AppState {
                         self.wb = wb;
                         self.wb.undo_stack.clear();
                         self.wb.mark_clean();
+                        self.last_autorecovered_rev = self.workbook_change_rev();
+                        self.last_autorecover_save = Instant::now();
+                        crate::diagnostics::record_op_timing(
+                            "open",
+                            elapsed_ms,
+                            &format!("sheets={sheets} rows={rows} cols={cols}"),
+                        );
                         self.cut_source_range = None;
                         self.internal_clipboard = None;
                         self.floating_chart_layouts.clear();
                         self.image_tex_cache.clear();
+                        self.image_tex_failed.clear();
+                        self.cached_cf = None;
+                        self.slicer_unique_cache.clear();
+                        self.chart_series_cache.clear();
+                        self.pivot_filter_vals_cache = None;
+                        self.cached_row_metrics = None;
+                        self.fonts.clear_cell_used_keys();
                         self.find_dialog.matches.clear();
                         self.find_dialog.current_match = 0;
                         self.find_dialog.status.clear();
@@ -6037,6 +7234,66 @@ impl AppState {
                         self.status_message = format!("Dosya açılamadı: {}", e);
                     }
                 },
+                BgTaskResult::RecalcComplete {
+                    wb,
+                    report,
+                    cancelled,
+                    elapsed_ms,
+                } => {
+                    self.bg_progress = None;
+                    if cancelled || wb.is_none() {
+                        self.status_message =
+                            "Hesaplama güvenli biçimde iptal edildi — verileriniz korundu"
+                                .to_string();
+                    } else if let Some(mut new_wb) = wb {
+                        let prev_undo = std::mem::take(&mut self.wb.undo_stack);
+                        new_wb.undo_stack = prev_undo;
+                        self.wb = new_wb;
+                        self.needs_recalc = false;
+                        self.sync_formula_bar_from_selection();
+                        self.stats_dirty = true;
+                        self.refresh_ram_usage();
+                        let evals = report.as_ref().map(|r| r.evaluated_cells).unwrap_or(0);
+                        let cyc = report.as_ref().map(|r| r.cycles_detected).unwrap_or(0);
+                        self.status_message = format!(
+                            "{} formül arka planda hesaplandı ({} ms){}",
+                            evals,
+                            elapsed_ms,
+                            if cyc > 0 {
+                                format!(" — {} döngüsel başvuru!", cyc)
+                            } else {
+                                String::new()
+                            }
+                        );
+                    }
+                }
+                BgTaskResult::SortComplete {
+                    wb,
+                    keys_desc,
+                    cancelled,
+                    elapsed_ms,
+                } => {
+                    self.bg_progress = None;
+                    if cancelled || wb.is_none() {
+                        self.status_message =
+                            "Sıralama güvenli biçimde iptal edildi — verileriniz korundu"
+                                .to_string();
+                    } else if let Some(mut new_wb) = wb {
+                        let mut prev_undo = std::mem::take(&mut self.wb.undo_stack);
+                        if let Some(sort_act) = new_wb.undo_stack.pop_undo() {
+                            prev_undo.push(sort_act);
+                        }
+                        new_wb.undo_stack = prev_undo;
+                        self.wb = new_wb;
+                        self.sync_formula_bar_from_selection();
+                        self.stats_dirty = true;
+                        self.refresh_ram_usage();
+                        self.status_message = format!(
+                            "{} sıralandı ({} ms)",
+                            keys_desc, elapsed_ms
+                        );
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -6111,15 +7368,39 @@ impl AppState {
         if self.last_ram_check.elapsed().as_secs() >= 2 {
             self.refresh_ram_usage();
         }
-        // Kullanıcı ayarındaki dakikaya göre kaydedilmemiş küçük/orta dosyalar için Otomatik Kurtarma yedeği al
+        // Kullanıcı ayarındaki dakikaya göre engellemesiz (async) Otomatik Kurtarma yedeği al:
+        // Zamanlayıcı ÖNCE kontrol edilir (her karede `is_completely_blank()` taraması yapılmaz!).
         let ar_secs = (self.settings.autorecover_minutes.max(1) as u64) * 60;
         if self.settings.autorecover_enabled
-            && self.wb.has_unsaved_changes()
             && self.last_autorecover_save.elapsed().as_secs() >= ar_secs
-            && self.wb.active_sheet().row_count <= 200_000
+            && !self
+                .autorecover_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             self.last_autorecover_save = Instant::now();
-            let _ = crate::persistence::save_autorecover_snapshot(&self.wb);
+            let cur_rev = self.workbook_change_rev();
+            if cur_rev != self.last_autorecovered_rev && self.wb.has_unsaved_changes() {
+                let total_rows: usize = self.wb.sheets.iter().map(|s| s.row_count).sum();
+                let est_heap = self.wb.estimated_heap_bytes();
+                if total_rows <= 250_000 && est_heap <= 64 * 1024 * 1024 {
+                    self.last_autorecovered_rev = cur_rev;
+                    let snapshot = self.wb.clone_for_snapshot();
+                    let flag = std::sync::Arc::clone(&self.autorecover_in_flight);
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    std::thread::spawn(move || {
+                        let t0 = Instant::now();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = crate::persistence::save_autorecover_snapshot(&snapshot);
+                        }));
+                        crate::diagnostics::record_op_timing(
+                            "autorecover",
+                            t0.elapsed().as_millis(),
+                            &format!("rows={total_rows}"),
+                        );
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+            }
         }
     }
 
@@ -6482,7 +7763,61 @@ impl AppState {
         }
     }
 
+    /// Etkin hücrede tetiklenmiş aktif koşullu biçimlendirme kurallarının erişilebilir açıklamasını döndürür (önbellekli).
+    pub fn active_cell_cf_description_cached(&mut self) -> Option<String> {
+        let s_idx = self.wb.active_sheet;
+        let vr = self.selection.anchor.row;
+        let col = self.selection.anchor.col;
+        let (pr, has_rule) = {
+            let sheet = self.wb.sheets.get(s_idx)?;
+            if sheet.cond_formats.is_empty() {
+                return None;
+            }
+            let pr = sheet.visual_to_physical_row(vr);
+            let hr = sheet.cond_formats.iter().any(|r| r.contains(pr, col));
+            (pr, hr)
+        };
+        if !has_rule {
+            return None;
+        }
+        let cache = self.get_or_build_cf_cache(s_idx)?;
+        let sheet = self.wb.sheets.get(s_idx)?;
+        let num_val = sheet.columns.get(col).and_then(|c| c.get_numeric(pr));
+        let mut buf = String::with_capacity(64);
+        sheet.format_cell_into(pr, col, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+        let mut vis = cache.evaluate_cell(sheet, pr, col, num_val, &buf);
+        for (r_idx, rule) in sheet.cond_formats.iter().enumerate() {
+            if let anvilgrid_core::CondFormatKind::Formula(ref raw) = rule.kind {
+                let canon = anvilgrid_formula::normalize_cf_formula(raw);
+                if rule.contains(pr, col)
+                    && anvilgrid_formula::evaluate_cf_formula_canonical(
+                        &self.wb, s_idx, &canon, rule.r0, rule.c0, pr, col,
+                    )
+                {
+                    if r_idx < 32 {
+                        vis.matched_mask |= 1u32 << r_idx;
+                    }
+                }
+            }
+        }
+        if vis.matched_mask == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (idx, rule) in sheet.cond_formats.iter().enumerate() {
+            if idx < 32 && (vis.matched_mask & (1u32 << idx)) != 0 {
+                parts.push(rule.accessible_description(&vis));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" | "))
+        }
+    }
+
     /// Etkin hücrede tetiklenmiş aktif koşullu biçimlendirme kurallarının erişilebilir açıklamasını döndürür.
+    #[allow(dead_code)]
     pub fn active_cell_cf_description(&self) -> Option<String> {
         let s_idx = self.wb.active_sheet;
         let sheet = self.wb.sheets.get(s_idx)?;
@@ -7051,6 +8386,12 @@ impl AppState {
             ..Default::default()
         });
 
+        // Önbellekli DAG'ı tek seferde hazırla; matris döngüsünde yalnızca artımlı recalculate_from kullan!
+        crate::diagnostics::set_last_cmd(crate::diagnostics::CmdTag::DataTable);
+        if self.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
+            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        }
+
         let (rows_written, cols_written) = if let Some((in2_r, in2_c, col_vals)) = two_var_info {
             let mut results: Vec<Vec<CellValue>> = Vec::with_capacity(row_vals.len());
             for &rv in &row_vals {
@@ -7061,6 +8402,7 @@ impl AppState {
                     float_to_clean_cell(rv),
                     &mut self.wb.string_pool,
                 );
+                anvilgrid_formula::FormulaEngine::recalculate_from(&mut self.wb, s_idx, in1_r, in1_c);
                 for &cv in &col_vals {
                     self.wb.sheets[s_idx].set_cell_raw(
                         in2_r,
@@ -7068,17 +8410,28 @@ impl AppState {
                         float_to_clean_cell(cv),
                         &mut self.wb.string_pool,
                     );
-                    anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                    anvilgrid_formula::FormulaEngine::recalculate_from(
+                        &mut self.wb,
+                        s_idx,
+                        in2_r,
+                        in2_c,
+                    );
                     row_res.push(self.wb.sheets[s_idx].get_cell(f_r, f_c, &self.wb.string_pool));
                 }
                 results.push(row_res);
             }
             // Giriş hücrelerini orijinaline döndür
             self.wb.sheets[s_idx].set_cell_raw(in1_r, in1_c, orig1, &mut self.wb.string_pool);
+            anvilgrid_formula::FormulaEngine::recalculate_from(&mut self.wb, s_idx, in1_r, in1_c);
             if let Some(o2) = orig2 {
                 self.wb.sheets[s_idx].set_cell_raw(in2_r, in2_c, o2, &mut self.wb.string_pool);
+                anvilgrid_formula::FormulaEngine::recalculate_from(
+                    &mut self.wb,
+                    s_idx,
+                    in2_r,
+                    in2_c,
+                );
             }
-            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
 
             // Çakışan eski formülleri ve taşmaları temizle
             for r in out_r..=out_r1 {
@@ -7123,12 +8476,17 @@ impl AppState {
                     float_to_clean_cell(rv),
                     &mut self.wb.string_pool,
                 );
-                anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+                anvilgrid_formula::FormulaEngine::recalculate_from(
+                    &mut self.wb,
+                    s_idx,
+                    in1_r,
+                    in1_c,
+                );
                 results.push(self.wb.sheets[s_idx].get_cell(f_r, f_c, &self.wb.string_pool));
             }
             // Orijinal giriş hücresini mutlaka geri yükle
             self.wb.sheets[s_idx].set_cell_raw(in1_r, in1_c, orig1, &mut self.wb.string_pool);
-            anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+            anvilgrid_formula::FormulaEngine::recalculate_from(&mut self.wb, s_idx, in1_r, in1_c);
 
             for r in out_r..=out_r1 {
                 for c in out_c..=out_c1 {
@@ -7366,6 +8724,1017 @@ impl AppState {
         };
         removed
     }
+
+    // ==================== v9.4.0 AŞAMA C: MUHASEBE, VERİ VE KULLANIM KOLAYLIĞI ====================
+
+    /// Formül Korumasını açar/kapatır ve `settings.json`'a kalıcı kaydeder.
+    pub fn toggle_formula_overwrite_guard(&mut self) {
+        self.formula_overwrite_guard = !self.formula_overwrite_guard;
+        self.settings.formula_overwrite_guard = self.formula_overwrite_guard;
+        crate::persistence::save_settings(&self.settings);
+        self.status_message = if self.formula_overwrite_guard {
+            "Formül Koruması açıldı — formül hücreleri yanlışlıkla değiştirilmeye karşı korunuyor"
+                .to_string()
+        } else {
+            "Formül Koruması kapatıldı".to_string()
+        };
+    }
+
+    /// Aktif satır & sütun çapraz odak vurgusunu açar/kapatır ve `settings.json`'a kaydeder.
+    pub fn toggle_crosshair_highlight(&mut self) {
+        self.highlight_active_crosshair = !self.highlight_active_crosshair;
+        self.settings.highlight_active_crosshair = self.highlight_active_crosshair;
+        crate::persistence::save_settings(&self.settings);
+        self.status_message = if self.highlight_active_crosshair {
+            "Aktif satır ve sütun çapraz odak vurgusu açıldı".to_string()
+        } else {
+            "Çapraz odak vurgusu kapatıldı".to_string()
+        };
+    }
+
+    /// QAT (Hızlı Erişim Araç Çubuğu) üzerinde bir kısayolu sabitler veya kaldırır ve kaydeder.
+    pub fn toggle_qat_pin(&mut self, action_id: &str) {
+        if let Some(pos) = self
+            .settings
+            .pinned_qat_actions
+            .iter()
+            .position(|a| a == action_id)
+        {
+            self.settings.pinned_qat_actions.remove(pos);
+        } else {
+            self.settings
+                .pinned_qat_actions
+                .push(action_id.to_string());
+        }
+        crate::persistence::save_settings(&self.settings);
+    }
+
+    /// Sabitlenmiş bir QAT komutunu çalıştırır.
+    pub fn execute_qat_action(&mut self, action_id: &str) {
+        let s_idx = self.wb.active_sheet;
+        let active_col = self.selection.anchor.col;
+        match action_id {
+            "auto_sum" => {
+                self.insert_quick_aggregate("SUM");
+                self.wb.undo_stack.set_last_label("Otomatik Toplam");
+            }
+            "average" => {
+                self.insert_quick_aggregate("AVERAGE");
+                self.wb.undo_stack.set_last_label("Ortalama");
+            }
+            "format_painter" => {
+                if self.format_painter_style.is_some() {
+                    self.format_painter_style = None;
+                    self.status_message = "Biçim Boyacısı kapatıldı".to_string();
+                } else {
+                    self.format_painter_style = Some(self.active_cell_style());
+                    self.status_message =
+                        "Biçim Boyacısı etkin — biçimi uygulamak için hedef hücreye tıklayın"
+                            .to_string();
+                }
+            }
+            "format_cells" => self.open_format_cells_dialog(),
+            "sort_asc" => self.sort_active_sheet(&[(active_col, true)], None),
+            "autofilter" => self.wb.toggle_autofilter(s_idx),
+            "formula_guard" => self.toggle_formula_overwrite_guard(),
+            "compare_sheets" => self.open_compare_sheets_dialog(),
+            "export_pdf" => self.export_pdf_report_dialog(false),
+            "recalc_now" => self.trigger_recalculate_all(),
+            _ => {}
+        }
+    }
+
+    /// Borç / Alacak Bakiye penceresini sütun başlıklarını otomatik algılayarak açar.
+    pub fn open_debit_credit_dialog(&mut self) {
+        self.commit_edit();
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let mut debit_col: Option<usize> = None;
+        let mut credit_col: Option<usize> = None;
+        let mut balance_col: Option<usize> = None;
+        let mut buf = String::new();
+        for c in 0..sheet.col_count().min(64) {
+            buf.clear();
+            sheet.format_cell_into(0, c, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+            let low = anvilgrid_core::lower_tr_str(buf.trim());
+            if debit_col.is_none()
+                && (low.contains("borç") || low.contains("borc") || low.contains("debit") || low == "gider")
+            {
+                debit_col = Some(c);
+            } else if credit_col.is_none()
+                && (low.contains("alacak") || low.contains("credit") || low == "gelir")
+            {
+                credit_col = Some(c);
+            } else if balance_col.is_none()
+                && (low.contains("bakiye") || low.contains("balance") || low.contains("kalan"))
+            {
+                balance_col = Some(c);
+            }
+        }
+        let d_col = debit_col.unwrap_or(1.min(sheet.col_count().saturating_sub(1)));
+        let c_col = credit_col.unwrap_or((d_col + 1).min(sheet.col_count().saturating_sub(1)));
+        let b_col = balance_col.unwrap_or(d_col.max(c_col) + 1);
+
+        let mut last_data_r = 1usize;
+        for r in (1..sheet.row_count).rev() {
+            let has_d = d_col < sheet.col_count() && !sheet.columns[d_col].is_cell_empty(r);
+            let has_c = c_col < sheet.col_count() && !sheet.columns[c_col].is_cell_empty(r);
+            if has_d || has_c {
+                last_data_r = r;
+                break;
+            }
+        }
+
+        self.debit_credit_dialog.debit_col = d_col;
+        self.debit_credit_dialog.credit_col = c_col;
+        self.debit_credit_dialog.balance_col = b_col;
+        self.debit_credit_dialog.start_row = 1;
+        self.debit_credit_dialog.end_row = last_data_r.max(1);
+        self.debit_credit_dialog.error_msg.clear();
+        self.debit_credit_dialog.open = true;
+    }
+
+    /// Borç / Alacak yürüyen bakiye formüllerini (`=opening + B2 - C2`, `=D2 + B3 - C3`, ...),
+    /// `₺ #,##0.00` para biçimini ve isteğe bağlı Genel Toplam satırını TEK Undo kaydıyla uygular!
+    pub fn apply_debit_credit_balance(&mut self) -> Result<usize, String> {
+        let s_idx = self.wb.active_sheet;
+        let d_col = self.debit_credit_dialog.debit_col;
+        let c_col = self.debit_credit_dialog.credit_col;
+        let b_col = self.debit_credit_dialog.balance_col;
+        let start_r = self.debit_credit_dialog.start_row;
+        let end_r = self.debit_credit_dialog.end_row;
+        if d_col == c_col || b_col == d_col || b_col == c_col {
+            return Err("Borç, Alacak ve Bakiye sütunları birbirinden farklı olmalıdır.".to_string());
+        }
+        if end_r < start_r {
+            return Err("Bitiş satırı başlangıç satırından küçük olamaz.".to_string());
+        }
+        let opening = parse_text_stored_number(&self.debit_credit_dialog.opening_balance_str)
+            .or_else(|| {
+                let t = self.debit_credit_dialog.opening_balance_str.trim();
+                if t.is_empty() {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| "Açılış bakiyesi geçerli bir sayı olmalıdır (ör. 0 veya 1.500,00).".to_string())?;
+
+        let add_total = self.debit_credit_dialog.add_grand_total;
+        let max_row_needed = if add_total { end_r + 2 } else { end_r + 1 };
+        let max_col_needed = d_col.max(c_col).max(b_col) + 1;
+        self.wb.sheets[s_idx].ensure_dimensions(max_row_needed, max_col_needed);
+
+        let d_let = col_index_to_letters(d_col);
+        let c_let = col_index_to_letters(c_col);
+        let b_let = col_index_to_letters(b_col);
+
+        let cur_try_style = |wb: &mut Workbook, base_sid: anvilgrid_core::StyleId, bold: bool| {
+            let mut st = wb.style_table.get(base_sid).clone();
+            st.num_fmt = anvilgrid_core::NumberFormat::CurrencyTry;
+            if bold {
+                st.bold = true;
+            }
+            wb.style_table.intern(st)
+        };
+
+        let mut changes: Vec<(
+            usize,
+            usize,
+            CellValue,
+            CellValue,
+            anvilgrid_core::StyleId,
+            anvilgrid_core::StyleId,
+            Option<String>,
+            Option<String>,
+        )> = Vec::new();
+
+        // Başlık satırında Bakiye sütunu boşsa otomatik "Bakiye" yaz
+        if start_r > 0 {
+            let hdr_r = start_r - 1;
+            let cur_hdr = self.wb.sheets[s_idx].get_cell(hdr_r, b_col, &self.wb.string_pool);
+            if cur_hdr.is_empty() {
+                let old_sid = self.wb.sheets[s_idx].get_style_id(hdr_r, b_col);
+                let mut hst = self.wb.style_table.get(old_sid).clone();
+                hst.bold = true;
+                let new_sid = self.wb.style_table.intern(hst);
+                let old_f = self.wb.sheets[s_idx].formulas.remove(&(hdr_r as u32, b_col as u32));
+                let nv = CellValue::Text("Bakiye".to_string());
+                self.wb.sheets[s_idx].set_cell_raw(hdr_r, b_col, nv.clone(), &mut self.wb.string_pool);
+                self.wb.sheets[s_idx].set_style_id(hdr_r, b_col, new_sid);
+                changes.push((hdr_r, b_col, cur_hdr, nv, old_sid, new_sid, old_f, None));
+            }
+        }
+
+        let fmt_open = if (opening - opening.round()).abs() < 1e-9 {
+            format!("{}", opening.round() as i64)
+        } else {
+            format!("{}", opening)
+        };
+
+        let mut rows_done = 0usize;
+        for r in start_r..=end_r {
+            let r1 = r + 1;
+            // Borç ve Alacak sütunlarına ₺ #,##0.00 biçimi uygula
+            for col in [d_col, c_col] {
+                let old_sid = self.wb.sheets[s_idx].get_style_id(r, col);
+                let new_sid = cur_try_style(&mut self.wb, old_sid, false);
+                if old_sid != new_sid {
+                    let v = self.wb.sheets[s_idx].get_cell(r, col, &self.wb.string_pool);
+                    let f = self.wb.sheets[s_idx].formulas.get(&(r as u32, col as u32)).cloned();
+                    self.wb.sheets[s_idx].set_style_id(r, col, new_sid);
+                    changes.push((r, col, v.clone(), v, old_sid, new_sid, f.clone(), f));
+                }
+            }
+
+            let formula = if r == start_r {
+                format!("={}+{d_let}{r1}-{c_let}{r1}", fmt_open)
+            } else {
+                format!("={b_let}{}+{d_let}{r1}-{c_let}{r1}", r)
+            };
+            let old_val = self.wb.sheets[s_idx].get_cell(r, b_col, &self.wb.string_pool);
+            let old_sid = self.wb.sheets[s_idx].get_style_id(r, b_col);
+            let old_f = self.wb.sheets[s_idx].formulas.get(&(r as u32, b_col as u32)).cloned();
+            let new_sid = cur_try_style(&mut self.wb, old_sid, false);
+            self.wb.sheets[s_idx]
+                .formulas
+                .insert((r as u32, b_col as u32), formula.clone());
+            self.wb.sheets[s_idx].set_style_id(r, b_col, new_sid);
+            changes.push((r, b_col, old_val, CellValue::Empty, old_sid, new_sid, old_f, Some(formula)));
+            rows_done += 1;
+        }
+
+        if add_total {
+            let tot_r = end_r + 1;
+            let lbl_col = if d_col > 0 { d_col - 1 } else { 0 };
+            if lbl_col != d_col && lbl_col != c_col && lbl_col != b_col {
+                let ov = self.wb.sheets[s_idx].get_cell(tot_r, lbl_col, &self.wb.string_pool);
+                let os = self.wb.sheets[s_idx].get_style_id(tot_r, lbl_col);
+                let of = self.wb.sheets[s_idx].formulas.remove(&(tot_r as u32, lbl_col as u32));
+                let mut st = self.wb.style_table.get(os).clone();
+                st.bold = true;
+                let ns = self.wb.style_table.intern(st);
+                let nv = CellValue::Text("Genel Toplam".to_string());
+                self.wb.sheets[s_idx].set_cell_raw(tot_r, lbl_col, nv.clone(), &mut self.wb.string_pool);
+                self.wb.sheets[s_idx].set_style_id(tot_r, lbl_col, ns);
+                changes.push((tot_r, lbl_col, ov, nv, os, ns, of, None));
+            }
+            let sr1 = start_r + 1;
+            let er1 = end_r + 1;
+            let total_specs = [
+                (d_col, format!("=SUM({d_let}{sr1}:{d_let}{er1})")),
+                (c_col, format!("=SUM({c_let}{sr1}:{c_let}{er1})")),
+                (b_col, format!("={b_let}{er1}")),
+            ];
+            for (col, f_str) in total_specs {
+                let ov = self.wb.sheets[s_idx].get_cell(tot_r, col, &self.wb.string_pool);
+                let os = self.wb.sheets[s_idx].get_style_id(tot_r, col);
+                let of = self.wb.sheets[s_idx].formulas.get(&(tot_r as u32, col as u32)).cloned();
+                let ns = cur_try_style(&mut self.wb, os, true);
+                self.wb.sheets[s_idx].formulas.insert((tot_r as u32, col as u32), f_str.clone());
+                self.wb.sheets[s_idx].set_style_id(tot_r, col, ns);
+                changes.push((tot_r, col, ov, CellValue::Empty, os, ns, of, Some(f_str)));
+            }
+        }
+
+        self.wb.sheets[s_idx].finalize_dimensions();
+        self.wb.bump_formula_version();
+        let _ = anvilgrid_formula::FormulaEngine::recalculate_all(&mut self.wb);
+        // Hesaplanan değerleri Undo kaydının new_val alanına yaz ki Redo tutarlı olsun!
+        for ch in &mut changes {
+            if ch.7.is_some() {
+                ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+            }
+        }
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            self.wb.undo_stack.set_last_label("Borç / Alacak Bakiye");
+            self.wb.dirty = true;
+        }
+        for col in [d_col, c_col, b_col] {
+            self.wb.sheets[s_idx].auto_fit_col(col, &self.wb.string_pool, &self.wb.style_table);
+        }
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!(
+            "Borç/Alacak yürüyen bakiyesi oluşturuldu ({} satır, ₺ #,##0.00)",
+            rows_done
+        );
+        Ok(rows_done)
+    }
+
+    /// 1-Tıkla Mükerrerleri Renklendir: seçili aralıkta (tek hücre seçiliyse tüm sütunda)
+    /// `CondFormatKind::Duplicates` kuralı ekler ve tam mükerrer hücre sayısını durum çubuğunda gösterir.
+    pub fn highlight_duplicates_in_selection(&mut self) -> usize {
+        let s_idx = self.wb.active_sheet;
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let sheet = &self.wb.sheets[s_idx];
+        let (pr0, pr1) = if r0 == r1 && c0 == c1 {
+            // Tek hücre seçiliyse aktif sütunun tamamında tara!
+            (0usize, sheet.row_count.saturating_sub(1))
+        } else {
+            let a = sheet.visual_to_physical_row(r0);
+            let b = sheet.visual_to_physical_row(r1);
+            (a.min(b), a.max(b).min(sheet.row_count.saturating_sub(1)))
+        };
+        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+
+        let mut freq: anvilgrid_core::AHashMap<String, usize> = anvilgrid_core::AHashMap::new();
+        let mut buf = String::with_capacity(64);
+        for r in pr0..=pr1 {
+            for c in c0..=end_c {
+                if sheet.columns[c].is_cell_empty(r) {
+                    continue;
+                }
+                buf.clear();
+                sheet.format_cell_into(r, c, &self.wb.string_pool, &self.wb.style_table, &mut buf);
+                let key = anvilgrid_core::lower_tr_str(buf.trim());
+                if !key.is_empty() {
+                    *freq.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let dup_cells: usize = freq.values().filter(|&&cnt| cnt >= 2).sum();
+
+        let new_rule = anvilgrid_core::CondFormatRule {
+            r0: pr0,
+            c0,
+            r1: pr1,
+            c1: end_c,
+            kind: anvilgrid_core::CondFormatKind::Duplicates,
+            fill_color: Some(ColorRgb::new(255, 199, 206)),
+            text_color: Some(ColorRgb::new(156, 0, 6)),
+        };
+        let already = self.wb.sheets[s_idx].cond_formats.iter().any(|r| {
+            r.r0 == new_rule.r0
+                && r.c0 == new_rule.c0
+                && r.r1 == new_rule.r1
+                && r.c1 == new_rule.c1
+                && matches!(r.kind, anvilgrid_core::CondFormatKind::Duplicates)
+        });
+        if !already {
+            self.wb.sheets[s_idx].cond_formats.push(new_rule);
+        }
+        self.cached_cf = None;
+        self.wb.dirty = true;
+        self.status_message = if dup_cells > 0 {
+            format!("Mükerrerler renklendirildi: {} mükerrer hücre bulundu", dup_cells)
+        } else {
+            "Mükerrer kuralı eklendi — bu aralıkta mükerrer kayıt bulunmadı".to_string()
+        };
+        dup_cells
+    }
+
+    /// İki Tablo / Sayfa Karşılaştırma penceresini açar.
+    pub fn open_compare_sheets_dialog(&mut self) {
+        self.commit_edit();
+        let n = self.wb.sheets.len();
+        self.compare_sheets_dialog.sheet_a = self.wb.active_sheet.min(n.saturating_sub(1));
+        self.compare_sheets_dialog.sheet_b = if n > 1 {
+            (self.wb.active_sheet + 1) % n
+        } else {
+            0
+        };
+        self.compare_sheets_dialog.open = true;
+    }
+
+    /// İki sayfayı (isteğe bağlı aralık veya anahtar sütunla) karşılaştırır ve fark listesini üretir.
+    pub fn run_compare_sheets(&mut self) -> usize {
+        let sa = self.compare_sheets_dialog.sheet_a;
+        let sb = self.compare_sheets_dialog.sheet_b;
+        if sa >= self.wb.sheets.len() || sb >= self.wb.sheets.len() {
+            self.compare_sheets_dialog.status = "Geçersiz sayfa seçimi.".to_string();
+            return 0;
+        }
+        let mut diffs = Vec::new();
+        let mut only_a = 0usize;
+        let mut only_b = 0usize;
+        let mut changed = 0usize;
+
+        let parse_opt_range = |raw: &str| -> Option<(usize, usize, usize, usize)> {
+            let t = raw.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let (p1, p2) = t.split_once(':')?;
+            let (r0, c0) = parse_a1_ref(p1.trim())?;
+            let (r1, c1) = parse_a1_ref(p2.trim())?;
+            Some((r0.min(r1), r0.max(r1), c0.min(c1), c0.max(c1)))
+        };
+
+        let sh_a = &self.wb.sheets[sa];
+        let sh_b = &self.wb.sheets[sb];
+        let mut buf_a = String::with_capacity(64);
+        let mut buf_b = String::with_capacity(64);
+
+        if self.compare_sheets_dialog.use_key_col {
+            let kcol = self.compare_sheets_dialog.key_col;
+            let mut map_a: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            let mut map_b: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            let ra_bounds = parse_opt_range(&self.compare_sheets_dialog.range_a);
+            let rb_bounds = parse_opt_range(&self.compare_sheets_dialog.range_b);
+            let (ra0, ra1) = ra_bounds
+                .map(|(r0, r1, _, _)| (r0, r1.min(sh_a.row_count.saturating_sub(1))))
+                .unwrap_or((1, sh_a.row_count.saturating_sub(1)));
+            let (rb0, rb1) = rb_bounds
+                .map(|(r0, r1, _, _)| (r0, r1.min(sh_b.row_count.saturating_sub(1))))
+                .unwrap_or((1, sh_b.row_count.saturating_sub(1)));
+
+            if kcol < sh_a.col_count() && ra0 <= ra1 {
+                for r in ra0..=ra1 {
+                    if !sh_a.columns[kcol].is_cell_empty(r) {
+                        buf_a.clear();
+                        sh_a.format_cell_into(r, kcol, &self.wb.string_pool, &self.wb.style_table, &mut buf_a);
+                        let key = buf_a.trim().to_string();
+                        if !key.is_empty() {
+                            map_a.entry(key).or_insert(r);
+                        }
+                    }
+                }
+            }
+            if kcol < sh_b.col_count() && rb0 <= rb1 {
+                for r in rb0..=rb1 {
+                    if !sh_b.columns[kcol].is_cell_empty(r) {
+                        buf_b.clear();
+                        sh_b.format_cell_into(r, kcol, &self.wb.string_pool, &self.wb.style_table, &mut buf_b);
+                        let key = buf_b.trim().to_string();
+                        if !key.is_empty() {
+                            map_b.entry(key).or_insert(r);
+                        }
+                    }
+                }
+            }
+
+            let max_cols = sh_a.col_count().max(sh_b.col_count()).min(64);
+            for (key, &ra) in &map_a {
+                if let Some(&rb) = map_b.get(key) {
+                    for c in 0..max_cols {
+                        if c == kcol {
+                            continue;
+                        }
+                        buf_a.clear();
+                        if c < sh_a.col_count() && ra < sh_a.row_count && !sh_a.columns[c].is_cell_empty(ra) {
+                            sh_a.format_cell_into(ra, c, &self.wb.string_pool, &self.wb.style_table, &mut buf_a);
+                        }
+                        buf_b.clear();
+                        if c < sh_b.col_count() && rb < sh_b.row_count && !sh_b.columns[c].is_cell_empty(rb) {
+                            sh_b.format_cell_into(rb, c, &self.wb.string_pool, &self.wb.style_table, &mut buf_b);
+                        }
+                        if buf_a != buf_b {
+                            let na = if c < sh_a.col_count() && ra < sh_a.row_count {
+                                sh_a.columns[c].get_numeric(ra)
+                            } else {
+                                None
+                            };
+                            let nb = if c < sh_b.col_count() && rb < sh_b.row_count {
+                                sh_b.columns[c].get_numeric(rb)
+                            } else {
+                                None
+                            };
+                            changed += 1;
+                            if diffs.len() < 10_000 {
+                                diffs.push(SheetDiffEntry {
+                                    kind: SheetDiffKind::ValueDiff,
+                                    location: format!("{} / {}", key, col_index_to_letters(c)),
+                                    row_a: Some(ra),
+                                    row_b: Some(rb),
+                                    col: c,
+                                    val_a: buf_a.clone(),
+                                    val_b: buf_b.clone(),
+                                    numeric_delta: na.zip(nb).map(|(a, b)| b - a),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    only_a += 1;
+                    if diffs.len() < 10_000 {
+                        diffs.push(SheetDiffEntry {
+                            kind: SheetDiffKind::OnlyInA,
+                            location: format!("{} (Satır {})", key, ra + 1),
+                            row_a: Some(ra),
+                            row_b: None,
+                            col: kcol,
+                            val_a: key.clone(),
+                            val_b: String::new(),
+                            numeric_delta: None,
+                        });
+                    }
+                }
+            }
+            for (key, &rb) in &map_b {
+                if !map_a.contains_key(key) {
+                    only_b += 1;
+                    if diffs.len() < 10_000 {
+                        diffs.push(SheetDiffEntry {
+                            kind: SheetDiffKind::OnlyInB,
+                            location: format!("{} (Satır {})", key, rb + 1),
+                            row_a: None,
+                            row_b: Some(rb),
+                            col: kcol,
+                            val_a: String::new(),
+                            val_b: key.clone(),
+                            numeric_delta: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            let (ra0, ra1, ca0, ca1) = parse_opt_range(&self.compare_sheets_dialog.range_a)
+                .unwrap_or((
+                    0,
+                    sh_a.row_count.max(sh_b.row_count).saturating_sub(1),
+                    0,
+                    sh_a.col_count().max(sh_b.col_count()).saturating_sub(1),
+                ));
+            let (rb0, rb1, cb0, cb1) = parse_opt_range(&self.compare_sheets_dialog.range_b)
+                .unwrap_or((ra0, ra1, ca0, ca1));
+            let rows = (ra1.saturating_sub(ra0) + 1)
+                .max(rb1.saturating_sub(rb0) + 1)
+                .min(50_000);
+            let cols = (ca1.saturating_sub(ca0) + 1)
+                .max(cb1.saturating_sub(cb0) + 1)
+                .min(64);
+            for dr in 0..rows {
+                let ra = ra0 + dr;
+                let rb = rb0 + dr;
+                for dc in 0..cols {
+                    let ca = ca0 + dc;
+                    let cb = cb0 + dc;
+                    let empty_a = ra >= sh_a.row_count || ca >= sh_a.col_count() || sh_a.columns[ca].is_cell_empty(ra);
+                    let empty_b = rb >= sh_b.row_count || cb >= sh_b.col_count() || sh_b.columns[cb].is_cell_empty(rb);
+                    if empty_a && empty_b {
+                        continue;
+                    }
+                    buf_a.clear();
+                    if !empty_a {
+                        sh_a.format_cell_into(ra, ca, &self.wb.string_pool, &self.wb.style_table, &mut buf_a);
+                    }
+                    buf_b.clear();
+                    if !empty_b {
+                        sh_b.format_cell_into(rb, cb, &self.wb.string_pool, &self.wb.style_table, &mut buf_b);
+                    }
+                    if buf_a == buf_b {
+                        continue;
+                    }
+                    let loc = format!("{}{}", col_index_to_letters(cb), rb + 1);
+                    let (kind, na, nb) = if !empty_a && empty_b {
+                        only_a += 1;
+                        (SheetDiffKind::OnlyInA, None, None)
+                    } else if empty_a && !empty_b {
+                        only_b += 1;
+                        (SheetDiffKind::OnlyInB, None, None)
+                    } else {
+                        changed += 1;
+                        (
+                            SheetDiffKind::ValueDiff,
+                            sh_a.columns[ca].get_numeric(ra),
+                            sh_b.columns[cb].get_numeric(rb),
+                        )
+                    };
+                    if diffs.len() < 10_000 {
+                        diffs.push(SheetDiffEntry {
+                            kind,
+                            location: loc,
+                            row_a: (!empty_a).then_some(ra),
+                            row_b: (!empty_b).then_some(rb),
+                            col: cb,
+                            val_a: buf_a.clone(),
+                            val_b: buf_b.clone(),
+                            numeric_delta: na.zip(nb).map(|(a, b)| b - a),
+                        });
+                    }
+                }
+            }
+        }
+
+        let total = only_a + only_b + changed;
+        self.compare_sheets_dialog.diffs = diffs;
+        self.compare_sheets_dialog.only_a_count = only_a;
+        self.compare_sheets_dialog.only_b_count = only_b;
+        self.compare_sheets_dialog.changed_count = changed;
+        self.compare_sheets_dialog.ran = true;
+        self.compare_sheets_dialog.status = if total == 0 {
+            "İki tablo birebir aynı — fark bulunmadı.".to_string()
+        } else {
+            format!(
+                "Toplam {} fark: {} yalnız A'da, {} yalnız B'de, {} farklı değer",
+                total, only_a, only_b, changed
+            )
+        };
+        self.status_message = self.compare_sheets_dialog.status.clone();
+        total
+    }
+
+    /// Karşılaştırma sonucunda tespit edilen farklı hücreleri hedef sayfada (B) ve yalnız A'da olanları
+    /// kaynak sayfada (A) yumuşak kehribar/gül dolgusuyla Undo destekli renklendirir!
+    pub fn highlight_compare_diffs(&mut self) -> usize {
+        let sa = self.compare_sheets_dialog.sheet_a;
+        let sb = self.compare_sheets_dialog.sheet_b;
+        if sa >= self.wb.sheets.len() || sb >= self.wb.sheets.len() {
+            return 0;
+        }
+        let entries = self.compare_sheets_dialog.diffs.clone();
+        let mut style_changes_b = Vec::new();
+        let mut style_changes_a = Vec::new();
+        for e in &entries {
+            match e.kind {
+                SheetDiffKind::ValueDiff => {
+                    if let Some(rb) = e.row_b {
+                        let fill = ColorRgb::new(254, 240, 138); // yumuşak kehribar
+                        let old_sid = self.wb.sheets[sb].get_style_id(rb, e.col);
+                        let mut st = self.wb.style_table.get(old_sid).clone();
+                        st.bg_color = Some(fill);
+                        let new_sid = self.wb.style_table.intern(st);
+                        if old_sid != new_sid {
+                            self.wb.sheets[sb].set_style_id(rb, e.col, new_sid);
+                            style_changes_b.push((rb, e.col, old_sid, new_sid));
+                        }
+                    }
+                }
+                SheetDiffKind::OnlyInB => {
+                    if let Some(rb) = e.row_b {
+                        let fill = ColorRgb::new(254, 205, 211); // yumuşak gül
+                        let old_sid = self.wb.sheets[sb].get_style_id(rb, e.col);
+                        let mut st = self.wb.style_table.get(old_sid).clone();
+                        st.bg_color = Some(fill);
+                        let new_sid = self.wb.style_table.intern(st);
+                        if old_sid != new_sid {
+                            self.wb.sheets[sb].set_style_id(rb, e.col, new_sid);
+                            style_changes_b.push((rb, e.col, old_sid, new_sid));
+                        }
+                    }
+                }
+                SheetDiffKind::OnlyInA => {
+                    if let Some(ra) = e.row_a {
+                        let fill = ColorRgb::new(254, 205, 211); // yumuşak gül
+                        let old_sid = self.wb.sheets[sa].get_style_id(ra, e.col);
+                        let mut st = self.wb.style_table.get(old_sid).clone();
+                        st.bg_color = Some(fill);
+                        let new_sid = self.wb.style_table.intern(st);
+                        if old_sid != new_sid {
+                            self.wb.sheets[sa].set_style_id(ra, e.col, new_sid);
+                            style_changes_a.push((ra, e.col, old_sid, new_sid));
+                        }
+                    }
+                }
+            }
+        }
+        let count = style_changes_b.len() + style_changes_a.len();
+        if !style_changes_a.is_empty() {
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetStylesBatch {
+                    sheet_idx: sa,
+                    changes: style_changes_a,
+                });
+            self.wb.undo_stack.set_last_label("Farkları Renklendir (A)");
+            self.wb.dirty = true;
+        }
+        if !style_changes_b.is_empty() {
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetStylesBatch {
+                    sheet_idx: sb,
+                    changes: style_changes_b,
+                });
+            self.wb.undo_stack.set_last_label("Farkları Renklendir");
+            self.wb.dirty = true;
+        }
+        self.status_message = format!("{} farklı hücre renklendirildi", count);
+        count
+    }
+
+    /// Karşılaştırma fark raporunu yeni bir `"Fark Raporu"` sayfasına aktarır!
+    pub fn export_compare_diffs_to_new_sheet(&mut self) -> usize {
+        let entries = self.compare_sheets_dialog.diffs.clone();
+        let name_a = self
+            .wb
+            .sheets
+            .get(self.compare_sheets_dialog.sheet_a)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Sayfa A".to_string());
+        let name_b = self
+            .wb
+            .sheets
+            .get(self.compare_sheets_dialog.sheet_b)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Sayfa B".to_string());
+
+        let mut sheet_name = "Fark Raporu".to_string();
+        let mut suf = 2usize;
+        while self.wb.sheets.iter().any(|s| s.name == sheet_name) {
+            sheet_name = format!("Fark Raporu {}", suf);
+            suf += 1;
+        }
+        let mut sh = anvilgrid_core::Sheet::new(sheet_name.clone());
+        sh.ensure_dimensions(entries.len() + 2, 5);
+        let hdr_sid = self.wb.style_table.intern(CellStyle {
+            bold: true,
+            bg_color: Some(ColorRgb::new(33, 115, 70)),
+            font_color: Some(ColorRgb::new(255, 255, 255)),
+            ..Default::default()
+        });
+        let headers = [
+            "Durum".to_string(),
+            "Konum / Anahtar".to_string(),
+            format!("Kaynak ({})", name_a),
+            format!("Hedef ({})", name_b),
+            "Sayısal Fark (B - A)".to_string(),
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            sh.set_cell_raw(0, c, CellValue::Text(h.clone()), &mut self.wb.string_pool);
+            sh.set_style_id(0, c, hdr_sid);
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let r = i + 1;
+            sh.set_cell_raw(r, 0, CellValue::Text(e.kind.label_tr().to_string()), &mut self.wb.string_pool);
+            sh.set_cell_raw(r, 1, CellValue::Text(e.location.clone()), &mut self.wb.string_pool);
+            sh.set_cell_raw(r, 2, CellValue::Text(e.val_a.clone()), &mut self.wb.string_pool);
+            sh.set_cell_raw(r, 3, CellValue::Text(e.val_b.clone()), &mut self.wb.string_pool);
+            if let Some(d) = e.numeric_delta {
+                sh.set_cell_raw(r, 4, float_to_clean_cell(d), &mut self.wb.string_pool);
+            }
+        }
+        sh.finalize_dimensions();
+        for c in 0..5 {
+            sh.auto_fit_col(c, &self.wb.string_pool, &self.wb.style_table);
+        }
+        let new_idx = self.wb.sheets.len();
+        self.wb.sheets.push(sh);
+        self.wb.active_sheet = new_idx;
+        self.wb.dirty = true;
+        self.selection.set_single(0, 0);
+        self.sync_formula_bar_from_selection();
+        self.status_message = format!(
+            "'{}' sayfası oluşturuldu ({} fark satırı)",
+            sheet_name,
+            entries.len()
+        );
+        entries.len()
+    }
+
+    /// Seçili aralıkta veya aktif sayfanın tamamında metin olarak saklanmış sayıları tarar.
+    pub fn scan_text_stored_numbers(&self, selection_only: bool) -> Vec<(usize, usize, String, f64)> {
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let mut out = Vec::new();
+        let (r0, r1, c0, c1) = if selection_only {
+            let (vr0, vr1, sc0, sc1) = self.selection.normalized();
+            let vis_total = sheet.filter.visible_row_count(sheet.row_count);
+            let er = vr1.min(vis_total.saturating_sub(1));
+            let ec = sc1.min(sheet.col_count().saturating_sub(1));
+            let pr0 = sheet.visual_to_physical_row(vr0);
+            let pr1 = sheet.visual_to_physical_row(er);
+            (pr0.min(pr1), pr0.max(pr1), sc0, ec)
+        } else {
+            (
+                0,
+                sheet.row_count.saturating_sub(1),
+                0,
+                sheet.col_count().saturating_sub(1),
+            )
+        };
+        if r0 > r1 || c0 > c1 || sheet.row_count == 0 || sheet.col_count() == 0 {
+            return out;
+        }
+        let mut scanned = 0usize;
+        for r in r0..=r1.min(sheet.row_count.saturating_sub(1)) {
+            for c in c0..=c1.min(sheet.col_count().saturating_sub(1)) {
+                scanned += 1;
+                if scanned > 250_000 {
+                    return out;
+                }
+                if sheet.formulas.contains_key(&(r as u32, c as u32)) {
+                    continue;
+                }
+                if let CellValue::Text(txt) = sheet.get_cell(r, c, &self.wb.string_pool) {
+                    if let Some(num) = parse_text_stored_number(&txt) {
+                        out.push((r, c, txt, num));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Durum çubuğu ipucu için aktif seçimdeki metin-sayı adedini hızlıca sayar.
+    pub fn count_text_numbers_in_selection(&self) -> usize {
+        let s_idx = self.wb.active_sheet;
+        let sheet = &self.wb.sheets[s_idx];
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let vis_total = sheet.filter.visible_row_count(sheet.row_count);
+        let end_r = r1.min(vis_total.saturating_sub(1));
+        let end_c = c1.min(sheet.col_count().saturating_sub(1));
+        if r0 > end_r || c0 > end_c {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut scanned = 0usize;
+        for vr in r0..=end_r {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            for c in c0..=end_c {
+                scanned += 1;
+                if scanned > 5_000 {
+                    return count;
+                }
+                if sheet.formulas.contains_key(&(pr as u32, c as u32)) {
+                    continue;
+                }
+                if let CellValue::Text(txt) = sheet.get_cell(pr, c, &self.wb.string_pool) {
+                    if parse_text_stored_number(&txt).is_some() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Metin Sayıları Dönüştür modalını açar ve adayları tarar.
+    pub fn open_text_numbers_dialog(&mut self) {
+        self.commit_edit();
+        let (r0, r1, c0, c1) = self.selection.normalized();
+        let multi = r1 > r0 || c1 > c0;
+        self.text_numbers_dialog.scope_selection_only = multi;
+        self.text_numbers_dialog.candidates = self.scan_text_stored_numbers(multi);
+        if self.text_numbers_dialog.candidates.is_empty() && multi {
+            // Seçimde yoksa tüm sayfayı da otomatik kontrol et
+            let all = self.scan_text_stored_numbers(false);
+            if !all.is_empty() {
+                self.text_numbers_dialog.scope_selection_only = false;
+                self.text_numbers_dialog.candidates = all;
+            }
+        }
+        self.text_numbers_dialog.status.clear();
+        self.text_numbers_dialog.open = true;
+    }
+
+    /// Tespit edilen tüm metin olarak saklanmış sayıları TEK Undo kaydında gerçek sayıya dönüştürür
+    /// ve bağımlı formülleri yeniden hesaplar!
+    pub fn convert_text_stored_numbers(&mut self) -> usize {
+        let s_idx = self.wb.active_sheet;
+        let candidates = self.scan_text_stored_numbers(self.text_numbers_dialog.scope_selection_only);
+        let mut changes = Vec::with_capacity(candidates.len());
+        for (r, c, raw_txt, num) in candidates {
+            if self.wb.is_cell_locked(s_idx, r, c) {
+                continue;
+            }
+            let sid = self.wb.sheets[s_idx].get_style_id(r, c);
+            let old_val = CellValue::Text(raw_txt);
+            let new_val = float_to_clean_cell(num);
+            self.wb.sheets[s_idx].set_cell_raw(r, c, new_val.clone(), &mut self.wb.string_pool);
+            changes.push((r, c, old_val, new_val, sid, sid, None, None));
+        }
+        let converted = changes.len();
+        if !changes.is_empty() {
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            self.wb.undo_stack.set_last_label("Metin Sayıları Dönüştür");
+            self.wb.dirty = true;
+            self.recalc_if_needed();
+            self.sync_formula_bar_from_selection();
+            self.stats_dirty = true;
+        }
+        self.text_numbers_dialog.candidates.clear();
+        self.cached_text_num_count = 0;
+        self.status_message = format!("{} metin hücresi gerçek sayıya dönüştürüldü", converted);
+        converted
+    }
+}
+
+/// Metin olarak saklanmış Türkçe/uluslararası sayı dizesini (`"1.250,50"`, `"₺ 500,00"`, `"%12,5"`,
+/// `"'420"`, `"-340,25"`, `"(1.200,00)"`) sayıya dönüştürür; saf metin veya tarihlerde `None` döner.
+pub fn parse_text_stored_number(raw: &str) -> Option<f64> {
+    let mut s = raw.trim().replace('\u{00A0}', " ");
+    if let Some(stripped) = s.strip_prefix('\'') {
+        s = stripped.trim().to_string();
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let mut is_percent = false;
+    if s.starts_with('%') {
+        is_percent = true;
+        s = s.trim_start_matches('%').trim().to_string();
+    } else if s.ends_with('%') {
+        is_percent = true;
+        s = s.trim_end_matches('%').trim().to_string();
+    }
+
+    // Para birimi önek/soneklerini temizle
+    for sym in ["₺", "TL", "tl", "TRY", "USD", "EUR", "$", "€", "£"] {
+        if let Some(rest) = s.strip_prefix(sym) {
+            s = rest.trim().to_string();
+        }
+        if let Some(rest) = s.strip_suffix(sym) {
+            s = rest.trim().to_string();
+        }
+    }
+
+    let mut negative = false;
+    if s.starts_with('(') && s.ends_with(')') && s.len() >= 3 {
+        negative = true;
+        s = s[1..s.len() - 1].trim().to_string();
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        negative = !negative;
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim().to_string();
+    }
+    // Para birimi işaretten sonra da olabilir (ör. "-₺ 500,00")
+    for sym in ["₺", "TL", "tl", "$", "€", "£"] {
+        if let Some(rest) = s.strip_prefix(sym) {
+            s = rest.trim().to_string();
+        }
+    }
+
+    // Ara boşlukları (binlik boşluk) temizle, ancak harf/tarih karakteri varsa reddet!
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    if !compact.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+        return None;
+    }
+    if !compact.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let dot_count = compact.matches('.').count();
+    let comma_count = compact.matches(',').count();
+
+    // Tarih deseni reddi: ör. "12.05.2026" (iki nokta ve ortadaki parça 2 basamaklı)
+    if dot_count >= 2 && comma_count == 0 {
+        let parts: Vec<&str> = compact.split('.').collect();
+        if !parts.iter().skip(1).all(|p| p.len() == 3) {
+            return None;
+        }
+    }
+    if comma_count >= 2 && dot_count == 0 {
+        let parts: Vec<&str> = compact.split(',').collect();
+        if !parts.iter().skip(1).all(|p| p.len() == 3) {
+            return None;
+        }
+    }
+
+    let normalized = match (dot_count, comma_count) {
+        (0, 0) => compact,
+        (0, 1) => {
+            // Tek virgül: Türkçe ondalık ayırıcı (ör. "340,25", "12,5")
+            compact.replace(',', ".")
+        }
+        (1, 0) => {
+            // Tek nokta: 3 basamak sonrası ise ve başlangıç <= 3 basamaksa Türkçe binlik ("1.250"), aksi halde ondalık ("12.5")
+            let (left, right) = compact.split_once('.')?;
+            if right.len() == 3 && !left.is_empty() && left.len() <= 3 && !left.starts_with('0') {
+                format!("{}{}", left, right)
+            } else {
+                compact
+            }
+        }
+        (_, 1) if compact.rfind(',') > compact.rfind('.') => {
+            // Türkçe format: "1.250,50" -> "1250.50"
+            compact.replace('.', "").replace(',', ".")
+        }
+        (1, _) if compact.rfind('.') > compact.rfind(',') => {
+            // ABD/EN format: "1,250.50" -> "1250.50"
+            compact.replace(',', "")
+        }
+        (_, 0) => {
+            // Birden fazla nokta (binlik): "1.250.000"
+            compact.replace('.', "")
+        }
+        (0, _) => {
+            // Birden fazla virgül (binlik): "1,250,000"
+            compact.replace(',', "")
+        }
+        _ => return None,
+    };
+
+    let mut val = normalized.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    if negative {
+        val = -val;
+    }
+    if is_percent {
+        val /= 100.0;
+    }
+    Some(val)
 }
 
 fn float_to_clean_cell(v: f64) -> CellValue {
@@ -7604,4 +9973,55 @@ pub fn validate_and_normalize_defined_name(
         return Err(format!("Geçersiz başvuru/formül: {}", e));
     }
     Ok((nm.to_uppercase(), normalized))
+}
+
+/// RFC 4180 / elektronik tablo uyumlu çok satırlı TSV ayrıştırıcısı (`"Satır 1\nSatır 2"` destekli).
+pub fn parse_tsv_cells(text: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                field.push('\n');
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && at_field_start {
+            in_quotes = true;
+            at_field_start = false;
+        } else if ch == '\t' {
+            cur_row.push(std::mem::take(&mut field));
+            at_field_start = true;
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            cur_row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut cur_row));
+            at_field_start = true;
+        } else {
+            field.push(ch);
+            at_field_start = false;
+        }
+    }
+    if !field.is_empty() || !cur_row.is_empty() {
+        cur_row.push(field);
+        rows.push(cur_row);
+    }
+    rows
 }

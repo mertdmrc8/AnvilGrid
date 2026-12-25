@@ -696,31 +696,47 @@ impl ColumnData {
     }
 
     pub fn insert_empty_row(&mut self, at_row: usize) {
+        self.insert_empty_rows(at_row, 1);
+    }
+
+    /// Inserts `count` empty rows at `at_row` using a single resize + copy_within pass.
+    pub fn insert_empty_rows(&mut self, at_row: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
         let n = self.len();
         if at_row >= n {
-            self.resize_empty(at_row + 1);
+            self.resize_empty(at_row + count);
             return;
         }
         match self {
-            ColumnData::Empty { len } => *len += 1,
+            ColumnData::Empty { len } => *len += count,
             ColumnData::Int { values, valid } => {
-                values.insert(at_row, 0);
-                valid.insert(at_row, false);
+                values.resize(n + count, 0);
+                values.copy_within(at_row..n, at_row + count);
+                values[at_row..at_row + count].fill(0);
+                valid.insert_zeros(at_row, count);
             }
             ColumnData::Float { values, valid } | ColumnData::Date { values, valid } => {
-                values.insert(at_row, 0.0);
-                valid.insert(at_row, false);
+                values.resize(n + count, 0.0);
+                values.copy_within(at_row..n, at_row + count);
+                values[at_row..at_row + count].fill(0.0);
+                valid.insert_zeros(at_row, count);
             }
             ColumnData::Bool { values, valid } => {
-                values.insert(at_row, false);
-                valid.insert(at_row, false);
+                values.insert_zeros(at_row, count);
+                valid.insert_zeros(at_row, count);
             }
             ColumnData::Text { ids, valid } => {
-                ids.insert(at_row, 0);
-                valid.insert(at_row, false);
+                ids.resize(n + count, 0);
+                ids.copy_within(at_row..n, at_row + count);
+                ids[at_row..at_row + count].fill(0);
+                valid.insert_zeros(at_row, count);
             }
             ColumnData::Mixed { values } => {
-                values.insert(at_row, CompactValue::Empty);
+                values.resize(n + count, CompactValue::Empty);
+                values.copy_within(at_row..n, at_row + count);
+                values[at_row..at_row + count].fill(CompactValue::Empty);
             }
         }
     }
@@ -987,6 +1003,20 @@ fn build_f64_from_digits(neg: bool, digs: &[u8], exp: i32) -> f64 {
     }
     let _ = write!(s, "e{}", exp);
     s.parse::<f64>().unwrap_or(0.0)
+}
+
+/// Herhangi bir `CellValue` değerini belirtilen `NumberFormat` ile gerçek tablo motoru biçimlendiricisinde metne çevirir.
+pub fn format_cell_value_with_fmt(val: &CellValue, num_fmt: &NumberFormat) -> String {
+    let mut out = String::with_capacity(32);
+    match val {
+        CellValue::Empty => {}
+        CellValue::Int(i) => format_number(*i as f64, Some(*i), Some(num_fmt), &mut out),
+        CellValue::Float(f) => format_number(*f, None, Some(num_fmt), &mut out),
+        CellValue::Date(d) => format_excel_date(*d, Some(num_fmt), &mut out),
+        CellValue::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+        CellValue::Text(s) | CellValue::Error(s) => out.push_str(s),
+    }
+    out
 }
 
 /// Genel (`General`) sayı biçiminde `f64` değerini ikili kuyruk artıkları (`184959.49999999997`, `-1021.9000000000001`, `-0.0`)

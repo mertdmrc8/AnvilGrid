@@ -1,7 +1,7 @@
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_WORKBOOK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -34,6 +34,16 @@ pub struct SelectionStats {
 pub struct FindMatch {
     pub row: usize,
     pub col: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkbookFindMatch {
+    pub sheet_idx: usize,
+    pub sheet_name: String,
+    pub row: usize,
+    pub col: usize,
+    pub preview: String,
+    pub is_formula: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -291,6 +301,14 @@ pub struct Sheet {
     pub slicers: Vec<SlicerSpec>,
     /// Ne Olur / Senaryo Yöneticisi senaryoları.
     pub scenarios: Vec<ScenarioSpec>,
+    /// Şu anda `#SPILL!` ile engellenmiş dinamik dizi formül koordinatları (artımlı recalc'ta tam taramayı önler).
+    pub spill_blocked_anchors: AHashSet<(u32, u32)>,
+    /// Monotonik veri/değer revizyon sayacı (UI/koşullu biçim/grafik/dilimleyici önbellek geçersizleştirme).
+    pub data_revision: u64,
+    /// Monotonik filtre/sıralama revizyon sayacı.
+    pub filter_revision: u64,
+    /// Monotonik yerleşim (genişlik/yükseklik/birleştirme/gizli satır-sütun) revizyon sayacı.
+    pub layout_revision: u64,
 }
 
 impl Sheet {
@@ -331,7 +349,26 @@ impl Sheet {
             manual_col_breaks: Vec::new(),
             slicers: Vec::new(),
             scenarios: Vec::new(),
+            spill_blocked_anchors: AHashSet::new(),
+            data_revision: 0,
+            filter_revision: 0,
+            layout_revision: 0,
         }
+    }
+
+    #[inline]
+    pub fn bump_data_revision(&mut self) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_filter_revision(&mut self) {
+        self.filter_revision = self.filter_revision.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_layout_revision(&mut self) {
+        self.layout_revision = self.layout_revision.wrapping_add(1);
     }
 
     /// G06: Görsel satır indeksini kesin fiziksel satır indeksine eşler.
@@ -441,6 +478,7 @@ impl Sheet {
     /// Yapısal satır/sütun ekleme-silme ve sıralama öncesinde çağrılarak bayat taşmış değerlerin
     /// kaydırılıp sahte `#SPILL!` hatası üretmesini engeller.
     pub fn clear_all_spills(&mut self) {
+        self.spill_blocked_anchors.clear();
         if self.spill_ranges.is_empty() && self.spill_sources.is_empty() {
             return;
         }
@@ -459,6 +497,7 @@ impl Sheet {
                 }
             }
         }
+        self.bump_data_revision();
     }
 
     /// Belirtilen hücrenin aktif sayfa koruması nedeniyle kilitli olup olmadığını döndürür.
@@ -470,6 +509,24 @@ impl Sheet {
             self.formulas.contains_key(&(phys_row as u32, col as u32))
         } else {
             true
+        }
+    }
+
+    /// Hücre stilinin `CellStyle.locked` alanını da dikkate alarak kilit durumunu döndürür.
+    pub fn is_cell_locked_with_styles(
+        &self,
+        phys_row: usize,
+        col: usize,
+        styles: &StyleTable,
+    ) -> bool {
+        if !self.protected {
+            return false;
+        }
+        if self.protect_formulas_only {
+            self.formulas.contains_key(&(phys_row as u32, col as u32))
+        } else {
+            let sid = self.get_style_id(phys_row, col);
+            styles.get(sid).locked
         }
     }
 
@@ -526,6 +583,7 @@ impl Sheet {
         let (a, b) = (r0.min(r1), r0.max(r1));
         if !self.row_groups.iter().any(|&(ga, gb, _)| ga == a && gb == b) {
             self.row_groups.push((a, b, false));
+            self.bump_layout_revision();
         }
     }
 
@@ -546,7 +604,11 @@ impl Sheet {
                 self.hidden_rows.remove(&(r as u32));
             }
         }
-        before - self.row_groups.len()
+        let removed = before - self.row_groups.len();
+        if removed > 0 {
+            self.bump_layout_revision();
+        }
+        removed
     }
 
     /// Tüm satır gruplarını daraltır (`collapsed = true`) veya genişletir (`collapsed = false`).
@@ -562,6 +624,9 @@ impl Sheet {
                 }
                 affected += 1;
             }
+        }
+        if affected > 0 {
+            self.bump_layout_revision();
         }
         affected
     }
@@ -584,13 +649,34 @@ impl Sheet {
         self.merged_ranges
             .retain(|&(mr0, mc0, mr1, mc1)| mr1 < ra || mr0 > rb || mc1 < ca || mc0 > cb);
         if self.merged_ranges.len() < before {
+            self.bump_layout_revision();
             return false; // Var olan birleştirme kaldırıldı
         }
         if ra == rb && ca == cb {
             return false;
         }
         self.merged_ranges.push((ra, ca, rb, cb));
+        self.bump_layout_revision();
         true
+    }
+
+    /// Birleştirilmiş aralıkları normalize eder, tek hücreli veya çakışan kopyaları temizler.
+    pub fn sanitize_merges(&mut self) {
+        let mut clean: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.merged_ranges.len());
+        for &(r0, c0, r1, c1) in &self.merged_ranges {
+            let (ra, rb) = (r0.min(r1), r0.max(r1));
+            let (ca, cb) = (c0.min(c1), c0.max(c1));
+            if ra == rb && ca == cb {
+                continue;
+            }
+            let overlaps = clean
+                .iter()
+                .any(|&(er0, ec0, er1, ec1)| !(er1 < ra || er0 > rb || ec1 < ca || ec0 > cb));
+            if !overlaps {
+                clean.push((ra, ca, rb, cb));
+            }
+        }
+        self.merged_ranges = clean;
     }
 
     /// Hücreye uygulanacak veri doğrulama kuralını bulur.
@@ -627,6 +713,7 @@ impl Sheet {
             self.col_widths.resize(col + 1, DEFAULT_COL_WIDTH);
         }
         self.col_widths[col] = clamped;
+        self.bump_layout_revision();
     }
 
     /// Belirtilen satırın piksel yüksekliğini döndürür (varsayılan `DEFAULT_ROW_HEIGHT`).
@@ -639,12 +726,13 @@ impl Sheet {
     }
 
     pub fn set_row_height(&mut self, row: usize, height: f32) {
-        let clamped = height.clamp(14.0, 320.0);
+        let clamped = height.clamp(14.0, 640.0);
         if (clamped - DEFAULT_ROW_HEIGHT).abs() < 0.5 {
             self.row_heights.remove(&(row as u32));
         } else {
             self.row_heights.insert(row as u32, clamped);
         }
+        self.bump_layout_revision();
     }
 
     pub fn is_col_hidden(&self, col: usize) -> bool {
@@ -696,11 +784,13 @@ impl Sheet {
         self.spill_sources.remove(&(row as u32, col as u32));
         self.ensure_dimensions(row + 1, col + 1);
         self.columns[col].set_cell(row, val, pool);
+        self.bump_data_revision();
     }
 
     pub fn set_text_id_raw(&mut self, row: usize, col: usize, text_id: u32) {
         self.ensure_dimensions(row + 1, col + 1);
         self.columns[col].set_text_id(row, text_id);
+        self.bump_data_revision();
     }
 
     /// Synchronizes all columns to `self.row_count` after streaming load.
@@ -765,6 +855,9 @@ impl Sheet {
             self.filter
                 .recompute(self.row_count, &self.columns, &self.styles, pool, style_table);
         }
+        self.bump_data_revision();
+        self.bump_filter_revision();
+        self.bump_layout_revision();
     }
 
     /// Satır bazlı tüm meta verilerin anlık görüntüsünü alır (Undo için).
@@ -805,7 +898,20 @@ impl Sheet {
 
     /// Sıralama sonrası (`perm[new_r] = old_r`) formüllerin göreceli satır başvurularını yeni
     /// konumlarına göre kaydırır ve tüm satır meta verilerini senkronize eder.
-    pub fn remap_row_metadata_on_sort(&mut self, perm: &[u32]) {
+    /// Satır sınırı dışına taşıp `#REF!` üreten nadir formüllerin orijinal metnini döndürür (çoğunlukla boş).
+    pub fn remap_row_metadata_on_sort(&mut self, perm: &[u32]) -> Vec<((u32, u32), String)> {
+        self.remap_row_metadata_on_sort_with_progress(perm, None, None)
+            .unwrap_or_default()
+    }
+
+    /// Sıralama sonrası formül kaydırmasını (`> 20.000` formülde `std::thread::scope` ile paralel)
+    /// ve satır meta verilerini ilerleme/iptal desteğiyle uygular.
+    pub fn remap_row_metadata_on_sort_with_progress(
+        &mut self,
+        perm: &[u32],
+        progress_tenths: Option<&AtomicU32>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<((u32, u32), String)>, &'static str> {
         self.clear_all_spills();
         if self.formulas.is_empty()
             && self.row_heights.is_empty()
@@ -822,7 +928,7 @@ impl Sheet {
             && self.sparklines.is_empty()
             && self.row_groups.is_empty()
         {
-            return;
+            return Ok(Vec::new());
         }
         let mut inv = vec![0u32; self.row_count];
         for (new_r, &old_r) in perm.iter().enumerate() {
@@ -851,17 +957,108 @@ impl Sheet {
             }
             (r0, r1)
         };
+        let mut overflow_prev: Vec<((u32, u32), String)> = Vec::new();
         if !self.formulas.is_empty() {
-            let old_formulas = std::mem::take(&mut self.formulas);
-            for ((r, c), f) in old_formulas {
-                if let Some(&nr) = inv.get(r as usize) {
-                    let delta = nr as isize - r as isize;
-                    let shifted = if delta != 0 {
-                        shift_formula_relative_rows(&f, delta)
-                    } else {
-                        f
-                    };
-                    self.formulas.insert((nr, c), shifted);
+            let f_len = self.formulas.len();
+            if f_len > 20_000 {
+                // `std::thread::scope` ile harici kütüphane gerektirmeyen paralel formül kaydırma!
+                let entries: Vec<((u32, u32), String)> = self.formulas.drain().collect();
+                let num_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 16);
+                let chunk_size = (entries.len() + num_threads - 1) / num_threads;
+                let processed_total = AtomicU32::new(0);
+                let cancelled_flag = AtomicBool::new(false);
+                let inv_ref = &inv;
+                let total_f = entries.len().max(1) as u64;
+
+                let chunk_results: Vec<(Vec<((u32, u32), String)>, Vec<((u32, u32), String)>)> =
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(num_threads);
+                        for chunk in entries.chunks(chunk_size) {
+                            let proc_ref = &processed_total;
+                            let cancel_local = &cancelled_flag;
+                            handles.push(s.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                let mut ov = Vec::new();
+                                for (idx, ((r, c), f)) in chunk.iter().enumerate() {
+                                    if (idx & 1023) == 0 {
+                                        if cancel
+                                            .map(|fl| fl.load(AtomicOrdering::Relaxed))
+                                            .unwrap_or(false)
+                                        {
+                                            cancel_local.store(true, AtomicOrdering::Relaxed);
+                                            return (out, ov);
+                                        }
+                                        if idx > 0 {
+                                            let done = proc_ref.fetch_add(1024, AtomicOrdering::Relaxed)
+                                                as u64
+                                                + 1024;
+                                            if let Some(p) = progress_tenths {
+                                                let pct = 700 + ((done * 280) / total_f).min(280) as u32;
+                                                p.store(pct, AtomicOrdering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    if let Some(&nr) = inv_ref.get(*r as usize) {
+                                        let delta = nr as isize - *r as isize;
+                                        let shifted = if delta != 0 {
+                                            let s_f = shift_formula_relative_rows(f, delta);
+                                            if s_f.contains("#REF!") && !f.contains("#REF!") {
+                                                ov.push(((*r, *c), f.clone()));
+                                            }
+                                            s_f
+                                        } else {
+                                            f.clone()
+                                        };
+                                        out.push(((nr, *c), shifted));
+                                    }
+                                }
+                                (out, ov)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_default())
+                            .collect()
+                    });
+
+                if cancelled_flag.load(AtomicOrdering::Relaxed) {
+                    // Orijinal formülleri bozmadan geri yükle!
+                    self.formulas = entries.into_iter().collect();
+                    return Err("Sıralama kullanıcı tarafından iptal edildi");
+                }
+                self.formulas.reserve(entries.len());
+                for (part, ov_part) in chunk_results {
+                    for (k, v) in part {
+                        self.formulas.insert(k, v);
+                    }
+                    overflow_prev.extend(ov_part);
+                }
+            } else {
+                let old_formulas = std::mem::take(&mut self.formulas);
+                for (idx, ((r, c), f)) in old_formulas.into_iter().enumerate() {
+                    if (idx & 1023) == 0
+                        && cancel
+                            .map(|fl| fl.load(AtomicOrdering::Relaxed))
+                            .unwrap_or(false)
+                    {
+                        return Err("Sıralama kullanıcı tarafından iptal edildi");
+                    }
+                    if let Some(&nr) = inv.get(r as usize) {
+                        let delta = nr as isize - r as isize;
+                        let shifted = if delta != 0 {
+                            let s_f = shift_formula_relative_rows(&f, delta);
+                            if s_f.contains("#REF!") && !f.contains("#REF!") {
+                                overflow_prev.push(((r, c), f));
+                            }
+                            s_f
+                        } else {
+                            f
+                        };
+                        self.formulas.insert((nr, c), shifted);
+                    }
                 }
             }
         }
@@ -957,6 +1154,173 @@ impl Sheet {
             grp.0 = nr0;
             grp.1 = nr1;
         }
+        Ok(overflow_prev)
+    }
+
+    /// Schwartzian Transform + paralel formül kaydırmalı + iptal/ilerleme destekli çok seviyeli sayfa sıralaması.
+    /// İptal edilirse sayfa sütun/stil/formül verileri bozulmadan `Err` döner!
+    pub fn sort_sheet_multi_with_progress(
+        &mut self,
+        pool: &StringPool,
+        keys: &[(usize, bool)],
+        has_header: bool,
+        progress_tenths: &AtomicU32,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Vec<u32>, Vec<((u32, u32), String)>)>, &'static str> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let start = if has_header && self.row_count > 1 {
+            if self.filter.enabled {
+                (self.filter.header_row + 1).min(self.row_count)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        if self.row_count <= start + 1 {
+            progress_tenths.store(1000, AtomicOrdering::Relaxed);
+            return Ok(None);
+        }
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Sıralama kullanıcı tarafından iptal edildi");
+        }
+        progress_tenths.store(50, AtomicOrdering::Relaxed);
+
+        // Schwartzian Transform: Türkçe alfabe sıralama anahtarlarını `O(N)` sürede tek seferde ön-hesapla!
+        let has_text_key = keys.iter().any(|&(c, _)| {
+            matches!(
+                self.columns.get(c),
+                Some(ColumnData::Text { .. } | ColumnData::Mixed { .. })
+            )
+        });
+        let text_ranks: Vec<u32> = if has_text_key && !pool.is_empty() {
+            let plen = pool.len();
+            let mut keyed: Vec<(Vec<u32>, u32)> = Vec::with_capacity(plen);
+            for id in 0..plen as u32 {
+                if (id & 2047) == 0 {
+                    if cancel.load(AtomicOrdering::Relaxed) {
+                        return Err("Sıralama kullanıcı tarafından iptal edildi");
+                    }
+                    let pct = 50 + ((id as u64 * 180) / plen.max(1) as u64) as u32;
+                    progress_tenths.store(pct, AtomicOrdering::Relaxed);
+                }
+                keyed.push((tr_sort_key(pool.get(id)), id));
+            }
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Err("Sıralama kullanıcı tarafından iptal edildi");
+            }
+            progress_tenths.store(240, AtomicOrdering::Relaxed);
+            keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Err("Sıralama kullanıcı tarafından iptal edildi");
+            }
+            let mut ranks = vec![0u32; plen];
+            let mut cur_rank = 0u32;
+            for (pos, (k, id)) in keyed.iter().enumerate() {
+                if pos > 0 && keyed[pos - 1].0 != *k {
+                    cur_rank += 1;
+                }
+                ranks[*id as usize] = cur_rank;
+            }
+            progress_tenths.store(340, AtomicOrdering::Relaxed);
+            ranks
+        } else {
+            progress_tenths.store(200, AtomicOrdering::Relaxed);
+            Vec::new()
+        };
+
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Sıralama kullanıcı tarafından iptal edildi");
+        }
+
+        let mut perm: Vec<u32> = (0..self.row_count as u32).collect();
+        let data_slice = &mut perm[start..];
+
+        data_slice.par_sort_unstable_by(|&a, &b| {
+            let ra = a as usize;
+            let rb = b as usize;
+            for &(col, asc) in keys {
+                let Some(col_data) = self.columns.get(col) else {
+                    continue;
+                };
+                let ea = col_data.is_cell_empty(ra);
+                let eb = col_data.is_cell_empty(rb);
+                if ea && eb {
+                    continue;
+                }
+                if ea {
+                    return std::cmp::Ordering::Greater;
+                }
+                if eb {
+                    return std::cmp::Ordering::Less;
+                }
+                let ord = match col_data {
+                    ColumnData::Int { values, .. } => values[ra].cmp(&values[rb]),
+                    ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
+                        values[ra].total_cmp(&values[rb])
+                    }
+                    ColumnData::Bool { values, .. } => values.get(ra).cmp(&values.get(rb)),
+                    ColumnData::Text { ids, .. } => {
+                        let ia = ids[ra];
+                        let ib = ids[rb];
+                        if ia == ib {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            text_ranks[ia as usize].cmp(&text_ranks[ib as usize])
+                        }
+                    }
+                    ColumnData::Mixed { values } => {
+                        match (values[ra], values[rb]) {
+                            (CompactValue::Text(ia), CompactValue::Text(ib)) if !text_ranks.is_empty() => {
+                                if ia == ib {
+                                    std::cmp::Ordering::Equal
+                                } else {
+                                    text_ranks[ia as usize].cmp(&text_ranks[ib as usize])
+                                }
+                            }
+                            _ => col_data.compare_rows(ra, rb, pool, true),
+                        }
+                    }
+                    ColumnData::Empty { .. } => std::cmp::Ordering::Equal,
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return if asc { ord } else { ord.reverse() };
+                }
+            }
+            ra.cmp(&rb)
+        });
+
+        // Sütun/stil mutasyonundan ÖNCE iptal kontrolü: iptal edildiyse canlı sayfa %100 dokunulmamış kalır!
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Sıralama kullanıcı tarafından iptal edildi");
+        }
+        progress_tenths.store(600, AtomicOrdering::Relaxed);
+
+        self.clear_all_spills();
+        let col_cnt = self.columns.len().max(1);
+        for (ci, c) in self.columns.iter_mut().enumerate() {
+            if c.len() < self.row_count {
+                c.resize_empty(self.row_count);
+            }
+            c.reorder(&perm);
+            let pct = 600 + (((ci + 1) * 70) / col_cnt) as u32;
+            progress_tenths.store(pct.min(670), AtomicOrdering::Relaxed);
+        }
+        for s in &mut self.styles {
+            s.reorder(&perm);
+        }
+        progress_tenths.store(700, AtomicOrdering::Relaxed);
+
+        let overflow_prev = self.remap_row_metadata_on_sort_with_progress(
+            &perm,
+            Some(progress_tenths),
+            Some(cancel),
+        )?;
+        self.filter.sort_state = Some(keys[0]);
+        progress_tenths.store(1000, AtomicOrdering::Relaxed);
+        Ok(Some((perm, overflow_prev)))
     }
 
     /// Core in-place deletion by `keep` mask (`keep.get(r) == false` rows are deleted).
@@ -1181,6 +1545,9 @@ impl Sheet {
 
         self.row_count = new_count;
         self.shrink_excess_capacity();
+        self.bump_data_revision();
+        self.bump_filter_revision();
+        self.bump_layout_revision();
         deleted
     }
 
@@ -1199,122 +1566,134 @@ impl Sheet {
     }
 
     pub fn insert_empty_row(&mut self, at_row: usize) {
+        self.insert_empty_rows_bulk(at_row, 1);
+    }
+
+    /// `at_row` konumuna `count` adet boş satırı tek geçişli `resize + copy_within` ve tek HashMap kaydırmasıyla ekler.
+    pub fn insert_empty_rows_bulk(&mut self, at_row: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
         self.clear_all_spills();
         let pos = at_row.min(self.row_count);
+        let delta_u32 = count as u32;
         for col in &mut self.columns {
-            col.insert_empty_row(pos);
+            col.insert_empty_rows(pos, count);
         }
         for s in &mut self.styles {
-            s.insert_row(pos);
+            s.insert_rows(pos, count);
         }
         if !self.formulas.is_empty() {
             let old = std::mem::take(&mut self.formulas);
             for ((r, c), f) in old {
-                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                let nr = if (r as usize) >= pos { r + delta_u32 } else { r };
                 self.formulas.insert((nr, c), f);
             }
         }
         if !self.comments.is_empty() {
             let old = std::mem::take(&mut self.comments);
             for ((r, c), txt) in old {
-                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                let nr = if (r as usize) >= pos { r + delta_u32 } else { r };
                 self.comments.insert((nr, c), txt);
             }
         }
         if !self.hyperlinks.is_empty() {
             let old = std::mem::take(&mut self.hyperlinks);
             for ((r, c), url) in old {
-                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                let nr = if (r as usize) >= pos { r + delta_u32 } else { r };
                 self.hyperlinks.insert((nr, c), url);
             }
         }
         if !self.row_heights.is_empty() {
             let old = std::mem::take(&mut self.row_heights);
             for (r, h) in old {
-                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                let nr = if (r as usize) >= pos { r + delta_u32 } else { r };
                 self.row_heights.insert(nr, h);
             }
         }
         if !self.hidden_rows.is_empty() {
             let old = std::mem::take(&mut self.hidden_rows);
             for r in old {
-                let nr = if (r as usize) >= pos { r + 1 } else { r };
+                let nr = if (r as usize) >= pos { r + delta_u32 } else { r };
                 self.hidden_rows.insert(nr);
             }
         }
         for mr in &mut self.merged_ranges {
             if mr.0 as usize >= pos {
-                mr.0 += 1;
+                mr.0 += delta_u32;
             }
             if mr.2 as usize >= pos {
-                mr.2 += 1;
+                mr.2 += delta_u32;
             }
         }
         for dv in &mut self.validations {
             if dv.r0 >= pos {
-                dv.r0 += 1;
+                dv.r0 += count;
             }
             if dv.r1 >= pos {
-                dv.r1 += 1;
+                dv.r1 += count;
             }
         }
         for cf in &mut self.cond_formats {
             if cf.r0 >= pos {
-                cf.r0 += 1;
+                cf.r0 += count;
             }
             if cf.r1 >= pos {
-                cf.r1 += 1;
+                cf.r1 += count;
             }
         }
         for rb in &mut self.manual_row_breaks {
             if *rb as usize >= pos {
-                *rb += 1;
+                *rb += delta_u32;
             }
         }
         if let Some((ref mut r0, _, ref mut r1, _)) = self.print_area {
             if *r0 as usize >= pos {
-                *r0 += 1;
+                *r0 += delta_u32;
             }
             if *r1 as usize >= pos {
-                *r1 += 1;
+                *r1 += delta_u32;
             }
         }
         if let Some((ref mut r0, _, ref mut r1, _)) = self.page_setup.print_area {
             if *r0 >= pos {
-                *r0 += 1;
+                *r0 += count;
             }
             if *r1 >= pos {
-                *r1 += 1;
+                *r1 += count;
             }
         }
         for tbl in &mut self.tables {
             if tbl.r0 >= pos {
-                tbl.r0 += 1;
+                tbl.r0 += count;
             }
             if tbl.r1 >= pos {
-                tbl.r1 += 1;
+                tbl.r1 += count;
             }
         }
         for sp in &mut self.sparklines {
             if sp.target_row >= pos {
-                sp.target_row += 1;
+                sp.target_row += count;
             }
             if sp.src_r0 >= pos {
-                sp.src_r0 += 1;
+                sp.src_r0 += count;
             }
             if sp.src_r1 >= pos {
-                sp.src_r1 += 1;
+                sp.src_r1 += count;
             }
         }
         for grp in &mut self.row_groups {
             if grp.0 >= pos {
-                grp.0 += 1;
+                grp.0 += count;
             }
             if grp.1 >= pos {
-                grp.1 += 1;
+                grp.1 += count;
             }
         }
-        self.row_count += 1;
+        self.row_count += count;
+        self.bump_data_revision();
+        self.bump_filter_revision();
+        self.bump_layout_revision();
     }
 
     /// Belirtilen konuma boş sütun ekler (mevcut sütunları ve formül/meta verileri sağa kaydırır).
@@ -1421,6 +1800,9 @@ impl Sheet {
                 sp.src_c1 += 1;
             }
         }
+        self.bump_data_revision();
+        self.bump_filter_revision();
+        self.bump_layout_revision();
     }
 
     /// Belirtilen sütunu siler (en az 1 sütun bırakır; sağındaki formül ve meta verileri sola kaydırır).
@@ -1526,6 +1908,9 @@ impl Sheet {
             }
             mr.1 <= mr.3 && (mr.0 != mr.2 || mr.1 != mr.3)
         });
+        self.bump_data_revision();
+        self.bump_filter_revision();
+        self.bump_layout_revision();
         true
     }
 
@@ -1685,31 +2070,108 @@ impl Sheet {
         }
     }
 
-    /// Sütun genişliğini en uzun metne göre otomatik ayarlar (ilk 5.000 satırı tarar).
+    /// Tek bir metin satırının piksel genişliğini (font boyutu, kalınlık ve Türkçe/geniş gliflere göre) kestirir.
+    fn estimate_line_width_px(line: &str, font_size: f32, bold: bool) -> f32 {
+        let mut ems = 0.0_f32;
+        for ch in line.chars() {
+            ems += match ch {
+                'W' | 'M' | 'Ğ' | 'Ö' | 'Ü' | 'Ş' | 'Ç' | '₺' | '€' | '@' | '%' => 0.80,
+                'w' | 'm' | '#' | '&' => 0.74,
+                'I' | 'İ' | 'i' | 'ı' | 'l' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';'
+                | '\'' | '!' | '|' => 0.36,
+                ' ' => 0.34,
+                '0'..='9' => 0.58,
+                c if c.is_uppercase() => 0.68,
+                _ => 0.56,
+            };
+        }
+        let bold_mul = if bold { 1.08 } else { 1.0 };
+        ems * font_size * bold_mul
+    }
+
+    /// `wrap_text` açıkken tek bir paragrafın `avail_w` piksel genişliğe kaç satırda sığacağını hesaplar.
+    fn count_wrapped_lines(part: &str, avail_w: f32, font_size: f32, bold: bool) -> usize {
+        if part.is_empty() {
+            return 1;
+        }
+        let max_w = avail_w.max(16.0);
+        let full_w = Self::estimate_line_width_px(part, font_size, bold);
+        if full_w <= max_w {
+            return 1;
+        }
+        let space_w = Self::estimate_line_width_px(" ", font_size, bold);
+        let mut lines = 1usize;
+        let mut cur_w = 0.0_f32;
+        for word in part.split(' ') {
+            let ww = Self::estimate_line_width_px(word, font_size, bold);
+            if cur_w == 0.0 {
+                if ww <= max_w {
+                    cur_w = ww;
+                } else {
+                    let extra = (ww / max_w).ceil().max(1.0) as usize;
+                    lines += extra - 1;
+                    cur_w = ww - ((extra - 1) as f32 * max_w);
+                }
+            } else if cur_w + space_w + ww <= max_w {
+                cur_w += space_w + ww;
+            } else {
+                lines += 1;
+                if ww <= max_w {
+                    cur_w = ww;
+                } else {
+                    let extra = (ww / max_w).ceil().max(1.0) as usize;
+                    lines += extra - 1;
+                    cur_w = ww - ((extra - 1) as f32 * max_w);
+                }
+            }
+        }
+        lines.max(1)
+    }
+
+    /// Sütun genişliğini çok satırlı metinlerin en uzun satırına, font boyutu/kalınlığına,
+    /// sayı biçimine ve yatay birleştirmelere duyarlı olarak otomatik ayarlar (ilk 5.000 satırı tarar).
     pub fn auto_fit_col(&mut self, col: usize, pool: &StringPool, style_table: &StyleTable) {
         if col >= self.columns.len() {
             return;
         }
         let scan_end = self.row_count.min(5_000);
-        let mut max_px = 56.0_f32;
+        let mut max_px = 48.0_f32;
         let mut buf = String::with_capacity(64);
         for r in 0..scan_end {
             if self.columns[col].is_cell_empty(r) {
                 continue;
             }
+            // Yatay olarak birden fazla sütuna birleştirilmiş hücreleri tek sütun genişliğine şişirme!
+            if let Some((_, mc0, _, mc1)) = self.find_merge(r, col) {
+                if mc1 > mc0 {
+                    continue;
+                }
+            }
             self.format_cell_into(r, col, pool, style_table, &mut buf);
+            if buf.is_empty() {
+                continue;
+            }
             let sid = self.get_style_id(r, col);
-            let fsize = style_table.get(sid).font_size as f32;
-            let est = (buf.chars().count() as f32 * (fsize * 0.68)) + 24.0;
+            let st = style_table.get(sid);
+            let fsize = (st.font_size as f32).max(8.0);
+            let mut longest_line_px = 0.0_f32;
+            for line in buf.split('\n') {
+                let lw = Self::estimate_line_width_px(line, fsize, st.bold);
+                if lw > longest_line_px {
+                    longest_line_px = lw;
+                }
+            }
+            let est = longest_line_px + 18.0;
             if est > max_px {
                 max_px = est;
             }
         }
-        self.set_col_width(col, max_px.clamp(48.0, 420.0));
+        self.set_col_width(col, max_px.clamp(36.0, 560.0));
     }
 
-    /// Belirtilen satırın yüksekliğini içerdiği en büyük fonta, satır sonlarına (`\n`)
-    /// ve metin kaydırmaya (`wrap_text`) göre otomatik ayarlar; yeni yüksekliği döndürür.
+    /// Belirtilen satırın yüksekliğini içerdiği en büyük fonta, satır sonlarına (`\n`),
+    /// metin kaydırmaya (`wrap_text`) ve yatay birleştirilmiş sütun toplam genişliğine göre
+    /// otomatik ayarlar; tek satırlı hücrelerde standart `22.0px`'e daraltır (tavan `640.0px`).
     pub fn auto_fit_row(
         &mut self,
         row: usize,
@@ -1723,6 +2185,31 @@ impl Sheet {
                 if self.columns[c].is_cell_empty(row) {
                     continue;
                 }
+                let (avail_w, other_merge_rows_h) = if let Some((mr0, mc0, mr1, mc1)) =
+                    self.find_merge(row, c)
+                {
+                    if mr0 as usize != row || mc0 as usize != c {
+                        continue;
+                    }
+                    let mut total_w = 0.0_f32;
+                    for cc in (mc0 as usize)..=(mc1 as usize) {
+                        if !self.is_col_hidden(cc) {
+                            total_w += self.col_width(cc);
+                        }
+                    }
+                    let mut other_h = 0.0_f32;
+                    if mr1 > mr0 {
+                        for rr in ((mr0 as usize) + 1)..=(mr1 as usize) {
+                            if !self.is_row_hidden(rr) {
+                                other_h += self.row_height(rr);
+                            }
+                        }
+                    }
+                    ((total_w - 12.0).max(20.0), other_h)
+                } else {
+                    ((self.col_width(c) - 12.0).max(20.0), 0.0)
+                };
+
                 self.format_cell_into(row, c, pool, style_table, &mut buf);
                 if buf.is_empty() {
                     continue;
@@ -1731,25 +2218,22 @@ impl Sheet {
                 let st = style_table.get(sid);
                 let fsize = (st.font_size as f32).max(8.0);
                 let line_h = fsize * 1.45;
-                let col_w = (self.col_width(c) - 12.0).max(24.0);
-                let char_w = (fsize * 0.62).max(4.0);
-                let chars_per_line = (col_w / char_w).floor().max(1.0) as usize;
                 let mut lines = 0usize;
                 for part in buf.split('\n') {
                     if st.wrap_text {
-                        let len = part.chars().count();
-                        lines += len.max(1).div_ceil(chars_per_line);
+                        lines += Self::count_wrapped_lines(part, avail_w, fsize, st.bold);
                     } else {
                         lines += 1;
                     }
                 }
-                let est = (lines.max(1) as f32 * line_h) + 8.0;
+                let needed_total = (lines.max(1) as f32 * line_h) + 6.0;
+                let est = (needed_total - other_merge_rows_h).max(DEFAULT_ROW_HEIGHT);
                 if est > max_px {
                     max_px = est;
                 }
             }
         }
-        let final_h = max_px.clamp(DEFAULT_ROW_HEIGHT, 320.0);
+        let final_h = max_px.clamp(DEFAULT_ROW_HEIGHT, 640.0);
         self.set_row_height(row, final_h);
         final_h
     }
@@ -1811,6 +2295,31 @@ impl Workbook {
     #[inline]
     pub fn bump_formula_version(&mut self) {
         self.formula_version = self.formula_version.wrapping_add(1);
+    }
+
+    /// Belirtilen sayfa ve hücrenin `CellStyle.locked` + sayfa koruma ayarlarına göre kilitli olup olmadığını döndürür.
+    pub fn is_cell_locked(&self, sheet_idx: usize, phys_row: usize, col: usize) -> bool {
+        self.sheets
+            .get(sheet_idx)
+            .map(|sh| sh.is_cell_locked_with_styles(phys_row, col, &self.style_table))
+            .unwrap_or(false)
+    }
+
+    /// Arka plan Otomatik Kurtarma yazımı için `UndoStack` olmadan hafif bir anlık görüntü kopyası oluşturur.
+    pub fn clone_for_snapshot(&self) -> Self {
+        Self {
+            sheets: self.sheets.clone(),
+            active_sheet: self.active_sheet,
+            string_pool: self.string_pool.clone(),
+            style_table: self.style_table.clone(),
+            file_path: self.file_path.clone(),
+            dirty: self.dirty,
+            clean_undo_len: self.clean_undo_len,
+            undo_stack: UndoStack::new(),
+            defined_names: self.defined_names.clone(),
+            id: self.id,
+            formula_version: self.formula_version,
+        }
     }
 
     /// Çalışma kitabını kaydedilmiş/temiz olarak işaretler.
@@ -2072,6 +2581,7 @@ impl Workbook {
             sheet.filter.enabled = true;
             sheet.filter.header_row = 0;
         }
+        sheet.bump_filter_revision();
     }
 
     pub fn set_column_filter(&mut self, sheet_idx: usize, col: usize, rule: Option<ColumnFilterRule>) {
@@ -2090,6 +2600,7 @@ impl Workbook {
 
     pub fn clear_all_filters(&mut self, sheet_idx: usize) {
         self.sheets[sheet_idx].filter.clear_all_rules();
+        self.sheets[sheet_idx].bump_filter_revision();
     }
 
     pub fn recompute_filter(&mut self, sheet_idx: usize) {
@@ -2101,6 +2612,7 @@ impl Workbook {
             &self.string_pool,
             &self.style_table,
         );
+        sheet.bump_filter_revision();
     }
 
     pub fn unique_values_for_column(
@@ -2161,132 +2673,40 @@ impl Workbook {
         self.sort_sheet_multi(sheet_idx, &[(col, ascending)], has_header);
     }
 
-    /// Çok seviyeli paralel MS Excel sıralaması (`rayon::par_sort_unstable_by` + sıfır
-    /// `String` tahsisli ön-hesaplı metin sıralama tablosu; G19 tam geri alınabilir Undo destekli).
+    /// Çok seviyeli paralel sıralama (Schwartzian Transform + `std::thread::scope` paralel formül kaydırma +
+    /// bellek-dostu hafif permütasyon Undo).
     pub fn sort_sheet_multi(
         &mut self,
         sheet_idx: usize,
         keys: &[(usize, bool)],
         has_header: bool,
     ) {
+        let prog = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+        let _ = self.sort_sheet_multi_with_progress(sheet_idx, keys, has_header, &prog, &cancel);
+    }
+
+    /// İlerleme yüzdesi (`0..=1000` binde bir) ve güvenli iptal bayrağı destekli çok seviyeli sıralama.
+    pub fn sort_sheet_multi_with_progress(
+        &mut self,
+        sheet_idx: usize,
+        keys: &[(usize, bool)],
+        has_header: bool,
+        progress_tenths: &AtomicU32,
+        cancel: &AtomicBool,
+    ) -> Result<(), &'static str> {
         if keys.is_empty() || sheet_idx >= self.sheets.len() {
-            return;
+            progress_tenths.store(1000, AtomicOrdering::Relaxed);
+            return Ok(());
         }
-
-        let start = if has_header && self.sheets[sheet_idx].row_count > 1 {
-            if self.sheets[sheet_idx].filter.enabled {
-                (self.sheets[sheet_idx].filter.header_row + 1).min(self.sheets[sheet_idx].row_count)
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        if self.sheets[sheet_idx].row_count <= start + 1 {
-            return;
-        }
-
         let old_sort_state = self.sheets[sheet_idx].filter.sort_state;
-        let prev_formulas: Vec<((u32, u32), String)> = self.sheets[sheet_idx]
-            .formulas
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        let sheet = &mut self.sheets[sheet_idx];
-        sheet.clear_all_spills();
         let pool = &self.string_pool;
-
-        // Metin sütun anahtarları için `StringPool` Türkçe alfabe sıralama derecesini tek seferde
-        // ön-hesapla → karşılaştırma başına 0 heap tahsisi (1 döngülük `u32` karşılaştırması!)
-        let has_text_key = keys.iter().any(|&(c, _)| {
-            matches!(sheet.columns.get(c), Some(ColumnData::Text { .. }))
-        });
-        let text_ranks: Vec<u32> = if has_text_key && !pool.is_empty() {
-            let mut order: Vec<u32> = (0..pool.len() as u32).collect();
-            order.sort_unstable_by(|&a, &b| cmp_tr_collation(pool.get(a), pool.get(b)));
-            let mut ranks = vec![0u32; pool.len()];
-            // Eşit (Türkçe büyük/küçük harf duyarsız) metinlere AYNI sıralama derecesini ver ki 2./3. anahtar eşitliği bozabilsin!
-            let mut cur_rank = 0u32;
-            for (pos, &id) in order.iter().enumerate() {
-                if pos > 0
-                    && cmp_tr_collation(pool.get(order[pos - 1]), pool.get(id))
-                        != std::cmp::Ordering::Equal
-                {
-                    cur_rank += 1;
-                }
-                ranks[id as usize] = cur_rank;
-            }
-            ranks
-        } else {
-            Vec::new()
+        let Some((perm, overflow_prev_formulas)) = self.sheets[sheet_idx]
+            .sort_sheet_multi_with_progress(pool, keys, has_header, progress_tenths, cancel)?
+        else {
+            return Ok(());
         };
-
-        let mut perm: Vec<u32> = (0..sheet.row_count as u32).collect();
-        let data_slice = &mut perm[start..];
-
-        data_slice.par_sort_unstable_by(|&a, &b| {
-            let ra = a as usize;
-            let rb = b as usize;
-            for &(col, asc) in keys {
-                let Some(col_data) = sheet.columns.get(col) else {
-                    continue;
-                };
-                let ea = col_data.is_cell_empty(ra);
-                let eb = col_data.is_cell_empty(rb);
-                if ea && eb {
-                    continue;
-                }
-                if ea {
-                    return std::cmp::Ordering::Greater;
-                }
-                if eb {
-                    return std::cmp::Ordering::Less;
-                }
-                let ord = match col_data {
-                    ColumnData::Int { values, .. } => values[ra].cmp(&values[rb]),
-                    ColumnData::Float { values, .. } | ColumnData::Date { values, .. } => {
-                        values[ra].total_cmp(&values[rb])
-                    }
-                    ColumnData::Bool { values, .. } => values.get(ra).cmp(&values.get(rb)),
-                    ColumnData::Text { ids, .. } => {
-                        let ia = ids[ra];
-                        let ib = ids[rb];
-                        if ia == ib {
-                            std::cmp::Ordering::Equal
-                        } else {
-                            text_ranks[ia as usize].cmp(&text_ranks[ib as usize])
-                        }
-                    }
-                    ColumnData::Mixed { .. } => {
-                        col_data.compare_rows(ra, rb, pool, true)
-                    }
-                    ColumnData::Empty { .. } => std::cmp::Ordering::Equal,
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return if asc { ord } else { ord.reverse() };
-                }
-            }
-            ra.cmp(&rb)
-        });
-
-        for c in &mut sheet.columns {
-            if c.len() < sheet.row_count {
-                c.resize_empty(sheet.row_count);
-            }
-            c.reorder(&perm);
-        }
-        for s in &mut sheet.styles {
-            s.reorder(&perm);
-        }
-        sheet.remap_row_metadata_on_sort(&perm);
-        sheet.filter.sort_state = Some(keys[0]);
-        let after_formulas: Vec<((u32, u32), String)> = sheet
-            .formulas
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-        if sheet.filter.has_active_rules() {
+        if self.sheets[sheet_idx].filter.has_active_rules() {
             self.recompute_filter(sheet_idx);
         }
         self.undo_stack.push(UndoAction::SortSheet {
@@ -2294,11 +2714,11 @@ impl Workbook {
             perm,
             old_sort_state,
             new_sort_state: Some(keys[0]),
-            prev_formulas,
-            after_formulas,
+            overflow_prev_formulas,
         });
         self.bump_formula_version();
         self.dirty = true;
+        Ok(())
     }
 
     /// **Signature Feature**: Deletes all currently filtered (visible) data rows with near-zero RAM spike.
@@ -2982,7 +3402,7 @@ impl Workbook {
                 sheet_idx,
                 perm,
                 old_sort_state,
-                prev_formulas,
+                overflow_prev_formulas,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3004,8 +3424,10 @@ impl Workbook {
                     for st in &mut sh.styles {
                         st.reorder(&inv);
                     }
-                    sh.remap_row_metadata_on_sort(&inv);
-                    sh.formulas = prev_formulas.iter().cloned().collect();
+                    let _ = sh.remap_row_metadata_on_sort(&inv);
+                    for (k, orig_f) in overflow_prev_formulas {
+                        sh.formulas.insert(*k, orig_f.clone());
+                    }
                     sh.filter.sort_state = *old_sort_state;
                     if sh.filter.has_active_rules() {
                         self.recompute_filter(s);
@@ -3026,6 +3448,12 @@ impl Workbook {
                 self.restore_all_formulas(prev_all_formulas);
                 self.defined_names = prev_defined_names.clone();
             }
+        }
+        let s_bump = action.sheet_idx();
+        if let Some(sh) = self.sheets.get_mut(s_bump) {
+            sh.bump_data_revision();
+            sh.bump_filter_revision();
+            sh.bump_layout_revision();
         }
         self.undo_stack.push_redo(action);
         self.bump_formula_version();
@@ -3132,9 +3560,7 @@ impl Workbook {
                 ..
             } => {
                 let s = *sheet_idx;
-                for _ in 0..(*count).max(1) {
-                    self.sheets[s].insert_empty_row(*at_row);
-                }
+                self.sheets[s].insert_empty_rows_bulk(*at_row, (*count).max(1));
                 if !after_all_formulas.is_empty() || !prev_all_formulas.is_empty() {
                     self.restore_all_formulas(after_all_formulas);
                 } else if !after_formulas.is_empty() {
@@ -3218,7 +3644,6 @@ impl Workbook {
                 sheet_idx,
                 perm,
                 new_sort_state,
-                after_formulas,
                 ..
             } => {
                 let s = *sheet_idx;
@@ -3234,8 +3659,7 @@ impl Workbook {
                     for st in &mut sh.styles {
                         st.reorder(perm);
                     }
-                    sh.remap_row_metadata_on_sort(perm);
-                    sh.formulas = after_formulas.iter().cloned().collect();
+                    let _ = sh.remap_row_metadata_on_sort(perm);
                     sh.filter.sort_state = *new_sort_state;
                     if sh.filter.has_active_rules() {
                         self.recompute_filter(s);
@@ -3256,6 +3680,12 @@ impl Workbook {
                 self.restore_all_formulas(after_all_formulas);
                 self.defined_names = after_defined_names.clone();
             }
+        }
+        let s_bump = action.sheet_idx();
+        if let Some(sh) = self.sheets.get_mut(s_bump) {
+            sh.bump_data_revision();
+            sh.bump_filter_revision();
+            sh.bump_layout_revision();
         }
         self.undo_stack.push_undo_direct(action);
         self.bump_formula_version();
@@ -3471,6 +3901,99 @@ impl Workbook {
         results
     }
 
+    /// Tek bir sayfada değer ve formül önizlemeleriyle ayrıntılı arama yapar.
+    /// `(görüntülenecek_sonuçlar, toplam_eşleşme_sayısı)` döndürür.
+    pub fn find_all_detailed(
+        &self,
+        sheet_idx: usize,
+        query: &str,
+        case_sensitive: bool,
+        max_displayed: usize,
+    ) -> (Vec<WorkbookFindMatch>, usize) {
+        if query.is_empty() || sheet_idx >= self.sheets.len() {
+            return (Vec::new(), 0);
+        }
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            lower_tr_str(query)
+        };
+        let mut results = Vec::new();
+        let mut total = 0usize;
+        let mut buf = String::with_capacity(64);
+        let sheet = &self.sheets[sheet_idx];
+        let vis_count = sheet.filter.visible_row_count(sheet.row_count);
+        for vr in 0..vis_count {
+            let Some(pr) = sheet.filter.physical_row(vr) else {
+                continue;
+            };
+            for c in 0..sheet.col_count() {
+                let formula_opt = sheet.formulas.get(&(pr as u32, c as u32));
+                let is_empty_val = sheet.columns[c].is_cell_empty(pr);
+                if is_empty_val && formula_opt.is_none() {
+                    continue;
+                }
+                buf.clear();
+                if !is_empty_val {
+                    sheet.format_cell_into(pr, c, &self.string_pool, &self.style_table, &mut buf);
+                }
+                let val_match = if case_sensitive {
+                    buf.contains(&needle)
+                } else {
+                    lower_tr_str(&buf).contains(&needle)
+                };
+                let form_match = formula_opt.map_or(false, |f| {
+                    if case_sensitive {
+                        f.contains(&needle)
+                    } else {
+                        lower_tr_str(f).contains(&needle)
+                    }
+                });
+                if val_match || form_match {
+                    total += 1;
+                    if results.len() < max_displayed {
+                        let preview = match formula_opt {
+                            Some(f) if !buf.is_empty() => format!("{}  ({})", buf, f),
+                            Some(f) => f.clone(),
+                            None => buf.clone(),
+                        };
+                        results.push(WorkbookFindMatch {
+                            sheet_idx,
+                            sheet_name: sheet.name.clone(),
+                            row: vr,
+                            col: c,
+                            preview,
+                            is_formula: formula_opt.is_some(),
+                        });
+                    }
+                }
+            }
+        }
+        (results, total)
+    }
+
+    /// Tüm çalışma kitabındaki tüm görünür sayfalarda ayrıntılı arama yapar.
+    pub fn find_all_in_workbook(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_displayed: usize,
+    ) -> (Vec<WorkbookFindMatch>, usize) {
+        if query.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut results = Vec::new();
+        let mut total = 0usize;
+        for s_idx in 0..self.sheets.len() {
+            let remaining = max_displayed.saturating_sub(results.len());
+            let (mut part, part_total) =
+                self.find_all_detailed(s_idx, query, case_sensitive, remaining);
+            total += part_total;
+            results.append(&mut part);
+        }
+        (results, total)
+    }
+
     pub fn replace_all(
         &mut self,
         sheet_idx: usize,
@@ -3626,6 +4149,11 @@ fn tr_char_sort_key(ch: char) -> u32 {
             }
         }
     }
+}
+
+/// Schwartzian Transform için bir metnin Türkçe alfabe sıralama anahtarını tek seferde üretir (`O(len)`).
+pub fn tr_sort_key(s: &str) -> Vec<u32> {
+    s.chars().map(tr_char_sort_key).collect()
 }
 
 /// Tam Türkçe alfabe harmanlaması (`a < b < c < ç < d < e < f < g < ğ < h < ı < i < j < k < l < m < n < o < ö < p < q < r < s < ş < t < u < ü < v < w < x < y < z`,

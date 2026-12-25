@@ -5,13 +5,13 @@
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use anvilgrid_core::{
-    col_index_to_letters, BorderLine, CellBorders, CellValue, CondFormatCache, HAlign, Sheet,
+    col_index_to_letters, BorderLine, CellBorders, CellValue, HAlign, Sheet,
     VAlign, ValidationKind, DEFAULT_ROW_HEIGHT,
 };
 
-/// Özel satır yükseklikleri ve gizli satırlar için O(K) hassas dikey konum hesaplayıcısı
+/// Özel satır yükseklikleri ve gizli satırlar için O(log K) hassas dikey konum hesaplayıcısı
 /// (`K = özel yüklü + gizli satır sayısı`; 1.048.576+ satırda bile mikrosaniye hızında çalışır).
-struct RowMetrics {
+pub(crate) struct RowMetrics {
     freeze_rows: usize,
     vis_rows_total: usize,
     default_row_h: f32,
@@ -20,6 +20,10 @@ struct RowMetrics {
     frozen_h: f32,
     /// Kaydırılabilir alandaki varsayılan dışı yüksekliğe sahip satırlar (gizli=0.0 veya özel yükseklik), `vr` artan sıralı.
     special_scroll_rows: Vec<(usize, f32)>,
+    /// Her özel satırın kaydırılabilir alandaki üst Y ofseti (`O(log K)` ikili arama için).
+    special_top_y: Vec<f64>,
+    /// Her özel satır dahil kümülatif `(rh - default_row_h)` farkı (`O(log K)` ikili arama için).
+    special_prefix_delta: Vec<f64>,
     total_scrollable_h: f64,
 }
 
@@ -91,12 +95,18 @@ impl RowMetrics {
             }
         }
 
-        let mut total_scrollable_h =
-            vis_rows_total.saturating_sub(freeze_rows) as f64 * default_row_h as f64;
-        for &(_, rh) in &special_scroll_rows {
-            total_scrollable_h += rh as f64 - default_row_h as f64;
+        let def = default_row_h as f64;
+        let mut special_top_y = Vec::with_capacity(special_scroll_rows.len());
+        let mut special_prefix_delta = Vec::with_capacity(special_scroll_rows.len());
+        let mut cum_delta = 0.0_f64;
+        for &(vr, rh) in &special_scroll_rows {
+            let top = ((vr - freeze_rows) as f64 * def + cum_delta).max(0.0);
+            special_top_y.push(top);
+            cum_delta += rh as f64 - def;
+            special_prefix_delta.push(cum_delta);
         }
-        total_scrollable_h = total_scrollable_h.max(0.0);
+
+        let total_scrollable_h = (vis_rows_total.saturating_sub(freeze_rows) as f64 * def + cum_delta).max(0.0);
 
         Self {
             freeze_rows,
@@ -105,6 +115,8 @@ impl RowMetrics {
             frozen_rows,
             frozen_h,
             special_scroll_rows,
+            special_top_y,
+            special_prefix_delta,
             total_scrollable_h,
         }
     }
@@ -114,22 +126,22 @@ impl RowMetrics {
         self.frozen_h as f64 + self.total_scrollable_h
     }
 
-    /// Kaydırılabilir alandaki `target_vr` satırının üst Y konumunu (piksel) döndürür.
+    /// Kaydırılabilir alandaki `target_vr` satırının üst Y konumunu (piksel) `O(log K)` ikili arama ile döndürür.
     fn scroll_row_top_y(&self, target_vr: usize) -> f64 {
         if target_vr <= self.freeze_rows {
             return 0.0;
         }
-        let mut y = (target_vr - self.freeze_rows) as f64 * self.default_row_h as f64;
-        for &(vr, rh) in &self.special_scroll_rows {
-            if vr >= target_vr {
-                break;
-            }
-            y += rh as f64 - self.default_row_h as f64;
-        }
-        y.max(0.0)
+        let base = (target_vr - self.freeze_rows) as f64 * self.default_row_h as f64;
+        let idx = self.special_scroll_rows.partition_point(|&(vr, _)| vr < target_vr);
+        let delta = if idx > 0 {
+            self.special_prefix_delta[idx - 1]
+        } else {
+            0.0
+        };
+        (base + delta).max(0.0)
     }
 
-    /// Verilen `scroll_y` konumundaki ilk görünür kaydırılabilir satırı ve onun üst Y konumunu döndürür.
+    /// Verilen `scroll_y` konumundaki ilk görünür kaydırılabilir satırı ve onun üst Y konumunu `O(log K)` ile döndürür.
     fn row_at_scroll_y(&self, scroll_y: f64) -> (usize, f64) {
         let scroll_y = scroll_y.max(0.0);
         if self.vis_rows_total <= self.freeze_rows {
@@ -142,34 +154,35 @@ impl RowMetrics {
             return (vr, (vr - self.freeze_rows) as f64 * def);
         }
 
-        let mut cur_vr = self.freeze_rows;
-        let mut cur_y = 0.0_f64;
-        for &(spec_vr, spec_h) in &self.special_scroll_rows {
-            let normal_count = spec_vr.saturating_sub(cur_vr);
-            let normal_span = normal_count as f64 * def;
-            if scroll_y < cur_y + normal_span {
-                let off = ((scroll_y - cur_y) / def).floor().max(0.0) as usize;
-                let vr = (cur_vr + off).min(self.vis_rows_total - 1);
-                return (vr, cur_y + off as f64 * def);
+        // İlk `top_y + spec_h > scroll_y` (gizli satırlarda `spec_h == 0.0` atlanır) öğesini ikili arama ile bul!
+        let pos = self.special_top_y.partition_point(|&ty| ty <= scroll_y);
+        if pos > 0 {
+            // `pos - 1` (ve gizli satır yığını varsa hemen gerisindeki görünür satır) içinde miyiz?
+            let prev = pos - 1;
+            let (spec_vr, spec_h) = self.special_scroll_rows[prev];
+            let prev_top = self.special_top_y[prev];
+            if spec_h > 0.0 && scroll_y < prev_top + spec_h as f64 {
+                return (spec_vr, prev_top);
             }
-            cur_y += normal_span;
-            if spec_h > 0.0 && scroll_y < cur_y + spec_h as f64 {
-                return (spec_vr, cur_y);
+            // `prev` özel satırından sonraki normal satır aralığı
+            let cur_vr = spec_vr + 1;
+            let cur_y = prev_top + spec_h as f64;
+            if cur_vr >= self.vis_rows_total {
+                return (self.vis_rows_total - 1, cur_y);
             }
-            cur_y += spec_h as f64;
-            cur_vr = spec_vr + 1;
+            let off = ((scroll_y - cur_y).max(0.0) / def).floor() as usize;
+            let vr = (cur_vr + off).min(self.vis_rows_total - 1);
+            return (vr, cur_y + (vr - cur_vr) as f64 * def);
         }
 
-        if cur_vr >= self.vis_rows_total {
-            return (self.vis_rows_total - 1, cur_y);
-        }
-        let off = ((scroll_y - cur_y) / def).floor().max(0.0) as usize;
-        let vr = (cur_vr + off).min(self.vis_rows_total - 1);
-        (vr, cur_y + (vr - cur_vr) as f64 * def)
+        // `scroll_y < special_top_y[0]` → ilk özel satırdan önceki normal satır aralığı
+        let off = (scroll_y / def).floor().max(0.0) as usize;
+        let vr = (self.freeze_rows + off).min(self.vis_rows_total - 1);
+        (vr, (vr - self.freeze_rows) as f64 * def)
     }
 }
 
-use crate::context_menu::{collect_column_pick_list, ContextMenuState, ContextMenuTarget};
+use crate::context_menu::{collect_column_pick_list, ContextMenuTarget};
 use crate::filter_popup::open_filter_popup;
 use crate::state::{AppState, CellCoord, FloatingObjId};
 use crate::theme::{bold_font, regular_font, ExcelPalette};
@@ -230,14 +243,44 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         )
     };
 
-    // 64-bit sanal kaydırma sınırları ve özel satır yüksekliği metrikleri (O(K), 1M+ satırda anlık)
-    let row_metrics = RowMetrics::build(
-        state.wb.active_sheet(),
-        vis_rows_total,
-        freeze_rows,
-        zoom,
-        row_h,
-    );
+    // 64-bit sanal kaydırma sınırları ve önbellekli RowMetrics (O(log K), 0 tahsis sabit karede!)
+    let rm_key = {
+        let sh = state.wb.active_sheet();
+        (
+            state.wb.active_sheet,
+            sh.layout_revision,
+            sh.filter_revision,
+            zoom.to_bits(),
+            freeze_rows,
+            vis_rows_total,
+        )
+    };
+    let row_metrics_arc = if let Some((k, ref arc)) = state.cached_row_metrics {
+        if k == rm_key {
+            std::sync::Arc::clone(arc)
+        } else {
+            let built = std::sync::Arc::new(RowMetrics::build(
+                state.wb.active_sheet(),
+                vis_rows_total,
+                freeze_rows,
+                zoom,
+                row_h,
+            ));
+            state.cached_row_metrics = Some((rm_key, std::sync::Arc::clone(&built)));
+            built
+        }
+    } else {
+        let built = std::sync::Arc::new(RowMetrics::build(
+            state.wb.active_sheet(),
+            vis_rows_total,
+            freeze_rows,
+            zoom,
+            row_h,
+        ));
+        state.cached_row_metrics = Some((rm_key, std::sync::Arc::clone(&built)));
+        built
+    };
+    let row_metrics: &RowMetrics = &row_metrics_arc;
     let total_content_h = row_metrics.total_content_h();
     let (frozen_w, total_scrollable_w): (f32, f64) = {
         let sheet = state.wb.active_sheet();
@@ -470,13 +513,9 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
     let font_header = regular_font(hdr_font_px);
     let font_header_bold = bold_font(hdr_font_px);
 
-    // 1. Hücreleri çiz (tüm sistem/Office fontları lazy-load ile, koşullu biçimlendirme, birleştirilmiş hücreler, notlar ve 4 kenarlı özel kenarlıklar!)
-    let cf_cache = if !state.wb.active_sheet().cond_formats.is_empty() {
-        let s = state.wb.active_sheet();
-        Some(CondFormatCache::build(s, &state.wb.string_pool, &state.wb.style_table))
-    } else {
-        None
-    };
+    // 1. Hücreleri çiz (tüm sistem/Office fontları lazy-load ile, önbellekli koşullu biçimlendirme, birleştirilmiş hücreler, notlar ve 4 kenarlı özel kenarlıklar!)
+    let active_s_idx = state.wb.active_sheet;
+    let cf_cache = state.get_or_build_cf_cache(active_s_idx);
     let cf_formula_rules: Vec<(usize, String)> = state
         .wb
         .active_sheet()
@@ -702,6 +741,20 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
 
             if bg != pal.grid_bg || is_merged_origin {
                 row_painter.rect_filled(rect, 0.0, bg);
+            }
+
+            // Aktif Satır & Sütun Çapraz Odak Vurgusu (~%6 yumuşak zümrüt ton — hücre dolgusunu ve sınırları asla örtmez!)
+            if state.highlight_active_crosshair {
+                let anchor_r = state.selection.anchor.row;
+                let anchor_c = state.selection.anchor.col;
+                if (vr == anchor_r || c == anchor_c) && !(vr == anchor_r && c == anchor_c) {
+                    let tint = if pal.dark {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 16)
+                    } else {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 15)
+                    };
+                    row_painter.rect_filled(rect, 0.0, tint);
+                }
             }
 
             if let Some((frac, bar_col)) = data_bar {
@@ -1482,21 +1535,68 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         }
     }
 
-    // 1.9. Formül Düzenlerken Canlı Renkli Hücre/Aralık Vurgulaması (MS Excel Mavi/Kırmızı/Mor/Yeşil çerçeveler!)
-    if (state.editing || state.formula_bar_focused) && state.edit_buffer.trim_start().starts_with('=') {
-        const REF_COLORS: [Color32; 6] = [
-            Color32::from_rgb(0, 112, 192),   // Mavi
-            Color32::from_rgb(192, 0, 0),     // Kırmızı
-            Color32::from_rgb(112, 48, 160),  // Mor
-            Color32::from_rgb(0, 176, 80),    // Yeşil
-            Color32::from_rgb(227, 108, 9),   // Turuncu
-            Color32::from_rgb(0, 128, 128),   // Petrol
-        ];
-        let highlights = anvilgrid_formula::extract_formula_ref_highlights(&state.edit_buffer);
+    // 1.9. Formül Başvuru Vurgulaması:
+    // - Düzenleme/Otomatik Toplam modunda: yerel VE çapraz sayfa canlı 2px renkli çerçeveler + eşleşen renkte marching ants!
+    // - Seçili formül hücresinde (F2'ye basmadan önce bile): hafif 1.5px renkli başvuru önizlemesi!
+    let is_editing_formula =
+        (state.editing || state.formula_bar_focused) && state.edit_buffer.trim_start().starts_with('=');
+    let selected_formula_preview: Option<String> = if !is_editing_formula {
+        let sh = state.wb.active_sheet();
+        let anchor = state.selection.anchor;
+        let pr = sh.visual_to_physical_row(anchor.row);
+        let sid = sh.get_style_id(pr, anchor.col);
+        let st = state.wb.style_table.get(sid);
+        if sh.protected && st.hidden_formula {
+            None
+        } else {
+            sh.formulas.get(&(pr as u32, anchor.col as u32)).cloned()
+        }
+    } else {
+        None
+    };
+
+    if is_editing_formula || selected_formula_preview.is_some() {
+        let ref_colors = crate::formula_ui::ref_colors(pal.dark);
+        let active_sheet_name = state.wb.active_sheet().name.clone();
+        let origin_sheet_name = if is_editing_formula {
+            state
+                .formula_origin
+                .and_then(|(os, _, _)| state.wb.sheets.get(os))
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| active_sheet_name.clone())
+        } else {
+            active_sheet_name.clone()
+        };
+        let formula_src = if is_editing_formula {
+            state.edit_buffer.as_str()
+        } else {
+            selected_formula_preview.as_deref().unwrap_or("")
+        };
+        let highlights = anvilgrid_formula::extract_formula_ref_highlights_for_sheet(
+            formula_src,
+            &origin_sheet_name,
+            &active_sheet_name,
+        );
         let sheet_ref = state.wb.active_sheet();
+
+        // Aktif `formula_pick_range` varsa fiziksel aralığını hesapla ve hangi `REF_COLORS` indeksine denk geldiğini bul!
+        let active_pick_phys = if is_editing_formula {
+            state.formula_pick_range.map(|(_, _, avr, acol, fvr, fcol)| {
+                let p0 = sheet_ref.visual_to_physical_row(avr);
+                let p1 = sheet_ref.visual_to_physical_row(fvr);
+                (p0.min(p1), acol.min(fcol), p0.max(p1), acol.max(fcol))
+            })
+        } else {
+            None
+        };
+        let mut pick_color_idx: Option<usize> = None;
+
         for (idx, (pr0, c0, pr1, c1)) in highlights.into_iter().enumerate() {
-            let color = REF_COLORS[idx % REF_COLORS.len()];
-            // Fiziksel satırları görünür satır konumlarına eşle
+            let color = ref_colors[idx % ref_colors.len()];
+            let is_picked_box = active_pick_phys == Some((pr0, c0, pr1, c1));
+            if is_picked_box {
+                pick_color_idx = Some(idx);
+            }
             let mut min_y: Option<f32> = None;
             let mut max_y: Option<f32> = None;
             for &(vr, sy, rh) in &visible_rows_layout {
@@ -1517,43 +1617,56 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
             }
             if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (min_x, max_x, min_y, max_y) {
                 let hrect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                let fill_alpha = if is_editing_formula { 34 } else { 18 };
                 cell_painter.rect_filled(
                     hrect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha),
                 );
-                cell_painter.rect_stroke(
-                    hrect,
-                    0.0,
-                    Stroke::new(2.0_f32, color),
-                    egui::StrokeKind::Inside,
-                );
+                // Aktif marching-ants aralığının üstüne ikinci kez katı çerçeve çizme!
+                if !is_picked_box {
+                    let stroke_w = if is_editing_formula { 2.0_f32 } else { 1.5_f32 };
+                    let stroke_col = if is_editing_formula {
+                        color
+                    } else {
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 165)
+                    };
+                    cell_painter.rect_stroke(
+                        hrect,
+                        0.0,
+                        Stroke::new(stroke_w, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
         }
-        // Formül düzenlerken fareyle aktif seçilen aralık için canlı kesikli çerçeve (Marching Ants)
-        if let Some((_, _, avr, acol, fvr, fcol)) = state.formula_pick_range {
-            let (pr0, pr1) = (avr.min(fvr), avr.max(fvr));
-            let (pc0, pc1) = (acol.min(fcol), acol.max(fcol));
-            let mut px0: Option<f32> = None;
-            let mut px1: Option<f32> = None;
-            for &(c, sx, cw) in &visible_cols {
-                if c >= pc0 && c <= pc1 {
-                    px0 = Some(px0.map_or(sx, |m| m.min(sx)));
-                    px1 = Some(px1.map_or(sx + cw, |m| m.max(sx + cw)));
+        // Formül düzenlerken fareyle/oklarla aktif seçilen aralık için eşleşen `REF_COLORS` renginde marching ants!
+        if is_editing_formula {
+            if let Some((_, _, avr, acol, fvr, fcol)) = state.formula_pick_range {
+                let (pr0, pr1) = (avr.min(fvr), avr.max(fvr));
+                let (pc0, pc1) = (acol.min(fcol), acol.max(fcol));
+                let mut px0: Option<f32> = None;
+                let mut px1: Option<f32> = None;
+                for &(c, sx, cw) in &visible_cols {
+                    if c >= pc0 && c <= pc1 {
+                        px0 = Some(px0.map_or(sx, |m| m.min(sx)));
+                        px1 = Some(px1.map_or(sx + cw, |m| m.max(sx + cw)));
+                    }
                 }
-            }
-            let mut py0: Option<f32> = None;
-            let mut py1: Option<f32> = None;
-            for &(vr, sy, rh) in &visible_rows_layout {
-                if vr >= pr0 && vr <= pr1 {
-                    py0 = Some(py0.map_or(sy, |m| m.min(sy)));
-                    py1 = Some(py1.map_or(sy + rh, |m| m.max(sy + rh)));
+                let mut py0: Option<f32> = None;
+                let mut py1: Option<f32> = None;
+                for &(vr, sy, rh) in &visible_rows_layout {
+                    if vr >= pr0 && vr <= pr1 {
+                        py0 = Some(py0.map_or(sy, |m| m.min(sy)));
+                        py1 = Some(py1.map_or(sy + rh, |m| m.max(sy + rh)));
+                    }
                 }
-            }
-            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (px0, px1, py0, py1) {
-                let phase = (ui.input(|i| i.time) * 20.0) as f32;
-                let prect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-                paint_dashed_rect(&cell_painter, prect, Color32::from_rgb(0, 112, 192), 2.0, phase);
+                if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (px0, px1, py0, py1) {
+                    let phase = (ui.input(|i| i.time) * 20.0) as f32;
+                    let prect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                    let ant_col = ref_colors[pick_color_idx.unwrap_or(0) % ref_colors.len()];
+                    paint_dashed_rect(&cell_painter, prect, ant_col, 2.0, phase);
+                }
             }
         }
     }
@@ -1863,6 +1976,193 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         freeze_cols,
     );
 
+    // 2.6. Akıllı Yapıştırma: Yapıştırma sonrası sağ-alt köşede yüzen `(Ctrl) Yapıştır ▾` hapı!
+    if let Some(pctx) = state.last_paste_ctx.clone() {
+        if pctx.sheet_idx != state.wb.active_sheet
+            || state.wb.undo_stack.current_rev() != pctx.post_paste_rev
+        {
+            state.last_paste_ctx = None;
+            state.smart_paste_menu_open = false;
+        } else if !state.any_dialog_window_open() {
+            let end_vr = pctx.start_vr.saturating_add(pctx.rows.saturating_sub(1));
+            let end_c = pctx.start_c.saturating_add(pctx.cols.saturating_sub(1));
+            let mut px1: Option<f32> = None;
+            for &(c, sx, cw) in &visible_cols {
+                if c == end_c {
+                    px1 = Some(sx + cw);
+                    break;
+                }
+            }
+            let mut py1: Option<f32> = None;
+            for &(r, sy, rh) in &visible_rows_layout {
+                if r == end_vr {
+                    py1 = Some(sy + rh);
+                    break;
+                }
+            }
+            if let (Some(rx), Some(ry)) = (px1, py1) {
+                let pill_w = 104.0_f32;
+                let pill_h = 22.0_f32;
+                let px = (rx + 4.0)
+                    .min(cells_rect.max.x - pill_w - 6.0)
+                    .max(cells_rect.min.x + 4.0);
+                let py = (ry + 4.0)
+                    .min(cells_rect.max.y - pill_h - 6.0)
+                    .max(cells_rect.min.y + 4.0);
+                let screen = ui.ctx().screen_rect().shrink(6.0);
+                let mut opened_this_frame = false;
+                let pill_area = egui::Area::new(egui::Id::new("anvilgrid_smart_paste_pill"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(px, py))
+                    .constrain_to(screen)
+                    .show(ui.ctx(), |ui| {
+                        let resp = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("(Ctrl) Yapıştır ▾")
+                                    .font(bold_font(10.5))
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.ribbon_card_bg)
+                            .stroke(Stroke::new(1.2_f32, pal.excel_green_bright))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(Vec2::new(pill_w, pill_h)),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp
+                            .on_hover_text("Akıllı Yapıştırma: yapıştırma biçimini canlı değiştir")
+                            .clicked()
+                        {
+                            state.smart_paste_menu_open = !state.smart_paste_menu_open;
+                            if state.smart_paste_menu_open {
+                                opened_this_frame = true;
+                            }
+                        }
+                    });
+                let pill_rect = pill_area.response.rect;
+
+                if state.smart_paste_menu_open {
+                    let menu_h = 264.0_f32;
+                    let menu_x = px.min(screen.max.x - 216.0).max(8.0);
+                    let menu_y = if py + pill_h + 4.0 + menu_h <= cells_rect.max.y {
+                        py + pill_h + 4.0
+                    } else {
+                        (py - menu_h - 4.0).max(cells_rect.min.y + 4.0)
+                    };
+                    let menu_pos = Pos2::new(menu_x, menu_y);
+                    let mut chosen: Option<(crate::state::PasteSpecialMode, bool)> = None;
+                    let mut dismiss = false;
+                    let active_row_fg = if pal.dark {
+                        pal.excel_green_bright
+                    } else {
+                        pal.solid_accent_bg()
+                    };
+                    let menu_area = egui::Area::new(egui::Id::new("anvilgrid_smart_paste_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(menu_pos)
+                        .constrain_to(screen)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(pal.ribbon_card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.ribbon_border))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(6))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 6],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(if pal.dark { 145 } else { 36 }),
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(198.0);
+                                    ui.label(
+                                        egui::RichText::new("Akıllı Yapıştırma Seçenekleri")
+                                            .font(bold_font(10.8))
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    use crate::state::PasteSpecialMode as PSM;
+                                    let opts: [(&str, PSM, bool); 7] = [
+                                        ("Tümü (Varsayılan)", PSM::All, false),
+                                        ("Yalnızca Değerler", PSM::ValuesOnly, false),
+                                        ("Yalnızca Formüller", PSM::FormulasOnly, false),
+                                        ("Yalnızca Biçimlendirmeler", PSM::FormatsOnly, false),
+                                        ("Kaynak Ölçüleriyle Yapıştır", PSM::AllWithSourceSizes, false),
+                                        ("Sütun Genişlikleri", PSM::ColumnWidths, false),
+                                        ("Devrik (Satır ↔ Sütun)", PSM::All, true),
+                                    ];
+                                    for (lbl, mode, tr) in opts {
+                                        let active = pctx.mode == mode && pctx.transpose == tr;
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(194.0, 24.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(r, 4.0, pal.btn_hover_bg);
+                                        } else if active {
+                                            ui.painter().rect_filled(r, 4.0, pal.btn_active_bg);
+                                        }
+                                        ui.painter().text(
+                                            Pos2::new(r.min.x + 8.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            if active {
+                                                format!("✓ {}", lbl)
+                                            } else {
+                                                format!("   {}", lbl)
+                                            },
+                                            if active { bold_font(11.0) } else { regular_font(11.0) },
+                                            if active { active_row_fg } else { pal.text_primary },
+                                        );
+                                        if resp.clicked() {
+                                            chosen = Some((mode, tr));
+                                        }
+                                    }
+                                    ui.separator();
+                                    let (cr, cresp) = ui.allocate_exact_size(
+                                        Vec2::new(194.0, 22.0),
+                                        Sense::click(),
+                                    );
+                                    if cresp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(cr, 4.0, pal.btn_hover_bg);
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(cr.min.x + 8.0, cr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        "Kapat (Esc)",
+                                        regular_font(10.5),
+                                        pal.text_muted,
+                                    );
+                                    if cresp.clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                        });
+                    let menu_rect = menu_area.response.rect;
+                    if let Some((mode, tr)) = chosen {
+                        state.switch_last_paste_mode(mode, tr);
+                    } else if dismiss {
+                        state.smart_paste_menu_open = false;
+                        state.last_paste_ctx = None;
+                    } else if !opened_this_frame {
+                        let outside_click = ui.ctx().input(|i| {
+                            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                                && i.pointer
+                                    .interact_pos()
+                                    .map(|p| !pill_rect.contains(p) && !menu_rect.contains(p))
+                                    .unwrap_or(false)
+                        });
+                        if outside_click {
+                            state.smart_paste_menu_open = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     state.last_hovered_cf_hint = hovered_cf_desc;
 
     // Hücre Notu / Erişilebilir Koşullu Biçimlendirme Hover Kartı (ekran kenarından taşmayı önler)
@@ -1933,8 +2233,17 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
                                                 dv_col,
                                                 CellValue::parse_user_input(item),
                                             );
-                                            if state.wb.sheets.iter().any(|s| !s.formulas.is_empty()) {
-                                                anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
+                                            if state.settings.calc_mode
+                                                == crate::persistence::CalcMode::Automatic
+                                            {
+                                                let _ = anvilgrid_formula::FormulaEngine::recalculate_from(
+                                                    &mut state.wb,
+                                                    s_idx,
+                                                    dv_pr,
+                                                    dv_col,
+                                                );
+                                            } else {
+                                                state.needs_recalc = true;
                                             }
                                             state.sync_formula_bar_from_selection();
                                             close = true;
@@ -2149,117 +2458,297 @@ pub fn draw_spreadsheet_grid_pane(ui: &mut Ui, state: &mut AppState, handle_keyb
         }
     }
 
-    // 4. Hücre İçi Canlı Düzenleme
+    // 4. Hücre İçi Canlı Düzenleme (Sıfır komşu taşması + Alt+Enter çok satırlı + 3-mod ayrımı + renkli sözdizimi!)
+    state.last_inline_edit_rect = None;
     if state.editing {
         let anchor = state.selection.anchor;
         if let (Some(&(_, sx, cw)), Some(&(_, sy, rh))) = (
             visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
             visible_rows_layout.iter().find(|(r, _, _)| *r == anchor.row),
         ) {
+            // Hücre genişliği: kesinlikle aktif hücrenin (veya birleştirilmişse tam birleştirme bloğunun) görsel genişliği!
+            // ASLA `.max(120.0)` ile komşu sütunun üzerine taşmaz!
+            let (cell_span_w, cell_span_h) = {
+                let sh = state.wb.active_sheet();
+                let pr = sh.visual_to_physical_row(anchor.row);
+                if let Some((mr0, mc0, mr1, mc1)) = sh.find_merge(pr, anchor.col) {
+                    if mr0 as usize == pr && mc0 as usize == anchor.col {
+                        let mw: f32 = (mc0 as usize..=mc1 as usize)
+                            .filter(|&cc| !sh.is_col_hidden(cc))
+                            .map(|cc| (sh.col_width(cc) * zoom).round())
+                            .sum();
+                        let mh: f32 = (mr0 as usize..=mr1 as usize)
+                            .map(|rr| RowMetrics::row_pixel_height(sh, rr, zoom, row_h))
+                            .sum();
+                        (mw.max(cw), mh.max(rh))
+                    } else {
+                        (cw, rh)
+                    }
+                } else {
+                    (cw, rh)
+                }
+            };
+            let explicit_lines = state.edit_buffer.split('\n').count().max(1);
+            let line_h = cell_font_px + 4.0;
+            let wanted_h = if explicit_lines > 1 {
+                cell_span_h.max(explicit_lines as f32 * line_h + 6.0)
+            } else {
+                cell_span_h
+            };
+            let max_h = (cells_rect.max.y - sy - 1.0).max(20.0);
+            let max_w = (cells_rect.max.x - sx - 1.0).max(16.0);
+            let edit_w = (cell_span_w - 2.0).clamp(16.0, max_w);
+            let edit_h = (wanted_h - 2.0).clamp(18.0, max_h);
             let edit_rect = Rect::from_min_size(
                 Pos2::new(sx + 1.0, sy + 1.0),
-                Vec2::new((cw - 2.0).max(120.0), (rh - 2.0).max(20.0)),
+                Vec2::new(edit_w, edit_h),
             );
+            state.last_inline_edit_rect = Some(edit_rect);
+
             let inline_id = egui::Id::new("inline_cell_editor_input");
+            // Tüm yön tuşlarını, Tab ve Escape'i hem düz hem formül düzenlemede kilitle → odak ASLA şeride kaçmaz!
+            if ui.ctx().memory(|m| m.has_focus(inline_id)) {
+                ui.ctx().memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        inline_id,
+                        egui::EventFilter {
+                            tab: true,
+                            vertical_arrows: true,
+                            horizontal_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+            }
+
             let tab_completed =
                 crate::formula_ui::handle_formula_keys_before_textedit(ui.ctx(), state, inline_id);
 
-            egui::Area::new(egui::Id::new("inline_cell_editor"))
-                .fixed_pos(edit_rect.min)
-                .order(egui::Order::Foreground)
-                .show(ui.ctx(), |ui| {
-                    let resp = ui.add_sized(
-                        edit_rect.size(),
-                        egui::TextEdit::singleline(&mut state.edit_buffer)
-                            .id(inline_id)
-                            .font(regular_font(cell_font_px))
-                            .frame(true)
-                            .margin(egui::Margin::symmetric(4, 1)),
-                    );
-                    if !state.formula_picking_drag {
-                        let ptr = ui.input(|i| i.pointer.hover_pos());
-                        let over_popup = ptr
-                            .zip(state.formula_popup_rect)
-                            .map(|(p, r)| r.contains(p))
-                            .unwrap_or(false);
-                        let over_tabs = ptr
-                            .zip(state.last_sheet_tab_bar_rect)
-                            .map(|(p, r)| r.contains(p))
-                            .unwrap_or(false);
-                        if !over_popup && !over_tabs && !resp.has_focus() {
-                            resp.request_focus();
+            // Alt+Enter, Shift+Enter, düz Enter, Tab, Escape ve 3-modlu ok tuşlarını TextEdit görmeden önce işle!
+            let alt_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Enter));
+            if alt_enter {
+                let char_pos = egui::TextEdit::load_state(ui.ctx(), inline_id)
+                    .and_then(|ts| ts.cursor.char_range())
+                    .map(|r| r.primary.index)
+                    .unwrap_or_else(|| state.edit_buffer.chars().count());
+                let byte_pos = state
+                    .edit_buffer
+                    .char_indices()
+                    .nth(char_pos)
+                    .map(|(b, _)| b)
+                    .unwrap_or(state.edit_buffer.len());
+                state.edit_buffer.insert(byte_pos, '\n');
+                if let Some(mut ts) = egui::TextEdit::load_state(ui.ctx(), inline_id) {
+                    let next_c = egui::text::CCursor::new(char_pos + 1);
+                    ts.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(next_c)));
+                    ts.store(ui.ctx(), inline_id);
+                }
+                ui.ctx().memory_mut(|m| m.request_focus(inline_id));
+            }
+
+            let shift_enter = !alt_enter
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
+            let plain_enter = !alt_enter
+                && !shift_enter
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let esc_pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let tab_pressed = !tab_completed
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+
+            // 3-Modlu ok tuşu davranışı:
+            // - Formül Düzenleme (`Başvuru Seç`): yalnızca `formula_can_pick_cell` ise başvuru seç/genişlet!
+            // - Düz Metin (Doğrudan yazarak / Enter Modu): ok tuşu onaylar ve komşu hücreye geçer!
+            // - Düz Metin (`F2` / çift-tık Düzenle Modu): ok tuşları metin içinde imleç hareket ettirir (ASLA başvuru eklemez)!
+            let mut arrow_commit_move: Option<(isize, isize)> = None;
+            let is_formula_now = state.edit_buffer.trim_start().starts_with('=');
+            if !alt_enter && !shift_enter && !plain_enter && !esc_pressed && !tab_pressed {
+                if is_formula_now {
+                    if crate::formula_ui::formula_can_pick_cell(state, false)
+                        && !crate::formula_ui::has_active_formula_autocomplete(state)
+                    {
+                        let shift_mod = ui.input(|i| i.modifiers.shift);
+                        let mods = if shift_mod {
+                            egui::Modifiers::SHIFT
+                        } else {
+                            egui::Modifiers::NONE
+                        };
+                        let delta = ui.input_mut(|i| {
+                            if i.consume_key(mods, egui::Key::ArrowDown) {
+                                Some((1isize, 0isize))
+                            } else if i.consume_key(mods, egui::Key::ArrowUp) {
+                                Some((-1, 0))
+                            } else if i.consume_key(mods, egui::Key::ArrowRight) {
+                                Some((0, 1))
+                            } else if i.consume_key(mods, egui::Key::ArrowLeft) {
+                                Some((0, -1))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((dr, dc)) = delta {
+                            crate::formula_ui::step_formula_arrow_pick(
+                                state,
+                                dr,
+                                dc,
+                                shift_mod,
+                                vis_rows_total,
+                                col_count,
+                            );
                         }
                     }
-                    crate::formula_ui::apply_cursor_to_end_if_needed(ui.ctx(), state, inline_id);
-                    if resp.changed() {
-                        if let Some((_, b1, _, _, _, _)) = state.formula_pick_range {
-                            let still_tail = b1 == state.edit_buffer.len()
-                                || state
-                                    .edit_buffer
-                                    .get(b1..)
-                                    .map(|tail| tail.trim() == ")")
-                                    .unwrap_or(false);
-                            if !still_tail {
-                                state.formula_pick_range = None;
+                } else if state.edit_started_by_typing {
+                    arrow_commit_move = ui.input_mut(|i| {
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            Some((1isize, 0isize))
+                        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            Some((-1, 0))
+                        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                            Some((0, 1))
+                        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                            Some((0, -1))
+                        } else {
+                            None
+                        }
+                    });
+                }
+            }
+
+            if esc_pressed {
+                state.cancel_edit();
+            } else if shift_enter {
+                if state.commit_edit() {
+                    let up = step_visible_row(
+                        state.wb.active_sheet(),
+                        state.selection.anchor.row,
+                        -1,
+                        vis_rows_total,
+                    );
+                    let c = state.selection.anchor.col;
+                    state.selection.set_single(up, c);
+                    state.sync_formula_bar_from_selection();
+                    state.ensure_cell_visible(up, c);
+                }
+            } else if plain_enter {
+                if state.commit_edit() {
+                    state.advance_selection_after_enter(vis_rows_total, col_count);
+                }
+            } else if tab_pressed {
+                if state.commit_edit() {
+                    let next_c = step_visible_col(
+                        state.wb.active_sheet(),
+                        anchor.col,
+                        1,
+                        col_count,
+                    );
+                    state.selection.set_single(anchor.row, next_c);
+                    state.sync_formula_bar_from_selection();
+                    state.ensure_cell_visible(anchor.row, next_c);
+                }
+            } else if let Some((dr, dc)) = arrow_commit_move {
+                if state.commit_edit() {
+                    let nr = if dr != 0 {
+                        step_visible_row(state.wb.active_sheet(), anchor.row, dr, vis_rows_total)
+                    } else {
+                        anchor.row
+                    };
+                    let nc = if dc != 0 {
+                        step_visible_col(state.wb.active_sheet(), anchor.col, dc, col_count)
+                    } else {
+                        anchor.col
+                    };
+                    state.selection.set_single(nr, nc);
+                    state.sync_formula_bar_from_selection();
+                    state.ensure_cell_visible(nr, nc);
+                }
+            } else {
+                let inline_text_col = pal.text_primary;
+                let inline_dark = pal.dark;
+                let inline_font = regular_font(cell_font_px);
+                let mut inline_layouter =
+                    |ui: &egui::Ui, buf: &str, _wrap_width: f32| {
+                        let job = crate::formula_ui::build_formula_syntax_layout_job(
+                            buf,
+                            inline_font.clone(),
+                            inline_text_col,
+                            f32::INFINITY,
+                            inline_dark,
+                        );
+                        ui.fonts(|f| f.layout_job(job))
+                    };
+
+                egui::Area::new(egui::Id::new("inline_cell_editor"))
+                    .fixed_pos(edit_rect.min)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_max_width(edit_rect.width());
+                        ui.set_max_height(edit_rect.height());
+                        ui.set_clip_rect(edit_rect.intersect(cells_rect));
+                        let resp = ui.add_sized(
+                            edit_rect.size(),
+                            egui::TextEdit::multiline(&mut state.edit_buffer)
+                                .id(inline_id)
+                                .desired_width((edit_rect.width() - 6.0).max(12.0))
+                                .desired_rows(explicit_lines.min(8))
+                                .clip_text(true)
+                                .font(regular_font(cell_font_px))
+                                .frame(true)
+                                .margin(egui::Margin::symmetric(3, 1))
+                                .layouter(&mut inline_layouter),
+                        );
+                        if !state.formula_picking_drag {
+                            let ptr = ui.input(|i| i.pointer.hover_pos());
+                            let over_popup = ptr
+                                .zip(state.formula_popup_rect)
+                                .map(|(p, r)| r.contains(p))
+                                .unwrap_or(false);
+                            let over_tabs = ptr
+                                .zip(state.last_sheet_tab_bar_rect)
+                                .map(|(p, r)| r.contains(p))
+                                .unwrap_or(false);
+                            if !over_popup && !over_tabs && !resp.has_focus() {
+                                resp.request_focus();
                             }
                         }
-                    }
-
-                    // Hücre içi formül düzenlerken canlı öneri listesi (↑↓ + Tab + açıklama) ve parametre ipucu!
-                    let mut inline_ac_accepted = tab_completed;
-                    if state.edit_buffer.trim_start().starts_with('=') {
-                        let ac_pos = Pos2::new(edit_rect.min.x, edit_rect.max.y + 3.0);
-                        if crate::formula_ui::draw_formula_assist_popup(
-                            ui.ctx(),
-                            state,
-                            &pal,
-                            ac_pos,
-                            inline_id,
-                            "inline_formula_ac_popup",
-                        ) {
-                            inline_ac_accepted = true;
+                        crate::formula_ui::apply_cursor_to_end_if_needed(ui.ctx(), state, inline_id);
+                        if resp.changed() {
+                            if let Some((_, b1, _, _, _, _)) = state.formula_pick_range {
+                                let still_tail = b1 == state.edit_buffer.len()
+                                    || state
+                                        .edit_buffer
+                                        .get(b1..)
+                                        .map(|tail| tail.trim() == ")")
+                                        .unwrap_or(false);
+                                if !still_tail {
+                                    state.formula_pick_range = None;
+                                }
+                            }
                         }
-                        if inline_ac_accepted {
-                            crate::formula_ui::apply_cursor_to_end_if_needed(
+
+                        // Hücre içi formül düzenlerken canlı öneri listesi (↑↓ + Tab + açıklama) ve parametre ipucu!
+                        let mut inline_ac_accepted = tab_completed;
+                        if state.edit_buffer.trim_start().starts_with('=') {
+                            let ac_pos = Pos2::new(edit_rect.min.x, edit_rect.max.y + 3.0);
+                            if crate::formula_ui::draw_formula_assist_popup(
                                 ui.ctx(),
                                 state,
+                                &pal,
+                                ac_pos,
                                 inline_id,
-                            );
+                                "inline_formula_ac_popup",
+                            ) {
+                                inline_ac_accepted = true;
+                            }
+                            if inline_ac_accepted {
+                                crate::formula_ui::apply_cursor_to_end_if_needed(
+                                    ui.ctx(),
+                                    state,
+                                    inline_id,
+                                );
+                            }
                         }
-                    }
-
-                    let shift_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
-                    let plain_enter = !shift_enter
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    if shift_enter {
-                        if state.commit_edit() {
-                            let up = step_visible_row(
-                                state.wb.active_sheet(),
-                                state.selection.anchor.row,
-                                -1,
-                                vis_rows_total,
-                            );
-                            let c = state.selection.anchor.col;
-                            state.selection.set_single(up, c);
-                            state.sync_formula_bar_from_selection();
-                            state.ensure_cell_visible(up, c);
-                        }
-                    } else if plain_enter {
-                        if state.commit_edit() {
-                            state.advance_selection_after_enter(vis_rows_total, col_count);
-                        }
-                    } else if !inline_ac_accepted
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-                    {
-                        if state.commit_edit() {
-                            let next_c = (anchor.col + 1).min(col_count.saturating_sub(1));
-                            state.selection.set_single(anchor.row, next_c);
-                            state.sync_formula_bar_from_selection();
-                        }
-                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                        state.cancel_edit();
-                    }
-                });
+                    });
+            }
         }
     }
 
@@ -2452,37 +2941,139 @@ fn handle_grid_pointer(
         return;
     }
 
+    // Başlık ayırıcı kenarına ÇİFT TIKLAMA → Otomatik Sığdır (drag-resize'dan ÖNCE kontrol edilir, ASLA ölü kod olmaz!)
+    if response.double_clicked() {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) {
+            // Sütun başlığı sağ kenarı çift tık (5.5px tolerans)
+            if pos.y >= grid_outer.min.y && pos.y <= cells_rect.min.y && pos.x >= cells_rect.min.x {
+                if let Some(&(c, _, _)) = visible_cols
+                    .iter()
+                    .find(|&&(_, sx, cw)| (pos.x - (sx + cw)).abs() <= 5.5)
+                {
+                    state.pending_col_resize = None;
+                    state.resizing_col = None;
+                    let s_idx = state.wb.active_sheet;
+                    let target_cols: Vec<usize> =
+                        if state.is_full_col_selection && state.is_col_selected(c) {
+                            state.selected_cols()
+                        } else {
+                            vec![c]
+                        };
+                    let mut changes = Vec::new();
+                    let mut last_w = 100.0;
+                    for tc in target_cols {
+                        let prev_w = state.wb.sheets[s_idx].col_width(tc);
+                        let pool = &state.wb.string_pool;
+                        let st = &state.wb.style_table;
+                        state.wb.sheets[s_idx].auto_fit_col(tc, pool, st);
+                        last_w = state.wb.sheets[s_idx].col_width(tc);
+                        if (prev_w - last_w).abs() > 0.1 {
+                            changes.push((tc, prev_w, last_w));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
+                            sheet_idx: s_idx,
+                            changes,
+                        });
+                        state.wb.dirty = true;
+                    }
+                    state.status_message = format!(
+                        "Sütun {} otomatik sığdırıldı ({:.0} px)",
+                        col_index_to_letters(c),
+                        last_w
+                    );
+                    return;
+                }
+            }
+            // Satır başlığı alt kenarı çift tık (5.5px tolerans)
+            if row_header_w > 0.0
+                && pos.x >= grid_outer.min.x
+                && pos.x <= cells_rect.min.x
+                && pos.y >= cells_rect.min.y
+                && pos.y <= grid_outer.max.y
+            {
+                if let Some(&(vr, _, _)) = visible_rows_layout
+                    .iter()
+                    .find(|&&(_, sy, rh)| (pos.y - (sy + rh)).abs() <= 5.5)
+                {
+                    state.pending_row_resize = None;
+                    state.resizing_row = None;
+                    let s_idx = state.wb.active_sheet;
+                    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
+                    let target_rows: Vec<usize> =
+                        if state.is_full_row_selection && state.is_visual_row_selected(vr) {
+                            state
+                                .selected_visual_rows()
+                                .into_iter()
+                                .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
+                                .collect()
+                        } else {
+                            vec![pr]
+                        };
+                    let mut changes = Vec::new();
+                    let mut last_h = DEFAULT_ROW_HEIGHT;
+                    for tr in target_rows {
+                        let prev_h = state.wb.sheets[s_idx].row_height(tr);
+                        let pool = &state.wb.string_pool;
+                        let st = &state.wb.style_table;
+                        last_h = state.wb.sheets[s_idx].auto_fit_row(tr, pool, st);
+                        if (prev_h - last_h).abs() > 0.1 {
+                            changes.push((tr, prev_h, last_h));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
+                            sheet_idx: s_idx,
+                            changes,
+                        });
+                        state.wb.dirty = true;
+                    }
+                    state.status_message = format!(
+                        "Satır {} otomatik sığdırıldı ({:.0} px)",
+                        pr + 1,
+                        last_h
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     // Aktif sütun genişliği sürüklemesi (tüm hover kontrollerinden ÖNCE — sıfır imleç titremesi!)
     if let Some((col, start_x, init_cols)) = state.resizing_col.clone() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                let base_w = init_cols
-                    .iter()
-                    .find(|&&(c, _)| c == col)
-                    .map(|&(_, w)| w)
-                    .unwrap_or(100.0);
-                let delta = (pos.x - start_x) / zoom;
-                let new_w = (base_w + delta).clamp(24.0, 600.0);
-                let mut changed = false;
-                {
-                    let sheet = state.wb.active_sheet_mut();
-                    for &(tc, _) in &init_cols {
-                        if (sheet.col_width(tc) - new_w).abs() > 0.1 {
-                            sheet.set_col_width(tc, new_w);
-                            changed = true;
+                if (pos.x - start_x).abs() > 2.0 {
+                    let base_w = init_cols
+                        .iter()
+                        .find(|&&(c, _)| c == col)
+                        .map(|&(_, w)| w)
+                        .unwrap_or(100.0);
+                    let delta = (pos.x - start_x) / zoom;
+                    let new_w = (base_w + delta).clamp(24.0, 600.0);
+                    let mut changed = false;
+                    {
+                        let sheet = state.wb.active_sheet_mut();
+                        for &(tc, _) in &init_cols {
+                            if (sheet.col_width(tc) - new_w).abs() > 0.1 {
+                                sheet.set_col_width(tc, new_w);
+                                changed = true;
+                            }
                         }
                     }
+                    if changed {
+                        state.wb.dirty = true;
+                    }
+                    state.status_message = format!(
+                        "Sütun {} genişliği: {:.0} px",
+                        col_index_to_letters(col),
+                        new_w
+                    );
                 }
-                if changed {
-                    state.wb.dirty = true;
-                }
-                state.status_message = format!(
-                    "Sütun {} genişliği: {:.0} px",
-                    col_index_to_letters(col),
-                    new_w
-                );
             }
+            return;
         } else {
             let s_idx = state.wb.active_sheet;
             let mut changes = Vec::new();
@@ -2492,16 +3083,16 @@ fn handle_grid_pointer(
                     changes.push((tc, old_w, new_w));
                 }
             }
+            state.resizing_col = None;
             if !changes.is_empty() {
                 state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
                     sheet_idx: s_idx,
                     changes,
                 });
                 state.wb.dirty = true;
+                return;
             }
-            state.resizing_col = None;
         }
-        return;
     }
 
     // Aktif satır yüksekliği sürüklemesi (tüm hover kontrollerinden ÖNCE — sıfır imleç titremesi!)
@@ -2509,29 +3100,32 @@ fn handle_grid_pointer(
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                let base_h = init_rows
-                    .iter()
-                    .find(|&&(r, _)| r == phys_row)
-                    .map(|&(_, h)| h)
-                    .unwrap_or(DEFAULT_ROW_HEIGHT);
-                let delta = (pos.y - start_y) / zoom;
-                let new_h = (base_h + delta).clamp(14.0, 320.0);
-                let mut changed = false;
-                {
-                    let sheet = state.wb.active_sheet_mut();
-                    for &(pr, _) in &init_rows {
-                        if (sheet.row_height(pr) - new_h).abs() > 0.1 {
-                            sheet.set_row_height(pr, new_h);
-                            changed = true;
+                if (pos.y - start_y).abs() > 2.0 {
+                    let base_h = init_rows
+                        .iter()
+                        .find(|&&(r, _)| r == phys_row)
+                        .map(|&(_, h)| h)
+                        .unwrap_or(DEFAULT_ROW_HEIGHT);
+                    let delta = (pos.y - start_y) / zoom;
+                    let new_h = (base_h + delta).clamp(14.0, 640.0);
+                    let mut changed = false;
+                    {
+                        let sheet = state.wb.active_sheet_mut();
+                        for &(pr, _) in &init_rows {
+                            if (sheet.row_height(pr) - new_h).abs() > 0.1 {
+                                sheet.set_row_height(pr, new_h);
+                                changed = true;
+                            }
                         }
                     }
+                    if changed {
+                        state.wb.dirty = true;
+                    }
+                    state.status_message =
+                        format!("Satır {} yüksekliği: {:.0} px", phys_row + 1, new_h);
                 }
-                if changed {
-                    state.wb.dirty = true;
-                }
-                state.status_message =
-                    format!("Satır {} yüksekliği: {:.0} px", phys_row + 1, new_h);
             }
+            return;
         } else {
             let s_idx = state.wb.active_sheet;
             let mut changes = Vec::new();
@@ -2541,16 +3135,16 @@ fn handle_grid_pointer(
                     changes.push((pr, old_h, new_h));
                 }
             }
+            state.resizing_row = None;
             if !changes.is_empty() {
                 state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
                     sheet_idx: s_idx,
                     changes,
                 });
                 state.wb.dirty = true;
+                return;
             }
-            state.resizing_row = None;
         }
-        return;
     }
 
     // Aktif hücre / satır başlığı / sütun başlığı sürükleme seçimi
@@ -2683,6 +3277,17 @@ fn handle_grid_pointer(
                     state.scroll_y = (state.scroll_y - speed).clamp(0.0, max_scroll_y);
                     ui.ctx().request_repaint();
                 }
+                let scroll_left = cells_rect.min.x + frozen_w;
+                let scroll_right = cells_rect.max.x;
+                if pos.x > scroll_right {
+                    let speed = ((pos.x - scroll_right) * 0.7 + 8.0).min(90.0) as f64;
+                    state.scroll_x = (state.scroll_x + speed).clamp(0.0, max_scroll_x);
+                    ui.ctx().request_repaint();
+                } else if pos.x < scroll_left && state.scroll_x > 0.0 {
+                    let speed = ((scroll_left - pos.x) * 0.7 + 8.0).min(90.0) as f64;
+                    state.scroll_x = (state.scroll_x - speed).clamp(0.0, max_scroll_x);
+                    ui.ctx().request_repaint();
+                }
                 let hit_row = visible_rows_layout
                     .iter()
                     .find(|&&(_, sy, rh)| pos.y >= sy && pos.y < sy + rh)
@@ -2714,7 +3319,13 @@ fn handle_grid_pointer(
         .zip(state.formula_popup_rect)
         .map(|(p, r)| r.contains(p))
         .unwrap_or(false);
-    if response.hovered() && !over_ac_global {
+    let pointer_on_grid_layer = hover_pos_global
+        .map(|p| {
+            grid_outer.contains(p)
+                && ui.ctx().layer_id_at(p) == Some(response.layer_id)
+        })
+        .unwrap_or(false);
+    if (response.hovered() || response.contains_pointer() || pointer_on_grid_layer) && !over_ac_global {
         let over_cells = hover_pos_global.map(|p| cells_rect.contains(p)).unwrap_or(false);
         ui.ctx().set_cursor_icon(if over_cells {
             CursorIcon::Crosshair
@@ -2730,20 +3341,25 @@ fn handle_grid_pointer(
                 .map(|r| r.contains(pos))
                 .unwrap_or(false);
             let over_inline = if state.editing {
-                let anchor = state.selection.anchor;
-                match (
-                    visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
-                    visible_rows_layout.iter().find(|(r, _, _)| *r == anchor.row),
-                ) {
-                    (Some(&(_, sx, cw)), Some(&(_, sy, rh))) => {
-                        let er = Rect::from_min_size(
-                            Pos2::new(sx + 1.0, sy + 1.0),
-                            Vec2::new((cw - 2.0).max(120.0), (rh - 2.0).max(20.0)),
-                        );
-                        er.contains(pos)
-                    }
-                    _ => false,
-                }
+                state
+                    .last_inline_edit_rect
+                    .map(|er| er.contains(pos))
+                    .unwrap_or_else(|| {
+                        let anchor = state.selection.anchor;
+                        match (
+                            visible_cols.iter().find(|(c, _, _)| *c == anchor.col),
+                            visible_rows_layout.iter().find(|(r, _, _)| *r == anchor.row),
+                        ) {
+                            (Some(&(_, sx, cw)), Some(&(_, sy, rh))) => {
+                                let er = Rect::from_min_size(
+                                    Pos2::new(sx + 1.0, sy + 1.0),
+                                    Vec2::new((cw - 2.0).max(16.0), (rh - 2.0).max(18.0)),
+                                );
+                                er.contains(pos)
+                            }
+                            _ => false,
+                        }
+                    })
             } else {
                 false
             };
@@ -2868,137 +3484,115 @@ fn handle_grid_pointer(
         }
     }
 
-    // Sütun/satır başlığı kenarı yeniden boyutlandırma hover'ı: başka bir sürükleme sırasında ASLA tetiklenmez!
+    // Sütun/satır başlığı kenarı yeniden boyutlandırma hover'ı (5.5px tolerans + ipucu + 2px eşikli sürükleme!)
     let allow_header_resize_hover = response.hovered()
         && (!ui.input(|i| i.pointer.any_down()) || ui.input(|i| i.pointer.primary_pressed()));
     if allow_header_resize_hover {
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            // Sütun başlığı sağ kenarı: sürükle-genişlet veya çift tıkla otomatik sığdır (Ctrl+Z destekli!)
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) {
+            let pal_tip = state.palette();
+            // Sütun başlığı sağ kenarı: 5.5px tolerans + hover tooltip + 2px eşikli drag-resize
             if pos.y >= grid_outer.min.y && pos.y <= cells_rect.min.y && pos.x >= cells_rect.min.x {
-            for &(c, sx, cw) in visible_cols {
-                if (pos.x - (sx + cw)).abs() <= 4.0 {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-                    let s_idx = state.wb.active_sheet;
-                    if response.double_clicked() {
-                        let target_cols: Vec<usize> =
-                            if state.is_full_col_selection && state.is_col_selected(c) {
-                                state.selected_cols()
-                            } else {
-                                vec![c]
-                            };
-                        let mut changes = Vec::new();
-                        let mut last_w = 100.0;
-                        for tc in target_cols {
-                            let prev_w = state.wb.sheets[s_idx].col_width(tc);
-                            let pool = &state.wb.string_pool;
-                            let st = &state.wb.style_table;
-                            state.wb.sheets[s_idx].auto_fit_col(tc, pool, st);
-                            last_w = state.wb.sheets[s_idx].col_width(tc);
-                            if (prev_w - last_w).abs() > 0.1 {
-                                changes.push((tc, prev_w, last_w));
-                            }
-                        }
-                        if !changes.is_empty() {
-                            state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
-                                sheet_idx: s_idx,
-                                changes,
-                            });
-                            state.wb.dirty = true;
-                        }
-                        state.status_message = format!(
-                            "Sütun {} otomatik sığdırıldı ({:.0} px)",
-                            col_index_to_letters(c),
-                            last_w
+                for &(c, sx, cw) in visible_cols {
+                    if (pos.x - (sx + cw)).abs() <= 5.5 {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        let tip_pos = Pos2::new(
+                            (pos.x + 10.0).min(ui.ctx().screen_rect().max.x - 168.0),
+                            (cells_rect.min.y + 4.0).max(grid_outer.min.y + 24.0),
                         );
-                        return;
-                    }
-                    if ui.input(|i| i.pointer.primary_pressed()) {
-                        let target_cols: Vec<usize> =
-                            if state.is_full_col_selection && state.is_col_selected(c) {
-                                state.selected_cols()
-                            } else {
-                                vec![c]
-                            };
-                        let init_cols: Vec<(usize, f32)> = target_cols
-                            .into_iter()
-                            .map(|tc| (tc, state.wb.sheets[s_idx].col_width(tc)))
-                            .collect();
-                        state.resizing_col = Some((c, pos.x, init_cols));
-                        return;
+                        egui::Area::new(egui::Id::new("hdr_autofit_tip"))
+                            .order(egui::Order::Tooltip)
+                            .interactable(false)
+                            .fixed_pos(tip_pos)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(pal_tip.ribbon_card_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal_tip.ribbon_border))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(7, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Çift tıkla, içeriğe sığdır")
+                                                .font(regular_font(10.5))
+                                                .color(pal_tip.text_primary),
+                                        );
+                                    });
+                            });
+                        if ui.input(|i| i.pointer.primary_pressed()) {
+                            let s_idx = state.wb.active_sheet;
+                            let target_cols: Vec<usize> =
+                                if state.is_full_col_selection && state.is_col_selected(c) {
+                                    state.selected_cols()
+                                } else {
+                                    vec![c]
+                                };
+                            let init_cols: Vec<(usize, f32)> = target_cols
+                                .into_iter()
+                                .map(|tc| (tc, state.wb.sheets[s_idx].col_width(tc)))
+                                .collect();
+                            state.resizing_col = Some((c, pos.x, init_cols));
+                            return;
+                        }
+                        break;
                     }
                 }
             }
-        }
 
-        // Satır başlığı alt kenarı: sürükle-uzat veya çift tıkla otomatik sığdır (Ctrl+Z destekli!)
-        if row_header_w > 0.0
-            && pos.x >= grid_outer.min.x
-            && pos.x <= cells_rect.min.x
-            && pos.y >= cells_rect.min.y
-            && pos.y <= grid_outer.max.y
-        {
-            for &(vr, sy, rh) in visible_rows_layout {
-                if (pos.y - (sy + rh)).abs() <= 4.0 {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-                    let s_idx = state.wb.active_sheet;
-                    let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
-                    if response.double_clicked() {
-                        let target_rows: Vec<usize> =
-                            if state.is_full_row_selection && state.is_visual_row_selected(vr) {
-                                state
-                                    .selected_visual_rows()
-                                    .into_iter()
-                                    .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
-                                    .collect()
-                            } else {
-                                vec![pr]
-                            };
-                        let mut changes = Vec::new();
-                        let mut last_h = DEFAULT_ROW_HEIGHT;
-                        for tr in target_rows {
-                            let prev_h = state.wb.sheets[s_idx].row_height(tr);
-                            let pool = &state.wb.string_pool;
-                            let st = &state.wb.style_table;
-                            last_h = state.wb.sheets[s_idx].auto_fit_row(tr, pool, st);
-                            if (prev_h - last_h).abs() > 0.1 {
-                                changes.push((tr, prev_h, last_h));
-                            }
-                        }
-                        if !changes.is_empty() {
-                            state.wb.undo_stack.push(anvilgrid_core::UndoAction::SetRowHeights {
-                                sheet_idx: s_idx,
-                                changes,
-                            });
-                            state.wb.dirty = true;
-                        }
-                        state.status_message = format!(
-                            "Satır {} otomatik sığdırıldı ({:.0} px)",
-                            pr + 1,
-                            last_h
+            // Satır başlığı alt kenarı: 5.5px tolerans + hover tooltip + 2px eşikli drag-resize
+            if row_header_w > 0.0
+                && pos.x >= grid_outer.min.x
+                && pos.x <= cells_rect.min.x
+                && pos.y >= cells_rect.min.y
+                && pos.y <= grid_outer.max.y
+            {
+                for &(vr, sy, rh) in visible_rows_layout {
+                    if (pos.y - (sy + rh)).abs() <= 5.5 {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                        let tip_pos = Pos2::new(
+                            (cells_rect.min.x + 6.0).min(ui.ctx().screen_rect().max.x - 168.0),
+                            (pos.y - 10.0).max(cells_rect.min.y + 4.0),
                         );
-                        return;
-                    }
-                    if ui.input(|i| i.pointer.primary_pressed()) {
-                        let target_rows: Vec<usize> =
-                            if state.is_full_row_selection && state.is_visual_row_selected(vr) {
-                                state
-                                    .selected_visual_rows()
-                                    .into_iter()
-                                    .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
-                                    .collect()
-                            } else {
-                                vec![pr]
-                            };
-                        let init_rows: Vec<(usize, f32)> = target_rows
-                            .into_iter()
-                            .map(|tr| (tr, state.wb.sheets[s_idx].row_height(tr)))
-                            .collect();
-                        state.resizing_row = Some((vr, pr, pos.y, init_rows));
-                        return;
+                        egui::Area::new(egui::Id::new("hdr_autofit_tip"))
+                            .order(egui::Order::Tooltip)
+                            .interactable(false)
+                            .fixed_pos(tip_pos)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(pal_tip.ribbon_card_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal_tip.ribbon_border))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(7, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Çift tıkla, içeriğe sığdır")
+                                                .font(regular_font(10.5))
+                                                .color(pal_tip.text_primary),
+                                        );
+                                    });
+                            });
+                        if ui.input(|i| i.pointer.primary_pressed()) {
+                            let s_idx = state.wb.active_sheet;
+                            let pr = state.wb.sheets[s_idx].visual_to_physical_row(vr);
+                            let target_rows: Vec<usize> =
+                                if state.is_full_row_selection && state.is_visual_row_selected(vr) {
+                                    state
+                                        .selected_visual_rows()
+                                        .into_iter()
+                                        .map(|r| state.wb.sheets[s_idx].visual_to_physical_row(r))
+                                        .collect()
+                                } else {
+                                    vec![pr]
+                                };
+                            let init_rows: Vec<(usize, f32)> = target_rows
+                                .into_iter()
+                                .map(|tr| (tr, state.wb.sheets[s_idx].row_height(tr)))
+                                .collect();
+                            state.resizing_row = Some((vr, pr, pos.y, init_rows));
+                            return;
+                        }
+                        break;
                     }
                 }
             }
-        }
         }
     }
 
@@ -3023,16 +3617,7 @@ fn handle_grid_pointer(
                         state.is_full_row_selection = false;
                         state.sync_formula_bar_from_selection();
                     }
-                    state.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::ColHeader { col: c },
-                        pos,
-                        search_query: String::new(),
-                        just_opened: true,
-                        pick_from_list_open: false,
-                        col_unique_preview: Vec::new(),
-                        last_mini_rect: None,
-                        last_menu_rect: None,
-                    });
+                    state.open_context_menu(ContextMenuTarget::ColHeader { col: c }, pos, Vec::new());
                     return;
                 }
             }
@@ -3053,16 +3638,7 @@ fn handle_grid_pointer(
                         state.is_full_row_selection = true;
                         state.sync_formula_bar_from_selection();
                     }
-                    state.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::RowHeader { phys_row: pr },
-                        pos,
-                        search_query: String::new(),
-                        just_opened: true,
-                        pick_from_list_open: false,
-                        col_unique_preview: Vec::new(),
-                        last_mini_rect: None,
-                        last_menu_rect: None,
-                    });
+                    state.open_context_menu(ContextMenuTarget::RowHeader { phys_row: pr }, pos, Vec::new());
                     return;
                 } else if let Some(&(c, _, _)) = visible_cols
                     .iter()
@@ -3078,29 +3654,41 @@ fn handle_grid_pointer(
                         state.sync_formula_bar_from_selection();
                     }
                     let unique_list = collect_column_pick_list(state, c);
-                    state.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::Cell {
+                    state.open_context_menu(
+                        ContextMenuTarget::Cell {
                             phys_row: pr,
                             col: c,
                         },
                         pos,
-                        search_query: String::new(),
-                        just_opened: true,
-                        pick_from_list_open: false,
-                        col_unique_preview: unique_list,
-                        last_mini_rect: None,
-                        last_menu_rect: None,
-                    });
+                        unique_list,
+                    );
                     return;
                 }
             }
         }
     }
 
-    if response.clicked() || response.double_clicked() || response.drag_started() {
-        let Some(pos) = response.interact_pointer_pos() else {
+    // Sürükle-seçim kararlılığı (Issue #05): `drag_started()` sırasında `press_origin()` kullanılarak
+    // başlangıç çıpası (`anchor`, ör. A1) ASLA sürükleme eşiğinden sonraki hücreye kaymaz!
+    let primary_pressed_in_grid = response.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    if primary_pressed_in_grid || response.clicked() || response.double_clicked() || response.drag_started() {
+        let pos = if response.drag_started() {
+            ui.input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+        } else {
+            response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        };
+        let Some(pos) = pos else {
             return;
         };
+        // Şerit/araç çubuğu düğmesinden kalan egui odağını bırak ki ok / Shift+Ok tuşları şeride kaçmasın!
+        if !state.editing && !state.formula_bar_focused {
+            if let Some(fid) = ui.ctx().memory(|m| m.focused()) {
+                ui.ctx().memory_mut(|m| m.surrender_focus(fid));
+            }
+        }
 
         if state.editing || state.formula_bar_focused {
             if cells_rect.contains(pos) && crate::formula_ui::formula_can_pick_cell(state, ctrl_down) {
@@ -3324,20 +3912,35 @@ fn handle_grid_pointer(
                     state.selection.set_single(snap_r, snap_c);
                     state.sync_formula_bar_from_selection();
                     if response.double_clicked() {
-                        let snap_pr = state.wb.active_sheet().filter.physical_row(snap_r);
+                        let s_idx = state.wb.active_sheet;
+                        let snap_pr = state.wb.sheets[s_idx].filter.physical_row(snap_r);
                         if let Some(pr) = snap_pr {
-                            if state.wb.active_sheet().is_cell_locked(pr, snap_c) {
+                            if state.wb.is_cell_locked(s_idx, pr, snap_c) {
                                 state.status_message =
-                                    "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                                    "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
                                         .to_string();
                             } else {
                                 state.editing = true;
+                                state.edit_started_by_typing = false;
                             }
                         } else {
                             state.editing = true;
+                            state.edit_started_by_typing = false;
                         }
-                    } else if response.drag_started() {
+                    } else if primary_pressed_in_grid || response.drag_started() {
                         state.is_dragging_selection = true;
+                        // Sürükleme başladıysa anlık fare konumunu hemen `focus` olarak güncelle (anchor A1 sabit kalır!)
+                        if let Some(cur_pos) = response.interact_pointer_pos() {
+                            if let (Some(&(fc, _, _)), Some(&(fvr, _, _))) = (
+                                visible_cols.iter().find(|&&(_, sx, cw)| cur_pos.x >= sx && cur_pos.x < sx + cw),
+                                visible_rows_layout.iter().find(|&&(_, sy, rh)| cur_pos.y >= sy && cur_pos.y < sy + rh),
+                            ) {
+                                if fvr != snap_r || fc != snap_c {
+                                    state.selection.focus = CellCoord { row: fvr, col: fc };
+                                    state.stats_dirty = true;
+                                }
+                            }
+                        }
                     }
                 }
                 // Biçim Boyacısı aktifse seçili hücreye kopyalanmış stili hemen uygula!
@@ -3369,10 +3972,11 @@ fn handle_grid_keyboard(
 ) {
     if state.editing {
         // [H6] Düzenlenen hücre kaydırılarak ekran dışına çıktıysa dahi Escape / Enter klavyeyi kilitlemesin!
-        if !ui.ctx().wants_keyboard_input() {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // (Ekranda görünüyorsa Alt+Enter/Enter/Esc'i hücre içi düzenleyici yönetir.)
+        if !ui.ctx().wants_keyboard_input() && state.last_inline_edit_rect.is_none() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 state.cancel_edit();
-            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 state.commit_edit();
             }
         }
@@ -3380,6 +3984,16 @@ fn handle_grid_keyboard(
     }
     if state.formula_bar_focused || state.any_modal_open() {
         return;
+    }
+    // Düzenleme yeni kapandıysa (`Esc`/`Enter`/`cancel_edit`) eski inline/formül editör odağını hemen bırak
+    // ki hemen ardından basılan ok / Shift+Ok tuşu 1 kare boyunca yutulmasın!
+    let inline_id = egui::Id::new("inline_cell_editor_input");
+    if ui.ctx().memory(|m| m.has_focus(inline_id)) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(inline_id));
+    }
+    let fb_id = egui::Id::new("excel_formula_bar_input");
+    if ui.ctx().memory(|m| m.has_focus(fb_id)) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(fb_id));
     }
     if ui.ctx().wants_keyboard_input() {
         return;
@@ -3723,12 +4337,9 @@ fn handle_grid_keyboard(
         return;
     }
 
-    // F9 : Tüm formülleri şimdi yeniden hesapla (El İle hesaplama modu dahil)
+    // F9 : Tüm formülleri şimdi yeniden hesapla (El İle hesaplama modu + büyük kitapta arka plan ilerleme dahil)
     if !ctrl && !shift && ui.input(|i| i.key_pressed(egui::Key::F9)) {
-        let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
-        state.needs_recalc = false;
-        state.sync_formula_bar_from_selection();
-        state.status_message = format!("F9: {} formül yeniden hesaplandı", rep.evaluated_cells);
+        state.trigger_recalculate_all();
         return;
     }
 
@@ -3805,9 +4416,15 @@ fn handle_grid_keyboard(
         return;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if state.bg_progress.is_some() {
+            state.cancel_active_bg_job();
+            return;
+        }
         state.cut_source_range = None;
         state.selected_floating_obj = None;
         state.format_painter_style = None;
+        state.last_paste_ctx = None;
+        state.smart_paste_menu_open = false;
         if state.last_validation_error {
             state.last_validation_error = false;
             state.sync_formula_bar_from_selection();
@@ -3867,12 +4484,17 @@ fn handle_grid_keyboard(
         let s_idx = state.wb.active_sheet;
         let anchor = state.selection.anchor;
         let pr = state.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
-        if state.wb.sheets[s_idx].is_cell_locked(pr, anchor.col) {
+        if state.wb.is_cell_locked(s_idx, pr, anchor.col) {
             state.status_message =
-                "Sayfa korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
+                "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın.".to_string();
         } else {
             state.editing = true;
+            state.edit_started_by_typing = false;
         }
+        return;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
+        state.clear_selected_cells();
         return;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -3909,32 +4531,83 @@ fn handle_grid_keyboard(
     let mut next = cur;
     let page_rows = (cells_rect.height() / row_h).floor().max(1.0) as usize;
 
-    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-        next.row = if ctrl_only {
-            jump_row_edge(state, cur.row, cur.col, 1, vis_rows_total)
+    let arrow_pressed_with_mods = |ui: &mut Ui, key: egui::Key| -> Option<(bool, bool)> {
+        ui.input_mut(|i| {
+            let mut found: Option<(bool, bool)> = None;
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key: k,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if *k == key {
+                        let alt_any = modifiers.alt || i.modifiers.alt;
+                        let c = (modifiers.ctrl
+                            || modifiers.command
+                            || i.modifiers.ctrl
+                            || i.modifiers.command)
+                            && !alt_any;
+                        let s = modifiers.shift || i.modifiers.shift;
+                        found = Some((c, s));
+                        break;
+                    }
+                }
+            }
+            if let Some((c, s)) = found {
+                let m = egui::Modifiers {
+                    alt: false,
+                    ctrl: c,
+                    shift: s,
+                    mac_cmd: false,
+                    command: c,
+                };
+                i.consume_key(m, key);
+            }
+            found
+        })
+    };
+
+    let mut effective_shift = shift;
+    if let Some((c_mod, s_mod)) = arrow_pressed_with_mods(ui, egui::Key::ArrowDown) {
+        effective_shift = s_mod;
+        let base = if effective_shift { state.selection.focus } else { state.selection.anchor };
+        next = base;
+        next.row = if c_mod {
+            jump_row_edge(state, base.row, base.col, 1, vis_rows_total)
         } else {
-            step_visible_row(state.wb.active_sheet(), cur.row, 1, vis_rows_total)
+            step_visible_row(state.wb.active_sheet(), base.row, 1, vis_rows_total)
         };
         moved = true;
-    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-        next.row = if ctrl_only {
-            jump_row_edge(state, cur.row, cur.col, -1, vis_rows_total)
+    } else if let Some((c_mod, s_mod)) = arrow_pressed_with_mods(ui, egui::Key::ArrowUp) {
+        effective_shift = s_mod;
+        let base = if effective_shift { state.selection.focus } else { state.selection.anchor };
+        next = base;
+        next.row = if c_mod {
+            jump_row_edge(state, base.row, base.col, -1, vis_rows_total)
         } else {
-            step_visible_row(state.wb.active_sheet(), cur.row, -1, vis_rows_total)
+            step_visible_row(state.wb.active_sheet(), base.row, -1, vis_rows_total)
         };
         moved = true;
-    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-        next.col = if ctrl_only {
-            jump_col_edge(state, cur.row, cur.col, 1, col_count)
+    } else if let Some((c_mod, s_mod)) = arrow_pressed_with_mods(ui, egui::Key::ArrowRight) {
+        effective_shift = s_mod;
+        let base = if effective_shift { state.selection.focus } else { state.selection.anchor };
+        next = base;
+        next.col = if c_mod {
+            jump_col_edge(state, base.row, base.col, 1, col_count)
         } else {
-            step_visible_col(state.wb.active_sheet(), cur.col, 1, col_count)
+            step_visible_col(state.wb.active_sheet(), base.col, 1, col_count)
         };
         moved = true;
-    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-        next.col = if ctrl_only {
-            jump_col_edge(state, cur.row, cur.col, -1, col_count)
+    } else if let Some((c_mod, s_mod)) = arrow_pressed_with_mods(ui, egui::Key::ArrowLeft) {
+        effective_shift = s_mod;
+        let base = if effective_shift { state.selection.focus } else { state.selection.anchor };
+        next = base;
+        next.col = if c_mod {
+            jump_col_edge(state, base.row, base.col, -1, col_count)
         } else {
-            step_visible_col(state.wb.active_sheet(), cur.col, -1, col_count)
+            step_visible_col(state.wb.active_sheet(), base.col, -1, col_count)
         };
         moved = true;
     } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
@@ -3981,7 +4654,7 @@ fn handle_grid_keyboard(
         state.selected_extra_rows.clear();
         state.selected_extra_cols.clear();
         state.selected_floating_obj = None;
-        if shift {
+        if effective_shift {
             state.selection.focus = next;
             state.stats_dirty = true;
         } else {
@@ -4028,9 +4701,19 @@ fn handle_grid_keyboard(
         None
     });
     if let Some(txt) = typed_text {
-        state.edit_buffer = txt;
-        state.editing = true;
-        state.formula_cursor_to_end = true;
+        let s_idx = state.wb.active_sheet;
+        let anchor = state.selection.anchor;
+        let pr = state.wb.sheets[s_idx].visual_to_physical_row(anchor.row);
+        if state.wb.is_cell_locked(s_idx, pr, anchor.col) {
+            state.status_message =
+                "Bu hücre korumalı! Düzenlemek için Gözden Geçir → Korumayı Kaldır kullanın."
+                    .to_string();
+        } else {
+            state.edit_buffer = txt;
+            state.editing = true;
+            state.edit_started_by_typing = true;
+            state.formula_cursor_to_end = true;
+        }
     }
 }
 
@@ -4793,7 +5476,7 @@ fn draw_floating_objects_overlay(
         }
 
         let cache_key = (s_idx, i, bytes_len);
-        if !state.image_tex_cache.contains_key(&cache_key) {
+        if !state.image_tex_cache.contains_key(&cache_key) && !state.image_tex_failed.contains(&cache_key) {
             let bytes = &state.wb.sheets[s_idx].images[i].bytes;
             if let Ok(dyn_img) = image::load_from_memory(bytes) {
                 let rgba = dyn_img.to_rgba8();
@@ -4805,6 +5488,8 @@ fn draw_floating_objects_overlay(
                     egui::TextureOptions::LINEAR,
                 );
                 state.image_tex_cache.insert(cache_key, tex);
+            } else {
+                state.image_tex_failed.insert(cache_key);
             }
         }
 
@@ -4977,7 +5662,7 @@ fn draw_floating_objects_overlay(
         )
         .intersect(cells_rect);
         if body_rect.width() > 40.0 && body_rect.height() > 40.0 {
-            let points = crate::charts::extract_chart_series(state, s_idx, &spec);
+            let points = crate::charts::extract_chart_series_cached(state, s_idx, i, &spec);
             if !points.is_empty() {
                 let hp = hover_pos.filter(|p| body_rect.contains(*p));
                 crate::charts::draw_chart_canvas(ui, pal, body_rect, &spec, &points, hp);
@@ -5138,30 +5823,69 @@ fn draw_floating_objects_overlay(
                 }
             }
 
-            // Benzersiz sütun değerlerini çıkar (en fazla 120 değer, başlık satırını atlayarak)
+            // Benzersiz sütun değerlerini önbellekten oku (yalnızca data_revision veya filter_revision değişince hesapla!)
             let distinct_vals = {
-                let sh = &state.wb.sheets[s_idx];
-                let start_r = if sh.row_count > 1 {
-                    (sh.filter.header_row + 1).min(sh.row_count)
-                } else {
-                    0
+                let rev_key = {
+                    let sh = &state.wb.sheets[s_idx];
+                    (sh.data_revision, sh.filter_revision)
                 };
-                let uniq = anvilgrid_core::extract_unique_values_cascading(
-                    sl.col_index,
-                    &sh.columns,
-                    &sh.styles,
-                    &sh.filter.rules,
-                    start_r,
-                    sh.row_count,
-                    &state.wb.string_pool,
-                    &state.wb.style_table,
-                    120,
-                );
-                let mut vals: Vec<(String, usize)> = uniq.items;
-                if uniq.blank_count > 0 {
-                    vals.push(("(Boş)".to_string(), uniq.blank_count));
+                if let Some((cached_rev, cached_vals)) = state.slicer_unique_cache.get(&(s_idx, sl.id)) {
+                    if *cached_rev == rev_key {
+                        cached_vals.clone()
+                    } else {
+                        let sh = &state.wb.sheets[s_idx];
+                        let start_r = if sh.row_count > 1 {
+                            (sh.filter.header_row + 1).min(sh.row_count)
+                        } else {
+                            0
+                        };
+                        let uniq = anvilgrid_core::extract_unique_values_cascading(
+                            sl.col_index,
+                            &sh.columns,
+                            &sh.styles,
+                            &sh.filter.rules,
+                            start_r,
+                            sh.row_count,
+                            &state.wb.string_pool,
+                            &state.wb.style_table,
+                            120,
+                        );
+                        let mut vals: Vec<(String, usize)> = uniq.items;
+                        if uniq.blank_count > 0 {
+                            vals.push(("(Boş)".to_string(), uniq.blank_count));
+                        }
+                        state
+                            .slicer_unique_cache
+                            .insert((s_idx, sl.id), (rev_key, vals.clone()));
+                        vals
+                    }
+                } else {
+                    let sh = &state.wb.sheets[s_idx];
+                    let start_r = if sh.row_count > 1 {
+                        (sh.filter.header_row + 1).min(sh.row_count)
+                    } else {
+                        0
+                    };
+                    let uniq = anvilgrid_core::extract_unique_values_cascading(
+                        sl.col_index,
+                        &sh.columns,
+                        &sh.styles,
+                        &sh.filter.rules,
+                        start_r,
+                        sh.row_count,
+                        &state.wb.string_pool,
+                        &state.wb.style_table,
+                        120,
+                    );
+                    let mut vals: Vec<(String, usize)> = uniq.items;
+                    if uniq.blank_count > 0 {
+                        vals.push(("(Boş)".to_string(), uniq.blank_count));
+                    }
+                    state
+                        .slicer_unique_cache
+                        .insert((s_idx, sl.id), (rev_key, vals.clone()));
+                    vals
                 }
-                vals
             };
 
             let body_rect = Rect::from_min_max(
@@ -5377,11 +6101,14 @@ fn paint_cell_sparkline(
     let r_end = sp.src_r1.min(sheet.row_count.saturating_sub(1));
     let c_end = sp.src_c1.min(sheet.col_count().saturating_sub(1));
     if sp.src_r0 <= r_end && sp.src_c0 <= c_end {
-        for r in sp.src_r0..=r_end {
+        'sp_scan: for r in sp.src_r0..=r_end {
             for c in sp.src_c0..=c_end {
                 if let Some(v) = sheet.columns[c].get_numeric(r) {
                     if v.is_finite() {
                         vals.push(v);
+                        if vals.len() >= 256 {
+                            break 'sp_scan;
+                        }
                     }
                 }
             }

@@ -30,6 +30,53 @@ pub struct RowMetadataSnapshot {
 /// 20.000+ satırlık toplu silmelerde Undo verisi RAM yerine LZ4 sıkıştırmalı geçici diske yazılır.
 const SPILL_TO_DISK_ROW_THRESHOLD: usize = 20_000;
 const MAX_UNDO_HISTORY: usize = 50;
+/// Undo/Redo yığını için maksimum bellek bütçesi (64 MiB).
+pub const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+fn cell_value_heap_bytes(v: &CellValue) -> usize {
+    match v {
+        CellValue::Text(s) | CellValue::Error(s) => s.capacity(),
+        _ => 0,
+    }
+}
+
+fn formulas_vec_heap_bytes(v: &[((u32, u32), String)]) -> usize {
+    v.len() * std::mem::size_of::<((u32, u32), String)>()
+        + v.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+}
+
+fn all_formulas_heap_bytes(v: &[(usize, Vec<((u32, u32), String)>)]) -> usize {
+    v.len() * std::mem::size_of::<(usize, Vec<((u32, u32), String)>)>()
+        + v.iter()
+            .map(|(_, inner)| {
+                inner.capacity() * std::mem::size_of::<((u32, u32), String)>()
+                    + inner.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
+fn defined_names_heap_bytes(m: &BTreeMap<String, String>) -> usize {
+    m.iter()
+        .map(|(k, v)| 64 + k.capacity() + v.capacity())
+        .sum()
+}
+
+fn row_meta_heap_bytes(m: &RowMetadataSnapshot) -> usize {
+    m.merged_ranges.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
+        + m.comments.capacity() * std::mem::size_of::<((u32, u32), String)>()
+        + m.comments.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+        + m.hyperlinks.capacity() * std::mem::size_of::<((u32, u32), String)>()
+        + m.hyperlinks.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+        + m.row_heights.capacity() * std::mem::size_of::<(u32, f32)>()
+        + m.hidden_rows.capacity() * std::mem::size_of::<u32>()
+        + m.validations.capacity() * std::mem::size_of::<DataValidation>()
+        + m.cond_formats.capacity() * std::mem::size_of::<CondFormatRule>()
+        + m.manual_row_breaks.capacity() * std::mem::size_of::<u32>()
+        + m.tables.capacity() * std::mem::size_of::<TableSpec>()
+        + m.sparklines.capacity() * std::mem::size_of::<SparklineSpec>()
+        + m.row_groups.capacity() * std::mem::size_of::<(usize, usize, bool)>()
+}
 
 /// Sıfır `String` klonlamalı kompakt hücre anlık görüntüsü.
 /// `StringPool` yalnızca eklemeli (append-only) olduğu için `u32` metin ID'leri silme/geri alma boyunca geçerlidir!
@@ -285,14 +332,15 @@ pub enum UndoAction {
         prev_defined_names: BTreeMap<String, String>,
         after_defined_names: BTreeMap<String, String>,
     },
-    /// G19: Hızlı ve Çok Seviyeli Sıralama için 1 adımda tamamen geri alınabilir permütasyon kaydı.
+    /// G19: Hızlı ve Çok Seviyeli Sıralama için 1 adımda tamamen geri alınabilir hafif permütasyon kaydı
+    /// (200k satırda 160 MB formül kopyası yerine yalnızca 0.8 MB `perm` tutar!).
     SortSheet {
         sheet_idx: usize,
         perm: Vec<u32>,
         old_sort_state: Option<(usize, bool)>,
         new_sort_state: Option<(usize, bool)>,
-        prev_formulas: Vec<((u32, u32), String)>,
-        after_formulas: Vec<((u32, u32), String)>,
+        /// Yalnızca sıralamada satır sınırı dışına taşıp `#REF!` üreten nadir formüllerin orijinal metni.
+        overflow_prev_formulas: Vec<((u32, u32), String)>,
     },
     /// Alt Toplam (Subtotals) gibi tüm sayfa yapısını değiştiren işlemler için tam sayfa anlık görüntüsü.
     ReplaceSheetSnapshot {
@@ -542,6 +590,254 @@ impl UndoAction {
             _ => {}
         }
     }
+    pub fn heap_bytes(&self) -> usize {
+        let base = std::mem::size_of::<Self>();
+        let extra = match self {
+            Self::SetCell {
+                old_val, new_val, ..
+            } => cell_value_heap_bytes(old_val) + cell_value_heap_bytes(new_val),
+            Self::SetCellsBatch { changes, .. } => {
+                changes.capacity() * std::mem::size_of::<(usize, usize, CellValue, CellValue)>()
+                    + changes
+                        .iter()
+                        .map(|(_, _, ov, nv)| cell_value_heap_bytes(ov) + cell_value_heap_bytes(nv))
+                        .sum::<usize>()
+            }
+            Self::SetStylesBatch { changes, .. } => {
+                changes.capacity() * std::mem::size_of::<(usize, usize, StyleId, StyleId)>()
+            }
+            Self::SetCellsFullBatch { changes, .. } => {
+                changes.capacity()
+                    * std::mem::size_of::<(
+                        usize,
+                        usize,
+                        CellValue,
+                        CellValue,
+                        StyleId,
+                        StyleId,
+                        Option<String>,
+                        Option<String>,
+                    )>()
+                    + changes
+                        .iter()
+                        .map(|(_, _, ov, nv, _, _, of, nf)| {
+                            cell_value_heap_bytes(ov)
+                                + cell_value_heap_bytes(nv)
+                                + of.as_ref().map(|s| s.capacity()).unwrap_or(0)
+                                + nf.as_ref().map(|s| s.capacity()).unwrap_or(0)
+                        })
+                        .sum::<usize>()
+            }
+            Self::SetRowHeights { changes, .. } | Self::SetColWidths { changes, .. } => {
+                changes.capacity() * std::mem::size_of::<(usize, f32, f32)>()
+            }
+            Self::SetMergedRanges {
+                old_ranges,
+                new_ranges,
+                ..
+            } => {
+                (old_ranges.capacity() + new_ranges.capacity())
+                    * std::mem::size_of::<(u32, u32, u32, u32)>()
+            }
+            Self::DeleteRows {
+                deleted_indices,
+                storage,
+                prev_formulas,
+                after_formulas,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                prev_row_meta,
+                ..
+            } => {
+                deleted_indices.capacity() * std::mem::size_of::<u32>()
+                    + storage.heap_bytes()
+                    + formulas_vec_heap_bytes(prev_formulas)
+                    + formulas_vec_heap_bytes(after_formulas)
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+                    + row_meta_heap_bytes(prev_row_meta)
+            }
+            Self::InsertRow {
+                prev_formulas,
+                after_formulas,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                prev_row_meta,
+                ..
+            } => {
+                formulas_vec_heap_bytes(prev_formulas)
+                    + formulas_vec_heap_bytes(after_formulas)
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+                    + row_meta_heap_bytes(prev_row_meta)
+            }
+            Self::InsertCol {
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                ..
+            } => {
+                all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+            }
+            Self::DeleteCol {
+                col_data,
+                col_styles,
+                prev_comments,
+                prev_hyperlinks,
+                prev_validations,
+                prev_cond_formats,
+                prev_merged_ranges,
+                prev_filter_rules,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                ..
+            } => {
+                col_data.heap_bytes()
+                    + col_styles.heap_bytes()
+                    + prev_comments.capacity() * std::mem::size_of::<((u32, u32), String)>()
+                    + prev_comments.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                    + prev_hyperlinks.capacity() * std::mem::size_of::<((u32, u32), String)>()
+                    + prev_hyperlinks.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                    + prev_validations.capacity() * std::mem::size_of::<DataValidation>()
+                    + prev_cond_formats.capacity() * std::mem::size_of::<CondFormatRule>()
+                    + prev_merged_ranges.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
+                    + prev_filter_rules.capacity() * std::mem::size_of::<(usize, ColumnFilterRule)>()
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+            }
+            Self::RenameSheet {
+                old_name,
+                new_name,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                ..
+            } => {
+                old_name.capacity()
+                    + new_name.capacity()
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+            }
+            Self::MoveCellsWithFormulas {
+                cell_changes,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                ..
+            } => {
+                cell_changes.capacity()
+                    * std::mem::size_of::<(usize, usize, usize, CellValue, CellValue, StyleId, StyleId)>()
+                    + cell_changes
+                        .iter()
+                        .map(|(_, _, _, ov, nv, _, _)| {
+                            cell_value_heap_bytes(ov) + cell_value_heap_bytes(nv)
+                        })
+                        .sum::<usize>()
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+            }
+            Self::SortSheet {
+                perm,
+                overflow_prev_formulas,
+                ..
+            } => {
+                perm.capacity() * std::mem::size_of::<u32>()
+                    + formulas_vec_heap_bytes(overflow_prev_formulas)
+            }
+            Self::ReplaceSheetSnapshot {
+                prev_sheet,
+                after_sheet,
+                prev_all_formulas,
+                after_all_formulas,
+                prev_defined_names,
+                after_defined_names,
+                ..
+            } => {
+                prev_sheet.heap_bytes()
+                    + after_sheet.heap_bytes()
+                    + all_formulas_heap_bytes(prev_all_formulas)
+                    + all_formulas_heap_bytes(after_all_formulas)
+                    + defined_names_heap_bytes(prev_defined_names)
+                    + defined_names_heap_bytes(after_defined_names)
+            }
+        };
+        base + extra
+    }
+
+    /// Geri Al / Yinele geçmiş açılır listesi için okunaklı Türkçe işlem adı.
+    pub fn label_tr(&self) -> String {
+        match self {
+            Self::SetCell { .. } => "Hücre Düzenle".to_string(),
+            Self::SetCellsBatch { changes, .. } => {
+                if changes.len() <= 1 {
+                    "Hücre Düzenle".to_string()
+                } else {
+                    format!("Hücreleri Güncelle ({})", changes.len())
+                }
+            }
+            Self::SetStylesBatch { changes, .. } => {
+                format!("Biçimlendir ({})", changes.len())
+            }
+            Self::SetCellsFullBatch { changes, .. } => {
+                if changes.len() <= 1 {
+                    "Hücre Düzenle".to_string()
+                } else {
+                    format!("Toplu Hücre / Yapıştır ({})", changes.len())
+                }
+            }
+            Self::SetRowHeights { changes, .. } => {
+                format!("Satır Yüksekliği ({})", changes.len())
+            }
+            Self::SetColWidths { changes, .. } => {
+                format!("Sütun Genişliği ({})", changes.len())
+            }
+            Self::SetMergedRanges { .. } => "Hücreleri Birleştir / Ayır".to_string(),
+            Self::DeleteRows { deleted_indices, .. } => {
+                format!("Satır Sil ({})", deleted_indices.len())
+            }
+            Self::InsertRow { count, .. } => format!("Satır Ekle ({})", count),
+            Self::InsertCol { count, .. } => format!("Sütun Ekle ({})", count),
+            Self::DeleteCol { .. } => "Sütun Sil".to_string(),
+            Self::RenameSheet { old_name, new_name, .. } => {
+                format!("Sayfayı Adlandır ({} → {})", old_name, new_name)
+            }
+            Self::MoveCellsWithFormulas { .. } => "Hücreleri Taşı".to_string(),
+            Self::SortSheet { new_sort_state, .. } => {
+                if let Some((_, asc)) = new_sort_state {
+                    if *asc {
+                        "Sırala (A→Z)".to_string()
+                    } else {
+                        "Sırala (Z→A)".to_string()
+                    }
+                } else {
+                    "Sırala".to_string()
+                }
+            }
+            Self::ReplaceSheetSnapshot { .. } => "Tablo Yapısı Değiştir".to_string(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -550,6 +846,8 @@ pub struct UndoStack {
     redo: Vec<UndoAction>,
     undo_revs: Vec<u64>,
     redo_revs: Vec<u64>,
+    undo_labels: Vec<Option<String>>,
+    redo_labels: Vec<Option<String>>,
     cur_rev: u64,
     next_rev: u64,
 }
@@ -561,6 +859,8 @@ impl Default for UndoStack {
             redo: Vec::new(),
             undo_revs: Vec::new(),
             redo_revs: Vec::new(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
             cur_rev: 0,
             next_rev: 1,
         }
@@ -572,8 +872,10 @@ impl UndoStack {
     pub fn remap_on_sheet_deleted(&mut self, deleted_idx: usize) {
         let mut keep_undo = Vec::with_capacity(self.undo.len());
         let mut keep_undo_revs = Vec::with_capacity(self.undo_revs.len());
+        let mut keep_undo_labels = Vec::with_capacity(self.undo_labels.len());
         for (i, mut a) in self.undo.drain(..).enumerate() {
             let rev = self.undo_revs.get(i).copied();
+            let lbl = self.undo_labels.get(i).cloned().flatten();
             let s = a.sheet_idx_mut();
             if *s != deleted_idx {
                 if *s > deleted_idx {
@@ -584,15 +886,19 @@ impl UndoStack {
                 if let Some(r) = rev {
                     keep_undo_revs.push(r);
                 }
+                keep_undo_labels.push(lbl);
             }
         }
         self.undo = keep_undo;
         self.undo_revs = keep_undo_revs;
+        self.undo_labels = keep_undo_labels;
 
         let mut keep_redo = Vec::with_capacity(self.redo.len());
         let mut keep_redo_revs = Vec::with_capacity(self.redo_revs.len());
+        let mut keep_redo_labels = Vec::with_capacity(self.redo_labels.len());
         for (i, mut a) in self.redo.drain(..).enumerate() {
             let rev = self.redo_revs.get(i).copied();
+            let lbl = self.redo_labels.get(i).cloned().flatten();
             let s = a.sheet_idx_mut();
             if *s != deleted_idx {
                 if *s > deleted_idx {
@@ -603,10 +909,12 @@ impl UndoStack {
                 if let Some(r) = rev {
                     keep_redo_revs.push(r);
                 }
+                keep_redo_labels.push(lbl);
             }
         }
         self.redo = keep_redo;
         self.redo_revs = keep_redo_revs;
+        self.redo_labels = keep_redo_labels;
     }
 
     /// Sayfa araya eklendiğinde (kopyalandığında) sonraki sayfa indekslerini +1 kaydırır.
@@ -651,16 +959,55 @@ impl UndoStack {
     pub fn push(&mut self, action: UndoAction) {
         self.redo.clear();
         self.redo_revs.clear();
+        self.redo_labels.clear();
         if self.undo.len() >= MAX_UNDO_HISTORY {
             self.undo.remove(0);
             if !self.undo_revs.is_empty() {
                 self.undo_revs.remove(0);
             }
+            if !self.undo_labels.is_empty() {
+                self.undo_labels.remove(0);
+            }
         }
         self.undo.push(action);
         self.undo_revs.push(self.cur_rev);
+        self.undo_labels.push(None);
         self.cur_rev = self.next_rev;
         self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        self.enforce_memory_budget();
+    }
+
+    /// En son eklenen geri alma kaydına özel Türkçe etiket atar (ör. `"Otomatik Toplam"`, `"Yapıştır"`).
+    pub fn set_last_label(&mut self, label: impl Into<String>) {
+        if let Some(slot) = self.undo_labels.last_mut() {
+            *slot = Some(label.into());
+        }
+    }
+
+    /// Bellek bütçesini (`MAX_UNDO_BYTES = 64 MiB`) aşan en eski geri alma kayıtlarını kademeli olarak tahliye eder.
+    /// En az 1 kayıt korunur böylece son işlem her zaman geri alınabilir.
+    fn enforce_memory_budget(&mut self) {
+        let mut total = self.heap_bytes();
+        while total > MAX_UNDO_BYTES && self.undo.len() > 1 {
+            let removed = self.undo.remove(0);
+            if !self.undo_revs.is_empty() {
+                self.undo_revs.remove(0);
+            }
+            if !self.undo_labels.is_empty() {
+                self.undo_labels.remove(0);
+            }
+            total = total.saturating_sub(removed.heap_bytes());
+        }
+        while total > MAX_UNDO_BYTES && self.redo.len() > 1 {
+            let removed = self.redo.remove(0);
+            if !self.redo_revs.is_empty() {
+                self.redo_revs.remove(0);
+            }
+            if !self.redo_labels.is_empty() {
+                self.redo_labels.remove(0);
+            }
+            total = total.saturating_sub(removed.heap_bytes());
+        }
     }
 
     /// En son `DeleteRows` veya `InsertRow` kaydının formül kaydırma sonrası durumunu günceller (Redo tutarlılığı).
@@ -674,6 +1021,7 @@ impl UndoStack {
                 _ => {}
             }
         }
+        self.enforce_memory_budget();
     }
 
     /// En son yapısal kaydın (satır/sütun ekle-sil) tüm sayfalardaki formül ve tanımlı ad sonrası durumunu kaydeder.
@@ -710,6 +1058,7 @@ impl UndoStack {
                 _ => {}
             }
         }
+        self.enforce_memory_budget();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -724,30 +1073,96 @@ impl UndoStack {
         !self.redo.is_empty()
     }
 
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    /// En son yapılandan başlayarak en fazla `max` adet Geri Al işlem etiketini döndürür.
+    pub fn undo_labels(&self, max: usize) -> Vec<String> {
+        let len = self.undo.len();
+        let take = len.min(max);
+        let mut out = Vec::with_capacity(take);
+        for i in (len - take..len).rev() {
+            let lbl = self
+                .undo_labels
+                .get(i)
+                .and_then(|o| o.clone())
+                .unwrap_or_else(|| self.undo[i].label_tr());
+            out.push(lbl);
+        }
+        out
+    }
+
+    /// En son geri alınandan başlayarak en fazla `max` adet Yinele işlem etiketini döndürür.
+    pub fn redo_labels(&self, max: usize) -> Vec<String> {
+        let len = self.redo.len();
+        let take = len.min(max);
+        let mut out = Vec::with_capacity(take);
+        for i in (len - take..len).rev() {
+            let lbl = self
+                .redo_labels
+                .get(i)
+                .and_then(|o| o.clone())
+                .unwrap_or_else(|| self.redo[i].label_tr());
+            out.push(lbl);
+        }
+        out
+    }
+
     pub fn current_rev(&self) -> u64 {
         self.cur_rev
     }
 
     pub fn pop_undo(&mut self) -> Option<UndoAction> {
         let act = self.undo.pop()?;
+        let lbl = self.undo_labels.pop().unwrap_or(None);
+        self.redo_labels.push(lbl);
         self.redo_revs.push(self.cur_rev);
         self.cur_rev = self.undo_revs.pop().unwrap_or(0);
         Some(act)
     }
 
     pub fn push_redo(&mut self, action: UndoAction) {
+        if self.redo.len() >= MAX_UNDO_HISTORY {
+            self.redo.remove(0);
+            if !self.redo_revs.is_empty() {
+                self.redo_revs.remove(0);
+            }
+            if !self.redo_labels.is_empty() {
+                self.redo_labels.remove(0);
+            }
+        }
         self.redo.push(action);
+        if self.redo_labels.len() < self.redo.len() {
+            self.redo_labels.push(None);
+        }
+        self.enforce_memory_budget();
     }
 
     pub fn pop_redo(&mut self) -> Option<UndoAction> {
         let act = self.redo.pop()?;
+        let lbl = self.redo_labels.pop().unwrap_or(None);
+        self.undo_labels.push(lbl);
         self.undo_revs.push(self.cur_rev);
         self.cur_rev = self.redo_revs.pop().unwrap_or(self.cur_rev);
         Some(act)
     }
 
     pub fn push_undo_direct(&mut self, action: UndoAction) {
+        if self.undo.len() >= MAX_UNDO_HISTORY {
+            self.undo.remove(0);
+            if !self.undo_revs.is_empty() {
+                self.undo_revs.remove(0);
+            }
+            if !self.undo_labels.is_empty() {
+                self.undo_labels.remove(0);
+            }
+        }
         self.undo.push(action);
+        if self.undo_labels.len() < self.undo.len() {
+            self.undo_labels.push(None);
+        }
+        self.enforce_memory_budget();
     }
 
     pub fn clear(&mut self) {
@@ -755,6 +1170,8 @@ impl UndoStack {
         self.redo.clear();
         self.undo_revs.clear();
         self.redo_revs.clear();
+        self.undo_labels.clear();
+        self.redo_labels.clear();
         self.cur_rev = 0;
         self.next_rev = 1;
     }
@@ -763,28 +1180,7 @@ impl UndoStack {
         self.undo
             .iter()
             .chain(self.redo.iter())
-            .map(|a| match a {
-                UndoAction::DeleteRows {
-                    deleted_indices,
-                    storage,
-                    ..
-                } => deleted_indices.capacity() * 4 + storage.heap_bytes(),
-                UndoAction::SetCellsBatch { changes, .. } => changes.capacity() * 64,
-                UndoAction::SetStylesBatch { changes, .. } => changes.capacity() * 24,
-                UndoAction::SetCellsFullBatch { changes, .. } => changes.capacity() * 128,
-                UndoAction::SetRowHeights { changes, .. } | UndoAction::SetColWidths { changes, .. } => {
-                    changes.capacity() * 16
-                }
-                UndoAction::SetMergedRanges { old_ranges, new_ranges, .. } => {
-                    (old_ranges.capacity() + new_ranges.capacity()) * 16
-                }
-                UndoAction::ReplaceSheetSnapshot {
-                    prev_sheet,
-                    after_sheet,
-                    ..
-                } => prev_sheet.heap_bytes() + after_sheet.heap_bytes(),
-                _ => 64,
-            })
+            .map(|a| a.heap_bytes())
             .sum()
     }
 }

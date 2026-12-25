@@ -124,7 +124,7 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
             ui.separator();
 
             let spec = state.wb.sheets[s_idx].charts[state.active_chart_idx].clone();
-            let points = extract_chart_series(state, s_idx, &spec);
+            let points = extract_chart_series_cached(state, s_idx, state.active_chart_idx, &spec);
 
             if points.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -148,6 +148,34 @@ pub fn draw_charts_panel(ctx: &egui::Context, state: &mut AppState) {
     } else if !open {
         state.charts_window_open = false;
     }
+}
+
+/// Önbellekli grafik serisi çıkarıcı (`(sheet_idx, chart_idx)` → `(data_revision, filter_revision, ...)`).
+pub(crate) fn extract_chart_series_cached(
+    state: &mut AppState,
+    s_idx: usize,
+    chart_idx: usize,
+    spec: &ChartSpec,
+) -> Vec<(String, f64)> {
+    let sh = &state.wb.sheets[s_idx];
+    let rev_key = (
+        sh.data_revision,
+        sh.filter_revision,
+        spec.label_col,
+        spec.value_col,
+        spec.r0,
+        spec.r1,
+    );
+    if let Some((cached_rev, cached_pts)) = state.chart_series_cache.get(&(s_idx, chart_idx)) {
+        if *cached_rev == rev_key {
+            return cached_pts.clone();
+        }
+    }
+    let pts = extract_chart_series(state, s_idx, spec);
+    state
+        .chart_series_cache
+        .insert((s_idx, chart_idx), (rev_key, pts.clone()));
+    pts
 }
 
 /// Aktif sayfanın görünür (filtreli) satırlarından kategori-değer çiftlerini çıkarır.

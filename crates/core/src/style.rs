@@ -152,6 +152,10 @@ impl NumberFormat {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CellStyle {
     pub font_name: String,
@@ -168,6 +172,10 @@ pub struct CellStyle {
     pub num_fmt: NumberFormat,
     pub wrap_text: bool,
     pub borders: CellBorders,
+    #[serde(default = "default_true")]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden_formula: bool,
 }
 
 impl Default for CellStyle {
@@ -186,6 +194,8 @@ impl Default for CellStyle {
             num_fmt: NumberFormat::General,
             wrap_text: false,
             borders: CellBorders::default(),
+            locked: true,
+            hidden_formula: false,
         }
     }
 }
@@ -443,12 +453,20 @@ impl RleStyleColumn {
     }
 
     pub fn insert_row(&mut self, at_row: usize) {
+        self.insert_rows(at_row, 1);
+    }
+
+    pub fn insert_rows(&mut self, at_row: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
         let r = at_row as u32;
+        let delta = count as u32;
         let mut i = 0;
         while i < self.runs.len() {
             let run = self.runs[i];
             if run.start_row >= r {
-                self.runs[i].start_row += 1;
+                self.runs[i].start_row += delta;
             } else if run.start_row + run.len > r {
                 let left_len = r - run.start_row;
                 let right_len = run.len - left_len;
@@ -456,7 +474,7 @@ impl RleStyleColumn {
                 self.runs.insert(
                     i + 1,
                     StyleRun {
-                        start_row: r + 1,
+                        start_row: r + delta,
                         len: right_len,
                         style_id: run.style_id,
                     },

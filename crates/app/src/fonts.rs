@@ -1,4 +1,4 @@
-//! Sistem ve MS Office (`CloudFonts`) font tarayıcısı ve anlık (lazy-load) font yöneticisi.
+//! Sistem ve Office (`CloudFonts`) font tarayıcısı ve anlık (lazy-load) font yöneticisi.
 //!
 //! - Başlangıçta yalnızca `C:\Windows\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts` ve
 //!   `%LOCALAPPDATA%\Microsoft\FontCache\4\CloudFonts` (Aptos, Aptos Narrow vb.) dizinlerindeki
@@ -89,7 +89,7 @@ pub struct SystemFontManager {
 }
 
 impl SystemFontManager {
-    /// Sistem + MS Office CloudFonts fontlarını sıfır bellek şişmesiyle tarar ve temel UI fontlarını yükler.
+    /// Sistem + Office CloudFonts fontlarını sıfır bellek şişmesiyle tarar ve temel UI fontlarını yükler.
     pub fn discover_and_init(ctx: &egui::Context) -> Self {
         let mut families: BTreeMap<String, FontVariantPaths> = BTreeMap::new();
         let mut scratch = Vec::with_capacity(16 * 1024);
@@ -97,7 +97,7 @@ impl SystemFontManager {
         // 1. Windows sistem fontları
         scan_dir_fonts(Path::new("C:\\Windows\\Fonts"), false, &mut scratch, &mut families);
 
-        // 2. Kullanıcı fontları + MS Office 365 CloudFonts (Aptos, Aptos Narrow, Aptos Display vb.)
+        // 2. Kullanıcı fontları + Office 365 CloudFonts (Aptos, Aptos Narrow, Aptos Display vb.)
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let user_fonts = PathBuf::from(&local_app).join("Microsoft\\Windows\\Fonts");
             scan_dir_fonts(&user_fonts, false, &mut scratch, &mut families);
@@ -298,6 +298,12 @@ impl SystemFontManager {
             self.uploaded_keys.remove(&old);
             self.needs_upload = true;
         }
+    }
+
+    /// Yeni/açılan çalışma kitabında önceki kitaptan kalma aktif hücre font sabitlemelerini serbest bırakır.
+    pub fn clear_cell_used_keys(&mut self) {
+        self.cell_used_keys.clear();
+        self.evict_excess_preview_fonts();
     }
 
     /// Sembol/dingbat fontlarının adının okunaksız simgelere dönüşmemesi için tespit.

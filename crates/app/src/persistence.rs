@@ -104,6 +104,10 @@ pub struct AppSettings {
     pub show_headers: bool,
     pub show_formula_bar: bool,
     pub show_status_bar: bool,
+    // v9.4.0 Aşama C: Çapraz odak, Formül Koruması ve Özelleştirilebilir QAT
+    pub highlight_active_crosshair: bool,
+    pub formula_overwrite_guard: bool,
+    pub pinned_qat_actions: Vec<String>,
     // Güncellemeler
     pub auto_check_updates: bool,
 }
@@ -130,6 +134,9 @@ impl Default for AppSettings {
             show_headers: true,
             show_formula_bar: true,
             show_status_bar: true,
+            highlight_active_crosshair: true,
+            formula_overwrite_guard: false,
+            pinned_qat_actions: Vec::new(),
             auto_check_updates: true,
         }
     }

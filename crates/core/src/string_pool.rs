@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 /// Zero-duplication UTF-8 string interning pool.
 /// All unique strings are packed contiguously into a single `Vec<u8>`.
 /// An open-addressed hash table maps string slices -> `u32` IDs without duplicating strings.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StringPool {
     data: Vec<u8>,
     /// Byte offsets into `data`. Length is `count + 1`, with `offsets[0] == 0`.

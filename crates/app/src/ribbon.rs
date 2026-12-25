@@ -151,22 +151,126 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                 }
                 ui.add_space(4.0);
 
-                // Hızlı Erişim: Kaydet, Geri Al, Yinele (boş yığında soluklaştırılır)
-                if top_icon_btn(ui, Icon::Save, top_icon_col, top_acc, "Kaydet (Ctrl+S)").clicked() {
-                    state.save_current_or_prompt(false);
-                }
-                let can_undo = state.wb.undo_stack.can_undo();
-                let undo_col = if can_undo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
-                if top_icon_btn_enabled(ui, Icon::Undo, undo_col, top_acc, "Geri Al (Ctrl+Z)", can_undo).clicked() && can_undo {
-                    state.perform_undo();
-                }
-                let can_redo = state.wb.undo_stack.can_redo();
-                let redo_col = if can_redo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
-                if top_icon_btn_enabled(ui, Icon::Redo, redo_col, top_acc, "Yinele (Ctrl+Y)", can_redo).clicked() && can_redo {
-                    state.perform_redo();
+                // Hızlı Erişim (QAT): Kaydet, Geri Al ▾, Yinele ▾, Yazdır + Özelleştirilebilir Kısayollar (sıkı aralık — 920px'te 0 çakışma!)
+                let mut qat_exec: Option<String> = None;
+                let can_show_extra_qat = bar_rect.width() >= 980.0;
+                let qat_hover_fill = if pal.dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+                };
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 1.5;
+                    if top_icon_btn(ui, Icon::Save, top_icon_col, top_acc, "Kaydet (Ctrl+S)").clicked() {
+                        state.save_current_or_prompt(false);
+                    }
+                    let can_undo = state.wb.undo_stack.can_undo();
+                    let undo_col = if can_undo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
+                    if top_icon_btn_enabled(ui, Icon::Undo, undo_col, top_acc, "Geri Al (Ctrl+Z)", can_undo).clicked() && can_undo {
+                        state.perform_undo();
+                    }
+                    // Geri Al Geçmiş Açılır Oku (▾)
+                    {
+                        let (ar, aresp) = ui.allocate_exact_size(Vec2::new(10.0, 22.0), Sense::click());
+                        if can_undo && aresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(ar, 4.0, qat_hover_fill);
+                        }
+                        let ac = ar.center();
+                        let acol = if can_undo { top_icon_col } else { top_icon_col.gamma_multiply(0.35) };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(ac.x - 2.8, ac.y - 1.0),
+                                Pos2::new(ac.x + 2.8, ac.y - 1.0),
+                                Pos2::new(ac.x, ac.y + 2.2),
+                            ],
+                            acol,
+                            Stroke::NONE,
+                        ));
+                        if aresp.on_hover_text("Geri Alma Geçmişi (Çoklu Adım)").clicked() && can_undo {
+                            let p = Pos2::new(ar.min.x - 18.0, ar.max.y + 4.0);
+                            toggle_ribbon_popup(state, RibbonPopup::UndoHistory(p), ar);
+                        }
+                    }
+                    let can_redo = state.wb.undo_stack.can_redo();
+                    let redo_col = if can_redo { top_icon_col } else { top_icon_col.gamma_multiply(0.38) };
+                    if top_icon_btn_enabled(ui, Icon::Redo, redo_col, top_acc, "Yinele (Ctrl+Y)", can_redo).clicked() && can_redo {
+                        state.perform_redo();
+                    }
+                    // Yinele Geçmiş Açılır Oku (▾)
+                    {
+                        let (ar, aresp) = ui.allocate_exact_size(Vec2::new(10.0, 22.0), Sense::click());
+                        if can_redo && aresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(ar, 4.0, qat_hover_fill);
+                        }
+                        let ac = ar.center();
+                        let acol = if can_redo { top_icon_col } else { top_icon_col.gamma_multiply(0.35) };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(ac.x - 2.8, ac.y - 1.0),
+                                Pos2::new(ac.x + 2.8, ac.y - 1.0),
+                                Pos2::new(ac.x, ac.y + 2.2),
+                            ],
+                            acol,
+                            Stroke::NONE,
+                        ));
+                        if aresp.on_hover_text("Yineleme Geçmişi (Çoklu Adım)").clicked() && can_redo {
+                            let p = Pos2::new(ar.min.x - 18.0, ar.max.y + 4.0);
+                            toggle_ribbon_popup(state, RibbonPopup::RedoHistory(p), ar);
+                        }
+                    }
+                    if top_icon_btn(ui, Icon::PrintHtml, top_icon_col, top_acc, "Yazdır (Ctrl+P)").clicked() {
+                        state.open_print_dialog();
+                    }
+
+                    // Kullanıcının sabitlediği özelleştirilebilir QAT kısayolları (dar ekranda çakışma yapmaz)
+                    if can_show_extra_qat {
+                        let max_pinned = (((bar_rect.width() - 960.0) / 28.0).floor().max(0.0) as usize).min(10);
+                        let pinned_ids = state.settings.pinned_qat_actions.clone();
+                        for pid in pinned_ids.iter().take(max_pinned) {
+                            let (ico, tip) = qat_action_icon_and_tip(pid);
+                            let active_accent = match pid.as_str() {
+                                "formula_guard" if state.formula_overwrite_guard => top_acc,
+                                "format_painter" if state.format_painter_style.is_some() => top_acc,
+                                "autofilter" if state.wb.active_sheet().filter.enabled => top_acc,
+                                _ => top_icon_col,
+                            };
+                            if top_icon_btn(ui, ico, active_accent, top_acc, tip).clicked() {
+                                qat_exec = Some(pid.clone());
+                            }
+                        }
+                    }
+
+                    // Hızlı Erişim Özelleştir (`▾`) açılır menü tetikleyicisi
+                    {
+                        let (qr, qresp) = ui.allocate_exact_size(Vec2::new(14.0, 22.0), Sense::click());
+                        let is_open = matches!(state.active_ribbon_popup, Some(RibbonPopup::QatCustomize(_)));
+                        if qresp.hovered() || is_open {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(qr, 4.0, qat_hover_fill);
+                        }
+                        ui.painter().text(
+                            qr.center(),
+                            Align2::CENTER_CENTER,
+                            "▾",
+                            bold_font(10.5),
+                            if is_open { top_acc } else { top_icon_col },
+                        );
+                        if qresp
+                            .on_hover_text("Hızlı Erişim Araç Çubuğunu Özelleştir")
+                            .clicked()
+                        {
+                            let p = Pos2::new(qr.min.x, qr.max.y + 4.0);
+                            toggle_ribbon_popup(state, RibbonPopup::QatCustomize(p), qr);
+                        }
+                    }
+                });
+                if let Some(exec_id) = qat_exec {
+                    state.execute_qat_action(&exec_id);
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(3.0);
 
                 // Şerit Sekmeleri + Alt KeyTips klavye rozetleri
                 let tabs = [
@@ -605,10 +709,11 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     egui::Layout::left_to_right(egui::Align::Center)
                 };
                 ui.with_layout(row_layout, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let nb_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.name_box_buffer)
                             .id(Id::new("excel_name_box_input"))
-                            .desired_width(84.0)
+                            .desired_width(76.0)
                             .horizontal_align(egui::Align::Center)
                             .font(bold_font(12.0))
                             .text_color(pal.excel_green_bright),
@@ -674,6 +779,49 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                         state.fx_dialog_open = true;
                     }
 
+                    // Hızlı İşlevler (`Σ ▾`) — tüm sekmelerden 1 tıkla TOPLA / ORTALAMA / SAY / MAK / MİN / fx!
+                    let qf_open = matches!(
+                        state.active_ribbon_popup,
+                        Some(RibbonPopup::QuickFormulaMenu(_))
+                    );
+                    let (qf_rect, qf_resp) =
+                        ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                    if qf_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if qf_open {
+                        paint_active_plate(ui.painter(), qf_rect, &pal, 4);
+                    } else if qf_resp.hovered() {
+                        paint_hover_plate(ui.painter(), qf_rect, &pal, 4);
+                    }
+                    ui.painter().text(
+                        Pos2::new(qf_rect.min.x + 9.0, qf_rect.center().y.round()),
+                        Align2::CENTER_CENTER,
+                        "Σ",
+                        bold_font(12.5),
+                        if qf_open { pal.excel_green_bright } else { pal.text_primary },
+                    );
+                    ui.painter().text(
+                        Pos2::new(qf_rect.max.x - 6.0, qf_rect.center().y.round()),
+                        Align2::CENTER_CENTER,
+                        "▾",
+                        regular_font(9.0),
+                        pal.text_muted,
+                    );
+                    if qf_resp
+                        .on_hover_text("Hızlı İşlevler: Otomatik Toplam, Ortalama, Sayıları Say, Mak, Min, İşlev Ekle")
+                        .clicked()
+                    {
+                        toggle_ribbon_popup(
+                            state,
+                            RibbonPopup::QuickFormulaMenu(Pos2::new(
+                                qf_rect.min.x,
+                                qf_rect.max.y + 4.0,
+                            )),
+                            qf_rect,
+                        );
+                    }
+
                     let (fsep2, _) = ui.allocate_exact_size(Vec2::new(7.0, 18.0), Sense::hover());
                     let fx2 = fsep2.center().x.round();
                     ui.painter().line_segment(
@@ -686,17 +834,52 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     let tab_completed =
                         crate::formula_ui::handle_formula_keys_before_textedit(ctx, state, fb_id);
 
+                    // Alt+Enter: Formül çubuğunda imleç konumuna `\n` ekle ve dar ise 3 satıra genişlet!
+                    let alt_enter_fb = state.formula_bar_focused
+                        && !state.editing
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Enter));
+                    if alt_enter_fb {
+                        let char_pos = egui::TextEdit::load_state(ctx, fb_id)
+                            .and_then(|ts| ts.cursor.char_range())
+                            .map(|r| r.primary.index)
+                            .unwrap_or_else(|| state.edit_buffer.chars().count());
+                        let byte_pos = state
+                            .edit_buffer
+                            .char_indices()
+                            .nth(char_pos)
+                            .map(|(b, _)| b)
+                            .unwrap_or(state.edit_buffer.len());
+                        state.edit_buffer.insert(byte_pos, '\n');
+                        state.formula_bar_expanded = true;
+                        if let Some(mut ts) = egui::TextEdit::load_state(ctx, fb_id) {
+                            let next_c = egui::text::CCursor::new(char_pos + 1);
+                            ts.cursor.set_char_range(Some(egui::text::CCursorRange::one(next_c)));
+                            ts.store(ctx, fb_id);
+                        }
+                        ctx.memory_mut(|m| m.request_focus(fb_id));
+                    }
+
                     // Çok satırlı modda salt Enter (Alt/Shift olmadan) yeni satır yerine formülü onaylar!
-                    let multiline_enter_commit = state.formula_bar_expanded
+                    let multiline_enter_commit = !alt_enter_fb
+                        && state.formula_bar_expanded
                         && state.formula_bar_focused
                         && !state.editing
-                        && ctx.input_mut(|i| {
-                            !i.modifiers.alt
-                                && !i.modifiers.shift
-                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        });
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
                     let avail_w = (ui.available_width() - 30.0).max(120.0);
+                    let fb_text_col = pal.text_primary;
+                    let fb_dark = pal.dark;
+                    let fb_font = regular_font(12.0);
+                    let mut fb_layouter = |ui: &egui::Ui, buf: &str, wrap_width: f32| {
+                        let job = crate::formula_ui::build_formula_syntax_layout_job(
+                            buf,
+                            fb_font.clone(),
+                            fb_text_col,
+                            wrap_width,
+                            fb_dark,
+                        );
+                        ui.fonts(|f| f.layout_job(job))
+                    };
                     let fb_resp = if state.formula_bar_expanded {
                         let mut out_resp = None;
                         egui::ScrollArea::vertical()
@@ -709,7 +892,8 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                                         .id(fb_id)
                                         .desired_width(avail_w)
                                         .desired_rows(3)
-                                        .font(regular_font(12.0)),
+                                        .font(regular_font(12.0))
+                                        .layouter(&mut fb_layouter),
                                 );
                                 out_resp = Some(r);
                             });
@@ -719,7 +903,8 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                             egui::TextEdit::singleline(&mut state.edit_buffer)
                                 .id(fb_id)
                                 .desired_width(avail_w)
-                                .font(regular_font(12.0)),
+                                .font(regular_font(12.0))
+                                .layouter(&mut fb_layouter),
                         )
                     };
 
@@ -763,11 +948,19 @@ pub fn draw_top_chrome(ctx: &egui::Context, state: &mut AppState) {
                     if fb_resp.gained_focus() {
                         state.formula_bar_focused = true;
                         state.editing = false;
+                        state.edit_started_by_typing = false;
                     }
                     // Kullanıcı klavyeyle yeni karakter yazdığında son fare seçim aralığını kilitle
+                    // (Otomatik Toplam'ın `=TOPLA(B2:B4)` sonundaki `)` parantezini koru!)
                     if fb_resp.changed() {
                         if let Some((_, b1, _, _, _, _)) = state.formula_pick_range {
-                            if b1 != state.edit_buffer.len() {
+                            let still_tail = b1 == state.edit_buffer.len()
+                                || state
+                                    .edit_buffer
+                                    .get(b1..)
+                                    .map(|tail| tail.trim() == ")")
+                                    .unwrap_or(false);
+                            if !still_tail {
                                 state.formula_pick_range = None;
                             }
                         }
@@ -876,7 +1069,11 @@ fn toggle_ribbon_popup(state: &mut AppState, popup: RibbonPopup, trigger_rect: R
         | (Some(RibbonPopup::BorderMenu(_)), RibbonPopup::BorderMenu(_))
         | (Some(RibbonPopup::CellStyles(_)), RibbonPopup::CellStyles(_))
         | (Some(RibbonPopup::CondFormatMenu(_)), RibbonPopup::CondFormatMenu(_))
-        | (Some(RibbonPopup::RibbonOverflow(_)), RibbonPopup::RibbonOverflow(_)) => true,
+        | (Some(RibbonPopup::RibbonOverflow(_)), RibbonPopup::RibbonOverflow(_))
+        | (Some(RibbonPopup::QuickFormulaMenu(_)), RibbonPopup::QuickFormulaMenu(_))
+        | (Some(RibbonPopup::UndoHistory(_)), RibbonPopup::UndoHistory(_))
+        | (Some(RibbonPopup::RedoHistory(_)), RibbonPopup::RedoHistory(_))
+        | (Some(RibbonPopup::QatCustomize(_)), RibbonPopup::QatCustomize(_)) => true,
         _ => false,
     };
     if same_kind {
@@ -917,6 +1114,11 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
         RibbonPopup::CellStyles(p) => Pos2::new(p.x.min(screen.max.x - 360.0).max(8.0), p.y),
         RibbonPopup::CondFormatMenu(p) => Pos2::new(p.x.min(screen.max.x - 250.0).max(8.0), p.y),
         RibbonPopup::RibbonOverflow(p) => Pos2::new(p.x.min(screen.max.x - 278.0).max(8.0), p.y),
+        RibbonPopup::QuickFormulaMenu(p) => Pos2::new(p.x.min(screen.max.x - 240.0).max(8.0), p.y),
+        RibbonPopup::UndoHistory(p) | RibbonPopup::RedoHistory(p) => {
+            Pos2::new(p.x.min(screen.max.x - 255.0).max(8.0), p.y)
+        }
+        RibbonPopup::QatCustomize(p) => Pos2::new(p.x.min(screen.max.x - 255.0).max(8.0), p.y),
     };
 
     let area_resp = egui::Area::new(Id::new("ribbon_floating_popup"))
@@ -959,6 +1161,18 @@ pub fn draw_ribbon_popups(ctx: &egui::Context, state: &mut AppState) {
                     }
                     RibbonPopup::RibbonOverflow(_) => {
                         close_now = draw_ribbon_overflow_body(ui, &pal, state);
+                    }
+                    RibbonPopup::QuickFormulaMenu(_) => {
+                        close_now = draw_quick_formula_menu_body(ui, &pal, state);
+                    }
+                    RibbonPopup::UndoHistory(_) => {
+                        close_now = draw_undo_redo_history_body(ui, &pal, state, true);
+                    }
+                    RibbonPopup::RedoHistory(_) => {
+                        close_now = draw_undo_redo_history_body(ui, &pal, state, false);
+                    }
+                    RibbonPopup::QatCustomize(_) => {
+                        close_now = draw_qat_customize_body(ui, &pal, state);
                     }
                 });
         });
@@ -1064,6 +1278,10 @@ fn draw_cond_format_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppSt
         resp.clicked()
     };
 
+    if menu_item(ui, "Mükerrerleri Renklendir (1 Tık)", "Seçili aralık/sütundaki tekrarları anında vurgula") {
+        state.highlight_duplicates_in_selection();
+        close = true;
+    }
     if menu_item(ui, "Yeni Kural Ekle...", "Büyüktür, Küçüktür, Veri Çubuğu, Ölçek") {
         state.cond_fmt_dialog.kind_idx = 0;
         state.cond_fmt_dialog.open = true;
@@ -1649,6 +1867,190 @@ fn draw_cell_styles_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) 
     picked
 }
 
+fn qat_action_icon_and_tip(id: &str) -> (Icon, &'static str) {
+    match id {
+        "auto_sum" => (Icon::AutoSum, "Otomatik Toplam (Alt+=)"),
+        "average" => (Icon::FunctionFx, "Hızlı Ortalama"),
+        "format_painter" => (Icon::FormatPainter, "Biçim Boyacısı"),
+        "format_cells" => (Icon::BorderGrid, "Hücreleri Biçimlendir (Ctrl+1)"),
+        "sort_asc" => (Icon::SortAsc, "Sırala A→Z"),
+        "autofilter" => (Icon::Filter, "Otomatik Filtre (Ctrl+Shift+L)"),
+        "formula_guard" => (Icon::DataValidation, "Formül Koruması (Aç/Kapat)"),
+        "compare_sheets" => (Icon::TableSheet, "Tablo Karşılaştır"),
+        "export_pdf" => (Icon::Export, "PDF Dışa Aktar"),
+        "recalc_now" => (Icon::UpdateSync, "Şimdi Hesapla (F9)"),
+        _ => (Icon::SettingsGear, "Hızlı Erişim"),
+    }
+}
+
+/// Çoklu Geri Al / Yinele geçmiş açılır listesi (en fazla 20 işlem; `k`. satıra gelince `1..=k` vurgulanır!).
+fn draw_undo_redo_history_body(
+    ui: &mut Ui,
+    pal: &ExcelPalette,
+    state: &mut AppState,
+    is_undo: bool,
+) -> bool {
+    let mut close = false;
+    ui.set_width(236.0);
+    let labels = if is_undo {
+        state.wb.undo_stack.undo_labels(20)
+    } else {
+        state.wb.undo_stack.redo_labels(20)
+    };
+    let heading = if is_undo {
+        "Geri Alma Geçmişi"
+    } else {
+        "Yineleme Geçmişi"
+    };
+    ui.label(
+        egui::RichText::new(heading)
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.add_space(4.0);
+    if labels.is_empty() {
+        ui.label(
+            egui::RichText::new("Geçmiş boş")
+                .font(regular_font(11.0))
+                .color(pal.text_muted),
+        );
+        return false;
+    }
+
+    let hover_id = ui.id().with(if is_undo { "undo_hist_hover" } else { "redo_hist_hover" });
+    let prev_hover: usize = ui.ctx().data(|d| d.get_temp(hover_id).unwrap_or(0));
+    let mut new_hover = 0usize;
+    let mut clicked_steps = 0usize;
+
+    egui::ScrollArea::vertical()
+        .id_salt(if is_undo { "undo_hist_scroll" } else { "redo_hist_scroll" })
+        .max_height(260.0)
+        .show(ui, |ui| {
+            for (i, lbl) in labels.iter().enumerate() {
+                let step = i + 1;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(224.0, 23.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    new_hover = step;
+                }
+                let highlighted = prev_hover > 0 && step <= prev_hover;
+                if highlighted {
+                    ui.painter().rect_filled(rect, 4.0, pal.btn_active_bg);
+                }
+                let row_fg = if highlighted {
+                    if pal.dark {
+                        pal.excel_green_bright
+                    } else {
+                        pal.solid_accent_bg()
+                    }
+                } else {
+                    pal.text_primary
+                };
+                ui.painter()
+                    .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)).intersect(ui.clip_rect()))
+                    .text(
+                        Pos2::new(rect.min.x + 8.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{}. {}", step, lbl),
+                        if highlighted { bold_font(11.0) } else { regular_font(11.0) },
+                        row_fg,
+                    );
+                if resp.clicked() {
+                    clicked_steps = step;
+                }
+            }
+        });
+
+    ui.ctx().data_mut(|d| d.insert_temp(hover_id, new_hover));
+    ui.separator();
+    let footer = if new_hover > 0 {
+        if is_undo {
+            format!("{} adımı geri al", new_hover)
+        } else {
+            format!("{} adımı yinele", new_hover)
+        }
+    } else if is_undo {
+        format!("Toplam {} geri alınabilir işlem", state.wb.undo_stack.undo_len())
+    } else {
+        format!("Toplam {} yinelenebilir işlem", state.wb.undo_stack.redo_len())
+    };
+    ui.label(
+        egui::RichText::new(footer)
+            .font(bold_font(10.5))
+            .color(if new_hover > 0 { pal.excel_green_bright } else { pal.text_muted }),
+    );
+
+    if clicked_steps > 0 {
+        if is_undo {
+            state.perform_undo_steps(clicked_steps);
+        } else {
+            state.perform_redo_steps(clicked_steps);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(hover_id, 0usize));
+        close = true;
+    }
+    close
+}
+
+/// Hızlı Erişim Araç Çubuğu (QAT) özelleştirme açılır menüsü.
+fn draw_qat_customize_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    ui.set_width(236.0);
+    ui.label(
+        egui::RichText::new("Hızlı Erişim Özelleştir")
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.label(
+        egui::RichText::new("Üst başlık çubuğuna sabitlemek istediğiniz kısayolları seçin:")
+            .font(regular_font(10.0))
+            .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+    let mut toggle_id: Option<&'static str> = None;
+    for &(id, label) in crate::state::QAT_CATALOG {
+        let mut pinned = state.settings.pinned_qat_actions.iter().any(|x| x == id);
+        if ui.checkbox(&mut pinned, label).changed() {
+            toggle_id = Some(id);
+        }
+    }
+    if let Some(id) = toggle_id {
+        state.toggle_qat_pin(id);
+    }
+    false
+}
+
+fn draw_quick_formula_menu_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
+    let mut close = false;
+    let w = 224.0_f32;
+    ui.set_width(w);
+    ui.label(
+        egui::RichText::new("Hızlı İşlevler")
+            .font(bold_font(11.5))
+            .color(pal.text_primary),
+    );
+    ui.add_space(4.0);
+    for (label, mode) in [
+        ("Otomatik Toplam (TOPLA)", "SUM"),
+        ("Ortalama (ORTALAMA)", "AVG"),
+        ("Sayıları Say (BAĞ_DEĞ_SAY)", "COUNT"),
+        ("En Büyük Değer (MAK)", "MAX"),
+        ("En Küçük Değer (MİN)", "MIN"),
+    ] {
+        if popup_action_row(ui, pal, label, w).clicked() {
+            state.insert_quick_aggregate(mode);
+            close = true;
+        }
+    }
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(2.0);
+    if popup_action_row(ui, pal, "İşlev Ekle (fx)...", w).clicked() {
+        state.fx_dialog_open = true;
+        close = true;
+    }
+    close
+}
+
 fn draw_ribbon_overflow_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool {
     let mut close = false;
     let start = state.ribbon_overflow_home_start;
@@ -1806,6 +2208,27 @@ fn draw_ribbon_overflow_body(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppSta
                 );
                 let s_idx = state.wb.active_sheet;
                 let has_rules = state.wb.active_sheet().filter.has_active_rules();
+                if popup_action_row(ui, pal, "Σ Otomatik Toplam (Alt+=)", w).clicked() {
+                    state.insert_quick_aggregate("SUM");
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Ortalama (ORTALAMA)", w).clicked() {
+                    state.insert_quick_aggregate("AVG");
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "Sayıları Say (BAĞ_DEĞ_SAY)", w).clicked() {
+                    state.insert_quick_aggregate("COUNT");
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "En Büyük / En Küçük (MAK / MİN)", w).clicked() {
+                    state.insert_quick_aggregate("MAX");
+                    close = true;
+                }
+                if popup_action_row(ui, pal, "İşlev Ekle (fx)...", w).clicked() {
+                    state.fx_dialog_open = true;
+                    close = true;
+                }
+                ui.separator();
                 if popup_action_row(ui, pal, "Sırala ve Filtre (Ctrl+Shift+L)", w).clicked() {
                     state.wb.toggle_autofilter(s_idx);
                     close = true;
@@ -3137,6 +3560,9 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbo
             {
                 let target = !active_st.wrap_text;
                 state.apply_style_to_selection(|st| st.wrap_text = target);
+                if target {
+                    state.auto_fit_selected_rows_after_wrap();
+                }
             }
             let anchor_pr = state
                 .wb
@@ -3282,7 +3708,7 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbo
     let has_rules_for_w = state.wb.active_sheet().filter.has_active_rules();
     const STILLER_W: f32 = 356.0;
     const HUCRELER_W: f32 = 212.0;
-    let duzenleme_w: f32 = if has_rules_for_w { 206.0 } else { 140.0 };
+    let duzenleme_w: f32 = if has_rules_for_w { 296.0 } else { 230.0 };
     const OVERFLOW_BTN_W: f32 = 76.0;
 
     let overflow_start = if rem_w >= STILLER_W + HUCRELER_W + duzenleme_w {
@@ -3573,12 +3999,66 @@ fn draw_home_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState, ribbo
     });
     }
 
-    // 7. Düzenleme
+    // 7. Düzenleme (Otomatik Toplam ▾ + Sırala ve Filtre + Bul ve Seç — BorderMenu x=305 ASLA kaymaz!)
     if overflow_start > 6 {
     ribbon_group(ui, pal, "Düzenleme", |ui| {
         let s_idx = state.wb.active_sheet;
         let filter_on = state.wb.active_sheet().filter.enabled;
         let has_rules = state.wb.active_sheet().filter.has_active_rules();
+        let qf_open = matches!(
+            state.active_ribbon_popup,
+            Some(RibbonPopup::QuickFormulaMenu(_))
+        );
+
+        // Bölünmüş Σ Otomatik Toplam ▾ düğmesi (ana tık = TOPLA, ▾ = 6 hızlı işlev menüsü)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+            if big_btn(
+                ui,
+                pal,
+                Icon::AutoSum,
+                "Otomatik",
+                "Toplam",
+                false,
+                false,
+                true,
+                "Otomatik Toplam (=TOPLA / Alt+=) — seçili sütun/satır toplamını anında ekler",
+            )
+            .clicked()
+            {
+                state.insert_quick_aggregate("SUM");
+            }
+            let (arr_rect, arr_resp) =
+                ui.allocate_exact_size(Vec2::new(18.0, RIBBON_CONTENT_HEIGHT), Sense::click());
+            if arr_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if qf_open {
+                paint_active_plate(ui.painter(), arr_rect, pal, 5);
+            } else if arr_resp.hovered() {
+                paint_hover_plate(ui.painter(), arr_rect, pal, 5);
+            }
+            ui.painter().text(
+                arr_rect.center(),
+                Align2::CENTER_CENTER,
+                "▾",
+                bold_font(11.0),
+                if qf_open { pal.excel_green_bright } else { pal.text_primary },
+            );
+            if arr_resp
+                .on_hover_text("Hızlı İşlevler: Toplam, Ortalama, Sayıları Say, Mak, Min, İşlev Ekle (fx)")
+                .clicked()
+            {
+                toggle_ribbon_popup(
+                    state,
+                    RibbonPopup::QuickFormulaMenu(Pos2::new(
+                        arr_rect.min.x - 56.0,
+                        arr_rect.max.y + 4.0,
+                    )),
+                    arr_rect,
+                );
+            }
+        });
 
         if big_btn(
             ui,
@@ -4444,30 +4924,47 @@ fn draw_formulas_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         if big_btn(
             ui,
             pal,
+            Icon::Currency,
+            "Borç / Alacak",
+            "Bakiye",
+            state.debit_credit_dialog.open,
+            false,
+            true,
+            "Borç ve Alacak sütunlarından otomatik yürüyen bakiye formülleri ve ₺ biçimi oluştur",
+        )
+        .clicked()
+        {
+            state.open_debit_credit_dialog();
+        }
+        if big_btn(
+            ui,
+            pal,
+            Icon::DataValidation,
+            "Formül",
+            "Koruması",
+            state.formula_overwrite_guard,
+            false,
+            true,
+            "Formül hücrelerinin üzerine yanlışlıkla düz veri yazılmadan önce onay uyarısı göster",
+        )
+        .clicked()
+        {
+            state.toggle_formula_overwrite_guard();
+        }
+        if big_btn(
+            ui,
+            pal,
             Icon::UpdateSync,
             "Şimdi",
             "Hesapla",
             false,
             false,
             true,
-            "Tüm çalışma kitabındaki formülleri bağımlılık sırasıyla yeniden hesapla",
+            "Tüm çalışma kitabındaki formülleri bağımlılık sırasıyla yeniden hesapla (F9)",
         )
         .clicked()
         {
-            let t0 = std::time::Instant::now();
-            let rep = anvilgrid_formula::FormulaEngine::recalculate_all(&mut state.wb);
-            state.needs_recalc = false;
-            state.sync_formula_bar_from_selection();
-            state.status_message = format!(
-                "{} formül yeniden hesaplandı ({} ms){}",
-                rep.evaluated_cells,
-                t0.elapsed().as_millis(),
-                if rep.cycles_detected > 0 {
-                    format!(" — {} döngüsel başvuru!", rep.cycles_detected)
-                } else {
-                    String::new()
-                }
-            );
+            state.trigger_recalculate_all();
         }
     });
 }
@@ -4741,6 +5238,70 @@ fn draw_data_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         .clicked()
         {
             state.validation_dialog.open = true;
+        }
+
+        if big_btn(
+            ui,
+            pal,
+            Icon::CondFormat,
+            "Mükerrerleri",
+            "Renklendir",
+            false,
+            false,
+            true,
+            "Seçili sütun/aralıktaki tekrar eden (mükerrer) kayıtları tek tıkla renklendirir ve sayar",
+        )
+        .clicked()
+        {
+            state.highlight_duplicates_in_selection();
+        }
+
+        if big_btn(
+            ui,
+            pal,
+            Icon::Currency,
+            "Borç / Alacak",
+            "Bakiye",
+            state.debit_credit_dialog.open,
+            false,
+            true,
+            "Borç ve Alacak sütunlarından otomatik yürüyen bakiye (₺ #,##0.00) oluştur",
+        )
+        .clicked()
+        {
+            state.open_debit_credit_dialog();
+        }
+
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Tablo",
+            "Karşılaştır",
+            state.compare_sheets_dialog.open,
+            false,
+            true,
+            "İki sayfa veya tabloyu karşılaştır: eksikler, yeniler, sayısal farklar ve tek tıkla rapor",
+        )
+        .clicked()
+        {
+            state.open_compare_sheets_dialog();
+        }
+
+        if big_btn(
+            ui,
+            pal,
+            Icon::Decimals,
+            "Metin Sayı",
+            "Dönüştür",
+            state.text_numbers_dialog.open,
+            false,
+            true,
+            "Metin olarak saklanmış sayıları (1.250,50 / ₺ 500 / %12,5) algıla ve topluca gerçek sayıya dönüştür",
+        )
+        .clicked()
+        {
+            state.open_text_numbers_dialog();
         }
 
         if big_btn(
@@ -5081,9 +5642,39 @@ fn draw_review_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
             state.protect_sheet_dialog.error_msg.clear();
             state.protect_sheet_dialog.open = true;
         }
+        if big_btn(
+            ui,
+            pal,
+            Icon::FunctionFx,
+            "Formül",
+            "Koruması",
+            state.formula_overwrite_guard,
+            false,
+            true,
+            "Formül hücresini düz veri/Sil ile değiştirmeden önce onay uyarısı göster",
+        )
+        .clicked()
+        {
+            state.toggle_formula_overwrite_guard();
+        }
     });
 
     ribbon_group(ui, pal, "Çalışma Kitabı", |ui| {
+        if big_btn(
+            ui,
+            pal,
+            Icon::TableSheet,
+            "Tablo",
+            "Karşılaştır",
+            state.compare_sheets_dialog.open,
+            false,
+            true,
+            "İki sayfayı veya tabloyu karşılaştır ve fark raporu oluştur",
+        )
+        .clicked()
+        {
+            state.open_compare_sheets_dialog();
+        }
         if big_btn(
             ui,
             pal,
@@ -5161,17 +5752,33 @@ fn draw_view_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
     });
 
     ribbon_group(ui, pal, "Göster", |ui| {
-        ui.vertical(|ui| {
-            ui.add_space(2.0);
-            if ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri").changed() {
-                state.settings.show_gridlines = state.show_gridlines;
-            }
-            if ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu").changed() {
-                state.settings.show_formula_bar = state.show_formula_bar;
-            }
-            if ui.checkbox(&mut state.show_headers, "Başlıklar").changed() {
-                state.settings.show_headers = state.show_headers;
-            }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                if ui.checkbox(&mut state.show_gridlines, "Kılavuz Çizgileri").changed() {
+                    state.settings.show_gridlines = state.show_gridlines;
+                }
+                ui.add_space(4.0);
+                if ui.checkbox(&mut state.show_formula_bar, "Formül Çubuğu").changed() {
+                    state.settings.show_formula_bar = state.show_formula_bar;
+                }
+            });
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                if ui.checkbox(&mut state.show_headers, "Başlıklar").changed() {
+                    state.settings.show_headers = state.show_headers;
+                }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut state.highlight_active_crosshair, "Çapraz Odak")
+                    .on_hover_text("Aktif satır ve sütunu hafif zümrüt tonuyla vurgula")
+                    .changed()
+                {
+                    state.settings.highlight_active_crosshair = state.highlight_active_crosshair;
+                    crate::persistence::save_settings(&state.settings);
+                }
+            });
         });
         ui.add_space(6.0);
         if big_btn(

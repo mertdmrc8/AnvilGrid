@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 
 use ahash::{AHashMap, AHashSet, AHasher};
 use anvilgrid_core::{CellValue, Workbook};
@@ -45,16 +46,59 @@ struct CacheKey {
     defined_names_hash: u64,
 }
 
+/// Önbelleğe alınmış sütun bazlı aralık indeksi: `(r0, r1, formula_addr)` `(r1, r0)` sırasına göre dizili
+/// ve `suffix_min_r0` ile O(log F + K) aralık kesişimi sorgusu sağlar.
+struct ColRangeBucket {
+    entries: Vec<(usize, usize, CellAddr)>,
+    suffix_min_r0: Vec<usize>,
+}
+
+impl ColRangeBucket {
+    fn from_unsorted(mut entries: Vec<(usize, usize, CellAddr)>) -> Self {
+        entries.sort_unstable_by_key(|&(r0, r1, addr)| (r1, r0, addr));
+        let mut suffix_min_r0 = vec![usize::MAX; entries.len()];
+        let mut cur_min = usize::MAX;
+        for i in (0..entries.len()).rev() {
+            if entries[i].0 < cur_min {
+                cur_min = entries[i].0;
+            }
+            suffix_min_r0[i] = cur_min;
+        }
+        Self {
+            entries,
+            suffix_min_r0,
+        }
+    }
+
+    #[inline]
+    fn for_each_containing(&self, tr: usize, mut f: impl FnMut(CellAddr)) {
+        let start = self.entries.partition_point(|e| e.1 < tr);
+        for i in start..self.entries.len() {
+            if self.suffix_min_r0[i] > tr {
+                break;
+            }
+            if self.entries[i].0 <= tr {
+                f(self.entries[i].2);
+            }
+        }
+    }
+}
+
 /// Önbelleğe alınmış çalışma kitabı AST + bağımlılık grafiği.
 struct CachedFormulaGraph {
     key: CacheKey,
     parsed: AHashMap<CellAddr, ParsedFormulaEntry>,
     /// Herhangi bir hücre (veri veya formül) → ona doğrudan bağlı formüller (O(1) erişim!).
     cell_dependents: AHashMap<CellAddr, Vec<CellAddr>>,
-    /// Sayfa bazlı aralık başvurusu yapan formüller: `(r0, r1, c0, c1, formula_addr)`.
-    range_dependents_by_sheet: Vec<Vec<(usize, usize, usize, usize, CellAddr)>>,
+    /// Sütun bazlı indekslenmiş dar aralık başvuruları (`c1 - c0 <= 16`).
+    range_deps_by_col: Vec<AHashMap<usize, ColRangeBucket>>,
+    /// Geniş aralık başvuruları (`c1 - c0 > 16`, ör. tam satır veya geniş matris).
+    wide_range_deps_by_sheet: Vec<Vec<(usize, usize, usize, usize, CellAddr)>>,
     /// Sadece formül düğümleri arasındaki ters kenarlar (`dep_formula -> [dependent_formulas]`).
     formula_dependents: AHashMap<CellAddr, Vec<CellAddr>>,
+    /// Aralık→formül kenar sayısı bütçeyi (`MAX_EAGER_RANGE_EDGES`) aştıysa O(F²) patlamayı
+    /// önlemek için kademeli aralık sorgulamasına geçilir.
+    range_edges_overflowed: bool,
     /// `TODAY`/`NOW`/`RAND` gibi uçucu (volatile) formüller.
     volatile_formulas: Vec<CellAddr>,
     /// `SUBTOTAL` / `ALTTOPLAM` içeren filtre-duyarlı formüller.
@@ -90,16 +134,21 @@ fn compute_cache_key(wb: &Workbook) -> CacheKey {
 
 impl CachedFormulaGraph {
     fn build(wb: &Workbook, key: CacheKey) -> Self {
+        const MAX_INDEXED_RANGE_COLS: usize = 16;
+        const MAX_EAGER_RANGE_EDGES: usize = 250_000;
+
         let mut parsed: AHashMap<CellAddr, ParsedFormulaEntry> =
             AHashMap::with_capacity(key.total_formulas);
         let mut cell_dependents: AHashMap<CellAddr, Vec<CellAddr>> =
             AHashMap::with_capacity(key.total_formulas);
-        let mut range_dependents_by_sheet: Vec<Vec<(usize, usize, usize, usize, CellAddr)>> =
+        let mut raw_range_deps_by_col: Vec<AHashMap<usize, Vec<(usize, usize, CellAddr)>>> =
+            vec![AHashMap::new(); wb.sheets.len()];
+        let mut wide_range_deps_by_sheet: Vec<Vec<(usize, usize, usize, usize, CellAddr)>> =
             vec![Vec::new(); wb.sheets.len()];
         let mut volatile_formulas = Vec::new();
         let mut subtotal_formulas = Vec::new();
 
-        // Sayfa → sütun → formül satırları indeksi (aralık ters kenarlarını O(N×M) yerine hızlı kurmak için)
+        // Sayfa → sütun → sıralı formül satırları indeksi (aralık ters kenarlarını O(log F) ile bulmak için)
         let mut formulas_by_sheet_col: Vec<AHashMap<usize, Vec<(usize, CellAddr)>>> =
             vec![AHashMap::new(); wb.sheets.len()];
 
@@ -132,9 +181,20 @@ impl CachedFormulaGraph {
                         rr.sheet_end.as_deref(),
                         s_idx,
                     ) {
+                        let col_span = rr.c1.saturating_sub(rr.c0);
                         for ts in s0..=s1 {
-                            if ts < range_dependents_by_sheet.len() {
-                                range_dependents_by_sheet[ts].push((rr.r0, rr.r1, rr.c0, rr.c1, addr));
+                            if ts < raw_range_deps_by_col.len() {
+                                if col_span <= MAX_INDEXED_RANGE_COLS {
+                                    for c_i in rr.c0..=rr.c1 {
+                                        raw_range_deps_by_col[ts]
+                                            .entry(c_i)
+                                            .or_default()
+                                            .push((rr.r0, rr.r1, addr));
+                                    }
+                                } else {
+                                    wide_range_deps_by_sheet[ts]
+                                        .push((rr.r0, rr.r1, rr.c0, rr.c1, addr));
+                                }
                             }
                         }
                     }
@@ -155,6 +215,12 @@ impl CachedFormulaGraph {
             }
         }
 
+        for col_map in &mut formulas_by_sheet_col {
+            for row_list in col_map.values_mut() {
+                row_list.sort_unstable_by_key(|&(r, addr)| (r, addr));
+            }
+        }
+
         // Formül → formül ters kenarları (Kahn topolojik sıralama + BFS geçişliliği için)
         let mut formula_dependents: AHashMap<CellAddr, Vec<CellAddr>> =
             AHashMap::with_capacity(key.total_formulas.min(1024));
@@ -163,32 +229,99 @@ impl CachedFormulaGraph {
                 formula_dependents.insert(dep_addr, dsts.clone());
             }
         }
-        for (ts, ranges) in range_dependents_by_sheet.iter().enumerate() {
+
+        // Aralık → formül kenarlarını bütçeli olarak maddeleştir; bütçe aşılırsa O(F²) bellek patlamasını durdur!
+        let mut eager_range_edges = 0usize;
+        let mut range_edges_overflowed = false;
+
+        'eager: for (ts, col_ranges) in raw_range_deps_by_col.iter().enumerate() {
             let col_map = &formulas_by_sheet_col[ts];
             if col_map.is_empty() {
                 continue;
             }
-            for &(r0, r1, c0, c1, f_addr) in ranges {
-                for (&col_idx, row_list) in col_map {
-                    if col_idx >= c0 && col_idx <= c1 {
-                        for &(r_idx, cand) in row_list {
-                            if r_idx >= r0 && r_idx <= r1 {
+            for (&col_idx, ranges) in col_ranges {
+                let Some(row_list) = col_map.get(&col_idx) else {
+                    continue;
+                };
+                for &(r0, r1, f_addr) in ranges {
+                    let lo = row_list.partition_point(|&(r, _)| r < r0);
+                    let hi = row_list.partition_point(|&(r, _)| r <= r1);
+                    let match_count = hi.saturating_sub(lo);
+                    if eager_range_edges.saturating_add(match_count) > MAX_EAGER_RANGE_EDGES {
+                        range_edges_overflowed = true;
+                        break 'eager;
+                    }
+                    for &(_, cand) in &row_list[lo..hi] {
+                        formula_dependents.entry(cand).or_default().push(f_addr);
+                    }
+                    eager_range_edges += match_count;
+                }
+            }
+        }
+        if !range_edges_overflowed {
+            'eager_wide: for (ts, ranges) in wide_range_deps_by_sheet.iter().enumerate() {
+                let col_map = &formulas_by_sheet_col[ts];
+                if col_map.is_empty() {
+                    continue;
+                }
+                for &(r0, r1, c0, c1, f_addr) in ranges {
+                    for (&col_idx, row_list) in col_map {
+                        if col_idx >= c0 && col_idx <= c1 {
+                            let lo = row_list.partition_point(|&(r, _)| r < r0);
+                            let hi = row_list.partition_point(|&(r, _)| r <= r1);
+                            let match_count = hi.saturating_sub(lo);
+                            if eager_range_edges.saturating_add(match_count) > MAX_EAGER_RANGE_EDGES
+                            {
+                                range_edges_overflowed = true;
+                                break 'eager_wide;
+                            }
+                            for &(_, cand) in &row_list[lo..hi] {
                                 formula_dependents.entry(cand).or_default().push(f_addr);
                             }
+                            eager_range_edges += match_count;
                         }
                     }
                 }
             }
         }
 
+        let range_deps_by_col: Vec<AHashMap<usize, ColRangeBucket>> = raw_range_deps_by_col
+            .into_iter()
+            .map(|m| {
+                m.into_iter()
+                    .map(|(col_idx, v)| (col_idx, ColRangeBucket::from_unsorted(v)))
+                    .collect()
+            })
+            .collect();
+
         Self {
             key,
             parsed,
             cell_dependents,
-            range_dependents_by_sheet,
+            range_deps_by_col,
+            wide_range_deps_by_sheet,
             formula_dependents,
+            range_edges_overflowed,
             volatile_formulas,
             subtotal_formulas,
+        }
+    }
+
+    #[inline]
+    fn for_each_range_dependent(&self, cell: CellAddr, mut f: impl FnMut(CellAddr)) {
+        let tr = cell.1 as usize;
+        let tc = cell.2 as usize;
+        if let Some(col_map) = self.range_deps_by_col.get(cell.0) {
+            if let Some(bucket) = col_map.get(&tc) {
+                bucket.for_each_containing(tr, &mut f);
+            }
+        }
+        if let Some(wide) = self.wide_range_deps_by_sheet.get(cell.0) {
+            for &(r0, r1, c0, c1, f_addr) in wide {
+                if tr >= r0 && tr <= r1 && tc >= c0 && tc <= c1 {
+                    f(f_addr);
+                }
+            }
         }
     }
 
@@ -223,15 +356,11 @@ impl CachedFormulaGraph {
                 }
             }
         }
-        if let Some(ranges) = self.range_dependents_by_sheet.get(changed.0) {
-            let tr = changed.1 as usize;
-            let tc = changed.2 as usize;
-            for &(r0, r1, c0, c1, f_addr) in ranges {
-                if tr >= r0 && tr <= r1 && tc >= c0 && tc <= c1 && affected.insert(f_addr) {
-                    queue.push_back(f_addr);
-                }
+        self.for_each_range_dependent(changed, |f_addr| {
+            if affected.insert(f_addr) {
+                queue.push_back(f_addr);
             }
-        }
+        });
         for &v in &self.volatile_formulas {
             if affected.insert(v) {
                 queue.push_back(v);
@@ -251,6 +380,13 @@ impl CachedFormulaGraph {
                         queue.push_back(nxt);
                     }
                 }
+            }
+            if self.range_edges_overflowed {
+                self.for_each_range_dependent(node, |nxt| {
+                    if affected.insert(nxt) {
+                        queue.push_back(nxt);
+                    }
+                });
             }
         }
     }
@@ -319,6 +455,23 @@ impl FormulaEngine {
 
     /// Çalışma kitabındaki TÜM formülleri bağımlılık sırasına (topolojik sıralama) göre hesaplar.
     pub fn recalculate_all(wb: &mut Workbook) -> RecalcReport {
+        let prog = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+        Self::recalculate_all_with_progress(wb, &prog, &cancel).unwrap_or_default()
+    }
+
+    /// Çalışma kitabındaki TÜM formülleri yüzdelik ilerleme (`progress_tenths`: `0..=1000`, yani `%0.0–%100.0`)
+    /// ve güvenli iptal (`cancel`) desteğiyle topolojik sırada hesaplar.
+    /// Her ~1.024 formülde `cancel` denetlenir; iptal edilirse `Err` döner.
+    pub fn recalculate_all_with_progress(
+        wb: &mut Workbook,
+        progress_tenths: &AtomicU32,
+        cancel: &AtomicBool,
+    ) -> Result<RecalcReport, &'static str> {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Hesaplama kullanıcı tarafından iptal edildi");
+        }
+        progress_tenths.store(20, AtomicOrdering::Relaxed);
         // Artık formül olmayan yetim taşma (spill) bölgelerini temizle
         for s_idx in 0..wb.sheets.len() {
             let orphaned: Vec<(u32, u32)> = wb.sheets[s_idx]
@@ -330,19 +483,44 @@ impl FormulaEngine {
             for (r, c) in orphaned {
                 wb.sheets[s_idx].clear_spill_for_anchor(r as usize, c as usize, &mut wb.string_pool);
             }
+            let sh = &mut wb.sheets[s_idx];
+            sh.spill_blocked_anchors
+                .retain(|k| sh.formulas.contains_key(k));
         }
         let key = compute_cache_key(wb);
         if key.total_formulas == 0 {
-            return RecalcReport::default();
+            progress_tenths.store(1000, AtomicOrdering::Relaxed);
+            return Ok(RecalcReport::default());
         }
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Hesaplama kullanıcı tarafından iptal edildi");
+        }
+        progress_tenths.store(80, AtomicOrdering::Relaxed);
         // recalculate_all her zaman taze grafiği kurup önbelleğe alır
         let plan = rebuild_and_with_graph(wb, |g| {
             let targets: AHashSet<CellAddr> = g.parsed.keys().copied().collect();
             build_eval_plan(g, &targets)
         });
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Hesaplama kullanıcı tarafından iptal edildi");
+        }
+        progress_tenths.store(180, AtomicOrdering::Relaxed);
         match plan {
-            Some((order, cycle_nodes)) => execute_eval_plan_with_spill_followups(wb, &order, &cycle_nodes),
-            None => RecalcReport::default(),
+            Some((order, cycle_nodes)) => {
+                let rep = execute_eval_plan_with_spill_followups_progress(
+                    wb,
+                    &order,
+                    &cycle_nodes,
+                    Some(progress_tenths),
+                    Some(cancel),
+                )?;
+                progress_tenths.store(1000, AtomicOrdering::Relaxed);
+                Ok(rep)
+            }
+            None => {
+                progress_tenths.store(1000, AtomicOrdering::Relaxed);
+                Ok(RecalcReport::default())
+            }
         }
     }
 
@@ -361,6 +539,9 @@ impl FormulaEngine {
         if sheet_idx < wb.sheets.len()
             && !wb.sheets[sheet_idx].formulas.contains_key(&(row as u32, col as u32))
         {
+            wb.sheets[sheet_idx]
+                .spill_blocked_anchors
+                .remove(&(row as u32, col as u32));
             if let Some(&(er, ec)) = wb.sheets[sheet_idx]
                 .spill_ranges
                 .get(&(row as u32, col as u32))
@@ -377,7 +558,7 @@ impl FormulaEngine {
         }
 
         // Değişen hücre mevcut bir spill bölgesinin içine düştüyse veya sayfada #SPILL! bekleyen formüller varsa
-        // bu anchor formülleri de yeniden değerlendirme kümesine ekle!
+        // bu anchor formülleri de yeniden değerlendirme kümesine ekle (O(|spill_blocked_anchors|), tam tarama yok!).
         let mut extra_spill_anchors: Vec<CellAddr> = Vec::new();
         if let Some(sh) = wb.sheets.get(sheet_idx) {
             let cr = row as u32;
@@ -387,11 +568,9 @@ impl FormulaEngine {
                     extra_spill_anchors.push((sheet_idx, ar, ac));
                 }
             }
-            for &(fr, fc) in sh.formulas.keys() {
-                if let CellValue::Error(ref e) = sh.get_cell(fr as usize, fc as usize, &wb.string_pool) {
-                    if e == "#SPILL!" {
-                        extra_spill_anchors.push((sheet_idx, fr, fc));
-                    }
+            for &(fr, fc) in &sh.spill_blocked_anchors {
+                if sh.formulas.contains_key(&(fr, fc)) {
+                    extra_spill_anchors.push((sheet_idx, fr, fc));
                 }
             }
         }
@@ -536,7 +715,59 @@ fn references_sheet(
 }
 
 /// Belirli bir alt küme üzerinde Kahn topolojik sıralaması kurar.
+/// `range_edges_overflowed` durumunda (ör. 50.000 kümülatif formül) O(F²) kenar patlamasını önlemek için
+/// katmanlı (Tier 0: aralıksız formüller → Tier 1: aralık formülleri satır sırasıyla → Tier 2: bunların
+/// doğrudan bağımlıları) O(F log F) sıralama uygular.
 fn kahn_topo_sort(
+    g: &CachedFormulaGraph,
+    phase: &AHashSet<CellAddr>,
+) -> (Vec<(CellAddr, Result<Expr, String>)>, Vec<CellAddr>) {
+    if phase.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    if g.range_edges_overflowed && phase.len() > 2_000 {
+        let mut tier1: AHashSet<CellAddr> = AHashSet::new();
+        for &addr in phase {
+            if g.parsed
+                .get(&addr)
+                .map(|e| !e.deps.ranges.is_empty())
+                .unwrap_or(false)
+            {
+                tier1.insert(addr);
+            }
+        }
+        let mut tier2: AHashSet<CellAddr> = AHashSet::new();
+        let mut q: VecDeque<CellAddr> = tier1.iter().copied().collect();
+        while let Some(u) = q.pop_front() {
+            if let Some(nexts) = g.formula_dependents.get(&u) {
+                for &v in nexts {
+                    if phase.contains(&v) && !tier1.contains(&v) && tier2.insert(v) {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+        let tier0: AHashSet<CellAddr> = phase
+            .iter()
+            .copied()
+            .filter(|a| !tier1.contains(a) && !tier2.contains(a))
+            .collect();
+
+        let (mut order, mut cycles) = kahn_topo_sort_direct(g, &tier0);
+        let (t1_order, t1_cycles) = kahn_topo_sort_direct(g, &tier1);
+        let (t2_order, t2_cycles) = kahn_topo_sort_direct(g, &tier2);
+        order.extend(t1_order);
+        order.extend(t2_order);
+        cycles.extend(t1_cycles);
+        cycles.extend(t2_cycles);
+        return (order, cycles);
+    }
+
+    kahn_topo_sort_direct(g, phase)
+}
+
+fn kahn_topo_sort_direct(
     g: &CachedFormulaGraph,
     phase: &AHashSet<CellAddr>,
 ) -> (Vec<(CellAddr, Result<Expr, String>)>, Vec<CellAddr>) {
@@ -548,14 +779,22 @@ fn kahn_topo_sort(
     let mut adj: AHashMap<CellAddr, Vec<CellAddr>> = AHashMap::new();
 
     for &src in phase {
+        let mut seen = AHashSet::new();
         if let Some(dsts) = g.formula_dependents.get(&src) {
-            let mut seen = AHashSet::new();
             for &dst in dsts {
                 if phase.contains(&dst) && seen.insert(dst) {
                     adj.entry(src).or_default().push(dst);
                     *in_degree.entry(dst).or_insert(0) += 1;
                 }
             }
+        }
+        if g.range_edges_overflowed && phase.len() <= 2_000 {
+            g.for_each_range_dependent(src, |dst| {
+                if phase.contains(&dst) && seen.insert(dst) {
+                    adj.entry(src).or_default().push(dst);
+                    *in_degree.entry(dst).or_insert(0) += 1;
+                }
+            });
         }
     }
 
@@ -652,15 +891,30 @@ fn build_eval_plan(
     (order, cycle_nodes)
 }
 
-fn execute_eval_plan(
+fn execute_eval_plan_progress(
     wb: &mut Workbook,
     order: &[(CellAddr, Result<Expr, String>)],
     cycle_nodes: &[CellAddr],
-) -> (RecalcReport, Vec<CellAddr>) {
+    progress_tenths: Option<&AtomicU32>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(RecalcReport, Vec<CellAddr>), &'static str> {
     let mut report = RecalcReport::default();
     let mut spilled_touched: Vec<CellAddr> = Vec::new();
+    let total_order = order.len().max(1) as u64;
 
-    for (addr, expr_res) in order {
+    for (idx, (addr, expr_res)) in order.iter().enumerate() {
+        if (idx & 1023) == 0 {
+            if cancel
+                .map(|c| c.load(AtomicOrdering::Relaxed))
+                .unwrap_or(false)
+            {
+                return Err("Hesaplama kullanıcı tarafından iptal edildi");
+            }
+            if let Some(p) = progress_tenths {
+                let pct = 180 + ((idx as u64 * 780) / total_order) as u32;
+                p.store(pct.min(960), AtomicOrdering::Relaxed);
+            }
+        }
         let (s_idx, ar_u32, ac_u32) = *addr;
         let ar = ar_u32 as usize;
         let ac = ac_u32 as usize;
@@ -691,6 +945,9 @@ fn execute_eval_plan(
                 }
             }
             wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
+            wb.sheets[s_idx]
+                .spill_blocked_anchors
+                .remove(&(ar_u32, ac_u32));
             let scalar = matrix
                 .into_iter()
                 .next()
@@ -769,6 +1026,7 @@ fn execute_eval_plan(
                     }
                 }
                 wb.sheets[s_idx].clear_spill_for_anchor(ar, ac, &mut wb.string_pool);
+                wb.sheets[s_idx].spill_blocked_anchors.insert(anchor);
                 wb.sheets[s_idx].set_cell_raw(
                     ar,
                     ac,
@@ -776,6 +1034,7 @@ fn execute_eval_plan(
                     &mut wb.string_pool,
                 );
             } else {
+                wb.sheets[s_idx].spill_blocked_anchors.remove(&anchor);
                 // Eski taşan hücreleri temizle (küçülme durumunda artık hücre kalmasın)
                 if let Some(&(old_er, old_ec)) = wb.sheets[s_idx].spill_ranges.get(&anchor) {
                     for r in ar..=(old_er as usize) {
@@ -810,6 +1069,9 @@ fn execute_eval_plan(
 
     for &addr in cycle_nodes {
         wb.sheets[addr.0].clear_spill_for_anchor(addr.1 as usize, addr.2 as usize, &mut wb.string_pool);
+        wb.sheets[addr.0]
+            .spill_blocked_anchors
+            .remove(&(addr.1, addr.2));
         wb.sheets[addr.0].set_cell_raw(
             addr.1 as usize,
             addr.2 as usize,
@@ -819,7 +1081,7 @@ fn execute_eval_plan(
         report.cycles_detected += 1;
     }
 
-    (report, spilled_touched)
+    Ok((report, spilled_touched))
 }
 
 fn execute_eval_plan_with_spill_followups(
@@ -827,12 +1089,30 @@ fn execute_eval_plan_with_spill_followups(
     order: &[(CellAddr, Result<Expr, String>)],
     cycle_nodes: &[CellAddr],
 ) -> RecalcReport {
-    let (mut total, mut touched) = execute_eval_plan(wb, order, cycle_nodes);
+    execute_eval_plan_with_spill_followups_progress(wb, order, cycle_nodes, None, None)
+        .unwrap_or_default()
+}
+
+fn execute_eval_plan_with_spill_followups_progress(
+    wb: &mut Workbook,
+    order: &[(CellAddr, Result<Expr, String>)],
+    cycle_nodes: &[CellAddr],
+    progress_tenths: Option<&AtomicU32>,
+    cancel: Option<&AtomicBool>,
+) -> Result<RecalcReport, &'static str> {
+    let (mut total, mut touched) =
+        execute_eval_plan_progress(wb, order, cycle_nodes, progress_tenths, cancel)?;
     let mut evaluated_set: AHashSet<CellAddr> = order.iter().map(|(a, _)| *a).collect();
     // Taşan hücrelere bağımlı downstream formülleri (ör. =SUM(E1:E5)) en fazla 2 geçişte güncelle
     for _ in 0..2 {
         if touched.is_empty() {
             break;
+        }
+        if cancel
+            .map(|c| c.load(AtomicOrdering::Relaxed))
+            .unwrap_or(false)
+        {
+            return Err("Hesaplama kullanıcı tarafından iptal edildi");
         }
         let follow = with_cached_graph(wb, |g| {
             let mut affected: AHashSet<CellAddr> = AHashSet::new();
@@ -856,7 +1136,8 @@ fn execute_eval_plan_with_spill_followups(
                 for (a, _) in &f_order {
                     evaluated_set.insert(*a);
                 }
-                let (rep2, next_touched) = execute_eval_plan(wb, &f_order, &f_cycles);
+                let (rep2, next_touched) =
+                    execute_eval_plan_progress(wb, &f_order, &f_cycles, None, cancel)?;
                 total.evaluated_cells += rep2.evaluated_cells;
                 total.cycles_detected += rep2.cycles_detected;
                 touched = next_touched;
@@ -864,5 +1145,5 @@ fn execute_eval_plan_with_spill_followups(
             _ => break,
         }
     }
-    total
+    Ok(total)
 }

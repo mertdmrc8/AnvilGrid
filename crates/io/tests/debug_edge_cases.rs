@@ -507,6 +507,7 @@ fn test_fonts_borders_and_column_ops_xlsx_roundtrip() {
             right: BorderLine::Medium,
             color: Some(ColorRgb::new(192, 0, 0)),
         },
+        ..Default::default()
     });
 
     wb.sheets[0].set_cell_raw(0, 0, CellValue::Text("Özel Başlık Metni".into()), &mut wb.string_pool);

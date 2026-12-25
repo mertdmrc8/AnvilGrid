@@ -1,4 +1,4 @@
-//! MS Excel 365 tarzı akıllı formül yazma yardımcısı.
+//! AnvilGrid akıllı formül yazma yardımcısı ve renkli başvuru vurgulayıcısı.
 //!
 //! Hem Formül Çubuğu hem Hücre İçi Düzenleyici tarafından ortak kullanılır:
 //! - `↑` / `↓` yön tuşlarıyla öneriler arasında kesintisiz gezinme + `Tab` / tık ile otomatik tamamlama
@@ -19,6 +19,243 @@ use anvilgrid_formula::{
 
 use crate::state::AppState;
 use crate::theme::{bold_font, regular_font, ExcelPalette};
+
+/// Formül düzenleme ve seçili formül önizlemesinde kullanılan 6 canlı başvuru rengi
+/// (Açık ve koyu temalarda WCAG AA ≥ 4.5:1 kontrastı sağlar).
+pub const REF_COLORS: [Color32; 6] = [
+    Color32::from_rgb(3, 105, 161),   // Mavi
+    Color32::from_rgb(185, 28, 28),   // Kırmızı
+    Color32::from_rgb(126, 34, 206),  // Mor
+    Color32::from_rgb(4, 120, 87),    // Yeşil
+    Color32::from_rgb(194, 65, 12),   // Turuncu
+    Color32::from_rgb(15, 118, 110),  // Petrol
+];
+
+/// Koyu veya açık temaya göre WCAG AA uyumlu 6 formül başvuru rengini döndürür.
+pub fn ref_colors(dark: bool) -> [Color32; 6] {
+    if dark {
+        [
+            Color32::from_rgb(96, 165, 250),  // Açık Mavi (≥ 6.8:1)
+            Color32::from_rgb(248, 113, 113), // Açık Kırmızı (≥ 6.1:1)
+            Color32::from_rgb(192, 132, 252), // Açık Mor (≥ 6.5:1)
+            Color32::from_rgb(52, 211, 153),  // Zümrüt (≥ 9.2:1)
+            Color32::from_rgb(251, 146, 60),  // Turuncu (≥ 7.8:1)
+            Color32::from_rgb(45, 212, 191),  // Turkuaz (≥ 9.5:1)
+        ]
+    } else {
+        REF_COLORS
+    }
+}
+
+/// Formül metni içindeki hücre/aralık başvurularını (yerel ve çapraz sayfa dahil)
+/// `ref_colors(dark)` ile aynı sırayla renklendiren `egui::text::LayoutJob` üretir.
+pub fn build_formula_syntax_layout_job(
+    text: &str,
+    font: egui::FontId,
+    base_color: Color32,
+    wrap_width: f32,
+    dark: bool,
+) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let colors = ref_colors(dark);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    let base_fmt = TextFormat {
+        font_id: font.clone(),
+        color: base_color,
+        ..Default::default()
+    };
+
+    if !text.trim_start().starts_with('=') {
+        job.append(text, 0.0, base_fmt);
+        return job;
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_emit = 0usize;
+    let mut in_str = false;
+    let mut color_idx = 0usize;
+
+    let parse_a1_end = |start: usize| -> Option<usize> {
+        let mut p = start;
+        if p < len && bytes[p] == b'$' {
+            p += 1;
+        }
+        let col_start = p;
+        while p < len && bytes[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        let col_len = p - col_start;
+        if col_len == 0 || col_len > 3 {
+            return None;
+        }
+        if p < len && bytes[p] == b'$' {
+            p += 1;
+        }
+        let row_start = p;
+        while p < len && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == row_start || p - row_start > 7 {
+            return None;
+        }
+        if p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_' || bytes[p] == b'(') {
+            return None;
+        }
+        Some(p)
+    };
+
+    let next_char_idx = |pos: usize| -> usize {
+        pos + text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if in_str {
+            i = next_char_idx(i);
+            continue;
+        }
+
+        // Önceki karakter tanımlayıcı devamıysa yeni başvuru başlatma
+        let prev_ok = i == 0 || {
+            let pb = bytes[i - 1];
+            !(pb.is_ascii_alphanumeric() || pb == b'_' || pb == b'.' || pb >= 0x80)
+        };
+        if !prev_ok {
+            i = next_char_idx(i);
+            continue;
+        }
+
+        // 1) Tırnaklı sayfa öneki: `'Sayfa Adı'!A1[:B2]`
+        if b == b'\'' {
+            let mut p = i + 1;
+            let mut closed = false;
+            while p < len {
+                if bytes[p] == b'\'' {
+                    if p + 1 < len && bytes[p + 1] == b'\'' {
+                        p += 2;
+                        continue;
+                    }
+                    p += 1;
+                    closed = true;
+                    break;
+                }
+                p += 1;
+            }
+            if closed && p < len && bytes[p] == b'!' {
+                let ref_start = p + 1;
+                if let Some(mut ref_end) = parse_a1_end(ref_start) {
+                    if ref_end < len && bytes[ref_end] == b':' {
+                        if let Some(end2) = parse_a1_end(ref_end + 1) {
+                            ref_end = end2;
+                        }
+                    }
+                    if i > last_emit {
+                        job.append(&text[last_emit..i], 0.0, base_fmt.clone());
+                    }
+                    let c = colors[color_idx % colors.len()];
+                    color_idx += 1;
+                    job.append(
+                        &text[i..ref_end],
+                        0.0,
+                        TextFormat {
+                            font_id: font.clone(),
+                            color: c,
+                            ..Default::default()
+                        },
+                    );
+                    last_emit = ref_end;
+                    i = ref_end;
+                    continue;
+                }
+            }
+        }
+
+        // 2) Tırnaksız sayfa öneki (`Sayfa2!A1[:B2]`)
+        if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+            let mut p = i;
+            while p < len {
+                let ch = text[p..].chars().next().unwrap_or('\0');
+                if ch.is_alphanumeric() || ch == '_' {
+                    p += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if p > i && p < len && bytes[p] == b'!' {
+                let ref_start = p + 1;
+                if let Some(mut ref_end) = parse_a1_end(ref_start) {
+                    if ref_end < len && bytes[ref_end] == b':' {
+                        if let Some(end2) = parse_a1_end(ref_end + 1) {
+                            ref_end = end2;
+                        }
+                    }
+                    if i > last_emit {
+                        job.append(&text[last_emit..i], 0.0, base_fmt.clone());
+                    }
+                    let c = colors[color_idx % colors.len()];
+                    color_idx += 1;
+                    job.append(
+                        &text[i..ref_end],
+                        0.0,
+                        TextFormat {
+                            font_id: font.clone(),
+                            color: c,
+                            ..Default::default()
+                        },
+                    );
+                    last_emit = ref_end;
+                    i = ref_end;
+                    continue;
+                }
+            }
+        }
+
+        // 3) Yerel hücre/aralık başvurusu (`A1`, `$B$2:$D$5`)
+        if b == b'$' || b.is_ascii_alphabetic() {
+            if let Some(mut ref_end) = parse_a1_end(i) {
+                if ref_end < len && bytes[ref_end] == b':' {
+                    if let Some(end2) = parse_a1_end(ref_end + 1) {
+                        ref_end = end2;
+                    }
+                }
+                if i > last_emit {
+                    job.append(&text[last_emit..i], 0.0, base_fmt.clone());
+                }
+                let c = colors[color_idx % colors.len()];
+                color_idx += 1;
+                job.append(
+                    &text[i..ref_end],
+                    0.0,
+                    TextFormat {
+                        font_id: font.clone(),
+                        color: c,
+                        ..Default::default()
+                    },
+                );
+                last_emit = ref_end;
+                i = ref_end;
+                continue;
+            }
+        }
+
+        let step = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += step;
+    }
+
+    if last_emit < len {
+        job.append(&text[last_emit..], 0.0, base_fmt);
+    }
+    job
+}
 
 /// Kullanıcının şu anda `=` ile başlayan canlı bir formül düzenleyip düzenlemediğini döndürür.
 #[inline]
@@ -48,6 +285,9 @@ pub fn formula_can_pick_cell(state: &AppState, ctrl_multi: bool) -> bool {
         return true;
     }
     let trimmed = state.edit_buffer.trim_end();
+    if trimmed.ends_with("()") {
+        return true;
+    }
     if ctrl_multi {
         // Kapanmış parantez veya boş `=` hariç her aktif referans/argüman konumunda Ctrl ile çoklu seçim yapılabilir
         return !trimmed.ends_with(')');
@@ -151,6 +391,11 @@ pub fn begin_formula_cell_pick(state: &mut AppState, vr: usize, col: usize, ctrl
 
         if let Some((b0, b1)) = replace_span {
             state.edit_buffer.replace_range(b0..b1, &ref_str);
+            state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
+        } else if state.edit_buffer.trim_end().ends_with("()") {
+            let trimmed_len = state.edit_buffer.trim_end().len();
+            let b0 = trimmed_len - 1;
+            state.edit_buffer.insert_str(b0, &ref_str);
             state.formula_pick_range = Some((b0, b0 + ref_str.len(), vr, col, vr, col));
         } else {
             let b0 = state.edit_buffer.len();
@@ -299,14 +544,14 @@ pub fn handle_formula_keys_before_textedit(
         return false;
     }
 
-    // Tab ve yukarı/aşağı ok tuşlarının odağı başka bileşene kaçırmasını engelle!
+    // Tab ve tüm yön tuşlarının odağı başka bileşene (şerit vb.) kaçırmasını engelle!
     ctx.memory_mut(|m| {
         m.set_focus_lock_filter(
             editor_id,
             EventFilter {
                 tab: true,
                 vertical_arrows: true,
-                horizontal_arrows: false,
+                horizontal_arrows: true,
                 escape: true,
             },
         );
@@ -387,7 +632,14 @@ pub fn apply_cursor_to_end_if_needed(ctx: &egui::Context, state: &mut AppState, 
                 None
             }
         })
-        .unwrap_or(state.edit_buffer.len());
+        .unwrap_or_else(|| {
+            let trimmed = state.edit_buffer.trim_end();
+            if trimmed.starts_with('=') && trimmed.ends_with("()") {
+                trimmed.len() - 1
+            } else {
+                state.edit_buffer.len()
+            }
+        });
     let char_idx = state.edit_buffer[..target_byte].chars().count();
     if let Some(mut ts) = egui::TextEdit::load_state(ctx, editor_id) {
         ts.cursor
@@ -649,4 +901,51 @@ pub fn draw_formula_assist_popup(
             });
     }
     false
+}
+
+/// Formül düzenlerken otomatik tamamlama öneri listesi açık mı?
+pub fn has_active_formula_autocomplete(state: &AppState) -> bool {
+    if !is_formula_editing(state) || !state.settings.formula_autocomplete {
+        return false;
+    }
+    let Some((_, prefix)) = trailing_formula_ident(&state.edit_buffer) else {
+        return false;
+    };
+    !autocomplete_functions(prefix, state.turkish_formulas, 1).is_empty()
+}
+
+/// Formül düzenleme modunda (`Başvuru Seç`) yön tuşlarıyla hücre/aralık başvurusu seçer veya genişletir.
+pub fn step_formula_arrow_pick(
+    state: &mut AppState,
+    d_row: isize,
+    d_col: isize,
+    shift: bool,
+    vis_rows_total: usize,
+    col_count: usize,
+) -> bool {
+    if !formula_can_pick_cell(state, false) || has_active_formula_autocomplete(state) {
+        return false;
+    }
+    let max_r = vis_rows_total.saturating_sub(1) as isize;
+    let max_c = col_count.saturating_sub(1) as isize;
+    if let Some((_, _, avr, acol, fvr, fcol)) = state.formula_pick_range {
+        let (br, bc) = if shift { (fvr, fcol) } else { (avr, acol) };
+        let nr = (br as isize + d_row).clamp(0, max_r) as usize;
+        let nc = (bc as isize + d_col).clamp(0, max_c) as usize;
+        if shift {
+            extend_formula_cell_pick(state, nr, nc);
+        } else {
+            begin_formula_cell_pick(state, nr, nc, false);
+            state.formula_picking_drag = false;
+        }
+        state.ensure_cell_visible(nr, nc);
+        return true;
+    }
+    let anchor = state.selection.anchor;
+    let nr = (anchor.row as isize + d_row).clamp(0, max_r) as usize;
+    let nc = (anchor.col as isize + d_col).clamp(0, max_c) as usize;
+    begin_formula_cell_pick(state, nr, nc, false);
+    state.formula_picking_drag = false;
+    state.ensure_cell_visible(nr, nc);
+    true
 }

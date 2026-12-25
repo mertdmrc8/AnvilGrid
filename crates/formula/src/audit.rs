@@ -603,9 +603,12 @@ pub fn goal_seek(
         _ => 1.0,
     };
 
+    // Önbellekli DAG'ı tek seferde hazırla; ardından her sekant adımında yalnızca değişen hücreden artımlı hesapla!
+    FormulaEngine::recalculate_all(wb);
+
     let eval_err = |wb: &mut Workbook, x: f64| -> Result<f64, String> {
         wb.sheets[sheet_idx].set_cell_raw(change_r, change_c, CellValue::Float(x), &mut wb.string_pool);
-        FormulaEngine::recalculate_all(wb);
+        FormulaEngine::recalculate_from(wb, sheet_idx, change_r, change_c);
         match wb.sheets[sheet_idx].get_cell(target_r, target_c, &wb.string_pool) {
             CellValue::Int(i) => Ok(i as f64 - goal_value),
             CellValue::Float(f) | CellValue::Date(f) if f.is_finite() => Ok(f - goal_value),
@@ -616,7 +619,7 @@ pub fn goal_seek(
 
     let restore = |wb: &mut Workbook, orig: CellValue| {
         wb.sheets[sheet_idx].set_cell_raw(change_r, change_c, orig, &mut wb.string_pool);
-        FormulaEngine::recalculate_all(wb);
+        FormulaEngine::recalculate_from(wb, sheet_idx, change_r, change_c);
     };
 
     let mut f0 = match eval_err(wb, x0) {
@@ -653,7 +656,7 @@ pub fn goal_seek(
                 CellValue::Float(final_x),
                 &mut wb.string_pool,
             );
-            FormulaEngine::recalculate_all(wb);
+            FormulaEngine::recalculate_from(wb, sheet_idx, change_r, change_c);
             wb.dirty = true;
             return Ok((final_x, iter));
         }
