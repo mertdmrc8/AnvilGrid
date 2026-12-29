@@ -1,11 +1,13 @@
 //! `anvilgrid-io`: Çok formatlı akışlı (streaming) elektronik tablo G/Ç katmanı.
 //!
 //! Desteklenen formatlar:
-//! - `.xlsx` / `.xlsm`: DOM oluşturmadan doğrudan sütun motoruna yazan `zip` + `quick-xml` akışı
-//! - `.csv` / `.tsv`: `memmap2` tabanlı hızlı okuma, otomatik ayırıcı ve Türkçe `Windows-1254` / `UTF-8` algılama
-//! - `.xls` / `.xlsb` / `.ods`: `calamine` adaptörü üzerinden geriye dönük klasik elektronik tablo uyumluluğu
+//! - `.xlsx` / `.xlsm` / `.xltx` / `.xltm`: DOM oluşturmadan doğrudan sütun motoruna yazan `zip` + `quick-xml` akışı
+//! - `.csv` / `.tsv` / `.txt` / `.prn`: `memmap2` tabanlı hızlı okuma, otomatik ayırıcı ve Türkçe `Windows-1254` / `UTF-8` algılama
+//! - `.xls` / `.xlt` / `.xlsb` / `.ods`: `calamine` adaptörü + içerik koklamalı tam Excel uyumluluğu
+//! - `.xml` (Excel 2003 SpreadsheetML) ve `.htm` / `.html` / `.mht` / `.mhtml` (HTML/MHTML tabloları)
 
 pub mod csv_io;
+pub mod excel_compat_reader;
 pub mod html_export;
 pub mod legacy_reader;
 pub mod pdf_export;
@@ -237,7 +239,10 @@ pub enum IoError {
     UnsupportedFormat(String),
 }
 
-/// Opens any supported spreadsheet format (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, `.tsv`).
+/// Opens any Excel-compatible spreadsheet format with smart content-sniffing:
+/// `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xls`, `.xlt`, `.xlsb`, `.ods`, `.xml` (SpreadsheetML),
+/// `.htm`, `.html`, `.mht`, `.mhtml`, `.csv`, `.tsv`, `.txt`, `.prn`, including disguised `.xls`/`.xlt`
+/// files whose actual payload is ZIP/OOXML, Excel 2003 XML, HTML, MHTML, or CSV/TSV.
 pub fn open_workbook(path: &Path) -> Result<Workbook, IoError> {
     let ext = path
         .extension()
@@ -246,10 +251,44 @@ pub fn open_workbook(path: &Path) -> Result<Workbook, IoError> {
         .to_lowercase();
 
     match ext.as_str() {
-        "xlsx" | "xlsm" => xlsx_reader::read_xlsx(path),
-        "csv" | "tsv" | "txt" => csv_io::read_csv(path),
-        "xls" | "xlsb" | "ods" => legacy_reader::read_legacy_excel(path),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => xlsx_reader::read_xlsx(path),
+        "csv" | "tsv" | "txt" | "prn" => csv_io::read_csv(path),
+        "xlsb" | "ods" => legacy_reader::read_legacy_excel(path),
+        "xls" | "xlt" => open_xls_or_xlt_with_sniffing(path),
+        "xml" => match excel_compat_reader::sniff_file_header(path)? {
+            excel_compat_reader::SniffedFormat::Html => excel_compat_reader::read_html_table(path),
+            excel_compat_reader::SniffedFormat::Mhtml => {
+                excel_compat_reader::read_mhtml_table(path)
+            }
+            _ => excel_compat_reader::read_spreadsheetml_xml(path),
+        },
+        "htm" | "html" => match excel_compat_reader::sniff_file_header(path)? {
+            excel_compat_reader::SniffedFormat::Mhtml => {
+                excel_compat_reader::read_mhtml_table(path)
+            }
+            _ => excel_compat_reader::read_html_table(path),
+        },
+        "mht" | "mhtml" => excel_compat_reader::read_mhtml_table(path),
         other => Err(IoError::UnsupportedFormat(other.to_string())),
+    }
+}
+
+fn open_xls_or_xlt_with_sniffing(path: &Path) -> Result<Workbook, IoError> {
+    use excel_compat_reader::SniffedFormat;
+
+    let sniffed = excel_compat_reader::sniff_file_header(path)?;
+    match sniffed {
+        SniffedFormat::Zip => xlsx_reader::read_xlsx(path),
+        SniffedFormat::SpreadsheetMl => excel_compat_reader::read_spreadsheetml_xml(path),
+        SniffedFormat::Mhtml => excel_compat_reader::read_mhtml_table(path),
+        SniffedFormat::Html => excel_compat_reader::read_html_table(path),
+        SniffedFormat::Ole2 | SniffedFormat::BinaryUnknown => {
+            legacy_reader::read_legacy_excel(path)
+        }
+        SniffedFormat::DelimitedText => match legacy_reader::read_legacy_excel(path) {
+            Ok(wb) => Ok(wb),
+            Err(_) => csv_io::read_csv(path),
+        },
     }
 }
 

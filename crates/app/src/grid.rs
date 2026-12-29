@@ -39,7 +39,7 @@ impl RowMetrics {
         }
     }
 
-    fn build(sheet: &Sheet, vis_rows_total: usize, freeze_rows: usize, zoom: f32, default_row_h: f32) -> Self {
+    pub(crate) fn build(sheet: &Sheet, vis_rows_total: usize, freeze_rows: usize, zoom: f32, default_row_h: f32) -> Self {
         let mut frozen_rows = Vec::with_capacity(freeze_rows);
         let mut frozen_h = 0.0_f32;
         for fr in 0..freeze_rows.min(vis_rows_total) {
@@ -4922,6 +4922,7 @@ fn handle_grid_keyboard(
                     if i < state.wb.sheets[s_idx].images.len() {
                         state.wb.sheets[s_idx].images.remove(i);
                         state.image_tex_cache.clear();
+                        state.image_tex_failed.clear();
                         state.wb.dirty = true;
                         state.status_message = "Gömülü görsel silindi".to_string();
                     }
@@ -5595,6 +5596,188 @@ fn paint_dashed_rect(
     draw_edge(rect.left_bottom(), rect.left_top());
 }
 
+/// GPU dokusu için güvenli maksimum kenar boyutu (düşük VRAM / eski OpenGL kartlarında taşmayı önler;
+/// ham `img.bytes` `.xlsx` kaydı için kayıpsız korunur).
+pub(crate) const MAX_GPU_IMAGE_TEX_SIDE: u32 = 2048;
+
+/// Gömülü görsel baytları için hızlı içerik özeti (aynı bayt uzunluğundaki görsel değişimlerinde
+/// eski GPU dokusunun önbellekten yanlış dönmesini önler).
+pub(crate) fn image_bytes_content_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mix = |h: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if bytes.len() <= 65_536 {
+        mix(&mut h, bytes);
+    } else {
+        mix(&mut h, &bytes[..16_384]);
+        let mid = bytes.len() / 2;
+        mix(&mut h, &bytes[mid.saturating_sub(8_192)..(mid + 8_192).min(bytes.len())]);
+        mix(&mut h, &bytes[bytes.len() - 16_384..]);
+    }
+    h
+}
+
+/// JPEG APP1 EXIF yönlendirme etiketini (`0x0112`, 1..=8) sınır kontrollü okur.
+pub(crate) fn read_jpeg_exif_orientation(bytes: &[u8]) -> u16 {
+    if bytes.len() < 14 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return 1;
+    }
+    let mut i = 2usize;
+    let mut segments_seen = 0usize;
+    while i + 4 <= bytes.len() && segments_seen < 256 {
+        segments_seen += 1;
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break; // EOI / SOS
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[i + 2..i + seg_len];
+        i += seg_len;
+        if marker == 0xE1 && payload.len() >= 14 && &payload[0..6] == b"Exif\0\0" {
+            let tiff = &payload[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => continue,
+            };
+            let rd16 = |off: usize| -> Option<u16> {
+                let s = tiff.get(off..off + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([s[0], s[1]])
+                } else {
+                    u16::from_be_bytes([s[0], s[1]])
+                })
+            };
+            let rd32 = |off: usize| -> Option<u32> {
+                let s = tiff.get(off..off + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                } else {
+                    u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                })
+            };
+            if rd16(2) != Some(42) {
+                continue;
+            }
+            let Some(ifd_off) = rd32(4).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(entry_count) = rd16(ifd_off).map(|v| (v as usize).min(256)) else {
+                continue;
+            };
+            for e in 0..entry_count {
+                let eoff = ifd_off.saturating_add(2).saturating_add(e.saturating_mul(12));
+                if rd16(eoff) == Some(0x0112) {
+                    if let Some(orient) = rd16(eoff + 8) {
+                        if (1..=8).contains(&orient) {
+                            return orient;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u16) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+/// Gömülü görsel baytlarını (PNG/JPEG/BMP/GIF/WebP/TIFF/ICO) çözer, JPEG EXIF yönünü uygular ve
+/// GPU belleğini korumak için `2048px` üstündeki görselleri yumuşak biçimde ölçekler (`img.bytes` değişmez).
+pub(crate) fn decode_embedded_image_for_gpu(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut dyn_img = image::load_from_memory(bytes).ok()?;
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        let orient = read_jpeg_exif_orientation(bytes);
+        if orient != 1 {
+            dyn_img = apply_exif_orientation(dyn_img, orient);
+        }
+    }
+    if dyn_img.width() > MAX_GPU_IMAGE_TEX_SIDE || dyn_img.height() > MAX_GPU_IMAGE_TEX_SIDE {
+        dyn_img = dyn_img.resize(
+            MAX_GPU_IMAGE_TEX_SIDE,
+            MAX_GPU_IMAGE_TEX_SIDE,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let rgba = dyn_img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Gömülü görselin dondurulmuş bölmeleri (freeze_rows / freeze_cols) doğru hesaba katan ekran dikdörtgenini verir.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn floating_image_screen_rect(
+    sheet: &Sheet,
+    row_metrics: &RowMetrics,
+    freeze_cols: usize,
+    frozen_w: f32,
+    cells_rect: Rect,
+    scroll_x: f64,
+    scroll_y: f64,
+    zoom: f32,
+    anchor_row: usize,
+    anchor_col: usize,
+    width_px: u32,
+    height_px: u32,
+) -> (Rect, f32, f32) {
+    let (cx, cy) = cell_content_origin(
+        sheet,
+        row_metrics,
+        freeze_cols,
+        frozen_w,
+        zoom,
+        anchor_row,
+        anchor_col,
+    );
+    let sx = if anchor_col < freeze_cols {
+        (cells_rect.min.x + cx).round()
+    } else {
+        (cells_rect.min.x + cx - scroll_x as f32).round()
+    };
+    let sy = if anchor_row < row_metrics.freeze_rows {
+        (cells_rect.min.y + cy).round()
+    } else {
+        (cells_rect.min.y + cy - scroll_y as f32).round()
+    };
+    let rw = (width_px as f32 * zoom).round().max(32.0);
+    let rh = (height_px as f32 * zoom).round().max(24.0);
+    (Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(rw, rh)), cx, cy)
+}
+
 /// Bir `(anchor_row, anchor_col)` konumunun ızgara içeriği piksel koordinatını hesaplar.
 fn cell_content_origin(
     sheet: &Sheet,
@@ -5684,12 +5867,42 @@ fn handle_floating_objects_pointer(
                                 state.wb.sheets[s_idx].images[i].height_px =
                                     (init_h + dy).clamp(36.0, 900.0).round() as u32;
                             } else {
-                                let new_x = (init_x + (pos.x - start_mouse.x)).max(0.0);
-                                let new_y = (init_y + (pos.y - start_mouse.y)).max(0.0);
-                                let new_col = content_x_to_col(&state.wb.sheets[s_idx], new_x, zoom);
-                                let (new_row, _) = row_metrics.row_at_scroll_y(
-                                    (new_y - row_metrics.frozen_h).max(0.0) as f64,
-                                );
+                                let target_screen_x = init_x + (pos.x - start_mouse.x);
+                                let target_screen_y = init_y + (pos.y - start_mouse.y);
+                                let rel_x = (target_screen_x - cells_rect.min.x).max(0.0);
+                                let rel_y = (target_screen_y - cells_rect.min.y).max(0.0);
+                                let new_col = if freeze_cols > 0 && rel_x < frozen_w {
+                                    content_x_to_col(&state.wb.sheets[s_idx], rel_x, zoom)
+                                        .min(freeze_cols.saturating_sub(1))
+                                } else {
+                                    let default_col_w =
+                                        (anvilgrid_core::DEFAULT_COL_WIDTH * zoom).round().max(1.0);
+                                    let cm = ColMetrics::build(
+                                        &state.wb.sheets[s_idx],
+                                        EXCEL_MAX_COLS,
+                                        freeze_cols,
+                                        zoom,
+                                        default_col_w,
+                                    );
+                                    let (c, _) = cm.col_at_scroll_x(
+                                        ((rel_x - frozen_w).max(0.0) as f64 + state.scroll_x).max(0.0),
+                                    );
+                                    c
+                                };
+                                let new_row = if row_metrics.freeze_rows > 0 && rel_y < row_metrics.frozen_h {
+                                    row_metrics
+                                        .frozen_rows
+                                        .iter()
+                                        .find(|&&(_, ry, rh)| rel_y >= ry && rel_y < ry + rh)
+                                        .map(|&(r, _, _)| r)
+                                        .unwrap_or(0)
+                                } else {
+                                    let (r, _) = row_metrics.row_at_scroll_y(
+                                        ((rel_y - row_metrics.frozen_h).max(0.0) as f64 + state.scroll_y)
+                                            .max(0.0),
+                                    );
+                                    r
+                                };
                                 state.wb.sheets[s_idx].images[i].anchor_col = new_col;
                                 state.wb.sheets[s_idx].images[i].anchor_row = new_row;
                             }
@@ -5844,23 +6057,23 @@ fn handle_floating_objects_pointer(
         return true;
     }
 
-    // Gömülü görseller için hit-test
+    // Gömülü görseller için hit-test (dondurulmuş bölme farkındalıklı)
     for i in (0..img_count).rev() {
         let img = &state.wb.sheets[s_idx].images[i];
-        let (cx, cy) = cell_content_origin(
+        let (rect, _, _) = floating_image_screen_rect(
             &state.wb.sheets[s_idx],
             row_metrics,
             freeze_cols,
             frozen_w,
+            cells_rect,
+            state.scroll_x,
+            state.scroll_y,
             zoom,
             img.anchor_row,
             img.anchor_col,
+            img.width_px,
+            img.height_px,
         );
-        let sx = (cells_rect.min.x + cx - state.scroll_x as f32).round();
-        let sy = (cells_rect.min.y + cy - state.scroll_y as f32).round();
-        let rw = (img.width_px as f32 * zoom).round().max(32.0);
-        let rh = (img.height_px as f32 * zoom).round().max(24.0);
-        let rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(rw, rh));
         if !rect.contains(pos) {
             continue;
         }
@@ -5873,14 +6086,14 @@ fn handle_floating_objects_pointer(
             ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
             if ui.input(|inp| inp.pointer.primary_pressed()) {
                 state.selected_floating_obj = Some(FloatingObjId::Image(i));
-                state.floating_drag = Some((FloatingObjId::Image(i), true, pos, cx, cy, iw, ih));
+                state.floating_drag = Some((FloatingObjId::Image(i), true, pos, rect.min.x, rect.min.y, iw, ih));
                 return true;
             }
         } else {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
             if ui.input(|inp| inp.pointer.primary_pressed()) {
                 state.selected_floating_obj = Some(FloatingObjId::Image(i));
-                state.floating_drag = Some((FloatingObjId::Image(i), false, pos, cx, cy, iw, ih));
+                state.floating_drag = Some((FloatingObjId::Image(i), false, pos, rect.min.x, rect.min.y, iw, ih));
                 return true;
             }
         }
@@ -5916,9 +6129,9 @@ fn draw_floating_objects_overlay(
 
     let overlay_painter = ui.painter_at(cells_rect);
 
-    // 1. Gömülü Görseller (lazy GPU doku önbelleği ile sıfır kare maliyeti)
+    // 1. Gömülü Görseller (lazy GPU doku önbelleği + EXIF yön + <=2048px ölçekleme + içerik özeti anahtarı)
     for i in 0..img_count {
-        let (anchor_row, anchor_col, w_px, h_px, bytes_len, name) = {
+        let (anchor_row, anchor_col, w_px, h_px, bytes_len, content_hash, name) = {
             let img = &state.wb.sheets[s_idx].images[i];
             (
                 img.anchor_row,
@@ -5926,41 +6139,34 @@ fn draw_floating_objects_overlay(
                 img.width_px,
                 img.height_px,
                 img.bytes.len(),
+                image_bytes_content_hash(&img.bytes),
                 img.name.clone(),
             )
         };
-        let (cx, cy) = cell_content_origin(
+        let (rect, _, _) = floating_image_screen_rect(
             &state.wb.sheets[s_idx],
             row_metrics,
             freeze_cols,
             frozen_w,
+            cells_rect,
+            state.scroll_x,
+            state.scroll_y,
             zoom,
             anchor_row,
             anchor_col,
-        );
-        let rect = Rect::from_min_size(
-            Pos2::new(
-                (cells_rect.min.x + cx - state.scroll_x as f32).round(),
-                (cells_rect.min.y + cy - state.scroll_y as f32).round(),
-            ),
-            Vec2::new(
-                (w_px as f32 * zoom).round().max(32.0),
-                (h_px as f32 * zoom).round().max(24.0),
-            ),
+            w_px,
+            h_px,
         );
         if !rect.intersects(cells_rect) {
             continue;
         }
 
-        let cache_key = (s_idx, i, bytes_len);
+        let cache_key = (s_idx, i, bytes_len, content_hash);
         if !state.image_tex_cache.contains_key(&cache_key) && !state.image_tex_failed.contains(&cache_key) {
             let bytes = &state.wb.sheets[s_idx].images[i].bytes;
-            if let Ok(dyn_img) = image::load_from_memory(bytes) {
-                let rgba = dyn_img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            if let Some(color_img) = decode_embedded_image_for_gpu(bytes) {
                 let tex = ui.ctx().load_texture(
-                    format!("sheet_img_{}_{}_{}", s_idx, i, bytes_len),
+                    format!("sheet_img_{}_{}_{}_{:x}", s_idx, i, bytes_len, content_hash),
                     color_img,
                     egui::TextureOptions::LINEAR,
                 );

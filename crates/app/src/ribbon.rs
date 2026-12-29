@@ -4647,6 +4647,21 @@ fn draw_insert_ribbon(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) {
         if big_btn(
             ui,
             pal,
+            Icon::InsertImage,
+            "Resim",
+            "Ekle",
+            false,
+            false,
+            true,
+            "Aktif hücreye görsel ekle (JPG, PNG, WebP, BMP, GIF, TIFF, ICO)",
+        )
+        .clicked()
+        {
+            state.open_insert_image_dialog();
+        }
+        if big_btn(
+            ui,
+            pal,
             Icon::GlobeLang,
             "Bağlantı",
             "(Köprü)",

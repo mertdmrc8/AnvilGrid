@@ -1,9 +1,20 @@
 //! Uygulama durumu (`AppState`), seçim modeli, pano (Excel TSV) kopyala/yapıştır ve
 //! arka plan dosya/güncelleme iletişim kanalları.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
+
+/// Verilen dosya yolunun desteklenen bir görsel uzantısına sahip olup olmadığını döndürür.
+pub fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let low = e.to_ascii_lowercase();
+            AppState::SUPPORTED_IMAGE_EXTENSIONS.contains(&low.as_str())
+        })
+        .unwrap_or(false)
+}
 
 use anvilgrid_core::{
     col_index_to_letters, flash_fill_column, infer_fill_value_signed, parse_a1_ref, AHashSet,
@@ -1136,10 +1147,10 @@ pub struct AppState {
     pub move_cells_drag: Option<(usize, usize, usize, usize, usize, usize)>,
     /// Izgara üstünde yüzen grafik yerleşimleri: `(sheet_idx, chart_idx) -> (x_px, y_px, w_px, h_px)`.
     pub floating_chart_layouts: std::collections::HashMap<(usize, usize), (f32, f32, f32, f32)>,
-    /// Gömülü görsel doku önbelleği: `(sheet_idx, img_idx, bytes_len) -> egui::TextureHandle`.
-    pub image_tex_cache: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    /// Gömülü görsel doku önbelleği: `(sheet_idx, img_idx, bytes_len, content_hash) -> egui::TextureHandle`.
+    pub image_tex_cache: std::collections::HashMap<(usize, usize, usize, u64), egui::TextureHandle>,
     /// Çözümlenemeyen bozuk gömülü görseller (her karede tekrar `image::load_from_memory` denemesini önler).
-    pub image_tex_failed: AHashSet<(usize, usize, usize)>,
+    pub image_tex_failed: AHashSet<(usize, usize, usize, u64)>,
     /// Kare-başı performans önbellekleri (Koşullu Biçim, Formül CF sonuçları, Dilimleyici, Grafik, Pivot Filtre, RowMetrics).
     pub cached_cf: Option<((usize, u64, usize, u64), std::sync::Arc<anvilgrid_core::CondFormatCache>)>,
     pub cached_cf_formula: Option<((usize, u64, u64, usize, u64), anvilgrid_core::AHashMap<(usize, usize, usize), bool>)>,
@@ -3352,9 +3363,14 @@ impl AppState {
             self.floating_chart_layouts.insert((ns, ci), rect);
         }
         let old_imgs = std::mem::take(&mut self.image_tex_cache);
-        for ((s, ii, blen), tex) in old_imgs {
+        for ((s, ii, blen, h), tex) in old_imgs {
             let ns = if s >= inserted_idx { s + 1 } else { s };
-            self.image_tex_cache.insert((ns, ii, blen), tex);
+            self.image_tex_cache.insert((ns, ii, blen, h), tex);
+        }
+        let old_failed = std::mem::take(&mut self.image_tex_failed);
+        for (s, ii, blen, h) in old_failed {
+            let ns = if s >= inserted_idx { s + 1 } else { s };
+            self.image_tex_failed.insert((ns, ii, blen, h));
         }
     }
 
@@ -3398,8 +3414,12 @@ impl AppState {
             self.floating_chart_layouts.insert((map_s(s), ci), rect);
         }
         let old_imgs = std::mem::take(&mut self.image_tex_cache);
-        for ((s, ii, blen), tex) in old_imgs {
-            self.image_tex_cache.insert((map_s(s), ii, blen), tex);
+        for ((s, ii, blen, h), tex) in old_imgs {
+            self.image_tex_cache.insert((map_s(s), ii, blen, h), tex);
+        }
+        let old_failed = std::mem::take(&mut self.image_tex_failed);
+        for (s, ii, blen, h) in old_failed {
+            self.image_tex_failed.insert((map_s(s), ii, blen, h));
         }
         self.chart_series_cache.clear();
     }
@@ -3489,10 +3509,17 @@ impl AppState {
             }
         }
         let old_imgs = std::mem::take(&mut self.image_tex_cache);
-        for ((s, ii, blen), tex) in old_imgs {
+        for ((s, ii, blen, h), tex) in old_imgs {
             if s != deleted_idx {
                 let ns = if s > deleted_idx { s - 1 } else { s };
-                self.image_tex_cache.insert((ns, ii, blen), tex);
+                self.image_tex_cache.insert((ns, ii, blen, h), tex);
+            }
+        }
+        let old_failed = std::mem::take(&mut self.image_tex_failed);
+        for (s, ii, blen, h) in old_failed {
+            if s != deleted_idx {
+                let ns = if s > deleted_idx { s - 1 } else { s };
+                self.image_tex_failed.insert((ns, ii, blen, h));
             }
         }
     }
@@ -4557,13 +4584,166 @@ impl AppState {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
                 "Elektronik Tablo Dosyaları",
-                &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
+                &[
+                    "xlsx", "xlsm", "xltx", "xltm", "xlsb", "xls", "xlt", "ods", "csv", "tsv",
+                    "txt", "xml", "htm", "html", "mht", "mhtml",
+                ],
             )
+            .add_filter(
+                "Excel Dosyaları",
+                &["xlsx", "xlsm", "xltx", "xltm", "xlsb", "xls", "xlt", "xml"],
+            )
+            .add_filter("Metin / Web Tabloları", &["csv", "tsv", "txt", "htm", "html", "mht", "mhtml"])
             .add_filter("Tüm Dosyalar", &["*"])
             .pick_file()
         {
             self.open_path_async(path);
         }
+    }
+
+    /// Desteklenen gömülü görsel dosya uzantıları (Ekle → Resim Ekle & sürükle-bırak).
+    pub const SUPPORTED_IMAGE_EXTENSIONS: &'static [&'static str] = &[
+        "jpg", "jpeg", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff", "ico",
+    ];
+
+    /// Dosya seçici ile aktif hücreye görsel ekler (`Ekle → Resim Ekle`).
+    pub fn open_insert_image_dialog(&mut self) {
+        if self.wb.active_sheet().protected {
+            self.status_message =
+                "Sayfa korumalı! Korumalı sayfaya görsel eklenemez (Gözden Geçir → Korumayı Kaldır)."
+                    .to_string();
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Görsel Dosyaları", Self::SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Tüm Dosyalar", &["*"])
+            .pick_file()
+        {
+            if let Err(e) = self.insert_image_from_path(&path) {
+                self.status_message = e;
+            }
+        }
+    }
+
+    /// Diskteki bir görseli (`JPG`/`PNG`/`BMP`/`GIF`/`WebP`/`TIFF`/`ICO`) aktif hücreye gömer.
+    pub fn insert_image_from_path(&mut self, path: &Path) -> Result<(), String> {
+        const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Görsel okunamadı ({}): {}", path.display(), e))?;
+        if meta.len() == 0 {
+            return Err("Boş görsel dosyası eklenemedi.".to_string());
+        }
+        if meta.len() > MAX_IMAGE_FILE_BYTES {
+            return Err(format!(
+                "Görsel dosyası 16 MiB sınırını aşıyor ({:.1} MiB).",
+                meta.len() as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Görsel okunamadı ({}): {}", path.display(), e))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Görsel")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.insert_image_bytes(name, ext, bytes)
+    }
+
+    /// Ham görsel baytlarını aktif hücreye doğal en-boy oranıyla (en fazla 480px) gömer.
+    pub fn insert_image_bytes(
+        &mut self,
+        name: impl Into<String>,
+        ext_hint: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_IMAGES_PER_SHEET: usize = 256;
+        let s_idx = self.wb.active_sheet;
+        if self.wb.sheets[s_idx].protected {
+            let msg = "Sayfa korumalı! Korumalı sayfaya görsel eklenemez (Gözden Geçir → Korumayı Kaldır)."
+                .to_string();
+            self.status_message = msg.clone();
+            return Err(msg);
+        }
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return Err("Görsel boyutu geçersiz (en fazla 16 MiB).".to_string());
+        }
+        if self.wb.sheets[s_idx].images.len() >= MAX_IMAGES_PER_SHEET {
+            return Err("Sayfa başına en fazla 256 gömülü görsel eklenebilir.".to_string());
+        }
+        let dyn_img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("Görsel çözümlenemedi: {}", e))?;
+        let (mut nat_w, mut nat_h) = (dyn_img.width().max(1), dyn_img.height().max(1));
+        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            let orient = crate::grid::read_jpeg_exif_orientation(&bytes);
+            if matches!(orient, 5..=8) {
+                std::mem::swap(&mut nat_w, &mut nat_h);
+            }
+        }
+        let scale = (480.0 / nat_w as f32).min(480.0 / nat_h as f32).min(1.0);
+        let disp_w = ((nat_w as f32 * scale).round() as u32).clamp(32, 1200);
+        let disp_h = ((nat_h as f32 * scale).round() as u32).clamp(24, 900);
+
+        let mut ext = ext_hint.into().to_ascii_lowercase();
+        if !Self::SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            ext = match image::guess_format(&bytes) {
+                Ok(image::ImageFormat::Jpeg) => "jpg".to_string(),
+                Ok(image::ImageFormat::Png) => "png".to_string(),
+                Ok(image::ImageFormat::Bmp) => "bmp".to_string(),
+                Ok(image::ImageFormat::Gif) => "gif".to_string(),
+                Ok(image::ImageFormat::WebP) => "webp".to_string(),
+                Ok(image::ImageFormat::Tiff) => "tiff".to_string(),
+                Ok(image::ImageFormat::Ico) => "ico".to_string(),
+                _ => "png".to_string(),
+            };
+        }
+
+        let vr = self.selection.anchor.row;
+        let anchor_row = self.wb.sheets[s_idx]
+            .visual_to_physical_row(vr)
+            .min(crate::grid::EXCEL_MAX_ROWS - 1);
+        let anchor_col = self.selection.anchor.col.min(crate::grid::EXCEL_MAX_COLS - 1);
+        let name_str = name.into();
+        self.wb.sheets[s_idx].images.push(anvilgrid_core::EmbeddedImage {
+            name: name_str.clone(),
+            ext,
+            anchor_row,
+            anchor_col,
+            width_px: disp_w,
+            height_px: disp_h,
+            bytes,
+        });
+        let new_idx = self.wb.sheets[s_idx].images.len() - 1;
+        self.wb.sheets[s_idx].bump_layout_revision();
+        self.wb.dirty = true;
+        self.show_floating_objects = true;
+        self.selected_floating_obj = Some(FloatingObjId::Image(new_idx));
+        self.status_message = format!(
+            "Görsel eklendi: {} ({}×{} px — {}{})",
+            name_str,
+            disp_w,
+            disp_h,
+            col_index_to_letters(anchor_col),
+            anchor_row + 1
+        );
+        Ok(())
+    }
+
+    /// Pano RGBA bitmap piksellerini kayıpsız PNG'ye kodlayıp aktif hücreye gömer.
+    pub fn paste_rgba_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+        let Some(img) = image::RgbaImage::from_raw(width, height, rgba) else {
+            return Err("Pano görsel boyutları geçersiz.".to_string());
+        };
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .map_err(|e| format!("Pano görseli PNG'ye kodlanamadı: {}", e))?;
+        self.insert_image_bytes("Pano Görseli.png", "png", png_bytes)
     }
 
     pub fn start_open_csv_dialog(&mut self) {
@@ -7272,6 +7452,21 @@ impl AppState {
         } else {
             let text = os_text;
             if text.is_empty() {
+                // Metin yoksa Windows/OS panosundaki bitmap görselini (CF_DIB / CF_DIBV5) PNG olarak göm!
+                if !cfg!(test) {
+                    if let Some(img_data) = arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_image().ok())
+                    {
+                        if let Err(e) = self.paste_rgba_image(
+                            img_data.width as u32,
+                            img_data.height as u32,
+                            img_data.bytes.into_owned(),
+                        ) {
+                            self.status_message = e;
+                        }
+                    }
+                }
                 return;
             }
             let parsed_rows = parse_tsv_cells(&text);

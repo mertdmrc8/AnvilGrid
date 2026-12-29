@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use calamine::{open_workbook_auto, Data, Reader};
+use calamine::{open_workbook, open_workbook_auto, Data, Reader, Sheets, Xls};
 
 use anvilgrid_core::{
     CellStyle, CellValue, NumberFormat, Sheet, StyleId, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
@@ -8,10 +8,10 @@ use anvilgrid_core::{
 
 use crate::IoError;
 
-/// Eski `.xls` / `.xlsb` / `.ods` dosyaları için güvenli üst dosya boyutu sınırı (128 MiB).
+/// Eski `.xls` / `.xlt` / `.xlsb` / `.ods` dosyaları için güvenli üst dosya boyutu sınırı (128 MiB).
 pub const MAX_LEGACY_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Opens legacy / binary / OpenDocument spreadsheets (`.xls`, `.xlsb`, `.ods`) via `calamine`
+/// Opens legacy / binary / OpenDocument spreadsheets (`.xls`, `.xlt`, `.xlsb`, `.ods`) via `calamine`
 /// and streams cells directly into our columnar `Workbook`.
 pub fn read_legacy_excel(path: &Path) -> Result<Workbook, IoError> {
     let meta = std::fs::metadata(path)?;
@@ -25,7 +25,18 @@ pub fn read_legacy_excel(path: &Path) -> Result<Workbook, IoError> {
             ),
         )));
     }
-    let mut cal_wb = open_workbook_auto(path).map_err(|e| IoError::Legacy(e.to_string()))?;
+    let is_xlt = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlt"));
+    let mut cal_wb = if is_xlt {
+        match open_workbook::<Xls<_>, _>(path) {
+            Ok(xls) => Sheets::Xls(xls),
+            Err(_) => open_workbook_auto(path).map_err(|e| IoError::Legacy(e.to_string()))?,
+        }
+    } else {
+        open_workbook_auto(path).map_err(|e| IoError::Legacy(e.to_string()))?
+    };
     let mut wb = Workbook::new_empty();
     wb.sheets.clear();
     wb.file_path = Some(path.to_path_buf());

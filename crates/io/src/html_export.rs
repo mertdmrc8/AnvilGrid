@@ -10,6 +10,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use base64::Engine as _;
+
 use anvilgrid_core::{BorderLine, ColumnData, CondFormatCache, HAlign, Sheet, Workbook};
 
 use crate::IoError;
@@ -18,6 +20,12 @@ use crate::IoError;
 pub const MAX_PRINT_PAGES: usize = 500;
 /// Baskı/HTML/PDF dışa aktarımında işlenecek maksimum satır sayısı.
 pub const MAX_EXPORT_ROWS: usize = 50_000;
+/// HTML/Yazdır çıktısında gömülebilecek maksimum görsel sayısı.
+pub const MAX_HTML_EMBEDDED_IMAGES: usize = 64;
+/// HTML/Yazdır çıktısında tek bir görsel için maksimum ham bayt boyutu (8 MiB).
+pub const MAX_HTML_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// HTML/Yazdır çıktısında tüm görseller için toplam ham bayt bütçesi (32 MiB).
+pub const MAX_HTML_TOTAL_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Excel Yazdırma kapsamı (`Etkin Sayfa` / `Tüm Çalışma Kitabı` / `Seçim` / `Seçili Çalışma Sayfaları`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -861,6 +869,9 @@ fn export_excel_print_html_to_file(
   thead {{ display: table-header-group; }}
   td, th {{ border: {default_border}; padding: {cell_pad}; white-space: {cell_wrap}; overflow-wrap: anywhere; line-height: 1.25; }}
   th.xl-hdr {{ background: #f1f5f9; color: #334155; font-weight: 600; text-align: center; border: 1px solid #cbd5e1 !important; white-space: nowrap; }}
+  .sheet-images {{ display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; align-items: flex-start; }}
+  .sheet-img {{ margin: 0; padding: 4px; border: 1px solid #e2e8f0; border-radius: 4px; background: #fff; page-break-inside: avoid; break-inside: avoid; }}
+  .sheet-img img {{ display: block; max-width: 100%; height: auto; }}
   @media print {{
     .toolbar {{ display: none !important; }}
     body {{ margin: 0; }}
@@ -890,8 +901,12 @@ fn export_excel_print_html_to_file(
 
     let multi_sheet = distinct_sheets.len() > 1;
     let mut emit_seq = 0usize;
+    let mut total_images_emitted = 0usize;
+    let mut total_image_bytes_emitted = 0usize;
 
     for copy_i in 0..copies {
+      let mut emitted_image_sheets: std::collections::HashSet<usize> =
+          std::collections::HashSet::new();
       for page in &pages_to_emit {
         let sheet = &wb.sheets[page.sheet_idx];
         if !sheet.cond_formats.is_empty() && !cf_caches.contains_key(&page.sheet_idx) {
@@ -1151,6 +1166,42 @@ fn export_excel_print_html_to_file(
         }
         writeln!(w, "</tbody></table>")?;
 
+        if !sheet.images.is_empty() && emitted_image_sheets.insert(page.sheet_idx) {
+            let mut opened_wrap = false;
+            for img in &sheet.images {
+                if total_images_emitted >= MAX_HTML_EMBEDDED_IMAGES {
+                    break;
+                }
+                if img.bytes.is_empty() || img.bytes.len() > MAX_HTML_IMAGE_BYTES {
+                    continue;
+                }
+                if total_image_bytes_emitted.saturating_add(img.bytes.len())
+                    > MAX_HTML_TOTAL_IMAGE_BYTES
+                {
+                    continue;
+                }
+                let Some(mime) = html_image_mime(&img.ext, &img.bytes) else {
+                    continue;
+                };
+                if !opened_wrap {
+                    writeln!(w, "<div class=\"sheet-images\">")?;
+                    opened_wrap = true;
+                }
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                let alt = escape_html(&img.name);
+                let w_px = img.width_px.clamp(16, 1200);
+                writeln!(
+                    w,
+                    "<figure class=\"sheet-img\"><img src=\"data:{mime};base64,{b64}\" alt=\"{alt}\" style=\"width:{w_px}px;max-width:100%;height:auto;\"/></figure>"
+                )?;
+                total_images_emitted += 1;
+                total_image_bytes_emitted += img.bytes.len();
+            }
+            if opened_wrap {
+                writeln!(w, "</div>")?;
+            }
+        }
+
         let footer_txt = opts.footer_text.trim();
         let page_num_footer = if total_plan_pages > 1 {
             format!("Sayfa {} / {}", page.global_page_num, total_plan_pages)
@@ -1217,4 +1268,20 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+fn html_image_mime(ext: &str, bytes: &[u8]) -> Option<&'static str> {
+    if let Some(sniffed) = crate::xlsx_reader::sniff_image_ext_from_bytes(bytes) {
+        return match sniffed {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "webp" => Some("image/webp"),
+            "bmp" => Some("image/bmp"),
+            "ico" => Some("image/x-icon"),
+            _ => None, // TIFF vb. tarayıcıda standart <img> desteği yoktur
+        };
+    }
+    let _ = ext;
+    None
 }

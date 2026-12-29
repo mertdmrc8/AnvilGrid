@@ -788,7 +788,7 @@ fn draw_about_tab(ui: &mut Ui, pal: &ExcelPalette, state: &mut AppState) -> bool
 
 /// Desteklenen varsayılan dosya uzantıları.
 pub const SUPPORTED_DEFAULT_EXTENSIONS: &[&str] = &[
-    ".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".csv", ".tsv",
+    ".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".xlt", ".xlsb", ".ods", ".csv", ".tsv",
 ];
 
 /// Windows `\\?\` / `\\?\UNC\` uzun yol önekini kayıt defteri uyumluluğu için temizler.

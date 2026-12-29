@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilGrid (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "9.5.5"
+  #define MyAppVersion "9.5.6"
 #endif
 
 #define MyAppName "AnvilGrid"
@@ -46,7 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Masaüstünde kısayol oluştur"; GroupDescription: "Ek simgeler:"
-Name: "contextmenu"; Description: "Sağ tık menüsüne 'AnvilGrid ile Aç' ekle (.xlsx, .xlsm, .xlsb, .xls, .csv, .tsv, .ods)"; GroupDescription: "Windows entegrasyonu:"
+Name: "contextmenu"; Description: "Sağ tık menüsüne 'AnvilGrid ile Aç' ekle (.xlsx, .xlsm, .xltx, .xltm, .xlsb, .xls, .xlt, .csv, .tsv, .ods)"; GroupDescription: "Windows entegrasyonu:"
 Name: "assoc_xlsx"; Description: ".xlsx ve .csv dosyalarını varsayılan olarak AnvilGrid ile ilişkilendir"; GroupDescription: "Dosya ilişkilendirmeleri (İsteğe bağlı):"; Flags: unchecked
 
 [InstallDelete]
@@ -73,6 +73,18 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsx\shell\AnvilGr
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsm\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltx\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltx\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltx\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltm\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltm\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xltm\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlt\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlt\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlt\shell\AnvilGrid\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid"; ValueType: string; ValueData: "AnvilGrid ile Aç"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.xlsb\shell\AnvilGrid"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu

@@ -236,7 +236,7 @@ impl eframe::App for AnvilGridApp {
         self.state.poll_background_events(ctx);
         let bg_poll_ms = t_bg.elapsed().as_secs_f64() * 1000.0;
 
-        // Sürükle-bırak dosya açma (kaydedilmemiş değişiklik varsa onay sorar!)
+        // Sürükle-bırak dosya açma veya görsel gömme (görsel uzantıları aktif hücreye gömülür!)
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -244,7 +244,13 @@ impl eframe::App for AnvilGridApp {
                 .and_then(|f| f.path.clone())
         });
         if let Some(path) = dropped {
-            self.state.request_open_path(path);
+            if state::is_supported_image_path(&path) {
+                if let Err(e) = self.state.insert_image_from_path(&path) {
+                    self.state.status_message = e;
+                }
+            } else {
+                self.state.request_open_path(path);
+            }
         }
 
         // Üst Şerit Menü + Formül Çubuğu
@@ -4547,7 +4553,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -5048,7 +5054,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5417,7 +5423,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5798,7 +5804,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5898,7 +5904,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6362,7 +6368,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6427,7 +6433,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7878,7 +7884,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8141,7 +8147,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8514,7 +8520,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8838,7 +8844,7 @@ mod ui_smoke_tests {
     fn test_v954_scrollbar_corners_50pct_zoom_and_infinite_virtual_grid() {
         use egui::{Color32, Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.5");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
 
         // Yardımcı: boyanan egui şekillerinden belirtilen noktayı örten en üst dolgu rengini bul
         fn find_fill_at_point(shapes: &[egui::epaint::ClippedShape], pt: Pos2) -> Option<Color32> {
@@ -9399,7 +9405,7 @@ mod ui_smoke_tests {
 
         // 8. P1 (#149): Updater CDN + path traversal + Content-Length + 256 MiB + BOM settings!
         assert!(updater::is_trusted_download_url(
-            "https://github-releases.githubusercontent.com/12345/AnvilGrid-Setup-v9.5.5.exe"
+            "https://github-releases.githubusercontent.com/12345/AnvilGrid-Setup-v9.5.6.exe"
         ));
         assert!(!updater::is_trusted_download_url(
             "https://github.com/mertdmrc8/AnvilGrid/releases/download/../evil.exe"
@@ -9687,5 +9693,182 @@ mod ui_smoke_tests {
         modal_st.poll_async_printers();
         assert!(!modal_st.print_dialog.printers_loading);
         assert!(modal_st.print_dialog.printers_rx.is_none());
+    }
+
+    #[test]
+    fn test_v956_full_images_exif_downscale_frozen_anchor_and_insert() {
+        use egui::{Context, Pos2, Rect, Vec2};
+        use std::io::Cursor;
+
+        let ctx = Context::default();
+
+        // 1. Gerçek JPEG, BMP, GIF ve WebP baytlarını üret ve GPU dokusu olarak çözümle!
+        let sample_rgb = image::RgbImage::from_fn(24, 16, |x, y| {
+            image::Rgb([(x * 10) as u8, (y * 15) as u8, 120])
+        });
+        let dyn_sample = image::DynamicImage::ImageRgb8(sample_rgb);
+
+        let mut jpg_bytes = Vec::new();
+        dyn_sample
+            .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .expect("JPEG encode");
+        let mut bmp_bytes = Vec::new();
+        dyn_sample
+            .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .expect("BMP encode");
+        let mut gif_bytes = Vec::new();
+        dyn_sample
+            .write_to(&mut Cursor::new(&mut gif_bytes), image::ImageFormat::Gif)
+            .expect("GIF encode");
+        let mut webp_bytes = Vec::new();
+        dyn_sample
+            .write_to(&mut Cursor::new(&mut webp_bytes), image::ImageFormat::WebP)
+            .expect("WebP encode");
+
+        for (label, data) in [
+            ("JPEG", &jpg_bytes),
+            ("BMP", &bmp_bytes),
+            ("GIF", &gif_bytes),
+            ("WebP", &webp_bytes),
+        ] {
+            let color_img = grid::decode_embedded_image_for_gpu(data)
+                .unwrap_or_else(|| panic!("{} GPU çözümü başarılı olmalı!", label));
+            assert_eq!(color_img.size, [24, 16], "{} boyutu korunmalı", label);
+        }
+
+        // 2. JPEG EXIF yön etiketi (6 = 90° saat yönü) boyutları [24, 16] -> [16, 24] döndürmeli!
+        let mut exif_app1 = Vec::new();
+        exif_app1.extend_from_slice(&[0xFF, 0xE1]);
+        // Payload: "Exif\0\0" (6) + TIFF header "II\x2a\x00\x08\x00\x00\x00" (8) + IFD count=1 (2) + entry (12) + next=0 (4) = 32 bytes (+ 2 len bytes = 34)
+        exif_app1.extend_from_slice(&(34u16).to_be_bytes());
+        exif_app1.extend_from_slice(b"Exif\0\0");
+        exif_app1.extend_from_slice(b"II");
+        exif_app1.extend_from_slice(&42u16.to_le_bytes());
+        exif_app1.extend_from_slice(&8u32.to_le_bytes());
+        exif_app1.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        exif_app1.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        exif_app1.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        exif_app1.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        exif_app1.extend_from_slice(&6u16.to_le_bytes()); // Orientation = 6 (Rotate90)
+        exif_app1.extend_from_slice(&0u16.to_le_bytes()); // pad
+        exif_app1.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let mut exif_jpeg = Vec::with_capacity(jpg_bytes.len() + exif_app1.len());
+        exif_jpeg.extend_from_slice(&jpg_bytes[..2]); // SOI
+        exif_jpeg.extend_from_slice(&exif_app1);
+        exif_jpeg.extend_from_slice(&jpg_bytes[2..]);
+        assert_eq!(grid::read_jpeg_exif_orientation(&exif_jpeg), 6);
+        let rot_img = grid::decode_embedded_image_for_gpu(&exif_jpeg).expect("EXIF JPEG decode");
+        assert_eq!(rot_img.size, [16, 24], "EXIF=6 görüntüyü 90° döndürmeli!");
+
+        // 3. Büyük görsel (> 2048px) GPU dokusunda <= 2048'e yumuşak ölçeklenmeli; ham `img.bytes` kayıpsız kalmalı!
+        let big_rgb = image::RgbImage::from_pixel(2400, 1200, image::Rgb([40, 120, 200]));
+        let mut big_png = Vec::new();
+        image::DynamicImage::ImageRgb8(big_rgb)
+            .write_to(&mut Cursor::new(&mut big_png), image::ImageFormat::Png)
+            .expect("Big PNG encode");
+        let gpu_big = grid::decode_embedded_image_for_gpu(&big_png).expect("Big PNG GPU decode");
+        assert!(
+            gpu_big.size[0] <= grid::MAX_GPU_IMAGE_TEX_SIDE as usize
+                && gpu_big.size[1] <= grid::MAX_GPU_IMAGE_TEX_SIDE as usize,
+            "GPU dokusu <= 2048px olmalı: {:?}",
+            gpu_big.size
+        );
+        assert_eq!(gpu_big.size, [2048, 1024]);
+
+        // 4. Aynı bayt uzunluğundaki farklı görseller farklı içerik özeti üretmeli (bayat doku yok!)
+        let mut alt_bytes = jpg_bytes.clone();
+        if let Some(last) = alt_bytes.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert_eq!(jpg_bytes.len(), alt_bytes.len());
+        assert_ne!(
+            grid::image_bytes_content_hash(&jpg_bytes),
+            grid::image_bytes_content_hash(&alt_bytes)
+        );
+
+        // 5. `insert_image_from_path`, koruma kilidi, pano RGBA yapıştırma ve canlı çizim
+        let mut st = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+        let tmp_jpg = std::env::temp_dir().join("anvilgrid_v956_embed_test.jpg");
+        std::fs::write(&tmp_jpg, &jpg_bytes).expect("write tmp jpg");
+        assert!(state::is_supported_image_path(&tmp_jpg));
+        assert!(!state::is_supported_image_path(std::path::Path::new("rapor.xlsx")));
+
+        st.selection.set_single(2, 1); // B3
+        st.insert_image_from_path(&tmp_jpg).expect("JPEG gömülmeli");
+        let _ = std::fs::remove_file(&tmp_jpg);
+        assert_eq!(st.wb.sheets[0].images.len(), 1);
+        assert_eq!(st.wb.sheets[0].images[0].ext, "jpg");
+        assert_eq!(st.wb.sheets[0].images[0].anchor_row, 2);
+        assert_eq!(st.wb.sheets[0].images[0].anchor_col, 1);
+        assert_eq!(st.wb.sheets[0].images[0].bytes, jpg_bytes);
+        assert!(st.wb.dirty);
+
+        // Büyük görseli ekle: ekran boyutu <= 480px, ham baytlar 2400x1200 kayıpsız!
+        st.selection.set_single(0, 0);
+        st.insert_image_bytes("buyuk.png", "png", big_png.clone()).expect("Big PNG gömülmeli");
+        assert_eq!(st.wb.sheets[0].images[1].width_px, 480);
+        assert_eq!(st.wb.sheets[0].images[1].height_px, 240);
+        assert_eq!(st.wb.sheets[0].images[1].bytes, big_png);
+
+        // Pano RGBA görseli PNG olarak gömülmeli
+        st.paste_rgba_image(16, 8, vec![200u8; 16 * 8 * 4]).expect("Pano RGBA gömülmeli");
+        assert_eq!(st.wb.sheets[0].images.len(), 3);
+        assert_eq!(st.wb.sheets[0].images[2].ext, "png");
+
+        // Kare çizimi: tüm 3 görsel hatasız GPU dokusuna yüklenmeli!
+        let _ = run_frame(&ctx, &mut st, vec![]);
+        assert!(st.image_tex_failed.is_empty(), "Hiçbir geçerli görsel başarısız sayılmamalı!");
+        assert!(!st.image_tex_cache.is_empty(), "JPEG/PNG GPU doku önbelleğine yüklenmeli!");
+
+        // Korumalı sayfaya görsel eklenememeli
+        st.wb.sheets[0].protected = true;
+        assert!(st.insert_image_bytes("yasak.jpg", "jpg", jpg_bytes.clone()).is_err());
+        assert_eq!(st.wb.sheets[0].images.len(), 3);
+
+        // 6. Dondurulmuş bölme (freeze_rows=2, freeze_cols=2) çapa konumlandırması kaydırmadan etkilenmemeli!
+        st.wb.sheets[0].protected = false;
+        st.wb.sheets[0].freeze_rows = 2;
+        st.wb.sheets[0].freeze_cols = 2;
+        let rm = grid::RowMetrics::build(&st.wb.sheets[0], 100, 2, 1.0, 22.0);
+        let cells_rect = Rect::from_min_size(Pos2::new(50.0, 200.0), Vec2::new(1000.0, 600.0));
+        let (frozen_rect, _, _) = grid::floating_image_screen_rect(
+            &st.wb.sheets[0],
+            &rm,
+            2,
+            160.0,
+            cells_rect,
+            400.0,
+            600.0,
+            1.0,
+            0,
+            0,
+            100,
+            80,
+        );
+        assert_eq!(frozen_rect.min, Pos2::new(50.0, 200.0), "Dondurulmuş bölme görseli kaymamalı!");
+        let (scroll_rect, _, _) = grid::floating_image_screen_rect(
+            &st.wb.sheets[0],
+            &rm,
+            2,
+            160.0,
+            cells_rect,
+            400.0,
+            600.0,
+            1.0,
+            5,
+            5,
+            100,
+            80,
+        );
+        assert!(scroll_rect.min.x < cells_rect.min.x + 160.0, "Kaydırılan alan görseli scroll_x kadar kaymalı!");
+
+        // 7. Dosya ilişkilendirmeleri `.xltx`, `.xltm`, `.xlt` uzantılarını içermeli
+        for ext in [".xltx", ".xltm", ".xlt"] {
+            assert!(
+                settings::SUPPORTED_DEFAULT_EXTENSIONS.contains(&ext),
+                "{} desteklenen uzantılarda olmalı!",
+                ext
+            );
+        }
     }
 }

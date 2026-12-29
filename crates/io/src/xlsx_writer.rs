@@ -66,8 +66,7 @@ fn write_xlsx_internal(
     let mut next_image_id = 1usize;
     let mut next_table_id = 1usize;
     let mut next_comment_id = 1usize;
-    let mut has_png = false;
-    let mut has_jpg = false;
+    let mut image_exts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for &s_idx in &sheet_indices {
         let sh = &wb.sheets[s_idx];
@@ -81,11 +80,9 @@ fn write_xlsx_internal(
                 next_chart_id += 1;
             }
             for img in &sh.images {
-                let ext = img.ext.to_lowercase();
-                if ext == "png" {
-                    has_png = true;
-                } else {
-                    has_jpg = true;
+                let ext = normalize_image_ext(&img.ext, &img.bytes);
+                if ext != "rels" && ext != "xml" {
+                    image_exts.insert(ext.clone());
                 }
                 image_ids.push((next_image_id, ext));
                 next_image_id += 1;
@@ -124,12 +121,12 @@ fn write_xlsx_internal(
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>"#
     )?;
-    if has_png {
-        write!(zip, "\n  <Default Extension=\"png\" ContentType=\"image/png\"/>")?;
-    }
-    if has_jpg {
-        write!(zip, "\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>")?;
-        write!(zip, "\n  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>")?;
+    for ext in &image_exts {
+        let mime = image_mime_for_ext(ext);
+        write!(
+            zip,
+            "\n  <Default Extension=\"{ext}\" ContentType=\"{mime}\"/>"
+        )?;
     }
     write!(
         zip,
@@ -1920,4 +1917,33 @@ fn write_escaped_xml<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
 #[inline]
 fn is_valid_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn normalize_image_ext(raw_ext: &str, bytes: &[u8]) -> String {
+    let cleaned: String = raw_ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    crate::xlsx_reader::sniff_image_ext_from_bytes(bytes)
+        .unwrap_or("png")
+        .to_string()
+}
+
+fn image_mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
 }

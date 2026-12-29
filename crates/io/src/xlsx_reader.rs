@@ -116,7 +116,62 @@ struct ParsedStyles {
     dxfs: Vec<(Option<ColorRgb>, Option<ColorRgb>)>,
 }
 
-/// High-speed streaming `.xlsx` / `.xlsm` reader.
+/// Desteklenen gömülü görsel uzantısı olup olmadığını kontrol eder.
+pub fn is_supported_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "jfif" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "ico"
+    )
+}
+
+/// Bilinmeyen/uzantısız medya girdileri için sihirli baytlardan görsel uzantısını algılar.
+pub fn sniff_image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 4 && bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return Some("bmp");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"GIF8") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 4
+        && (bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+            || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]))
+    {
+        return Some("tiff");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("ico");
+    }
+    None
+}
+
+fn find_archive_entry_name(
+    archive: &mut ZipArchive<BufReader<File>>,
+    target: &str,
+) -> Option<String> {
+    if archive.by_name(target).is_ok() {
+        return Some(target.to_string());
+    }
+    let lower = target.to_ascii_lowercase();
+    (0..archive.len()).find_map(|i| {
+        let n = archive.name_for_index(i)?;
+        if n.to_ascii_lowercase() == lower {
+            Some(n.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// High-speed streaming `.xlsx` / `.xlsm` / `.xltx` / `.xltm` reader.
 /// Avoids building an XML DOM or dense `Vec<Data>` matrix; streams cells directly into columnar buffers.
 pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
     let file = File::open(path)?;
@@ -192,19 +247,13 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         )));
     }
 
+    // 3b. Varsa Excel 365 Place-in-Cell (`xl/metadata.xml` + `xl/richData/*`) görsel eşlemesini önceden yükle
+    let rich_data_vm_map = load_rich_data_image_map(&mut archive, &mut budget)?;
+
     // 4. Stream each worksheet directly into columnar storage
     let mut seen_sheet_targets: AHashSet<String> = AHashSet::new();
     for (name, xml_path, is_hidden) in wb_meta.sheets {
-        let lower = xml_path.to_lowercase();
-        let resolved = (0..archive.len()).find_map(|i| {
-            let n = archive.name_for_index(i)?;
-            if n == xml_path || n.to_lowercase() == lower {
-                Some(n.to_string())
-            } else {
-                None
-            }
-        });
-        let Some(actual_path) = resolved else {
+        let Some(actual_path) = find_archive_entry_name(&mut archive, &xml_path) else {
             continue;
         };
         if !seen_sheet_targets.insert(actual_path.to_lowercase()) {
@@ -216,14 +265,16 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
         } else {
             format!("_rels/{}.rels", actual_path)
         };
-        let sheet_rels = if archive.by_name(&rels_path).is_ok() {
-            let re = archive.by_name(&rels_path)?;
+        let sheet_rels = if let Some(actual_rels) = find_archive_entry_name(&mut archive, &rels_path)
+        {
+            let re = archive.by_name(&actual_rels)?;
             let bounded =
-                BudgetedReader::new(re, MAX_XLSX_XML_ENTRY_BYTES, &mut budget, &rels_path);
+                BudgetedReader::new(re, MAX_XLSX_XML_ENTRY_BYTES, &mut budget, &actual_rels);
             parse_sheet_rels(BufReader::new(bounded))?
         } else {
             Vec::new()
         };
+        let mut vm_cells: Vec<(usize, usize, usize)> = Vec::new();
         let entry = archive.by_name(&actual_path)?;
         let bounded =
             BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, &mut budget, &actual_path);
@@ -235,10 +286,21 @@ pub fn read_xlsx(path: &Path) -> Result<Workbook, IoError> {
             &sheet_rels,
             wb_meta.date1904,
             &mut wb,
+            &mut vm_cells,
         )?;
         sheet.hidden = is_hidden;
         // Varsa sayfanın gerçek Tablolarını, yorumlarını, grafiklerini ve gömülü görsellerini yükle!
         load_sheet_tables_and_images(&mut archive, &sheet_rels, &mut sheet, &mut budget)?;
+        // Varsa Excel 365 Place-in-Cell (`vm="N"`) görsellerini ilgili hücrelere ekle!
+        if !vm_cells.is_empty() && !rich_data_vm_map.is_empty() {
+            attach_rich_data_cell_images(
+                &mut archive,
+                &vm_cells,
+                &rich_data_vm_map,
+                &mut sheet,
+                &mut budget,
+            )?;
+        }
         // G03: Sayfa veya Tablo <autoFilter> kriterlerini uygula; filtre nedeniyle `hidden="1"` olan
         // satırları manuel `hidden_rows` kümesinden çıkar ki "Filtreyi Temizle" tüm satırları geri göstersin!
         if sheet.filter.has_active_rules() {
@@ -1020,6 +1082,7 @@ fn parse_sheet_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<(String, String
     Ok(rels)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_worksheet<R: Read>(
     name: String,
     reader: BufReader<R>,
@@ -1028,6 +1091,7 @@ fn parse_worksheet<R: Read>(
     sheet_rels: &[(String, String)],
     date1904: bool,
     wb: &mut Workbook,
+    vm_cells: &mut Vec<(usize, usize, usize)>,
 ) -> Result<Sheet, IoError> {
     let mut sheet = Sheet::new(name);
     let mut xml = Reader::from_reader(reader);
@@ -1313,6 +1377,11 @@ fn parse_worksheet<R: Read>(
                 b"c" => {
                     // Empty styled cell (sınır dışı koordinatları reddet)
                     if let Some((r, c)) = resolve_cell_coords(e, cur_row, &mut next_col) {
+                        if let Some(vm) = attr_usize(e, b"vm") {
+                            if vm > 0 {
+                                vm_cells.push((r, c, vm));
+                            }
+                        }
                         if let Some(xf) = attr_usize(e, b"s") {
                             if let Some(&sid) = styles.xf_to_style.get(xf) {
                                 if sid != 0 {
@@ -1484,6 +1553,11 @@ fn parse_worksheet<R: Read>(
                 b"formula2" if in_dv => in_dv_f2 = true,
                 b"c" => {
                     if let Some((r, c)) = resolve_cell_coords(e, cur_row, &mut next_col) {
+                        if let Some(vm) = attr_usize(e, b"vm") {
+                            if vm > 0 {
+                                vm_cells.push((r, c, vm));
+                            }
+                        }
                         in_c = true;
                         cur_row = r;
                         cur_col = c;
@@ -2046,6 +2120,14 @@ fn attr_usize(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<usize
     attr_str(e, key)?.parse::<usize>().ok()
 }
 
+fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
+    attr_str(e, key)?.trim().parse::<u64>().ok()
+}
+
+fn attr_i64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<i64> {
+    attr_str(e, key)?.trim().parse::<i64>().ok()
+}
+
 fn parse_sqref_first(sqref: &str) -> Option<(usize, usize, usize, usize)> {
     let first = sqref.split_whitespace().next()?;
     if let Some((a, b)) = first.split_once(':') {
@@ -2058,8 +2140,135 @@ fn parse_sqref_first(sqref: &str) -> Option<(usize, usize, usize, usize)> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum DrawingAnchor {
+    TwoCell {
+        from_row: usize,
+        from_col: usize,
+        to_row: usize,
+        to_col: usize,
+    },
+    OneCell {
+        from_row: usize,
+        from_col: usize,
+        ext_cx: Option<u64>,
+        ext_cy: Option<u64>,
+    },
+    Absolute {
+        pos_x: u64,
+        pos_y: u64,
+        ext_cx: Option<u64>,
+        ext_cy: Option<u64>,
+    },
+}
+
+impl DrawingAnchor {
+    fn resolve_bounds(&self) -> (usize, usize, u32, u32) {
+        match *self {
+            DrawingAnchor::TwoCell {
+                from_row,
+                from_col,
+                to_row,
+                to_col,
+            } => {
+                let cols_span = to_col.saturating_sub(from_col).clamp(1, 100) as u32;
+                let rows_span = to_row.saturating_sub(from_row).clamp(1, 100) as u32;
+                let w = cols_span.saturating_mul(96).clamp(96, 1200);
+                let h = rows_span.saturating_mul(22).clamp(66, 800);
+                (
+                    from_row.min(anvilgrid_core::EXCEL_MAX_ROWS - 1),
+                    from_col.min(anvilgrid_core::EXCEL_MAX_COLS - 1),
+                    w,
+                    h,
+                )
+            }
+            DrawingAnchor::OneCell {
+                from_row,
+                from_col,
+                ext_cx,
+                ext_cy,
+            } => {
+                let w = ext_cx
+                    .filter(|&v| v > 0)
+                    .map(|emu| (emu / 9525).clamp(16, 4096) as u32)
+                    .unwrap_or(240);
+                let h = ext_cy
+                    .filter(|&v| v > 0)
+                    .map(|emu| (emu / 9525).clamp(16, 4096) as u32)
+                    .unwrap_or(160);
+                (
+                    from_row.min(anvilgrid_core::EXCEL_MAX_ROWS - 1),
+                    from_col.min(anvilgrid_core::EXCEL_MAX_COLS - 1),
+                    w,
+                    h,
+                )
+            }
+            DrawingAnchor::Absolute {
+                pos_x,
+                pos_y,
+                ext_cx,
+                ext_cy,
+            } => {
+                let x_px = pos_x / 9525;
+                let y_px = pos_y / 9525;
+                let anchor_col = (x_px / 80)
+                    .min((anvilgrid_core::EXCEL_MAX_COLS - 1) as u64)
+                    as usize;
+                let anchor_row = (y_px / 22)
+                    .min((anvilgrid_core::EXCEL_MAX_ROWS - 1) as u64)
+                    as usize;
+                let w = ext_cx
+                    .filter(|&v| v > 0)
+                    .map(|emu| (emu / 9525).clamp(16, 4096) as u32)
+                    .unwrap_or(240);
+                let h = ext_cy
+                    .filter(|&v| v > 0)
+                    .map(|emu| (emu / 9525).clamp(16, 4096) as u32)
+                    .unwrap_or(160);
+                (anchor_row, anchor_col, w, h)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParsedDrawingAnchors {
+    entries: Vec<(String, DrawingAnchor)>,
+    skipped_fallback_rids: AHashSet<String>,
+}
+
+fn filename_ext_lower(path: &str) -> String {
+    let fname = path.rsplit('/').next().unwrap_or(path);
+    match fname.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn resolve_ooxml_relative_target(base_dir: &str, target: &str) -> String {
+    let clean = target.trim_start_matches('/').replace('\\', "/");
+    if clean.starts_with("xl/") {
+        return clean;
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 /// Sayfa ilişkilerinden (`sheet*.xml.rels`) gerçek Tabloları (`xl/tables/*.xml`),
-/// hücre yorumlarını (`xl/comments*.xml`), DrawingML görsellerini (`xl/media/*` + `<xdr:twoCellAnchor>`)
+/// hücre yorumlarını (`xl/comments*.xml`), DrawingML görsellerini (`xl/media/*` +
+/// `<xdr:twoCellAnchor>`, `<xdr:oneCellAnchor>`, `<xdr:absoluteAnchor>`)
 /// ve ChartML grafiklerini (`xl/charts/*.xml`) okur.
 fn load_sheet_tables_and_images(
     archive: &mut ZipArchive<BufReader<File>>,
@@ -2068,19 +2277,14 @@ fn load_sheet_tables_and_images(
     budget: &mut DecompressBudget,
 ) -> Result<(), IoError> {
     for (_rid, target) in sheet_rels {
-        let clean_target = target.trim_start_matches('/').replace('\\', "/");
-        let resolved_xl = if let Some(rest) = clean_target.strip_prefix("../") {
-            format!("xl/{rest}")
-        } else if clean_target.starts_with("xl/") {
-            clean_target.clone()
-        } else {
-            format!("xl/worksheets/{clean_target}")
-        };
+        let resolved_xl = resolve_ooxml_relative_target("xl/worksheets", target);
+        let low_xl = resolved_xl.to_ascii_lowercase();
 
-        if resolved_xl.contains("/tables/") && resolved_xl.ends_with(".xml") {
-            if let Ok(entry) = archive.by_name(&resolved_xl) {
+        if low_xl.contains("/tables/") && low_xl.ends_with(".xml") {
+            if let Some(actual) = find_archive_entry_name(archive, &resolved_xl) {
+                let entry = archive.by_name(&actual)?;
                 let bounded =
-                    BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &resolved_xl);
+                    BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &actual);
                 if let Some((tbl, tbl_rules)) = parse_table_xml(BufReader::new(bounded))? {
                     if tbl.has_filter {
                         if !sheet.filter.enabled {
@@ -2094,35 +2298,134 @@ fn load_sheet_tables_and_images(
                     sheet.tables.push(tbl);
                 }
             }
-        } else if resolved_xl.to_lowercase().contains("comments") && resolved_xl.ends_with(".xml") {
-            if let Ok(entry) = archive.by_name(&resolved_xl) {
+        } else if low_xl.contains("comments") && low_xl.ends_with(".xml") {
+            if let Some(actual) = find_archive_entry_name(archive, &resolved_xl) {
+                let entry = archive.by_name(&actual)?;
                 let bounded =
-                    BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &resolved_xl);
+                    BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &actual);
                 parse_comments_xml(BufReader::new(bounded), sheet)?;
             }
-        } else if resolved_xl.contains("/drawings/") && resolved_xl.ends_with(".xml") {
-            let img_anchors = if let Ok(de) = archive.by_name(&resolved_xl) {
+        } else if low_xl.contains("/drawings/") && low_xl.ends_with(".xml") {
+            let parsed_anchors = if let Some(actual_draw) =
+                find_archive_entry_name(archive, &resolved_xl)
+            {
+                let de = archive.by_name(&actual_draw)?;
                 let bounded =
-                    BudgetedReader::new(de, MAX_XLSX_XML_ENTRY_BYTES, budget, &resolved_xl);
+                    BudgetedReader::new(de, MAX_XLSX_XML_ENTRY_BYTES, budget, &actual_draw);
                 parse_drawing_anchors(BufReader::new(bounded))?
             } else {
-                std::collections::HashMap::new()
+                ParsedDrawingAnchors::default()
             };
-            let draw_rels_path = if let Some((dir, fname)) = resolved_xl.rsplit_once('/') {
-                format!("{dir}/_rels/{fname}.rels")
-            } else {
-                continue;
-            };
-            let draw_rels = if let Ok(re) = archive.by_name(&draw_rels_path) {
+            let (draw_dir, draw_rels_path) =
+                if let Some((dir, fname)) = resolved_xl.rsplit_once('/') {
+                    (dir.to_string(), format!("{dir}/_rels/{fname}.rels"))
+                } else {
+                    continue;
+                };
+            let draw_rels = if let Some(actual_rels) =
+                find_archive_entry_name(archive, &draw_rels_path)
+            {
+                let re = archive.by_name(&actual_rels)?;
                 let bounded =
-                    BudgetedReader::new(re, MAX_XLSX_XML_ENTRY_BYTES, budget, &draw_rels_path);
+                    BudgetedReader::new(re, MAX_XLSX_XML_ENTRY_BYTES, budget, &actual_rels);
                 parse_sheet_rels(BufReader::new(bounded))?
             } else {
                 Vec::new()
             };
+
+            let mut anchor_map: std::collections::HashMap<String, Vec<DrawingAnchor>> =
+                std::collections::HashMap::new();
+            for (rid, anchor) in parsed_anchors.entries {
+                anchor_map.entry(rid).or_default().push(anchor);
+            }
+
             for (drid, dtarget) in draw_rels {
-                let low = dtarget.to_lowercase();
-                if low.contains("media/") && (low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")) {
+                let low = dtarget.to_ascii_lowercase();
+                if low.contains("charts/") && low.ends_with(".xml") {
+                    let chart_path = resolve_ooxml_relative_target(&draw_dir, &dtarget);
+                    if let Some(actual_chart) = find_archive_entry_name(archive, &chart_path) {
+                        let ce = archive.by_name(&actual_chart)?;
+                        let bounded = BudgetedReader::new(
+                            ce,
+                            MAX_XLSX_XML_ENTRY_BYTES,
+                            budget,
+                            &actual_chart,
+                        );
+                        if let Some(spec) = parse_chart_xml(BufReader::new(bounded))? {
+                            sheet.charts.push(spec);
+                        }
+                    }
+                    continue;
+                }
+
+                // <mc:AlternateContent> içinde yalnızca <mc:Fallback> tarafından referans edilen kopyayı atla
+                if parsed_anchors.skipped_fallback_rids.contains(&drid)
+                    && !anchor_map.contains_key(&drid)
+                {
+                    continue;
+                }
+
+                let media_path = resolve_ooxml_relative_target(&draw_dir, &dtarget);
+                let raw_ext = filename_ext_lower(&media_path);
+                let known_img_ext = is_supported_image_ext(&raw_ext);
+                let is_media_candidate =
+                    known_img_ext || low.contains("media/") || anchor_map.contains_key(&drid);
+                if !is_media_candidate {
+                    continue;
+                }
+
+                let Some(actual_media) = find_archive_entry_name(archive, &media_path) else {
+                    continue;
+                };
+
+                if known_img_ext && budget.images_loaded >= MAX_XLSX_IMAGES {
+                    return Err(IoError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Çalışma kitabındaki görsel sayısı güvenli sınırı ({MAX_XLSX_IMAGES}) aşıyor"
+                        ),
+                    )));
+                }
+
+                let mut bytes = Vec::new();
+                {
+                    let me = archive.by_name(&actual_media)?;
+                    let mut bounded = BudgetedReader::new(
+                        me,
+                        MAX_XLSX_IMAGE_ENTRY_BYTES,
+                        budget,
+                        &actual_media,
+                    );
+                    bounded.read_to_end(&mut bytes)?;
+                }
+                if bytes.is_empty() {
+                    continue;
+                }
+
+                let final_ext = if known_img_ext {
+                    raw_ext
+                } else if let Some(sniffed) = sniff_image_ext_from_bytes(&bytes) {
+                    sniffed.to_string()
+                } else {
+                    continue;
+                };
+
+                let base_name = actual_media
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("image")
+                    .to_string();
+
+                let placements: Vec<(usize, usize, u32, u32)> =
+                    if let Some(anchors) = anchor_map.get(&drid) {
+                        anchors.iter().map(DrawingAnchor::resolve_bounds).collect()
+                    } else {
+                        vec![(1, 1, 240, 160)]
+                    };
+
+                for (idx, (anchor_row, anchor_col, width_px, height_px)) in
+                    placements.iter().copied().enumerate()
+                {
                     if budget.images_loaded >= MAX_XLSX_IMAGES {
                         return Err(IoError::Io(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -2131,84 +2434,481 @@ fn load_sheet_tables_and_images(
                             ),
                         )));
                     }
-                    let media_path = if let Some(rest) = dtarget.strip_prefix("../") {
-                        format!("xl/{rest}")
-                    } else if dtarget.starts_with("xl/") {
-                        dtarget.clone()
+                    budget.images_loaded += 1;
+                    let img_bytes = if idx + 1 == placements.len() {
+                        std::mem::take(&mut bytes)
                     } else {
-                        format!("xl/drawings/{dtarget}")
+                        bytes.clone()
                     };
-                    if let Ok(me) = archive.by_name(&media_path) {
-                        let mut bounded = BudgetedReader::new(
-                            me,
-                            MAX_XLSX_IMAGE_ENTRY_BYTES,
-                            budget,
-                            &media_path,
-                        );
-                        let mut bytes = Vec::new();
-                        bounded.read_to_end(&mut bytes)?;
-                        if !bytes.is_empty() {
-                            budget.images_loaded += 1;
-                            let ext = media_path
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or("png")
-                                .to_lowercase();
-                            let name = media_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or("image.png")
-                                .to_string();
-                            let (anchor_row, anchor_col, width_px, height_px) =
-                                if let Some(&(fr, fc, tr, tc)) = img_anchors.get(&drid) {
-                                    let cols_span = tc.saturating_sub(fc).clamp(1, 100) as u32;
-                                    let rows_span = tr.saturating_sub(fr).clamp(1, 100) as u32;
-                                    let w = cols_span.saturating_mul(96).clamp(96, 1200);
-                                    let h = rows_span.saturating_mul(22).clamp(66, 800);
-                                    (
-                                        fr.min(anvilgrid_core::EXCEL_MAX_ROWS - 1),
-                                        fc.min(anvilgrid_core::EXCEL_MAX_COLS - 1),
-                                        w,
-                                        h,
-                                    )
-                                } else {
-                                    (1, 1, 240, 160)
-                                };
-                            sheet.images.push(anvilgrid_core::EmbeddedImage {
-                                name,
-                                ext,
-                                anchor_row,
-                                anchor_col,
-                                width_px,
-                                height_px,
-                                bytes,
-                            });
-                        }
-                    }
-                } else if low.contains("charts/") && low.ends_with(".xml") {
-                    let chart_path = if let Some(rest) = dtarget.strip_prefix("../") {
-                        format!("xl/{rest}")
-                    } else if dtarget.starts_with("xl/") {
-                        dtarget.clone()
-                    } else {
-                        format!("xl/drawings/{dtarget}")
-                    };
-                    if let Ok(ce) = archive.by_name(&chart_path) {
-                        let bounded = BudgetedReader::new(
-                            ce,
-                            MAX_XLSX_XML_ENTRY_BYTES,
-                            budget,
-                            &chart_path,
-                        );
-                        if let Some(spec) = parse_chart_xml(BufReader::new(bounded))? {
-                            sheet.charts.push(spec);
-                        }
-                    }
+                    sheet.images.push(anvilgrid_core::EmbeddedImage {
+                        name: base_name.clone(),
+                        ext: final_ext.clone(),
+                        anchor_row,
+                        anchor_col,
+                        width_px,
+                        height_px,
+                        bytes: img_bytes,
+                    });
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Excel 365 Place-in-Cell görselleri için `vm` (1-tabanlı) -> `xl/media/*` eşlemesini kurar:
+/// `xl/metadata.xml` -> `xl/richData/rdrichvalue.xml` (+ opsiyonel `rdrichvaluestructure.xml`)
+/// -> `xl/richData/richValueRel.xml` -> `xl/richData/_rels/richValueRel.xml.rels`.
+fn load_rich_data_image_map(
+    archive: &mut ZipArchive<BufReader<File>>,
+    budget: &mut DecompressBudget,
+) -> Result<std::collections::HashMap<usize, String>, IoError> {
+    let mut map = std::collections::HashMap::new();
+    let Some(meta_path) = find_archive_entry_name(archive, "xl/metadata.xml") else {
+        return Ok(map);
+    };
+    let Some(rel_xml_path) = find_archive_entry_name(archive, "xl/richData/richValueRel.xml")
+    else {
+        return Ok(map);
+    };
+    let Some(rel_rels_path) =
+        find_archive_entry_name(archive, "xl/richData/_rels/richValueRel.xml.rels")
+    else {
+        return Ok(map);
+    };
+    let Some(rv_xml_path) = find_archive_entry_name(archive, "xl/richData/rdrichvalue.xml") else {
+        return Ok(map);
+    };
+
+    // 1. xl/metadata.xml: vm (1-based) -> rdrichvalue index (0-based)
+    let vm_to_rv = {
+        let entry = archive.by_name(&meta_path)?;
+        let bounded = BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &meta_path);
+        parse_metadata_vm_to_rv(BufReader::new(bounded))?
+    };
+    if vm_to_rv.is_empty() {
+        return Ok(map);
+    }
+
+    // 2. Opsiyonel xl/richData/rdrichvaluestructure.xml: structure idx -> LocalImageIdentifier key idx
+    let struct_img_key_idx = if let Some(struct_path) =
+        find_archive_entry_name(archive, "xl/richData/rdrichvaluestructure.xml")
+    {
+        let entry = archive.by_name(&struct_path)?;
+        let bounded = BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &struct_path);
+        Some(parse_rich_value_structures(BufReader::new(bounded))?)
+    } else {
+        None
+    };
+
+    // 3. xl/richData/rdrichvalue.xml: rv index -> richValueRel index (0-based)
+    let rv_to_rel_idx = {
+        let entry = archive.by_name(&rv_xml_path)?;
+        let bounded = BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &rv_xml_path);
+        parse_rich_values_image_rel_idx(BufReader::new(bounded), struct_img_key_idx.as_deref())?
+    };
+    if rv_to_rel_idx.is_empty() {
+        return Ok(map);
+    }
+
+    // 4. xl/richData/richValueRel.xml: rel index -> r:id
+    let rel_rids = {
+        let entry = archive.by_name(&rel_xml_path)?;
+        let bounded = BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &rel_xml_path);
+        parse_rich_value_rels(BufReader::new(bounded))?
+    };
+
+    // 5. xl/richData/_rels/richValueRel.xml.rels: r:id -> xl/media/*
+    let rel_targets = {
+        let entry = archive.by_name(&rel_rels_path)?;
+        let bounded =
+            BudgetedReader::new(entry, MAX_XLSX_XML_ENTRY_BYTES, budget, &rel_rels_path);
+        parse_sheet_rels(BufReader::new(bounded))?
+    };
+    let rel_dir = rel_xml_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("xl/richData");
+    let rid_to_target: std::collections::HashMap<String, String> = rel_targets
+        .into_iter()
+        .map(|(id, tgt)| (id, resolve_ooxml_relative_target(rel_dir, &tgt)))
+        .collect();
+
+    for (vm_1based, rv_idx) in vm_to_rv {
+        let Some(Some(rel_idx)) = rv_to_rel_idx.get(rv_idx) else {
+            continue;
+        };
+        let Some(rid) = rel_rids.get(*rel_idx) else {
+            continue;
+        };
+        if let Some(target_path) = rid_to_target.get(rid) {
+            map.insert(vm_1based, target_path.clone());
+        }
+    }
+
+    Ok(map)
+}
+
+fn attach_rich_data_cell_images(
+    archive: &mut ZipArchive<BufReader<File>>,
+    vm_cells: &[(usize, usize, usize)],
+    vm_to_media: &std::collections::HashMap<usize, String>,
+    sheet: &mut Sheet,
+    budget: &mut DecompressBudget,
+) -> Result<(), IoError> {
+    for &(row, col, vm) in vm_cells {
+        let Some(media_path) = vm_to_media.get(&vm) else {
+            continue;
+        };
+        let Some(actual_media) = find_archive_entry_name(archive, media_path) else {
+            continue;
+        };
+        let raw_ext = filename_ext_lower(&actual_media);
+        let known_ext = is_supported_image_ext(&raw_ext);
+        if budget.images_loaded >= MAX_XLSX_IMAGES {
+            return Err(IoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Çalışma kitabındaki görsel sayısı güvenli sınırı ({MAX_XLSX_IMAGES}) aşıyor"
+                ),
+            )));
+        }
+
+        let mut bytes = Vec::new();
+        {
+            let me = archive.by_name(&actual_media)?;
+            let mut bounded =
+                BudgetedReader::new(me, MAX_XLSX_IMAGE_ENTRY_BYTES, budget, &actual_media);
+            bounded.read_to_end(&mut bytes)?;
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let final_ext = if known_ext {
+            raw_ext
+        } else if let Some(sniffed) = sniff_image_ext_from_bytes(&bytes) {
+            sniffed.to_string()
+        } else {
+            continue;
+        };
+
+        budget.images_loaded += 1;
+        let name = actual_media
+            .rsplit('/')
+            .next()
+            .unwrap_or("cell_image")
+            .to_string();
+        let anchor_row = row.min(anvilgrid_core::EXCEL_MAX_ROWS - 1);
+        let anchor_col = col.min(anvilgrid_core::EXCEL_MAX_COLS - 1);
+        let width_px = (sheet.col_width(anchor_col).round() as u32).clamp(64, 320);
+        let height_px = (sheet.row_height(anchor_row).round() as u32).clamp(48, 240);
+        sheet.images.push(anvilgrid_core::EmbeddedImage {
+            name,
+            ext: final_ext,
+            anchor_row,
+            anchor_col,
+            width_px,
+            height_px,
+            bytes,
+        });
+    }
+    Ok(())
+}
+
+/// `xl/metadata.xml` dosyasından 1-tabanlı `vm` -> 0-tabanlı `rdrichvalue.xml` `<rv>` indeksi eşlemesini okur.
+fn parse_metadata_vm_to_rv<R: Read>(
+    reader: BufReader<R>,
+) -> Result<std::collections::HashMap<usize, usize>, IoError> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(2048);
+
+    let mut in_meta_types = false;
+    let mut meta_type_idx = 0usize;
+    let mut rich_type_indices: AHashSet<usize> = AHashSet::new();
+
+    let mut in_future_rich = false;
+    let mut in_future_bk = false;
+    let mut cur_future_rv: Option<usize> = None;
+    let mut future_rv_indices: Vec<Option<usize>> = Vec::new();
+
+    let mut in_value_meta = false;
+    let mut in_value_bk = false;
+    let mut cur_vm_rc: Option<(usize, usize)> = None;
+    let mut value_meta_entries: Vec<Option<(usize, usize)>> = Vec::new();
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"metadataTypes" => in_meta_types = true,
+                b"metadataType" if in_meta_types => {
+                    meta_type_idx += 1;
+                    if attr_str(e, b"name")
+                        .is_some_and(|n| n.eq_ignore_ascii_case("XLRICHVALUE"))
+                    {
+                        rich_type_indices.insert(meta_type_idx);
+                    }
+                }
+                b"futureMetadata" => {
+                    in_future_rich = attr_str(e, b"name")
+                        .is_some_and(|n| n.eq_ignore_ascii_case("XLRICHVALUE"));
+                }
+                b"bk" if in_future_rich => {
+                    in_future_bk = true;
+                    cur_future_rv = None;
+                }
+                b"rvb" if in_future_bk => {
+                    if let Some(i) = attr_usize(e, b"i") {
+                        cur_future_rv = Some(i);
+                    }
+                }
+                b"valueMetadata" => in_value_meta = true,
+                b"bk" if in_value_meta => {
+                    in_value_bk = true;
+                    cur_vm_rc = None;
+                }
+                b"rc" if in_value_bk => {
+                    if let (Some(t), Some(v)) = (attr_usize(e, b"t"), attr_usize(e, b"v")) {
+                        if rich_type_indices.is_empty() || rich_type_indices.contains(&t) {
+                            cur_vm_rc = Some((t, v));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"metadataType" if in_meta_types => {
+                    meta_type_idx += 1;
+                    if attr_str(e, b"name")
+                        .is_some_and(|n| n.eq_ignore_ascii_case("XLRICHVALUE"))
+                    {
+                        rich_type_indices.insert(meta_type_idx);
+                    }
+                }
+                b"rvb" if in_future_bk => {
+                    if let Some(i) = attr_usize(e, b"i") {
+                        cur_future_rv = Some(i);
+                    }
+                }
+                b"rc" if in_value_bk => {
+                    if let (Some(t), Some(v)) = (attr_usize(e, b"t"), attr_usize(e, b"v")) {
+                        if rich_type_indices.is_empty() || rich_type_indices.contains(&t) {
+                            cur_vm_rc = Some((t, v));
+                        }
+                    }
+                }
+                b"bk" if in_future_rich => {
+                    future_rv_indices.push(None);
+                }
+                b"bk" if in_value_meta => {
+                    value_meta_entries.push(None);
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"metadataTypes" => in_meta_types = false,
+                b"futureMetadata" => in_future_rich = false,
+                b"bk" if in_future_bk => {
+                    in_future_bk = false;
+                    future_rv_indices.push(cur_future_rv.take());
+                }
+                b"valueMetadata" => in_value_meta = false,
+                b"bk" if in_value_bk => {
+                    in_value_bk = false;
+                    value_meta_entries.push(cur_vm_rc.take());
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Io(ioe)) => {
+                return Err(IoError::Io(std::io::Error::new(
+                    ioe.kind(),
+                    ioe.to_string(),
+                )))
+            }
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut out = std::collections::HashMap::new();
+    for (idx0, entry) in value_meta_entries.into_iter().enumerate() {
+        let Some((_t, v)) = entry else {
+            continue;
+        };
+        let rv_idx = if !future_rv_indices.is_empty() {
+            match future_rv_indices.get(v).copied().flatten() {
+                Some(rv) => rv,
+                None => continue,
+            }
+        } else {
+            v
+        };
+        out.insert(idx0 + 1, rv_idx);
+    }
+    Ok(out)
+}
+
+/// `xl/richData/rdrichvaluestructure.xml` içinden her `<s>` yapısının `LocalImageIdentifier` anahtar indeksini çıkarır.
+fn parse_rich_value_structures<R: Read>(reader: BufReader<R>) -> Result<Vec<Option<usize>>, IoError> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(1024);
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut in_s = false;
+    let mut key_idx = 0usize;
+    let mut found_img_key: Option<usize> = None;
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"s" => {
+                    in_s = true;
+                    key_idx = 0;
+                    found_img_key = None;
+                }
+                b"k" if in_s => {
+                    if let Some(n) = attr_str(e, b"n") {
+                        let low = n.to_ascii_lowercase();
+                        if low.contains("localimageidentifier") || low.starts_with("_rvrel:") {
+                            found_img_key = Some(key_idx);
+                        }
+                    }
+                    key_idx += 1;
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"s" => out.push(None),
+                b"k" if in_s => {
+                    if let Some(n) = attr_str(e, b"n") {
+                        let low = n.to_ascii_lowercase();
+                        if low.contains("localimageidentifier") || low.starts_with("_rvrel:") {
+                            found_img_key = Some(key_idx);
+                        }
+                    }
+                    key_idx += 1;
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => {
+                if e.local_name().as_ref() == b"s" && in_s {
+                    in_s = false;
+                    out.push(found_img_key.take());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Io(ioe)) => {
+                return Err(IoError::Io(std::io::Error::new(
+                    ioe.kind(),
+                    ioe.to_string(),
+                )))
+            }
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+/// `xl/richData/rdrichvalue.xml` içindeki her `<rv>` için yerel görsel ilişki indeksini (`richValueRel.xml`) okur.
+fn parse_rich_values_image_rel_idx<R: Read>(
+    reader: BufReader<R>,
+    struct_img_keys: Option<&[Option<usize>]>,
+) -> Result<Vec<Option<usize>>, IoError> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(2048);
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut in_rv = false;
+    let mut cur_s = 0usize;
+    let mut cur_vals: Vec<String> = Vec::new();
+    let mut in_v = false;
+    let mut v_buf = String::new();
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"rv" => {
+                    in_rv = true;
+                    cur_s = attr_usize(e, b"s").unwrap_or(0);
+                    cur_vals.clear();
+                }
+                b"v" if in_rv => {
+                    in_v = true;
+                    v_buf.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"rv" => out.push(None),
+                b"v" if in_rv => cur_vals.push(String::new()),
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_v => {
+                if let Ok(t) = e.unescape() {
+                    v_buf.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"v" if in_v => {
+                    in_v = false;
+                    cur_vals.push(std::mem::take(&mut v_buf));
+                }
+                b"rv" if in_rv => {
+                    in_rv = false;
+                    let key_idx_opt = match struct_img_keys {
+                        Some(structs) => structs.get(cur_s).copied().flatten(),
+                        None => Some(0),
+                    };
+                    let rel_idx = key_idx_opt
+                        .and_then(|ki| cur_vals.get(ki))
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    out.push(rel_idx);
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Io(ioe)) => {
+                return Err(IoError::Io(std::io::Error::new(
+                    ioe.kind(),
+                    ioe.to_string(),
+                )))
+            }
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+/// `xl/richData/richValueRel.xml` içinden sıralı `<rel r:id="..."/>` kimliklerini okur.
+fn parse_rich_value_rels<R: Read>(reader: BufReader<R>) -> Result<Vec<String>, IoError> {
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(1024);
+    let mut out = Vec::new();
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.local_name().as_ref() == b"rel" =>
+            {
+                if let Some(rid) = attr_str_local(e, b"id") {
+                    out.push(rid);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Io(ioe)) => {
+                return Err(IoError::Io(std::io::Error::new(
+                    ioe.kind(),
+                    ioe.to_string(),
+                )))
+            }
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
 }
 
 fn parse_comments_xml<R: Read>(reader: BufReader<R>, sheet: &mut Sheet) -> Result<(), IoError> {
@@ -2263,42 +2963,98 @@ fn parse_comments_xml<R: Read>(reader: BufReader<R>, sheet: &mut Sheet) -> Resul
     Ok(())
 }
 
-/// `<xdr:twoCellAnchor>` ve `<xdr:oneCellAnchor>` içinden `r:embed` -> `(from_row, from_col, to_row, to_col)` eşlemesini okur.
-fn parse_drawing_anchors<R: Read>(
-    reader: BufReader<R>,
-) -> Result<std::collections::HashMap<String, (usize, usize, usize, usize)>, IoError> {
+#[derive(Default)]
+struct AltContentFrame {
+    in_choice: bool,
+    in_fallback: bool,
+    choice_yielded_blip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnchorKind {
+    TwoCell,
+    OneCell,
+    Absolute,
+}
+
+/// `<xdr:twoCellAnchor>`, `<xdr:oneCellAnchor>` ve `<xdr:absoluteAnchor>` içinden
+/// görsel yerleşimlerini (`r:embed` -> `DrawingAnchor`) okur ve `<mc:AlternateContent>`
+/// (`Choice` / `Fallback`) içindeki kopya görselleri tekilleştirir.
+fn parse_drawing_anchors<R: Read>(reader: BufReader<R>) -> Result<ParsedDrawingAnchors, IoError> {
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::with_capacity(2048);
-    let mut out = std::collections::HashMap::new();
-    let mut in_anchor = false;
+    let mut out = ParsedDrawingAnchors::default();
+
+    let mut alt_stack: Vec<AltContentFrame> = Vec::new();
+    let mut anchor_kind: Option<AnchorKind> = None;
     let mut in_from = false;
     let mut in_to = false;
     let mut in_col = false;
     let mut in_row = false;
+    let mut sp_pr_depth: usize = 0;
+
     let mut from_row = 1usize;
     let mut from_col = 1usize;
     let mut to_row = 5usize;
     let mut to_col = 3usize;
     let mut has_to = false;
+    let mut pos_x: u64 = 0;
+    let mut pos_y: u64 = 0;
+    let mut anchor_ext_cx: Option<u64> = None;
+    let mut anchor_ext_cy: Option<u64> = None;
+    let mut shape_ext_cx: Option<u64> = None;
+    let mut shape_ext_cy: Option<u64> = None;
     let mut embed_rid: Option<String> = None;
     let mut num_buf = String::new();
+
+    let is_skipping_fallback =
+        |stack: &[AltContentFrame]| stack.iter().any(|f| f.in_fallback && f.choice_yielded_blip);
 
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"twoCellAnchor" | b"oneCellAnchor" => {
-                    in_anchor = true;
+                b"AlternateContent" => {
+                    alt_stack.push(AltContentFrame::default());
+                }
+                b"Choice" => {
+                    if let Some(top) = alt_stack.last_mut() {
+                        top.in_choice = true;
+                        top.in_fallback = false;
+                    }
+                }
+                b"Fallback" => {
+                    if let Some(top) = alt_stack.last_mut() {
+                        top.in_fallback = true;
+                        top.in_choice = false;
+                    }
+                }
+                b"twoCellAnchor" | b"oneCellAnchor" | b"absoluteAnchor" => {
+                    anchor_kind = Some(match e.local_name().as_ref() {
+                        b"twoCellAnchor" => AnchorKind::TwoCell,
+                        b"oneCellAnchor" => AnchorKind::OneCell,
+                        _ => AnchorKind::Absolute,
+                    });
                     in_from = false;
                     in_to = false;
+                    sp_pr_depth = 0;
                     from_row = 1;
                     from_col = 1;
                     to_row = 5;
                     to_col = 3;
                     has_to = false;
+                    pos_x = 0;
+                    pos_y = 0;
+                    anchor_ext_cx = None;
+                    anchor_ext_cy = None;
+                    shape_ext_cx = None;
+                    shape_ext_cy = None;
                     embed_rid = None;
                 }
-                b"from" if in_anchor => in_from = true,
-                b"to" if in_anchor => {
+                b"spPr" if anchor_kind.is_some() => {
+                    sp_pr_depth += 1;
+                }
+                b"from" if anchor_kind.is_some() => in_from = true,
+                b"to" if anchor_kind.is_some() => {
                     in_to = true;
                     has_to = true;
                 }
@@ -2310,26 +3066,119 @@ fn parse_drawing_anchors<R: Read>(
                     in_row = true;
                     num_buf.clear();
                 }
-                b"blip" if in_anchor => {
+                b"pos" if anchor_kind == Some(AnchorKind::Absolute) && sp_pr_depth == 0 => {
+                    if let Some(x) = attr_i64(e, b"x") {
+                        pos_x = x.max(0) as u64;
+                    }
+                    if let Some(y) = attr_i64(e, b"y") {
+                        pos_y = y.max(0) as u64;
+                    }
+                }
+                b"ext" if anchor_kind.is_some() => {
+                    let cx = attr_u64(e, b"cx").filter(|&v| v > 0);
+                    let cy = attr_u64(e, b"cy").filter(|&v| v > 0);
+                    if sp_pr_depth == 0 {
+                        if cx.is_some() {
+                            anchor_ext_cx = cx;
+                        }
+                        if cy.is_some() {
+                            anchor_ext_cy = cy;
+                        }
+                    } else {
+                        if cx.is_some() && shape_ext_cx.is_none() {
+                            shape_ext_cx = cx;
+                        }
+                        if cy.is_some() && shape_ext_cy.is_none() {
+                            shape_ext_cy = cy;
+                        }
+                    }
+                }
+                b"blip" if anchor_kind.is_some() => {
                     if let Some(r) = attr_str_local(e, b"embed") {
-                        embed_rid = Some(r);
+                        if is_skipping_fallback(&alt_stack) {
+                            out.skipped_fallback_rids.insert(r);
+                        } else {
+                            if embed_rid.is_none() {
+                                embed_rid = Some(r);
+                            }
+                            for frame in &mut alt_stack {
+                                if frame.in_choice {
+                                    frame.choice_yielded_blip = true;
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
             },
-            Ok(Event::Empty(ref e)) => {
-                if in_anchor && e.local_name().as_ref() == b"blip" {
-                    if let Some(r) = attr_str_local(e, b"embed") {
-                        embed_rid = Some(r);
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                b"pos" if anchor_kind == Some(AnchorKind::Absolute) && sp_pr_depth == 0 => {
+                    if let Some(x) = attr_i64(e, b"x") {
+                        pos_x = x.max(0) as u64;
+                    }
+                    if let Some(y) = attr_i64(e, b"y") {
+                        pos_y = y.max(0) as u64;
                     }
                 }
-            }
+                b"ext" if anchor_kind.is_some() => {
+                    let cx = attr_u64(e, b"cx").filter(|&v| v > 0);
+                    let cy = attr_u64(e, b"cy").filter(|&v| v > 0);
+                    if sp_pr_depth == 0 {
+                        if cx.is_some() {
+                            anchor_ext_cx = cx;
+                        }
+                        if cy.is_some() {
+                            anchor_ext_cy = cy;
+                        }
+                    } else {
+                        if cx.is_some() && shape_ext_cx.is_none() {
+                            shape_ext_cx = cx;
+                        }
+                        if cy.is_some() && shape_ext_cy.is_none() {
+                            shape_ext_cy = cy;
+                        }
+                    }
+                }
+                b"blip" if anchor_kind.is_some() => {
+                    if let Some(r) = attr_str_local(e, b"embed") {
+                        if is_skipping_fallback(&alt_stack) {
+                            out.skipped_fallback_rids.insert(r);
+                        } else {
+                            if embed_rid.is_none() {
+                                embed_rid = Some(r);
+                            }
+                            for frame in &mut alt_stack {
+                                if frame.in_choice {
+                                    frame.choice_yielded_blip = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
             Ok(Event::Text(ref e)) if in_col || in_row => {
                 if let Ok(t) = e.unescape() {
                     num_buf.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"AlternateContent" => {
+                    alt_stack.pop();
+                }
+                b"Choice" => {
+                    if let Some(top) = alt_stack.last_mut() {
+                        top.in_choice = false;
+                    }
+                }
+                b"Fallback" => {
+                    if let Some(top) = alt_stack.last_mut() {
+                        top.in_fallback = false;
+                    }
+                }
+                b"spPr" if sp_pr_depth > 0 => {
+                    sp_pr_depth -= 1;
+                }
                 b"col" if in_col => {
                     in_col = false;
                     if let Ok(v) = num_buf.trim().parse::<usize>() {
@@ -2352,12 +3201,43 @@ fn parse_drawing_anchors<R: Read>(
                 }
                 b"from" => in_from = false,
                 b"to" => in_to = false,
-                b"twoCellAnchor" | b"oneCellAnchor" => {
-                    in_anchor = false;
-                    if let Some(rid) = embed_rid.take() {
-                        let tr = if has_to { to_row } else { from_row.saturating_add(7) };
-                        let tc = if has_to { to_col } else { from_col.saturating_add(3) };
-                        out.insert(rid, (from_row, from_col, tr, tc));
+                b"twoCellAnchor" | b"oneCellAnchor" | b"absoluteAnchor" => {
+                    if let (Some(kind), Some(rid)) = (anchor_kind.take(), embed_rid.take()) {
+                        if !is_skipping_fallback(&alt_stack) {
+                            let ext_cx = anchor_ext_cx.or(shape_ext_cx);
+                            let ext_cy = anchor_ext_cy.or(shape_ext_cy);
+                            let anchor = match kind {
+                                AnchorKind::TwoCell => DrawingAnchor::TwoCell {
+                                    from_row,
+                                    from_col,
+                                    to_row: if has_to {
+                                        to_row
+                                    } else {
+                                        from_row.saturating_add(7)
+                                    },
+                                    to_col: if has_to {
+                                        to_col
+                                    } else {
+                                        from_col.saturating_add(3)
+                                    },
+                                },
+                                AnchorKind::OneCell => DrawingAnchor::OneCell {
+                                    from_row,
+                                    from_col,
+                                    ext_cx,
+                                    ext_cy,
+                                },
+                                AnchorKind::Absolute => DrawingAnchor::Absolute {
+                                    pos_x,
+                                    pos_y,
+                                    ext_cx,
+                                    ext_cy,
+                                },
+                            };
+                            out.entries.push((rid, anchor));
+                        }
+                    } else {
+                        anchor_kind = None;
                     }
                 }
                 _ => {}

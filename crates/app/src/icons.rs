@@ -88,6 +88,7 @@ pub enum Icon {
     ChartBar,
     ChartLine,
     ChartPie,
+    InsertImage,
     PrintHtml,
     CommandPalette,
     SettingsGear,
@@ -730,6 +731,16 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, acc
             let tri = vec![p(0.4, 0.0), p(0.4, -4.8), p(4.8, 2.0)];
             painter.add(Shape::convex_polygon(tri, acc_tint, Stroke::NONE));
         }
+        Icon::InsertImage => {
+            let r = Rect::from_min_max(px(-7.5, -6.0), px(7.5, 6.0));
+            painter.rect_stroke(r, r_sm, st, egui::StrokeKind::Inside);
+            painter.circle_stroke(p(-3.2, -2.2), 1.5 * u, st_acc);
+            painter.add(Shape::line(
+                vec![p(-6.2, 4.5), p(-1.5, -0.5), p(1.8, 2.6), p(4.0, 0.4), p(6.2, 4.5)],
+                st_acc,
+            ));
+        }
+
         Icon::PrintHtml => {
             let top = Rect::from_min_max(px(-4.2, -6.8), px(4.2, -2.2));
             let body = Rect::from_min_max(px(-6.8, -2.2), px(6.8, 3.0));
