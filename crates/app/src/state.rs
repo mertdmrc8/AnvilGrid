@@ -5882,14 +5882,34 @@ impl AppState {
                 }
             }
         }
+        let cf_html = if build_os_tsv
+            && copied_rows > 0
+            && copied_cols > 0
+            && copied_rows.saturating_mul(copied_cols) <= crate::rich_clipboard::MAX_CF_HTML_COPY_CELLS
+        {
+            let clip_ref = self.internal_clipboard.as_ref();
+            clip_ref.and_then(|c| {
+                crate::rich_clipboard::build_cf_html_clipboard_payload(
+                    &self.wb,
+                    self.wb.active_sheet,
+                    &c.row_phys_origins,
+                    c0,
+                    end_c,
+                    &c.merged_ranges,
+                    &c.row_heights,
+                    &c.col_widths,
+                )
+            })
+        } else {
+            None
+        };
         if cfg!(test) {
             self.status_message = format!(
                 "{} satır × {} sütun panoya kopyalandı",
                 copied_rows,
                 copied_cols
             );
-        } else if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(out);
+        } else if crate::rich_clipboard::write_text_and_html_to_os_clipboard(&out, cf_html.as_deref()) {
             self.status_message = format!(
                 "{} satır × {} sütun panoya kopyalandı",
                 copied_rows,
@@ -5997,9 +6017,261 @@ impl AppState {
         }
     }
 
+    /// Harici bir `CF_HTML` tablosunu (Excel / Word / tarayıcı panosu) kenarlık, dolgu, yazı tipi,
+    /// birleştirilmiş hücreler, sayfa koruması ve tam `Ctrl+Z` geri alma kaydıyla aktif sayfaya yapıştırır.
+    pub fn paste_external_html_table(
+        &mut self,
+        table: &crate::rich_clipboard::ParsedHtmlTable,
+        mode: PasteSpecialMode,
+        transpose: bool,
+    ) -> bool {
+        if table.rows == 0 || table.cols == 0 || table.cells.len() != table.rows * table.cols {
+            return false;
+        }
+        let s_idx = self.wb.active_sheet;
+        let start_vr = self.selection.anchor.row;
+        let start_c = self.selection.anchor.col;
+
+        // Yalnızca Sütun Genişlikleri modu
+        if mode == PasteSpecialMode::ColumnWidths {
+            let mut col_changes = Vec::new();
+            for (dc, w_opt) in table.col_widths.iter().enumerate() {
+                if let Some(w) = *w_opt {
+                    let tc = start_c + dc;
+                    if tc >= crate::grid::EXCEL_MAX_COLS {
+                        break;
+                    }
+                    let old_w = self.wb.sheets[s_idx].col_width(tc);
+                    if (old_w - w).abs() > 0.1 {
+                        self.wb.sheets[s_idx].set_col_width(tc, w);
+                        col_changes.push((tc, old_w, w));
+                    }
+                }
+            }
+            if !col_changes.is_empty() {
+                self.wb.undo_stack.push(anvilgrid_core::UndoAction::SetColWidths {
+                    sheet_idx: s_idx,
+                    changes: col_changes,
+                });
+                self.wb.dirty = true;
+            }
+            self.status_message = format!("Sütun genişlikleri yapıştırıldı ({} sütun)", table.cols);
+            return true;
+        }
+
+        let apply_values = !matches!(mode, PasteSpecialMode::FormatsOnly);
+        let apply_formats = !matches!(mode, PasteSpecialMode::ValuesOnly | PasteSpecialMode::FormulasOnly);
+
+        // Veri Doğrulama kontrolü (değer yapıştırılırken)
+        if apply_values {
+            let mut violations: Vec<String> = Vec::new();
+            for r in 0..table.rows {
+                for c in 0..table.cols {
+                    let cell = &table.cells[r * table.cols + c];
+                    let (dr, dc) = if transpose { (c, r) } else { (r, c) };
+                    let phys = self.wb.sheets[s_idx].visual_to_physical_row(start_vr + dr);
+                    let col = start_c + dc;
+                    if let Some(dv) = self.wb.sheets[s_idx].validation_for_cell(phys, col) {
+                        if let Err(msg) = dv.validate(&cell.raw_text) {
+                            violations.push(format!(
+                                "{}{} ({})",
+                                col_index_to_letters(col),
+                                phys + 1,
+                                msg
+                            ));
+                        }
+                    }
+                }
+            }
+            if !violations.is_empty() {
+                let sample: Vec<&str> = violations.iter().take(3).map(|s| s.as_str()).collect();
+                self.status_message = format!(
+                    "Yapıştırma reddedildi — Veri Doğrulama ihlali ({} hücre): {}",
+                    violations.len(),
+                    sample.join("; ")
+                );
+                self.last_validation_error = true;
+                return true;
+            }
+        }
+
+        let sheet_protected = self.wb.sheets[s_idx].protected;
+        let mut changes = Vec::new();
+        let mut pasted = 0usize;
+        let mut any_formula_changed = false;
+
+        for r in 0..table.rows {
+            for c in 0..table.cols {
+                let cell = &table.cells[r * table.cols + c];
+                let (dr, dc) = if transpose { (c, r) } else { (r, c) };
+                let phys = self.wb.sheets[s_idx].visual_to_physical_row(start_vr + dr);
+                let col = start_c + dc;
+                if phys >= crate::grid::EXCEL_MAX_ROWS || col >= crate::grid::EXCEL_MAX_COLS {
+                    continue;
+                }
+                if self.wb.is_cell_locked(s_idx, phys, col) {
+                    continue;
+                }
+
+                let old_val = if self.wb.sheets[s_idx]
+                    .spill_sources
+                    .contains_key(&(phys as u32, col as u32))
+                {
+                    CellValue::Empty
+                } else {
+                    self.wb.sheets[s_idx].get_cell(phys, col, &self.wb.string_pool)
+                };
+                let old_sid = self.wb.sheets[s_idx].get_style_id(phys, col);
+                let old_f = self.wb.sheets[s_idx]
+                    .formulas
+                    .get(&(phys as u32, col as u32))
+                    .cloned();
+
+                let (new_val, new_f) = if apply_values {
+                    if cell.raw_text.trim_start().starts_with('=') {
+                        let canonical = anvilgrid_formula::normalize_to_canonical_en(&cell.raw_text);
+                        self.wb.sheets[s_idx].ensure_dimensions(phys + 1, col + 1);
+                        self.wb.sheets[s_idx]
+                            .formulas
+                            .insert((phys as u32, col as u32), canonical.clone());
+                        any_formula_changed = true;
+                        (CellValue::Empty, Some(canonical))
+                    } else {
+                        let removed_f = self.wb.sheets[s_idx]
+                            .formulas
+                            .remove(&(phys as u32, col as u32));
+                        if removed_f.is_some()
+                            || self.wb.sheets[s_idx]
+                                .spill_ranges
+                                .contains_key(&(phys as u32, col as u32))
+                        {
+                            any_formula_changed = true;
+                        }
+                        self.wb.sheets[s_idx].clear_spill_for_anchor(
+                            phys,
+                            col,
+                            &mut self.wb.string_pool,
+                        );
+                        self.wb.sheets[s_idx].set_cell_raw(
+                            phys,
+                            col,
+                            cell.value.clone(),
+                            &mut self.wb.string_pool,
+                        );
+                        (cell.value.clone(), None)
+                    }
+                } else {
+                    (old_val.clone(), old_f.clone())
+                };
+
+                let new_sid = if apply_formats && cell.has_explicit_style {
+                    let mut st = cell.style.clone();
+                    if sheet_protected {
+                        st.locked = self.wb.style_table.get(old_sid).locked;
+                    }
+                    let sid = self.wb.style_table.intern(st);
+                    self.wb.sheets[s_idx].set_style_id(phys, col, sid);
+                    sid
+                } else {
+                    old_sid
+                };
+
+                if (old_val != new_val || old_sid != new_sid || old_f != new_f)
+                    && changes.len() < 1_000_000
+                {
+                    changes.push((phys, col, old_val, new_val, old_sid, new_sid, old_f, new_f));
+                }
+                pasted += 1;
+            }
+        }
+
+        if apply_formats && !table.merged_ranges.is_empty() && !sheet_protected {
+            self.apply_pasted_merges(s_idx, start_vr, start_c, &table.merged_ranges, transpose);
+        }
+        if mode == PasteSpecialMode::AllWithSourceSizes {
+            for (dc, w_opt) in table.col_widths.iter().enumerate() {
+                if let Some(w) = *w_opt {
+                    let tc = start_c + dc;
+                    if tc < crate::grid::EXCEL_MAX_COLS {
+                        self.wb.sheets[s_idx].set_col_width(tc, w);
+                    }
+                }
+            }
+            for (dr, h_opt) in table.row_heights.iter().enumerate() {
+                if let Some(h) = *h_opt {
+                    let pr = self.wb.sheets[s_idx].visual_to_physical_row(start_vr + dr);
+                    if pr < crate::grid::EXCEL_MAX_ROWS {
+                        self.wb.sheets[s_idx].row_heights.insert(pr as u32, h);
+                    }
+                }
+            }
+            self.wb.sheets[s_idx].bump_layout_revision();
+        }
+
+        if !changes.is_empty() {
+            if any_formula_changed {
+                self.wb.bump_formula_version();
+            }
+            self.recalc_if_needed();
+            if any_formula_changed {
+                for ch in &mut changes {
+                    if ch.7.is_some() {
+                        ch.3 = self.wb.sheets[s_idx].get_cell(ch.0, ch.1, &self.wb.string_pool);
+                    }
+                }
+            }
+            self.wb
+                .undo_stack
+                .push(anvilgrid_core::UndoAction::SetCellsFullBatch {
+                    sheet_idx: s_idx,
+                    changes,
+                });
+            self.wb.undo_stack.set_last_label("Yapıştır (Zengin Biçim)");
+            self.wb.dirty = true;
+        }
+        self.wb.sheets[s_idx].finalize_dimensions();
+        if self.wb.sheets[s_idx].filter.has_active_rules() {
+            self.wb.recompute_filter(s_idx);
+        }
+        self.sync_formula_bar_from_selection();
+        self.stats_dirty = true;
+        self.status_message = format!("{} hücre (biçimli) yapıştırıldı", pasted);
+        true
+    }
+
     /// Özel Yapıştır (`Özel Yapıştır...`): Tümü / Değerler / Formüller / Biçimler / Kaynak Ölçüleriyle Yapıştır / Sütun Genişlikleri + Devrik Dönüşüm.
     /// Sayfa koruması (`is_cell_locked`), göreli formül kaydırması, birleştirilmiş hücreler ve tam `Ctrl+Z` destekli!
     pub fn paste_special(&mut self, mode: PasteSpecialMode, transpose: bool) {
+        // Harici OS panosu (Excel / Word / tarayıcı) güncellendiyse CF_HTML tablosunu Özel Yapıştır moduyla uygula!
+        let os_text_now = if cfg!(test) {
+            String::new()
+        } else {
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut cb| cb.get_text().ok())
+                .unwrap_or_default()
+        };
+        let norm_os = os_text_now.replace("\r\n", "\n");
+        let norm_os_trimmed = norm_os.trim_end_matches('\n');
+        let use_internal = self
+            .internal_clipboard
+            .as_ref()
+            .map(|c| {
+                let norm_int = c.plain_text.replace("\r\n", "\n");
+                cfg!(test)
+                    || norm_os_trimmed.is_empty()
+                    || norm_int.trim_end_matches('\n') == norm_os_trimmed
+            })
+            .unwrap_or(false);
+        if !use_internal {
+            if let Some(raw_html) = crate::rich_clipboard::read_cf_html_from_os_clipboard() {
+                if let Some(table) = crate::rich_clipboard::parse_cf_html_table(&raw_html) {
+                    if self.paste_external_html_table(&table, mode, transpose) {
+                        return;
+                    }
+                }
+            }
+        }
         let Some(clip) = self.internal_clipboard.clone() else {
             self.paste_from_clipboard();
             return;
@@ -7450,6 +7722,17 @@ impl AppState {
                 }
             }
         } else {
+            // Harici uygulama (Excel / Word / tarayıcı) panosunda zengin `CF_HTML` tablosu varsa kenarlık, dolgu ve stillerle yapıştır!
+            if let Some(raw_html) = crate::rich_clipboard::read_cf_html_from_os_clipboard() {
+                if let Some(table) = crate::rich_clipboard::parse_cf_html_table(&raw_html) {
+                    if cross_sheet_cut.is_some() {
+                        self.cut_source_range = None;
+                    }
+                    if self.paste_external_html_table(&table, PasteSpecialMode::All, false) {
+                        return;
+                    }
+                }
+            }
             let text = os_text;
             if text.is_empty() {
                 // Metin yoksa Windows/OS panosundaki bitmap görselini (CF_DIB / CF_DIBV5) PNG olarak göm!

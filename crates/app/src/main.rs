@@ -17,6 +17,7 @@ mod grid;
 mod icons;
 mod persistence;
 mod ribbon;
+mod rich_clipboard;
 mod settings;
 mod state;
 mod status_bar;
@@ -4553,7 +4554,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
         theme::apply_excel_theme(&ctx, state.theme_mode);
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         // 1. 3B Sayfalar Arası Formüller + Cross-Sheet Formula Tab Picking
         state.wb.sheets[0] = Sheet::new("Ocak");
@@ -5054,7 +5055,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v920_p2_audit_closure_ctrl_x_overflow_precision_root_cause_and_watch_labels() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5423,7 +5424,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::FormulaEngine;
         use egui::{Event, Modifiers, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -5804,7 +5805,7 @@ mod ui_smoke_tests {
 
     #[test]
     fn test_v922_round6_audit_updater_hardening_row_undo_and_border_menu_x305() {
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         // P0-2: Trusted HTTPS release URL validation
         assert!(updater::is_trusted_download_url(
@@ -5904,7 +5905,7 @@ mod ui_smoke_tests {
         use anvilgrid_formula::{goal_seek, shift_formula_references, FormulaEngine};
         use egui::{Event, Modifiers, Pos2, RawInput, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
@@ -6368,7 +6369,7 @@ mod ui_smoke_tests {
     fn test_v930_obsidian_bento_studio_palette_icons_and_custom_tabs() {
         use egui::Color32;
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         // 1. Exact Obsidian Bento (Dark) & Alabaster Bento (Light) palette verification
         let dark = theme::ExcelPalette::dark();
@@ -6433,7 +6434,7 @@ mod ui_smoke_tests {
         use anvilgrid_core::{CellStyle, CellValue, ColorRgb, NumberFormat};
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         let ctx = egui::Context::default();
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
@@ -7884,7 +7885,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8147,7 +8148,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8520,7 +8521,7 @@ mod ui_smoke_tests {
         let font_mgr = fonts::SystemFontManager::discover_and_init(&ctx);
         let mut state = AppState::new(font_mgr);
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         let cell_num = |cv: &CellValue| -> Option<f64> {
             match cv {
@@ -8844,7 +8845,7 @@ mod ui_smoke_tests {
     fn test_v954_scrollbar_corners_50pct_zoom_and_infinite_virtual_grid() {
         use egui::{Color32, Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
 
-        assert_eq!(updater::CURRENT_VERSION, "9.5.6");
+        assert_eq!(updater::CURRENT_VERSION, "9.5.7");
 
         // Yardımcı: boyanan egui şekillerinden belirtilen noktayı örten en üst dolgu rengini bul
         fn find_fill_at_point(shapes: &[egui::epaint::ClippedShape], pt: Pos2) -> Option<Color32> {
@@ -9405,7 +9406,7 @@ mod ui_smoke_tests {
 
         // 8. P1 (#149): Updater CDN + path traversal + Content-Length + 256 MiB + BOM settings!
         assert!(updater::is_trusted_download_url(
-            "https://github-releases.githubusercontent.com/12345/AnvilGrid-Setup-v9.5.6.exe"
+            "https://github-releases.githubusercontent.com/12345/AnvilGrid-Setup-v9.5.7.exe"
         ));
         assert!(!updater::is_trusted_download_url(
             "https://github.com/mertdmrc8/AnvilGrid/releases/download/../evil.exe"
@@ -9870,5 +9871,109 @@ mod ui_smoke_tests {
                 ext
             );
         }
+    }
+
+    #[test]
+    fn test_v957_rich_cf_html_clipboard_roundtrip_and_excel_paste() {
+        use anvilgrid_core::{BorderLine, CellBorders, CellStyle, HAlign, NumberFormat, VAlign};
+        use egui::Context;
+
+        let ctx = Context::default();
+        let mut st = AppState::new(fonts::SystemFontManager::discover_and_init(&ctx));
+
+        // 1. AnvilGrid tablosunu stilli + kenarlıklı + birleştirilmiş kur ve CF_HTML üret
+        st.wb.sheets[0].set_cell_raw(
+            0,
+            0,
+            CellValue::Text("Şube\nBaşlık".to_string()),
+            &mut st.wb.string_pool,
+        );
+        st.wb.sheets[0].merged_ranges.push((0, 0, 0, 1));
+        let mut header_st = CellStyle::default();
+        header_st.bold = true;
+        header_st.bg_color = Some(ColorRgb::new(220, 252, 231));
+        header_st.borders = CellBorders::all(BorderLine::Medium, Some(ColorRgb::new(6, 95, 70)));
+        header_st.h_align = HAlign::Center;
+        header_st.v_align = VAlign::Top;
+        let hdr_sid = st.wb.style_table.intern(header_st);
+        st.wb.sheets[0].set_style_id(0, 0, hdr_sid);
+
+        st.wb.sheets[0].set_cell_raw(1, 0, CellValue::Text("00742".to_string()), &mut st.wb.string_pool);
+        st.wb.sheets[0].set_cell_raw(1, 1, CellValue::Float(1985.25), &mut st.wb.string_pool);
+        let mut money_st = CellStyle::default();
+        money_st.num_fmt = NumberFormat::CurrencyTry;
+        money_st.borders.bottom = BorderLine::Double;
+        money_st.borders.color = Some(ColorRgb::new(0, 0, 0));
+        let money_sid = st.wb.style_table.intern(money_st);
+        st.wb.sheets[0].set_style_id(1, 1, money_sid);
+
+        st.selection.anchor = state::CellCoord { row: 0, col: 0 };
+        st.selection.focus = state::CellCoord { row: 1, col: 1 };
+        st.copy_selection_to_clipboard();
+        let clip = st.internal_clipboard.as_ref().expect("internal_clipboard");
+        let cf_html = rich_clipboard::build_cf_html_clipboard_payload(
+            &st.wb,
+            0,
+            &clip.row_phys_origins,
+            0,
+            1,
+            &clip.merged_ranges,
+            &clip.row_heights,
+            &clip.col_widths,
+        )
+        .expect("CF_HTML üretilmeli");
+
+        // 2. Harici Excel CF_HTML olarak D5 (row=4, col=3) konumuna yapıştır + tüm biçim/kenarlık/birleştirmeleri doğrula!
+        let parsed = rich_clipboard::parse_cf_html_table(&cf_html).expect("CF_HTML ayrıştırılmalı");
+        st.selection.set_single(4, 3);
+        assert!(st.paste_external_html_table(&parsed, state::PasteSpecialMode::All, false));
+        assert_eq!(
+            st.wb.sheets[0].get_cell(4, 3, &st.wb.string_pool),
+            CellValue::Text("Şube\nBaşlık".to_string())
+        );
+        let pasted_hdr = st.wb.style_table.get(st.wb.sheets[0].get_style_id(4, 3));
+        assert!(pasted_hdr.bold);
+        assert_eq!(pasted_hdr.bg_color, Some(ColorRgb::new(220, 252, 231)));
+        assert_eq!(pasted_hdr.borders.top, BorderLine::Medium);
+        assert_eq!(pasted_hdr.borders.color, Some(ColorRgb::new(6, 95, 70)));
+        assert_eq!(pasted_hdr.h_align, HAlign::Center);
+        assert!(st.wb.sheets[0].merged_ranges.contains(&(4, 3, 4, 4)));
+        assert_eq!(
+            st.wb.sheets[0].get_cell(5, 3, &st.wb.string_pool),
+            CellValue::Text("00742".to_string())
+        );
+        assert_eq!(
+            st.wb.sheets[0].get_cell(5, 4, &st.wb.string_pool),
+            CellValue::Float(1985.25)
+        );
+        let pasted_money = st.wb.style_table.get(st.wb.sheets[0].get_style_id(5, 4));
+        assert_eq!(pasted_money.borders.bottom, BorderLine::Double);
+        assert_eq!(pasted_money.num_fmt, NumberFormat::CurrencyTry);
+
+        // 3. Ctrl+Z (Undo) yapıştırılan değer ve stilleri tamamen geri almalı!
+        st.perform_undo();
+        assert_eq!(st.wb.sheets[0].get_cell(4, 3, &st.wb.string_pool), CellValue::Empty);
+        assert_eq!(st.wb.sheets[0].get_style_id(4, 3), 0);
+
+        // 4. ValuesOnly modu hedef stili bozmamalı, FormatsOnly modu hedef değeri bozmamalı!
+        st.wb.sheets[0].set_cell_raw(10, 0, CellValue::Int(777), &mut st.wb.string_pool);
+        st.selection.set_single(10, 0);
+        assert!(st.paste_external_html_table(&parsed, state::PasteSpecialMode::FormatsOnly, false));
+        assert_eq!(st.wb.sheets[0].get_cell(10, 0, &st.wb.string_pool), CellValue::Int(777));
+        assert!(st.wb.style_table.get(st.wb.sheets[0].get_style_id(10, 0)).bold);
+
+        st.selection.set_single(14, 0);
+        assert!(st.paste_external_html_table(&parsed, state::PasteSpecialMode::ValuesOnly, false));
+        assert_eq!(
+            st.wb.sheets[0].get_cell(14, 0, &st.wb.string_pool),
+            CellValue::Text("Şube\nBaşlık".to_string())
+        );
+        assert!(!st.wb.style_table.get(st.wb.sheets[0].get_style_id(14, 0)).bold);
+
+        // 5. Korumalı sayfada kilitli hücreye harici CF_HTML yazılmamalı!
+        st.wb.sheets[0].protected = true;
+        st.selection.set_single(20, 0);
+        assert!(st.paste_external_html_table(&parsed, state::PasteSpecialMode::All, false));
+        assert_eq!(st.wb.sheets[0].get_cell(20, 0, &st.wb.string_pool), CellValue::Empty);
     }
 }

@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilGrid (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "9.5.6"
+  #define MyAppVersion "9.5.7"
 #endif
 
 #define MyAppName "AnvilGrid"
